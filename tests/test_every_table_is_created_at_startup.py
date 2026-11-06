@@ -104,8 +104,12 @@ def test_the_startup_creates_each_table_before_the_columns_added_to_it():
         steps.index(n) for n in ("_ensure_spec_proposal_columns", "_ensure_codebook_column"))
     for name in ("_ensure_extraction_columns", "_ensure_source_query_cache", "_ensure_source_fetch_cursor",
                  "_ensure_alert_subscriptions_table", "_ensure_question_table", "_ensure_geo_nuts",
-                 "_ensure_reliefweb_tables", "_ensure_model_dataset_table", "_ensure_model_run_table"):
+                 "_ensure_reliefweb_tables", "_ensure_model_dataset_table", "_ensure_model_run_table",
+                 # The runs of the daily schedule and the stored model monitors (delivery 1).
+                 "_ensure_scheduled_job_tables"):
         assert name in steps, name
+    # The model monitor's table comes after the table of the model runs it points at.
+    assert steps.index("_ensure_model_run_table") < steps.index("_ensure_scheduled_job_tables")
     # Played when the module is imported, before `main` has finished loading the app.
     src = inspect.getsource(SB).rstrip()
     assert src.endswith("ensure_startup_schema()")

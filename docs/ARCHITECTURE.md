@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  68,000 lines of Python in the `api` package, 61 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 288 routes (one per method and path of `main.app.routes`),
+  68,000 lines of Python in the `api` package, 62 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 290 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -398,8 +398,8 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 46 tables, and no single file
-> holds them all. A fresh database gets 41 of them from `schema.sql` plus the startup DDL;
+> **Schema note (real, worth knowing):** the code creates 48 tables, and no single file
+> holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
@@ -432,6 +432,7 @@ erDiagram
 > | `geo_nuts` | `api/schema_boot.py` |
 > | `literature_document` | `schema.sql` |
 > | `llm_usage` | `schema.sql`, `llm_usage.py` |
+> | `model_monitor_runs` | `api/schema_boot.py` |
 > | `reliefweb_quota` | `api/schema_boot.py` |
 > | `runtime_setting` | `runtime_settings.py` |
 > | `runtime_setting_change` | `runtime_settings.py` |
@@ -445,6 +446,7 @@ erDiagram
 > | `scenario_reviewer` | `api/double_blind.py` |
 > | `scenario_score_pass` | `api/schema_boot.py` |
 > | `scenario_settings` | `api/schema_boot.py` |
+> | `scheduled_job_run` | `api/schema_boot.py` |
 > | `schema_migration` | `api/schema_boot.py` |
 > | `screening_bulk_action` | `api/bulk_screening.py` |
 > | `screening_bulk_prior` | `api/bulk_screening.py` |
@@ -625,7 +627,8 @@ for the scripts, tools and tests.
 | `model_data` | dataset table, validation against the template, public data connectors, upload, auto-fetch, synthetic data |
 | `seir` | SEIR projection, observed data, calibration |
 | `situation_reports` | ReliefWeb tables, budget, ingestion and listing |
-| `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring |
+| `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring (the stored monitor of a model, `model_monitor_runs`: computed once a day by the worker and by `POST /scenarios/{id}/model/monitor/run`, served with its date and its history) |
+| `scheduled_jobs` | the jobs the API runs once a day by itself, at an hour of Geneva (`*_SCHEDULE_AT`): the living review, the model monitor, the alert digests. The background worker looks every minute (`run_due_jobs`, from `_enrichment_cycle`) and runs what is due in a thread of its own; each run is a row of `scheduled_job_run` (start, end, new papers, links, error, who ran it), and a run of the schedule takes the day's lock, one row per (job, scenario, day) under a unique partial index, so that two processes, a restart or the old crontab never run a day twice; the status of one scenario's watch (`/user-scenarios/{id}/living-review/status`) and the server's (`/admin/monitor`, `scheduled`) |
 | `gesica_routes` | the `/gesica/*` forwarders and the URL aliases |
 | `diseases` | one key per disease, decided when the extraction is read, so one infection worded six ways pools once |
 | `codebook` | the label codebook of the extraction (up to three levels per sheet), applied at read time, never rewritten into the stored extraction |

@@ -4455,6 +4455,57 @@ export async function triggerLivingReview(
   return r.json();
 }
 
+/** Who ran a daily job: the API's schedule, the server's old crontab, or someone by hand. */
+export type ScheduledTrigger = "worker" | "cron" | "manual";
+/** `partial`: it ended, with some of its work failed, said in `error`. */
+export type ScheduledState = "running" | "done" | "partial" | "error" | "interrupted";
+
+/** One run of a daily job (`scheduled_job_run`). */
+export interface ScheduledRun {
+  id: number;
+  job: string;
+  scenario_id: string;
+  run_day: string;
+  scheduled: boolean;
+  triggered_by: ScheduledTrigger;
+  state: ScheduledState;
+  started_at: string | null;
+  finished_at: string | null;
+  new_papers: number | null;
+  linked: number | null;
+  error: string | null;
+  attempts: number | null;
+}
+
+export interface JobSchedule {
+  job: string;
+  /** "HH:MM" in Geneva, or null when the job is off. */
+  at: string | null;
+  timezone: string;
+  /** False when this server does not run the schedule (worker off, schedule off). */
+  enabled: boolean;
+}
+
+/** The daily watch of one scenario, as its Alerts tab shows it. */
+export interface LivingReviewStatus {
+  scenario_id: string;
+  covered: boolean;
+  reason: "no_owner" | "no_query" | null;
+  reason_text: string | null;
+  schedule: JobSchedule & { days: number };
+  next_run_at: string | null;
+  last_run: ScheduledRun | null;
+  runs: ScheduledRun[];
+  alerts: { schedule: JobSchedule; last_run: ScheduledRun | null; next_run_at: string | null };
+}
+
+export async function getLivingReviewStatus(scenarioId: string): Promise<LivingReviewStatus> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/living-review/status?lang=${currentLang()}`,
+    { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 // ─── Enrichissement LLM Batch ─────────────────────────────────────────────────
 
 export interface EnrichmentBatchResult {
@@ -5295,8 +5346,28 @@ export interface ModelMonitor {
   window?: number;
   model?: { run_id: number; family: string; task_type: string; metric: string; metrics: Record<string, number> };
   alert_thresholds?: Record<string, { label?: string; condition?: string }>;
-  generated_at?: string;
+  /** When this monitor was computed (stored runs: by the daily schedule, by hand, or at the
+   *  first read of a new model), not when it was read. `generated_at` repeats it. */
+  computed_at?: string | null;
+  generated_at?: string | null;
+  stored?: boolean;
+  monitor_run_id?: number | null;
+  triggered_by?: "worker" | "manual" | "first_read" | null;
+  /** The last stored runs, oldest first. */
+  history?: ModelMonitorPoint[];
+  schedule?: { at: string | null; timezone: string; enabled: boolean };
+  next_run_at?: string | null;
   message?: string;
+}
+
+export interface ModelMonitorPoint {
+  id: number;
+  computed_at: string | null;
+  status: string;
+  status_color: string | null;
+  value: number | null;
+  model_run_id: number | null;
+  triggered_by: string | null;
 }
 
 export interface SpecDiff {
@@ -5435,7 +5506,16 @@ export async function getModelTrainStatus(scenarioId: string): Promise<{ status:
 
 export async function getModelMonitor(scenarioId: string): Promise<ModelMonitor> {
   // Authentifié : la valeur courante est calculée sur les dernières lignes des données chargées.
+  // Le dernier calcul STOCKÉ, avec sa date et son historique : la lecture ne recalcule pas.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor?lang=${currentLang()}`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** "Run now": compute the monitor of the active model and store it (write key). */
+export async function runModelMonitor(scenarioId: string): Promise<ModelMonitor> {
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor/run?lang=${currentLang()}`,
+    { method: "POST", headers: authHeaders() });
   if (!r.ok) throw await fail(r);
   return r.json();
 }

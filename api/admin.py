@@ -63,6 +63,7 @@ from .core import (
     require_admin_key,
     say,
 )
+from .scheduled_jobs import overview as _scheduled_overview
 
 #: Seconds the assembled monitor payload is served again before it is rebuilt.
 MONITOR_CACHE_S = 3.0
@@ -587,7 +588,10 @@ def monitor_payload() -> dict[str, Any]:
         if cached is not None and time.monotonic() - _monitor_cache["at"] < MONITOR_CACHE_S:
             return cached
     payload = {"generated_at": datetime.now(timezone.utc).isoformat(),
-               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system()}
+               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system(),
+               # The jobs the API runs once a day (living review, digests, model monitor): the
+               # last run of each, the next, today's by state, and the recent failures.
+               "scheduled": _scheduled_overview()}
     with _monitor_lock:
         _monitor_cache.update(at=time.monotonic(), payload=payload)
     return payload
@@ -598,8 +602,9 @@ def get_admin_monitor() -> dict[str, Any]:
     """The owner's live monitor: today's OpenAI chat spend against the ceiling, with the day's
     embeddings beside it (never capped), the last quarter of an hour and the last hour, the
     chat rate and when it reaches the ceiling, today's cost by purpose; the OpenAI pauses in
-    force; everything running in this process; the process itself. Admin key only
-    (X-Admin-Key); 404 where the deployment has none."""
+    force; everything running in this process; the process itself; the daily jobs of the
+    schedule (`scheduled`, api/scheduled_jobs.py). Admin key only (X-Admin-Key); 404 where
+    the deployment has none."""
     return monitor_payload()
 
 

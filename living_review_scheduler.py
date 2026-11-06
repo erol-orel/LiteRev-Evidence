@@ -14,6 +14,9 @@ Fonctionnement :
   - Les embeddings des nouveaux chunks sont calculés ensuite par le worker de l'API
   - Écrit son état (living_review_run.json) et son rapport (living_review_last_run.json),
     que lit /living-review/status ; les digests par email partent de /alerts/run-digests
+  - Le worker de l'API la lance chaque jour (api/scheduled_jobs.py, `--trigger worker`) ;
+    chaque scénario lu est inscrit dans `scheduled_job_run`, et une exécution du planning
+    (worker, cron) prend le verrou du jour de chaque scénario : jamais deux fois le même jour
 
 Usage :
   python3 living_review_scheduler.py --mode daemon --interval-hours 24
@@ -29,6 +32,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -272,6 +276,18 @@ def report_dir() -> Path:
                 or os.path.dirname(os.path.abspath(__file__)))
 
 
+def _without_keys(value: Any) -> Any:
+    """`value` sans aucune valeur de clé dans ses textes (`api.core.redact_keys_in`) : l'état
+    et le rapport recopient l'erreur de chaque recherche, et l'erreur d'une requête cite son
+    URL, `api_key=` compris (NCBI). Servis par /living-review/status, ils ne doivent pas la
+    porter. Par `_api()`, qui pose DB_URL avant d'importer l'API ; sans l'API importable, tel quel."""
+    try:
+        core, _ = _api()
+    except Exception:                                        # noqa: BLE001 - jamais bloquant
+        return value
+    return core.redact_keys_in(json.loads(json.dumps(value, ensure_ascii=False, default=str)))
+
+
 def write_run_state(state: dict) -> None:
     """L'état de l'exécution, écrit d'un bloc (fichier temporaire puis renommage) : l'API
     le lit pendant que la veille tourne, et ne doit jamais tomber sur un fichier à moitié
@@ -279,7 +295,7 @@ def write_run_state(state: dict) -> None:
     path = report_dir() / RUN_STATE_FILE
     tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2, default=str))
+        tmp.write_text(json.dumps(_without_keys(state), ensure_ascii=False, indent=2, default=str))
         os.replace(tmp, path)
     except Exception as e:
         logger.warning(f"Impossible d'écrire l'état de la veille : {e}")
@@ -291,6 +307,33 @@ def read_run_state() -> Optional[dict]:
     except Exception:
         return None
     return data if isinstance(data, dict) else None
+
+
+#: The runs this process is carrying out now, by their token (`run_token` in the state): a
+#: state that names this process with a token not in here was left by a run that ended
+#: without writing its end (a full disk, a failed write), and no run of it is under way.
+_RUNS_IN_PROGRESS: set[str] = set()
+
+
+def run_in_progress_here(token) -> bool:
+    """Is the run of `token` under way in this process?"""
+    return bool(token) and token in _RUNS_IN_PROGRESS
+
+
+def process_start(pid) -> Optional[str]:
+    """When process `pid` started: this boot's id and its start time in clock ticks
+    (/proc/<pid>/stat, field 22). With its pid, it names one process for good, where a pid
+    alone is given again to another process once the first has ended. None without /proc."""
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        ticks = stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot = ""
+    return f"{boot}:{ticks}"
 
 
 def scheduler_alive(pid) -> bool:
@@ -874,28 +917,88 @@ def run_living_review_for_scenario(
     return out
 
 
-def run_all_scenarios(dry_run: bool = False, days: Optional[int] = None) -> list[dict]:
-    """Lance la living review pour tous les scénarios préréglés."""
+#: The exit code of a run of the schedule that left a scenario out because its lock of the day
+#: could not be read (EX_TEMPFAIL): it was not reviewed, and the worker's next look takes it.
+RC_RETRY = 75
+
+#: Who may start a run (`--trigger`): the worker of the API and the crontab are the daily
+#: schedule, and take the day's lock of each scenario; a run asked for by hand is recorded
+#: and never locked. Without `--trigger`, a run of every preset or user scenario (the
+#: crontab's line) is the crontab's, a run of one scenario is by hand.
+TRIGGERS = ("worker", "cron", "manual")
+SCHEDULED_TRIGGERS = ("worker", "cron")
+
+
+def _scheduled_jobs():
+    """The API's record of the daily runs (api/scheduled_jobs.py), after the API's engine."""
+    _api()
+    from api import scheduled_jobs
+    return scheduled_jobs
+
+
+def _recorded(scenario_id: str, run, *, triggered_by: Optional[str]) -> dict:
+    """`run()`, the living review of one scenario. Given `triggered_by`, it is recorded in
+    `scheduled_job_run` (start, end, new papers, links, error), and a run of the schedule
+    (the worker, the crontab) first takes the day's lock: a scenario the day has already
+    reviewed is skipped, and the result says so. A run that raises is recorded as failed and
+    reported, and the next scenario runs: one scenario's failure stopped the whole night."""
+    if not triggered_by:
+        return run()
+    try:
+        sj = _scheduled_jobs()
+    except Exception as e:                                   # noqa: BLE001 - run, unrecorded
+        logger.warning(f"[{scenario_id}] runs not recorded: {e}")
+        return run()
+    status, value = sj.run_recorded(sj.JOB_LIVING_REVIEW, scenario_id, run,
+                                    triggered_by=triggered_by, outcome=sj.review_outcome)
+    if status == "skipped":
+        return {"scenario_id": scenario_id, "skipped": "already_ran_today", "new_documents": 0}
+    if status == "unlocked":
+        return {"scenario_id": scenario_id, "skipped": "lock_unreadable", "new_documents": 0}
+    if status == "failed":
+        return {"scenario_id": scenario_id, "error": f"{type(value).__name__}: {value}"[:300],
+                "new_documents": 0}
+    return value
+
+
+def _work_left_today(*, scenario: Optional[str], all_scenarios: bool, user_scenarios: bool) -> bool:
+    """Is any scenario of this run still to be reviewed today by the schedule? The crontab and
+    the worker both run every night: the second finds the first's locks, and stops here before
+    writing a state or a report over the first's. True when the locks cannot be read."""
+    try:
+        sj = _scheduled_jobs()
+        sj.settle_dead_runs()
+        targets: list[str] = []
+        if scenario:
+            targets.append(canonical_preset_id(scenario))
+        if all_scenarios:
+            targets += list(SCENARIO_QUERIES)
+        if user_scenarios:
+            targets += [r["id"] for r in _user_scenario_rows()]
+        return bool(sj.unclaimed_today(sj.JOB_LIVING_REVIEW, targets))
+    except Exception as e:                                   # noqa: BLE001 - run, the locks decide
+        logger.warning(f"Verrous du jour illisibles ({e}) : la veille tourne, chaque scénario sous son verrou")
+        return True
+
+
+def run_all_scenarios(dry_run: bool = False, days: Optional[int] = None,
+                      triggered_by: Optional[str] = None) -> list[dict]:
+    """Lance la living review pour tous les scénarios préréglés, chacun sous son verrou du
+    jour quand l'exécution est celle du planning (`triggered_by`)."""
     results = []
     for scenario_id in SCENARIO_QUERIES:
-        result = run_living_review_for_scenario(scenario_id, dry_run=dry_run, days=days)
+        result = _recorded(scenario_id,
+                           lambda sid=scenario_id: run_living_review_for_scenario(sid, dry_run=dry_run, days=days),
+                           triggered_by=None if dry_run else triggered_by)
         results.append(result)
-        time.sleep(1)  # politesse entre scénarios
+        if not result.get("skipped"):
+            time.sleep(1)  # politesse entre scénarios
     return results
 
 
-def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
-                       max_results: int = MAX_RESULTS_PER_QUERY,
-                       only: Optional[str] = None) -> list[dict]:
-    """Living review pour les scénarios UTILISATEUR possédés (owner_email renseigné), ou
-    pour le seul scénario `only` (possédé ou non) : exécute leur `query` sur PubMed,
-    ingère les nouveautés dans la bibliothèque et les LIE au scénario.
-
-    Le lien est créé ici, avec un score NULL renseigné au prochain scoring, comme le fait
-    le populate pour ce que PubMed renvoie : sans lui, ces articles n'entraient dans le
-    corpus du scénario qu'au populate suivant, et l'ingestion d'avant les rangeait dans
-    un contexte 'user' que rien d'autre ne lit."""
-    results: list[dict] = []
+def _user_scenario_rows(only: Optional[str] = None) -> list[dict]:
+    """Les scénarios utilisateur que la veille lit : ceux qui ont un propriétaire (owner_email)
+    et une requête, ou le seul `only` (possédé ou non). Lève sur une erreur de base."""
     core, _ = _api()
     sql = ("SELECT id, name, query, filters FROM user_scenarios "
            "WHERE query IS NOT NULL AND query <> ''")
@@ -905,21 +1008,41 @@ def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
         params["id"] = only
     else:
         sql += " AND owner_email IS NOT NULL"
+    with core.engine.connect() as c:
+        return [dict(r) for r in c.execute(text(sql + " ORDER BY id"), params).mappings().all()]
+
+
+def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
+                       max_results: int = MAX_RESULTS_PER_QUERY,
+                       only: Optional[str] = None, triggered_by: Optional[str] = None) -> list[dict]:
+    """Living review pour les scénarios UTILISATEUR possédés (owner_email renseigné), ou
+    pour le seul scénario `only` (possédé ou non) : exécute leur `query` sur PubMed,
+    ingère les nouveautés dans la bibliothèque et les LIE au scénario.
+
+    Le lien est créé ici, avec un score NULL renseigné au prochain scoring, comme le fait
+    le populate pour ce que PubMed renvoie : sans lui, ces articles n'entraient dans le
+    corpus du scénario qu'au populate suivant, et l'ingestion d'avant les rangeait dans
+    un contexte 'user' que rien d'autre ne lit.
+
+    Chacun sous son verrou du jour quand l'exécution est celle du planning (`triggered_by`)."""
+    results: list[dict] = []
     try:
-        with core.engine.connect() as c:
-            scenarios = [dict(r) for r in c.execute(text(sql), params).mappings().all()]
+        scenarios = _user_scenario_rows(only)
     except Exception as e:
         logger.error(f"Chargement des scénarios utilisateur impossible : {e}")
         return results
 
     for row in scenarios:
         sid = row["id"]
-        res = _review(sid, label=row.get("name") or sid, queries=[row["query"]],
-                      window=_window_days(days), target=row, dry_run=dry_run,
-                      with_preprints=False, max_results=max_results)
+        res = _recorded(sid, lambda row=row, sid=sid: _review(
+                            sid, label=row.get("name") or sid, queries=[row["query"]],
+                            window=_window_days(days), target=row, dry_run=dry_run,
+                            with_preprints=False, max_results=max_results),
+                        triggered_by=None if dry_run else triggered_by)
         res["user_scenario"] = True
         results.append(res)
-        time.sleep(1)
+        if not res.get("skipped"):
+            time.sleep(1)
     return results
 
 
@@ -941,7 +1064,7 @@ def save_run_report(results: list[dict], output_dir: Optional[str] = None):
     path = Path(output_dir) if output_dir else report_dir()
     path = path / REPORT_FILE
     try:
-        path.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        path.write_text(json.dumps(_without_keys(report), ensure_ascii=False, indent=2))
         logger.info(f"Rapport sauvegardé : {path}")
     except Exception as e:
         logger.warning(f"Impossible de sauvegarder le rapport : {e}")
@@ -957,34 +1080,73 @@ def _db_ready() -> None:
 
 def run_once(*, scenario: Optional[str] = None, all_scenarios: bool = False,
              user_scenarios: bool = False, days: Optional[int] = None,
-             dry_run: bool = False) -> int:
+             dry_run: bool = False, triggered_by: Optional[str] = None) -> int:
     """Une exécution, avec son état écrit au début et à la fin. Renvoie le code de sortie.
 
     L'API la lance détachée et lit cet état : sans lui, une exécution longue n'avait pour
-    trace que les journaux, et celle que l'API tuait à 10 minutes ne laissait rien."""
-    base = {"pid": os.getpid(), "started_at": _now_iso(),
+    trace que les journaux, et celle que l'API tuait à 10 minutes ne laissait rien.
+
+    `triggered_by` (worker, cron, manual) : chaque scénario lu est inscrit dans
+    `scheduled_job_run` (api/scheduled_jobs.py) ; une exécution du planning (le worker de
+    l'API, le crontab) prend d'abord le verrou du jour de chaque scénario, et s'arrête ici,
+    sans écrire d'état ni de rapport, quand le jour les a tous déjà lus. Sans lui (un appel
+    direct, les tests), rien n'est inscrit ni verrouillé. Un essai à blanc n'est jamais inscrit.
+    Code RC_RETRY quand le verrou d'un scénario n'a pu être lu : il n'a pas été lu, et le
+    regard suivant du worker le reprend."""
+    if triggered_by is not None and triggered_by not in TRIGGERS:
+        raise ValueError(f"triggered_by: {triggered_by!r}")
+    if dry_run:
+        triggered_by = None
+    if triggered_by in SCHEDULED_TRIGGERS and not _work_left_today(
+            scenario=scenario, all_scenarios=all_scenarios, user_scenarios=user_scenarios):
+        logger.info(f"Living review ({triggered_by}) : chaque scénario a déjà été lu aujourd'hui")
+        print("Living review : déjà faite aujourd'hui pour chaque scénario (verrous du jour)")
+        return 0
+    # `run_token` and `process_start` say whose run this is: a pid alone is given again to
+    # another process, and a state naming the API's own process, left by a run that could not
+    # write its end, made the next run wait for itself (api/living_review._current_run).
+    token = uuid.uuid4().hex
+    base = {"pid": os.getpid(), "process_start": process_start(os.getpid()), "run_token": token,
+            "started_at": _now_iso(),
             "scenario": scenario or ("all" if all_scenarios else None),
-            "user_scenarios": bool(user_scenarios), "days": days, "dry_run": bool(dry_run)}
+            "user_scenarios": bool(user_scenarios), "days": days, "dry_run": bool(dry_run),
+            "triggered_by": triggered_by}
+    _RUNS_IN_PROGRESS.add(token)
+    try:
+        return _run_once(base, scenario=scenario, all_scenarios=all_scenarios,
+                         user_scenarios=user_scenarios, days=days, dry_run=dry_run,
+                         triggered_by=triggered_by)
+    finally:
+        _RUNS_IN_PROGRESS.discard(token)
+
+
+def _run_once(base: dict, *, scenario: Optional[str], all_scenarios: bool, user_scenarios: bool,
+              days: Optional[int], dry_run: bool, triggered_by: Optional[str]) -> int:
+    """The body of `run_once`, while its token says the run is under way in this process."""
     write_run_state({**base, "state": "running"})
     try:
         _db_ready()
         results: list[dict] = []
         if scenario:
             if canonical_preset_id(scenario) in SCENARIO_QUERIES:
-                results.append(run_living_review_for_scenario(scenario, dry_run=dry_run, days=days))
+                results.append(_recorded(
+                    canonical_preset_id(scenario),
+                    lambda: run_living_review_for_scenario(scenario, dry_run=dry_run, days=days),
+                    triggered_by=triggered_by))
             else:
                 # Un scénario utilisateur : `--scenario` ne connaissait que les préréglages,
                 # et l'API passait `--user-scenarios`, qui traitait TOUS les scénarios
                 # possédés sauf, faute de propriétaire, souvent celui qu'on demandait.
-                results += run_user_scenarios(dry_run=dry_run, days=days, only=scenario)
+                results += run_user_scenarios(dry_run=dry_run, days=days, only=scenario,
+                                              triggered_by=triggered_by)
                 if not results:
                     results.append({"scenario_id": scenario,
                                     "error": f"Scénario '{scenario}' inconnu"})
         else:
             if all_scenarios:
-                results += run_all_scenarios(dry_run=dry_run, days=days)
+                results += run_all_scenarios(dry_run=dry_run, days=days, triggered_by=triggered_by)
             if user_scenarios:
-                results += run_user_scenarios(dry_run=dry_run, days=days)
+                results += run_user_scenarios(dry_run=dry_run, days=days, triggered_by=triggered_by)
         report = save_run_report(results)
     except Exception as e:
         logger.error(f"Living review interrompue : {e}", exc_info=True)
@@ -999,23 +1161,31 @@ def run_once(*, scenario: Optional[str] = None, all_scenarios: bool = False,
     print(f"\nLiving review terminée - {report['total_new_documents']} nouveaux documents, "
           f"{report['total_linked_to_scenarios']} liés à un scénario")
     for r in results:
-        status = "DRY-RUN" if dry_run else ("ERREUR" if r.get("error") else "OK")
+        status = ("DRY-RUN" if dry_run else "DÉJÀ FAIT" if r.get("skipped")
+                  else ("ERREUR" if r.get("error") else "OK"))
         tag = "user" if r.get("user_scenario") else "preset"
         print(f"  [{status}] ({tag}) {r['scenario_id']:35s} +{r.get('new_documents', 0)} nouveaux, "
               f"{r.get('skipped_existing', 0)} existants, {r.get('linked_to_scenario', 0)} liés")
     if report["presets_without_scenario"]:
         print("  Sans scénario (ingérés, liés à rien) : "
               + ", ".join(report["presets_without_scenario"]))
+    unread = [r["scenario_id"] for r in results if r.get("skipped") == "lock_unreadable"]
+    if unread:
+        # Not reviewed: their lock could not be read. Code 0 would mark the day done and leave
+        # them unreviewed until tomorrow; the worker's next look takes them.
+        logger.warning(f"Verrou du jour illisible, non lus : {', '.join(map(str, unread))}")
+        return RC_RETRY
     return 0
 
 
 # ─── Daemon mode ─────────────────────────────────────────────────────────────
 
 def run_daemon(interval_hours: int = 24, days: Optional[int] = None):
-    """Tourne en boucle, exécute la living review toutes les N heures."""
+    """Tourne en boucle, exécute la living review toutes les N heures, comme le crontab : sous
+    les verrous du jour. Le worker de l'API fait ce travail chaque jour (api/scheduled_jobs.py)."""
     logger.info(f"Démarrage du daemon living review - intervalle {interval_hours}h")
     while True:
-        run_once(all_scenarios=True, days=days)
+        run_once(all_scenarios=True, days=days, triggered_by="cron")
         logger.info(f"Prochain cycle dans {interval_hours}h")
         time.sleep(interval_hours * 3600)
 
@@ -1041,6 +1211,11 @@ def main():
                         help="Simulation sans écriture en base")
     parser.add_argument("--list-scenarios", action="store_true",
                         help="Lister tous les scénarios disponibles")
+    parser.add_argument("--trigger", choices=list(TRIGGERS), default=None,
+                        help="Qui lance l'exécution, inscrite dans scheduled_job_run : worker ou cron "
+                             "(le planning, sous le verrou du jour de chaque scénario) ou manual (à la "
+                             "main, jamais verrouillée). Défaut : cron pour --all-scenarios et "
+                             "--user-scenarios (la ligne du crontab), manual pour --scenario")
     args = parser.parse_args()
 
     if args.list_scenarios:
@@ -1056,8 +1231,10 @@ def main():
     if not (args.scenario or args.all_scenarios or args.user_scenarios):
         parser.print_help()
         return 0
+    triggered_by = args.trigger or ("manual" if args.scenario else "cron")
     return run_once(scenario=args.scenario, all_scenarios=args.all_scenarios,
-                    user_scenarios=args.user_scenarios, days=args.days, dry_run=args.dry_run)
+                    user_scenarios=args.user_scenarios, days=args.days, dry_run=args.dry_run,
+                    triggered_by=triggered_by)
 
 
 if __name__ == "__main__":

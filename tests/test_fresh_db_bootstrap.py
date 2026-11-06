@@ -124,6 +124,10 @@ MOVED_TABLES = {
     "source_query_cache", "source_fetch_cursor", "alert_subscriptions", "scenario_question",
     "geo_nuts", "situation_report", "situation_report_scenarios", "reliefweb_quota",
     "scenario_model_dataset", "scenario_model_run", "scenario_score_pass",
+    # The runs of the daily schedule (the living review, the alert digests, the model monitor)
+    # and the stored monitors of a model: the worker locks and records each day's run there
+    # (api/scheduled_jobs.py), and the model tab reads its monitor there (delivery 1).
+    "scheduled_job_run", "model_monitor_runs",
 }
 MOVED_DOC_COLUMNS = {"extraction_json", "epi_params_json", "oa_url", "concepts_attempts"}
 MOVED_SETTINGS_COLUMNS = {"codebook_json", "evidence_brief_llm_json", "clustering_json",
@@ -147,6 +151,10 @@ SCENARIO_OK = [
     f"/scenarios/{SCENARIO}/model/spec",
     f"/scenarios/{SCENARIO}/model/spec/proposal",
     f"/scenarios/{SCENARIO}/model/train/status",
+    # The stored monitor (no model here: nothing computed, nothing stored) and the daily
+    # living review's status, which read the tables of the schedule.
+    f"/scenarios/{SCENARIO}/model/monitor",
+    f"/user-scenarios/{SCENARIO}/living-review/status",
     f"/user-scenarios/{SCENARIO}/double-blind/kappa",
     "/reliefweb/status",
     "/geo/nuts/status",

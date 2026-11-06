@@ -27,6 +27,10 @@ os.environ.setdefault("WARM_ON_STARTUP", "0")
 # Nor the background enrichment worker: its abstract backfill no longer waits for an OpenAI
 # key (WP-17), so a test entering the app's lifespan would query Europe PMC behind its back.
 os.environ.setdefault("ENRICHMENT_WORKER_ON_STARTUP", "0")
+# Nor the jobs that worker runs once a day (api/scheduled_jobs.py): a test that calls a cycle
+# itself, past midnight in Geneva, would start the living review against PubMed. The tests of
+# the schedule turn it on (tests/test_scheduled_jobs.py).
+os.environ.setdefault("SCHEDULED_JOBS_ENABLED", "0")
 # Nor the document_search worker (lexical_search.worker_loop), which loops for the life of the
 # process once a test has entered the lifespan: it backfilled under the lexical tests, which
 # drive refresh_once themselves and count what each pass does.

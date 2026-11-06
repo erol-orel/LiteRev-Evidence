@@ -1575,6 +1575,10 @@ SCENARIO_CHILD_TABLES = (
     "article_neighbours",
     "article_neighbours_state",
     "duplicate_pair_decision",
+    # The daily runs of the schedule for this scenario (its living review, its model's
+    # monitor), and the stored monitors of its model (api/scheduled_jobs.py, model_training).
+    "scheduled_job_run",
+    "model_monitor_runs",
 )
 
 
@@ -1659,6 +1663,10 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "article_neighbours": "never",
     "article_neighbours_state": "never",
     "duplicate_pair_decision": "decisions",
+    # The original's daily runs and the monitors of its model: its history, not the copy's,
+    # which has no model yet and is reviewed by the schedule under its own name.
+    "scheduled_job_run": "never",
+    "model_monitor_runs": "never",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,

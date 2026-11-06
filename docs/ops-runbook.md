@@ -392,47 +392,41 @@ notification to `.github/workflows/deploy.yml` (a final step with
 (Add the `DEPLOY_ALERT_WEBHOOK` repo secret first. Tell me the channel and I'll
 wire the exact step.)
 
-### 7d. Email alerts to users: NOT scheduled by the API
-`POST /alerts/subscribe` stores a subscription; it sends nothing and schedules
-nothing. **The API has no internal scheduler.** Two things must be set up on the
-server, or a subscriber never receives an email:
+### 7d. Email alerts to users: scheduled by the API (delivery 1)
+`POST /alerts/subscribe` stores a subscription; it sends nothing. The digests go out from
+the API's own background worker, every day at `ALERT_DIGESTS_SCHEDULE_AT` (07:10 in Geneva by
+default; section 30), which processes every subscription that is due by its frequency (daily /
+weekly / immediate) and writes `last_notified_at` only for the ones it actually sent. Each run
+is recorded in `scheduled_job_run` and shown in the owner's monitor (`#admin`, "Daily jobs").
+One thing must be set up on the server, or a subscriber never receives an email:
 
 1. **SMTP** in the API environment: `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`, and
    optionally `SMTP_PORT` (465 implicit TLS, 587 STARTTLS, 25 plain) and
    `SMTP_SECURITY` (`ssl` / `starttls` / `none`, otherwise inferred from the port).
-   Without `SMTP_HOST` the digest run reports `smtp_not_configured` per subscriber
-   and sends nothing.
-2. **A cron or systemd timer** calling the digest runner, which respects each
-   subscription's frequency (daily / weekly / immediate) and only writes
-   `last_notified_at` for the ones it actually sent.
+   Without `SMTP_HOST` the digest run reports `smtp_not_configured` per subscriber,
+   sends nothing, and its record says so (state `partial`).
 
-The runner needs `WRITE_API_KEY`, so it goes through a wrapper that sources the env
-file. Do NOT put the key in the crontab: `/etc/cron.d/*` is world-readable, and a
-`$VARIABLE` there is not expanded from the service environment anyway (cron gives the
-job an almost empty environment, so the header would go out empty and every run would
-get a 401). A crontab line also cannot be split with a backslash: one job, one line.
+The cron that called the digest runner before is no longer needed: remove it right after the
+deploy, as section 30 says. Until then the digests still go once a day: `POST
+/alerts/run-digests` takes the same lock of the day as the worker, so whichever comes first
+sends them and the other answers `already_ran_today`. A daily subscription is due 20 hours
+after its last email, a weekly one 6 days 20 hours after (`DIGEST_DUE_SLACK_HOURS`): a run at
+the same hour every day finds it due every day (compared with a full day, the next run came a
+few seconds short and the digest went every other day). How it was set up, for the record (do
+NOT set it up again):
 
 ```bash
-sudo tee /usr/local/bin/literev-alerts >/dev/null <<'SH'
-#!/bin/bash
-set -euo pipefail
-set -a; . /etc/literev-api.env; set +a
-curl -fsS -X POST -H "X-API-Key: ${WRITE_API_KEY}" \
-  "http://127.0.0.1:8000/alerts/run-digests?dry_run=false"
-SH
-sudo chmod 700 /usr/local/bin/literev-alerts          # the key is read from root-only env
-
-# every day at 07:10, after the living review. One line, no continuation.
-printf '%s\n' '10 7 * * * root /usr/local/bin/literev-alerts >> /var/log/literev-alerts.log 2>&1' \
-  | sudo tee /etc/cron.d/literev-alerts >/dev/null
-sudo chmod 644 /etc/cron.d/literev-alerts             # cron ignores group/other-writable files
+# /usr/local/bin/literev-alerts sourced /etc/literev-api.env and POSTed
+#   http://127.0.0.1:8000/alerts/run-digests?dry_run=false with X-API-Key: $WRITE_API_KEY;
+# /etc/cron.d/literev-alerts held one line:
+10 7 * * * root /usr/local/bin/literev-alerts >> /var/log/literev-alerts.log 2>&1
 ```
 
-Check it first with `dry_run=true` (run the wrapper's curl by hand with that flag): the
-response lists every subscription, how many new articles it would carry, and why any is
-skipped (`not_due`, `smtp_not_configured`). Nothing is sent and `last_notified_at` is not
-touched on a dry run. `POST /alerts/subscribe` returns a `delivery` block saying which of
-the two prerequisites is in place.
+To check what the next run would send, call `POST /alerts/run-digests?dry_run=true` with the
+master key: the response lists every subscription, how many new articles it would carry, and
+why any is skipped (`not_due`, `smtp_not_configured`). Nothing is sent, `last_notified_at` is
+not touched and no lock is taken on a dry run. `POST /alerts/subscribe` returns a `delivery`
+block saying whether SMTP is configured and when the API sends the digests (`schedule`).
 
 **Leaving the alerts (WP-33, 4 November 2026).** Each digest ends with a link that
 unsubscribes without a key, once `ALERT_UNSUBSCRIBE_SECRET` is set (section 10):
@@ -1880,7 +1874,9 @@ preset scenarios, while the alert digests (`/usr/local/bin/literev-alerts`, 07:1
 subscribed to user scenarios, so without it no subscriber could ever receive a new article
 (their log read `no_new_articles` every day). It searches PubMed for the user scenarios that
 have an owner's address, links what is new to them with no score yet, and pays nothing itself:
-the worker embeds the new chunks and the next scoring scores them (WP-33).
+the worker embeds the new chunks and the next scoring scores them (WP-33). Since delivery 1 the
+API's own worker runs it every day and records each run, and that crontab line is to be
+removed right after the deploy: section 30.
 
 **Every preset of the living review is a scenario of the catalogue** (WP-33, audit A7-26).
 Three presets carried keys no scenario bears, so every night ingested their articles linked
@@ -2064,7 +2060,8 @@ Still open:
   section 8).
 - **`embed_corpus.py` runs every night for nothing new.** The midnight crontab line runs it after
   the living review (section 25), while the API's background worker already embeds every chunk
-  without a vector every 30 s; it ignores the `--project gesica` it is given (audit A7-41).
+  without a vector every 30 s; it ignores the `--project gesica` it is given (audit A7-41). It
+  stops with that line, which is to be removed after delivery 1 (section 30).
 - **The index `ix_litdoc_scenario_type` is read by no request** since the alert digests read the
   links alone (4 November 2026). It is small (only the legacy rows are in it) and goes with the
   column.
@@ -2147,3 +2144,94 @@ console (the server's Graphs, Disk), or compare the database size with the disk:
 free for WAL and temporary files). The full texts grow it most: plan the next step (a bigger
 type after a limit increase, or a Hetzner volume for the data) before 200 GB. Hetzner's own
 daily backup of `literev-db-01` is still to be enabled (the server's Backups tab).
+
+## 30. The daily jobs run inside the API: remove the crontab lines right after the deploy (delivery 1)
+
+**What changed.** The living review ran from the root crontab, outside the repository, and
+stopped silently until November 2026 (section 25); the alert digests ran from
+`/etc/cron.d/literev-alerts` at 07:10 (section 7d). Both now run inside the API, from its
+background worker (`api/scheduled_jobs.py`, called by the worker's cycle every 30 s, at most one
+look a minute), together with a third job, the stored monitor of every trained model:
+
+| Job | Hour in Geneva (variable) | What it does |
+|---|---|---|
+| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every preset and every user scenario with an owner, over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`), as the crontab line did |
+| `model_monitor` | 06:00 (`MODEL_MONITOR_SCHEDULE_AT`) | the monitor of every scenario with an active trained model, stored in `model_monitor_runs` |
+| `alert_digests` | 07:10 (`ALERT_DIGESTS_SCHEDULE_AT`) | every subscription due by its frequency |
+
+A job is due from its hour to the end of its day in Geneva: an API that was down at that hour
+(a deploy) runs it at its first look afterwards, once the job has runs recorded (the day of the
+deploy that brings the schedule is read otherwise, below). "off" stops one job, `SCHEDULED_JOBS_ENABLED=0`
+all three, and nothing runs where the worker is off (`ENRICHMENT_WORKER_ON_STARTUP=0`).
+
+**The lock of the day.** Every run is a row of `scheduled_job_run` (job, scenario or `*`, the day
+in Geneva, who ran it: `worker`, `cron` or `manual`, start, end, new papers, links, error, state
+`running` · `done` · `partial` · `error` · `interrupted`). A run of the schedule, the worker's
+or the crontab's, first inserts its row under a unique partial index on (job, scenario, day):
+the first to insert it runs, any other finds it and skips. So two API processes, a restart, or
+the old crontab firing next to the worker never run the same scenario twice in a day. A run whose
+process died (a restart in the middle of the night) is read `interrupted` and taken again the
+same day, up to three times; a run that failed is not, and shows its error until the next day.
+A run asked for by hand (`POST /living-review/run`, the CLI's `--scenario`, or
+`/alerts/run-digests?force=true`) is recorded but takes no lock.
+
+**Where to read it.** A scenario's Alerts tab shows its last run, the next, the new papers found
+and any error (`GET /user-scenarios/{id}/living-review/status`). The owner's monitor (`#admin`,
+"Daily jobs", `GET /admin/monitor`, `scheduled`) shows every job: today's runs by state, the new
+papers, the last run, the next, and the failures of the last two days. In SQL (read-only):
+
+```sql
+SELECT job, scenario_id, triggered_by, state, started_at, finished_at, new_papers, error
+  FROM scheduled_job_run WHERE run_day >= CURRENT_DATE - 1 ORDER BY started_at DESC;
+```
+
+**The day of the deploy.** The deploy restarts the API in the day, after the old crontab line
+reviewed the night with the code before, which recorded nothing. On its first look ever at a
+job (no row of it in `scheduled_job_run`), the worker does not run that day again: the living
+review is recorded from the night's report (`living_review_last_run.json`, when it is dated
+today in Geneva) as the crontab's run of each scenario it reviewed (`triggered_by = 'cron'`,
+`detail.seeded_from`), and the model monitor and the alert digests, when their hour passed more
+than an hour before (`FIRST_LOOK_GRACE_H`), wait for their next hour. A report of an earlier
+day (the crontab failed that night) is not one: the worker reviews the day at once. Later
+restarts keep the catch-up: a job missed while the API was down runs at its first look.
+
+**Right after the deploy, the owner removes the two cron entries** (nothing in the repository
+can). Do not leave them: until they are removed, the crontab and the worker can both start a
+living review the same night. The day's locks keep any scenario from being reviewed twice,
+but the two processes then search PubMed at the same time, each with its own spacing of the
+requests (two NCBI throttles, so twice the rate the key allows, and 429 answers), and both
+write the run's state and report. The digests' line is safer (one lock for the whole server,
+so the digests go once), but it goes too. The worker takes over the same day (the table
+above shows its runs with `triggered_by = 'worker'` from the next hour of each job), so
+remove them at once:
+
+1. **The living review line of root's crontab.** Show it: `sudo crontab -l | grep -n living_review_scheduler`.
+   The line to remove is this one (as `docs/GESICA_User_Guide.md` set it; the audit of 28 October
+   found it there twice, so remove every line that runs `living_review_scheduler.py`):
+
+   ```
+   0 0 * * * cd /opt/literev-api && /opt/literev-api/.venv/bin/python living_review_scheduler.py --all-scenarios --user-scenarios --days 7 >> /var/log/literev-living-review.log 2>&1 && /opt/literev-api/.venv/bin/python embed_corpus.py --project gesica >> /var/log/literev-living-review.log 2>&1
+   ```
+
+   Keep a copy, then edit: `sudo crontab -l > /root/crontab-$(date +%F).bak && sudo crontab -e`.
+   The `embed_corpus.py` half goes with it: the worker embeds every new chunk within 30 s
+   (section 27).
+2. **The alert digests.** The file holds one line:
+
+   ```
+   10 7 * * * root /usr/local/bin/literev-alerts >> /var/log/literev-alerts.log 2>&1
+   ```
+
+   Remove the file: `sudo rm /etc/cron.d/literev-alerts`. The wrapper
+   `/usr/local/bin/literev-alerts` can stay for a run by hand (it now answers
+   `already_ran_today` once the day's digests are sent).
+
+Then `sudo crontab -l | grep -c literev` and `ls /etc/cron.d | grep literev` show nothing left
+of the two. The logs `/var/log/literev-living-review.log` and `/var/log/literev-alerts.log` stop
+growing; the runs are in `scheduled_job_run`, and the living review's last report is still
+written where `/living-review/status` reads it.
+
+**Running one by hand.** `POST /living-review/run?scenario_id=<id>` (detached), or on the server
+`cd /opt/literev-api && .venv/bin/python living_review_scheduler.py --scenario <id>` (recorded as
+`manual`). The CLI with `--all-scenarios` and no `--trigger` counts as the crontab's run and
+skips what the day has already done; `--trigger manual` runs regardless.

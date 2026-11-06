@@ -111,6 +111,20 @@ def redact_keys(text: object) -> str:
     return out
 
 
+def redact_keys_in(value: Any) -> Any:
+    """`value` with `redact_keys` applied to every string it holds, at any depth (the keys of
+    a dict included): a JSON structure stored or served whole, such as the detail of a daily
+    run (api/scheduled_jobs.py), which copies the error of each search, and the error of a
+    request names its URL, `api_key=` with it. Numbers, booleans and None pass unchanged."""
+    if isinstance(value, str):
+        return redact_keys(value)
+    if isinstance(value, dict):
+        return {(redact_keys(k) if isinstance(k, str) else k): redact_keys_in(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [redact_keys_in(v) for v in value]
+    return value
+
+
 class _RedactKeysFilter(logging.Filter):
     """Tout enregistrement qui passe ici sort sans valeur de clé : le message, la trace
     (`exc_info`, rendue une fois et gardée dans `exc_text`, que le formateur reprend telle

@@ -68,6 +68,9 @@ MODULES = (
     "seir",
     "situation_reports",
     "model_training",
+    # The jobs the API runs once a day by itself (the living review, the alert digests, the
+    # monitor of each model), each run locked and recorded; it reads the three lazily.
+    "scheduled_jobs",
     "gesica_routes",
     "diseases",
     "codebook",

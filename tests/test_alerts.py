@@ -40,14 +40,30 @@ def test_digest_is_due():
     assert main._digest_is_due("weekly", None, now) is True
     # immediate → due even right after
     assert main._digest_is_due("immediate", now - timedelta(minutes=1), now) is True
-    # daily: due after >= 1 day, not before
-    assert main._digest_is_due("daily", now - timedelta(hours=23), now) is False
+    # daily: due after 20 hours (a day, less DIGEST_DUE_SLACK_HOURS), not before
+    assert main._digest_is_due("daily", now - timedelta(hours=19), now) is False
+    assert main._digest_is_due("daily", now - timedelta(hours=23), now) is True
     assert main._digest_is_due("daily", now - timedelta(days=1, minutes=1), now) is True
-    # weekly: due after >= 7 days, not before
+    # weekly: due after 6 days 20 hours, not before
     assert main._digest_is_due("weekly", now - timedelta(days=6), now) is False
+    assert main._digest_is_due("weekly", now - timedelta(days=6, hours=21), now) is True
     assert main._digest_is_due("weekly", now - timedelta(days=7, minutes=1), now) is True
     # unknown frequency falls back to weekly behaviour
     assert main._digest_is_due(None, now - timedelta(days=8), now) is True
+
+
+def test_a_digest_run_at_the_same_hour_every_day_finds_it_due_every_day():
+    """The worker sends the digests at the same hour each day (07:10 in Geneva), and
+    `last_notified_at` is the moment the last email went: the next run comes a few seconds
+    short of a full day after it. Compared with exactly one day, a daily digest went every
+    other day, and a weekly one every eighth."""
+    sent = datetime(2026, 11, 5, 6, 10, 5)                   # naive UTC, as the column reads
+    next_run = datetime(2026, 11, 6, 6, 10, 2)
+    assert main._digest_is_due("daily", sent, next_run) is True
+    assert main._digest_is_due("weekly", sent - timedelta(days=6), next_run) is True
+    # And never twice in a day: a second run the same morning finds it not due.
+    assert main._digest_is_due("daily", next_run, next_run + timedelta(hours=3)) is False
+    assert main._digest_is_due("weekly", sent, next_run) is False
 
 
 # ── digest rendering ─────────────────────────────────────────────────────────
