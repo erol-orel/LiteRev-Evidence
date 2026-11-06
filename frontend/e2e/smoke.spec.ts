@@ -108,10 +108,15 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
   await expect(page.getByText("Cluster 1", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("Synthetic summary.").first()).toBeVisible();
 
-  // Knowledge graph: the concept map is the default mode and answers without an LLM
-  // (structured fields only, or an explicit empty state), the similarity network stays.
+  // Knowledge graph: the evidence gap map is the default mode of a user scenario and answers
+  // without an LLM (its axes, or an explicit empty state, never an error); the concept map
+  // ("Map") answers the same way, and the similarity network stays.
   await nav(page, en.scenarioDetail.vizTab.subKnowledgeGraph).click();
-  await expect(page.getByRole("button", { name: en.scenarioDetail.knowledgeGraph.modeConcepts, exact: true })).toBeVisible();
+  const gm = en.scenarioDetail.knowledgeGraph.gapMap;
+  await expect(page.getByText(gm.noAxes)
+    .or(page.getByText(gm.rowAxis, { exact: true })).first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(gm.failed.split("{error}")[0].trim())).toHaveCount(0);
+  await page.getByRole("button", { name: en.scenarioDetail.knowledgeGraph.modeConcepts, exact: true }).click();
   await expect(page.getByText(en.scenarioDetail.knowledgeGraph.conceptTitle)
     .or(page.getByText(en.scenarioDetail.knowledgeGraph.noConcepts)).first()).toBeVisible({ timeout: 15_000 });
   // The concept map is composed by the user: removing a category takes it out of the
