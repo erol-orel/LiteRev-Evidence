@@ -19,7 +19,8 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
 from .core import (InMemoryRateLimiter, _FailedAttempts, _msg, app, client_ip, engine, logger,
-                   public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql, TwoLanguageError)
+                   public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql, TwoLanguageError,
+                   say)
 from .gesica import _get_scenario_name
 from .scenario_store import _get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql
 
@@ -95,7 +96,7 @@ class AlertSubscriptionIn(BaseModel):
     def _validate_email(cls, v: str) -> str:
         v = v.strip()
         if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v):
-            raise ValueError("Adresse email invalide")
+            raise TwoLanguageError("Invalid email address", "Adresse email invalide")
         return v
 
     @field_validator("frequency")
@@ -151,7 +152,12 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
             "requires_scheduled_runner": True,
             "runner_endpoint": "POST /alerts/run-digests",
         },
-        "message": (
+        "message": say(
+            f"{payload.frequency} subscription saved for the scenario "
+            f"'{scenario_id}'. Sending depends on a periodic call of "
+            f"/alerts/run-digests"
+            + ("" if smtp_ok else " and on SMTP_HOST being configured, which it is not here")
+            + ".",
             f"Abonnement {payload.frequency} enregistré pour le scénario "
             f"'{scenario_id}'. L'envoi dépend de l'appel périodique de "
             f"/alerts/run-digests"

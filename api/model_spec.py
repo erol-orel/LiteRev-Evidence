@@ -322,7 +322,8 @@ def get_scenario_spec_proposal(scenario_id: str) -> dict[str, Any]:
     if job.get("status") == "error":
         return {"status": "error", "error": job.get("error")}
     if not (row and row["variables_proposal_json"]):
-        return {"status": "empty", "message": "Aucune proposition. Lancez /model/spec/propose."}
+        return {"status": "empty", "message": say("No proposal. Run /model/spec/propose.",
+                                                  "Aucune proposition. Lancez /model/spec/propose.")}
 
     proposal = dict(row["variables_proposal_json"])
     active = dict(row["variables_json"]) if row["variables_json"] else {}

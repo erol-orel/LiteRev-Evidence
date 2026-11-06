@@ -252,14 +252,22 @@ def _seir_projection_payload(
             "scenario_id": scenario_id,
             "is_demo": is_demo,
             "reason_code": "no_parameters",
-            "reason": ("Aucun paramètre épidémiologique extrait de la littérature "
-                       "(scénario non transmissible, ou paramètres non rapportés). "
-                       f"{_sc['articles_reporting_parameters']} article(s) du corpus mentionnent "
-                       f"un paramètre, "
-                       + ("et l'extraction de leurs valeurs n'a jamais été lancée sur ce "
-                          "scénario : relancez-la avant de conclure."
-                          if _sc.get("values_never_extracted")
-                          else f"{_sc['articles_with_values']} en donnent une valeur.")),
+            "reason": say("No epidemiological parameter extracted from the literature "
+                          "(a non-transmissible scenario, or parameters not reported). "
+                          f"{_sc['articles_reporting_parameters']} article(s) of the corpus mention "
+                          f"a parameter, "
+                          + ("and the extraction of their values was never run on this "
+                             "scenario: run it before concluding."
+                             if _sc.get("values_never_extracted")
+                             else f"{_sc['articles_with_values']} give a value."),
+                          "Aucun paramètre épidémiologique extrait de la littérature "
+                          "(scénario non transmissible, ou paramètres non rapportés). "
+                          f"{_sc['articles_reporting_parameters']} article(s) du corpus mentionnent "
+                          f"un paramètre, "
+                          + ("et l'extraction de leurs valeurs n'a jamais été lancée sur ce "
+                             "scénario : relancez-la avant de conclure."
+                             if _sc.get("values_never_extracted")
+                             else f"{_sc['articles_with_values']} en donnent une valeur.")),
             **_sc,
         }
     # Porte 1 - le LLM a EXPLICITEMENT jugé le scénario non transmissible. Sans ce
@@ -271,23 +279,29 @@ def _seir_projection_payload(
             "scenario_id": scenario_id,
             "is_demo": is_demo,
             "reason_code": "not_transmissible",
-            "reason": "Scénario marqué NON transmissible à l'extraction : pas de "
-                      "modèle compartimental applicable.",
+            "reason": say("Scenario marked NOT transmissible at extraction: no "
+                          "compartmental model applies.",
+                          "Scénario marqué NON transmissible à l'extraction : pas de "
+                          "modèle compartimental applicable."),
         }
     # Porte 2 - un paramètre extrait ne suffit pas, il faut un paramètre qui PILOTE
     # la dynamique. Sans r0 ni beta, `_rates` retombait sur un R0 = 2.5 codé en dur et
     # l'UI présentait la courbe qui en découle comme « issue de la littérature ».
     if not ({"r0", "beta"} & set(dists)) and not forced:
-        _have = ", ".join(sorted(dists)) or "aucun"
+        _have = ", ".join(sorted(dists)) or say("none", "aucun")
         return {
             "applicable": False,
             "scenario_id": scenario_id,
             "is_demo": is_demo,
             "reason_code": "no_transmission_parameter",
-            "reason": ("Paramètre de transmission manquant : ni R₀ ni β n'a été extrait "
-                       f"(disponibles : {_have}). Une projection reposerait sur une "
-                       "valeur par défaut, pas sur la littérature - saisissez R₀ "
-                       "manuellement pour explorer un scénario."),
+            "reason": say("Transmission parameter missing: neither R₀ nor β was extracted "
+                          f"(available: {_have}). A projection would rest on a "
+                          "default value, not on the literature - enter R₀ "
+                          "by hand to explore a scenario.",
+                          "Paramètre de transmission manquant : ni R₀ ni β n'a été extrait "
+                          f"(disponibles : {_have}). Une projection reposerait sur une "
+                          "valeur par défaut, pas sur la littérature - saisissez R₀ "
+                          "manuellement pour explorer un scénario."),
             "missing": ["r0"],
             "available_parameters": sorted(dists),
             **_scan_counts(),

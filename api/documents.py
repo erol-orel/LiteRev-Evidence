@@ -1053,6 +1053,8 @@ def recompute_quality_scores(
         "designs": designs or None,
         "limit": limit,
         "next_after_id": int(rows[-1]["id"]) if rows else None,
-        "message": ("Relancez l'endpoint avec after_id=next_after_id tant que 'scanned' == "
-                    "'limit' pour traiter tout le corpus."),
+        "message": say("Call the endpoint again with after_id=next_after_id while 'scanned' == "
+                       "'limit' to go through the whole corpus.",
+                       "Relancez l'endpoint avec after_id=next_after_id tant que 'scanned' == "
+                       "'limit' pour traiter tout le corpus."),
     }

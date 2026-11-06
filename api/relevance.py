@@ -1233,18 +1233,22 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
     if not CROSS_ENCODER_ENABLED:
         if failure is not None:
             # `code` pour l'interface, qui le dit dans sa langue (WP-25, audit A3-31) ; la
-            # phrase française reste dans `message` une version.
+            # phrase reste dans `message`, dans la langue de la requête (api/messages.py).
             failure.update({"status": None, "permanent": True, "unsent": True,
                             "code": "cross_encoder_disabled",
-                            "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
-                                       "Mesuré sur les décisions de l'ISS, il classe moins "
-                                       "bien que le score sémantique, qui est gratuit."})
+                            "message": say("The cross-encoder is off (COHERE_RERANK_ENABLED). "
+                                           "Measured on the ISS's decisions, it ranks worse "
+                                           "than the semantic score, which is free.",
+                                           "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
+                                           "Mesuré sur les décisions de l'ISS, il classe moins "
+                                           "bien que le score sémantique, qui est gratuit.")})
         return None
     key = os.getenv("COHERE_API_KEY")
     if not key:
         if failure is not None:
             failure.update({"status": None, "permanent": True, "unsent": True,
-                            "message": "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé."})
+                            "message": say("No Cohere key (COHERE_API_KEY): nothing was sent.",
+                                           "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé.")})
         return None
     if not docs:
         return None
@@ -1583,10 +1587,14 @@ def _cosine_entry(cos: dict | None) -> dict:
         "retry_after_s": cos.get("retry_after_s"),
     }
     if _cosine_left_behind(cos):
-        out["message"] = (f"{cos.get('unscored') or 0} article(s) sans score, "
-                          f"nouvel essai automatique ({cos.get('partial_reason')})."
-                          + (f" Le fournisseur a répondu : {out['cosine_error']}"
-                             if out.get("cosine_error") else ""))
+        out["message"] = say(f"{cos.get('unscored') or 0} article(s) without a score, "
+                             f"tried again automatically ({cos.get('partial_reason')})."
+                             + (f" The provider answered: {out['cosine_error']}"
+                                if out.get("cosine_error") else ""),
+                             f"{cos.get('unscored') or 0} article(s) sans score, "
+                             f"nouvel essai automatique ({cos.get('partial_reason')})."
+                             + (f" Le fournisseur a répondu : {out['cosine_error']}"
+                                if out.get("cosine_error") else ""))
     return out
 
 
@@ -2019,7 +2027,8 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
                                            f"{len(ids)} articles demandés, {PROBE_MAX_DOCS} au plus."))
         if not ids:
             return {"scenario_id": scenario_id, "n": 0, "articles": [],
-                    "message": "Aucun article tranché par un relecteur, et aucune liste donnée."}
+                    "message": say("No article decided by a reviewer, and no list given.",
+                                   "Aucun article tranché par un relecteur, et aucune liste donnée.")}
         rows = conn.execute(text(f"""
             SELECT d.id, d.title, d.abstract,
                    {screening_status_sql('d', 'ars')} AS status,

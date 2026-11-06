@@ -572,7 +572,8 @@ def get_user_scenario_prisma(
             "with_fulltext": with_fulltext,
             "without_fulltext": max(0, evidence_total - with_fulltext),
             "pct": round(with_fulltext / evidence_total * 100, 1) if evidence_total > 0 else 0.0,
-            "note": "Texte intégral via PMC / EuropePMC / Unpaywall / Semantic Scholar",
+            "note": say("Full text through PMC / EuropePMC / Unpaywall / Semantic Scholar",
+                        "Texte intégral via PMC / EuropePMC / Unpaywall / Semantic Scholar"),
         },
         "manual_curation": {
             "included": man_included,
@@ -652,7 +653,8 @@ def get_user_scenario_prisma(
             "screened": screened,
             "to_screen": unique,
             "note": "" if screening_done
-                    else f"Screening manuel en cours : {screened} jugés sur {unique}.",
+                    else say(f"Manual screening under way: {screened} judged out of {unique}.",
+                             f"Screening manuel en cours : {screened} jugés sur {unique}."),
         },
     }
 

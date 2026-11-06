@@ -30,6 +30,8 @@ from sqlalchemy import text
 from llm_usage import LLMTruncated, json_content
 from llm_usage import model_for as _model
 
+from .messages import say
+
 logger = logging.getLogger("literev-api")
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -202,7 +204,18 @@ class PicoUnreadable(Exception):
 
     Deterministic at temperature 0 and seed 42, so the caller counts an attempt. Any
     OTHER exception out of `extract_pico` comes from the API call (quota, timeout,
-    outage): transient, and charged to nobody."""
+    outage): transient, and charged to nobody.
+
+    Its reason may be written in both languages (`en`, `fr`): the single-article route
+    shows it (api/review.py), and `str()` gives it in the language of the request
+    (api/messages.py). One text alone (a library's) serves both."""
+
+    def __init__(self, en: str, fr: str | None = None) -> None:
+        super().__init__(en)
+        self.en, self.fr = en, (en if fr is None else fr)
+
+    def __str__(self) -> str:
+        return say(self.en, self.fr)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -429,9 +442,10 @@ def _parse_object(content: str, what: str) -> dict:
     try:
         raw = json.loads(content)
     except ValueError as e:
-        raise PicoUnreadable(f"{what}: JSON invalide ({e})") from None
+        raise PicoUnreadable(f"{what}: invalid JSON ({e})", f"{what}: JSON invalide ({e})") from None
     if not isinstance(raw, dict):
-        raise PicoUnreadable(f"{what}: la réponse n'est pas un objet JSON")
+        raise PicoUnreadable(f"{what}: the answer is not a JSON object",
+                             f"{what}: la réponse n'est pas un objet JSON")
     return raw
 
 

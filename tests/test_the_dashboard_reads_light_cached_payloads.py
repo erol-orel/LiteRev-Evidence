@@ -347,8 +347,16 @@ def test_the_fulltext_stats_count_what_they_did_in_three_statements_then_none(li
     pubmed = next(s for s in body["by_source"] if s["source"] == "PubMed")
     assert pubmed["with_fulltext"] >= 4 and pubmed["abstract_only"] == pubmed["total"] - pubmed["with_fulltext"]
     with _statements() as warm:
-        assert main.get_fulltext_stats() is body
+        again = main.get_fulltext_stats()
     assert warm == []
+    # The cached payload, served on a shallow copy: the hybrid search's note is written in
+    # the reader's language at each call (api/messages.py), never cached in one.
+    assert again == body and again["chunks"] is body["chunks"]
+    from api.messages import answering
+    with answering("en"):
+        assert main.get_fulltext_stats()["hybrid_search"]["note"].startswith("Lexical mode only")
+    with answering("fr"):
+        assert main.get_fulltext_stats()["hybrid_search"]["note"].startswith("Mode lexical uniquement")
 
 
 def test_the_corpus_stats_in_four_statements_then_none(library):

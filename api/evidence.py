@@ -11,7 +11,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
-                   require_api_key, register_job_registry)
+                   require_api_key, register_job_registry, say)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
@@ -168,7 +168,8 @@ def claim_strength(designs, ceiling: str = LEVEL_HIGH) -> dict[str, Any]:
         return {"strength": LEVEL_UNKNOWN,
                 "basis": {"n_articles": 0, "designs": {}, "from_designs": LEVEL_UNKNOWN,
                           "downgraded_single_study": False, "capped_by_corpus": False,
-                          "note": "aucun article vérifiable cité"}}
+                          "note": say("no verifiable article cited",
+                                      "aucun article vérifiable cité")}}
     from_designs = strongest(design_level(d) for d in designs)
     level = from_designs
     # Une seule étude perd un niveau, sauf si le devis n'est pas sur l'échelle
@@ -264,8 +265,10 @@ def get_user_scenario_evidence_gaps(
             # Rien d'extrait : on le dit, au lieu de renvoyer une grille vide qui se lit
             # comme « aucune lacune ».
             probe = concept_matrix(scenario_id, "", "", thr, max_labels=max_labels, types=types)
-            probe["note"] = ("aucun concept extrait sur ce corpus : la matrice ne peut "
-                             "rien affirmer, ni présence ni lacune")
+            probe["note"] = say("no concept extracted on this corpus: the matrix can assert "
+                                "nothing, neither presence nor gap",
+                                "aucun concept extrait sur ce corpus : la matrice ne peut "
+                                "rien affirmer, ni présence ni lacune")
             return probe
     return concept_matrix(scenario_id, rows, cols, thr, max_labels=max_labels, types=types)
 

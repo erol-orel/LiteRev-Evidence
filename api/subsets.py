@@ -939,7 +939,8 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any], request: Re
     ids = plan["exclude_ids"]
     if not ids:
         return {**_public(plan), "applied": 0, "status": "noop",
-                "message": "La sélection ne retire aucun article : rien n'a été écrit."}
+                "message": say("The selection removes no article: nothing was written.",
+                               "La sélection ne retire aucun article : rien n'a été écrit.")}
     if plan["keep"] == 0:
         raise HTTPException(status_code=422,
                             detail=say("This selection would leave no article. An empty corpus "

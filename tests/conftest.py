@@ -215,6 +215,17 @@ def write_headers():
 
 
 @pytest.fixture()
+def as_a_script():
+    """The test calls a function as a script calls the API: a request that names no language,
+    so its messages come in English (api/messages.py). Outside any request, as a background
+    job, they come in French."""
+    from api.messages import answering
+
+    with answering():
+        yield
+
+
+@pytest.fixture()
 def scratch_schema(test_database, monkeypatch):
     """Copies of shared tables in a schema of the test's own, for a test that must change a
     table's schema: drop the column a startup migration adds, or the ledger it writes.

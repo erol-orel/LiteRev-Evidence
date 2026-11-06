@@ -3301,8 +3301,10 @@ def _generate_search_strategy(query: str) -> dict:
             return _finish_strategy(query, {
                 "general": query, "pubmed": query, "explanation": "", "synonyms": [],
                 "degraded": True, "truncated": True, "degraded_reason": "truncated",
-                "reason": ("La stratégie booléenne rédigée par le modèle a été coupée au plafond "
-                           "de tokens : la recherche utilise la requête telle qu'elle a été saisie.")},
+                "reason": say("The Boolean strategy the model wrote was cut at the token "
+                              "ceiling: the search uses the query as it was typed.",
+                              "La stratégie booléenne rédigée par le modèle a été coupée au plafond "
+                              "de tokens : la recherche utilise la requête telle qu'elle a été saisie.")},
                 _strict)
         _result = json.loads(_content)
         # Une stratégie booléenne saisie est la requête, au caractère près : le modèle ne la

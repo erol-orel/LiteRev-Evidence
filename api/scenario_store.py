@@ -12,7 +12,7 @@ from typing import Any, Optional
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from .core import engine, logger, say
+from .core import TwoLanguageError, engine, logger, say
 
 # ── Helpers internes ──────────────────────────────────────────────────────────
 
@@ -640,7 +640,7 @@ def capabilities_for(kind: Optional[str]) -> frozenset:
 def kind_has(kind: Optional[str], capability: str) -> bool:
     """La seule question que le code pose : ce scénario fait-il cela ?"""
     if capability not in CAPABILITIES:
-        raise ValueError(f"capacité inconnue : {capability!r}")
+        raise TwoLanguageError(f"unknown capability: {capability!r}", f"capacité inconnue : {capability!r}")
     return capability in capabilities_for(kind)
 
 
@@ -697,10 +697,14 @@ def capability_refusal(scenario_id: str, capability: str) -> dict[str, Any]:
         "capability": capability,
         "kind": KIND_REVIEW,
         "reason_code": "review_scenario",
-        "reason": ("Ce scénario est une revue de littérature : la moitié prédictive "
-                   "(variables candidates, spécification de modèle, entraînement, "
-                   "projection) n'y est pas activée. Changez sa nature pour l'ouvrir ; "
-                   "rien de ce qui a déjà été produit n'est supprimé."),
+        "reason": say("This scenario is a literature review: the predictive half "
+                      "(candidate variables, model specification, training, "
+                      "projection) is not on. Change its kind to open it; "
+                      "nothing already produced is deleted.",
+                      "Ce scénario est une revue de littérature : la moitié prédictive "
+                      "(variables candidates, spécification de modèle, entraînement, "
+                      "projection) n'y est pas activée. Changez sa nature pour l'ouvrir ; "
+                      "rien de ce qui a déjà été produit n'est supprimé."),
     }
 
 
@@ -843,7 +847,8 @@ def scenario_scope_sql(scope: str, doc: str = "ld", link: str = "asn",
     lots d'enrichissement filtraient chacun à leur façon, l'un excluant les articles
     écartés et les deux autres non."""
     if scope not in SCOPES:
-        raise ValueError(f"portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})")
+        raise TwoLanguageError(f"unknown scope: {scope!r} (expected: {', '.join(SCOPES)})",
+                               f"portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})")
     if scope == "relevant":
         return relevant_gate_sql(doc, link, scenario_threshold_sql(sid))
     status = screening_status_sql(doc, link)

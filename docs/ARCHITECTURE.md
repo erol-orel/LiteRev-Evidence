@@ -357,8 +357,13 @@ erDiagram
   and messages that the interface shows raw (model monitor, generators, living
   review) follow `lang` too, and every refusal follows the `X-LiteRev-Lang` header
   (`say(en, fr)`, `api/messages.py`; tests/test_messages_come_in_the_interface_language.py
-  fails on a refusal written in French alone). PICO fields are extracted once per article in the article's language and
-  are not translated per toggle.
+  fails on a refusal, a validator's message or a returned status message written in
+  French alone). A request that names no language (a script, curl) gets English; a
+  background job's thread, outside any request, gets French, as `_msg` and the
+  interface do, and an error it stores for a later request keeps both texts
+  (`both(e)`) and is served in the reader's language (`pick`): the training status,
+  the comparison's failed families, the rebuild's steps. PICO fields are extracted once
+  per article in the article's language and are not translated per toggle.
 - **Neighbours** (`neighbours.py`): pairwise similarity read per article, not drawn
   as one ball. For each article of a scenario, its 12 nearest articles of the same
   scenario by cosine of their embeddings, computed exactly (every other article, no

@@ -768,7 +768,8 @@ def _cancel_scenario_jobs(scenario_id: str) -> list[str]:
         job = _user_scenario_pipeline_jobs.get(scenario_id)
         if job is not None and job.get("overall_status") in ("running", "starting"):
             job["cancelled"] = True
-            job["message"] = "Scénario supprimé : le pipeline s'arrête à son étape suivante."
+            job["message"] = say("Scenario deleted: the pipeline stops at its next step.",
+                                 "Scénario supprimé : le pipeline s'arrête à son étape suivante.")
             job["overall_status"] = "cancelled"
             cancelled.append("pipeline")
         elif job is not None and job.get("cancelled"):
@@ -777,7 +778,8 @@ def _cancel_scenario_jobs(scenario_id: str) -> list[str]:
         job = _user_scenario_populate_jobs.get(scenario_id)
         if job is not None and job.get("status") == "running":
             job["cancelled"] = True
-            job["message"] = "Scénario supprimé : la recherche s'arrête."
+            job["message"] = say("Scenario deleted: the search stops.",
+                                 "Scénario supprimé : la recherche s'arrête.")
             job["status"] = "cancelled"
             cancelled.append("search")
         elif job is not None and job.get("cancelled"):
@@ -2121,7 +2123,8 @@ def populate_user_scenario(
         return {
             "scenario_id": scenario_id,
             "status": "already_running",
-            "message": "Une ingestion est déjà en cours pour ce scénario.",
+            "message": say("An ingestion is already running for this scenario.",
+                           "Une ingestion est déjà en cours pour ce scénario."),
             "ingested": job.get("ingested", 0),
         }
 
@@ -2132,14 +2135,22 @@ def populate_user_scenario(
         "max_results": max_results,
         "search_mode": "exhaustive",
         "exclude_preprints": excludes_preprints(row.get("filters")),
-        "message": f"Ingestion multi-sources lancée en arrière-plan pour '{row['name']}' "
-                   + ("(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + "
-                      "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + OpenAIRE ; "
-                      "préprints exclus). "
-                      if excludes_preprints(row.get("filters")) else
-                      "(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + Préprints Europe PMC + "
-                      "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + arXiv + OpenAIRE). ")
-                   + "Utilisez /user-scenarios/{id}/populate/status pour suivre la progression.",
+        "message": say(f"Multi-source ingestion started in the background for '{row['name']}' "
+                       + ("(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + OpenAIRE; "
+                          "preprints excluded). "
+                          if excludes_preprints(row.get("filters")) else
+                          "(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + Europe PMC preprints + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + arXiv + OpenAIRE). ")
+                       + "Follow its progress with /user-scenarios/{id}/populate/status.",
+                       f"Ingestion multi-sources lancée en arrière-plan pour '{row['name']}' "
+                       + ("(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + OpenAIRE ; "
+                          "préprints exclus). "
+                          if excludes_preprints(row.get("filters")) else
+                          "(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + Préprints Europe PMC + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + arXiv + OpenAIRE). ")
+                       + "Utilisez /user-scenarios/{id}/populate/status pour suivre la progression."),
     }
 
 
@@ -2243,8 +2254,10 @@ def retry_user_scenario_failed_sources(
         "status": "started",
         "retrying": state["failed"],
         "replayed_from_cache": state["replayed_from_cache"],
-        "message": "Les sources en échec sont interrogées de nouveau ; les autres sont rejouées "
-                   "depuis le cache des réponses. Suivre /user-scenarios/{id}/populate/status.",
+        "message": say("The failed sources are queried again; the others are replayed "
+                       "from the answer cache. Follow /user-scenarios/{id}/populate/status.",
+                       "Les sources en échec sont interrogées de nouveau ; les autres sont rejouées "
+                       "depuis le cache des réponses. Suivre /user-scenarios/{id}/populate/status."),
     }
 
 
@@ -2311,8 +2324,10 @@ def rerun_user_scenario_source(
         "forgot_cached_answer": bool(forgotten),
         "resume": bool(resume),
         "replayed_from_cache": replayed,
-        "message": f"{name} est interrogée de nouveau ; les autres sources sont rejouées depuis "
-                   "le cache des réponses. Suivre /user-scenarios/{id}/populate/status.",
+        "message": say(f"{name} is queried again; the other sources are replayed from "
+                       "the answer cache. Follow /user-scenarios/{id}/populate/status.",
+                       f"{name} est interrogée de nouveau ; les autres sources sont rejouées depuis "
+                       "le cache des réponses. Suivre /user-scenarios/{id}/populate/status."),
     }
 
 
@@ -2350,7 +2365,8 @@ def populate_status_from_row(row: dict | None) -> dict[str, Any]:
     status = (row or {}).get("populate_status")
     if not status or status == "idle":
         return {"status": "not_started",
-                "message": "Aucune ingestion lancée. Appelez POST /user-scenarios/{id}/populate."}
+                "message": say("No ingestion started. Call POST /user-scenarios/{id}/populate.",
+                               "Aucune ingestion lancée. Appelez POST /user-scenarios/{id}/populate.")}
     out: dict[str, Any] = {"status": status, "from_database": True}
     if status in ("done", "unranked"):
         out["phase"] = "done"
@@ -2380,7 +2396,8 @@ def pipeline_status_from_row(row: dict | None) -> dict[str, Any]:
     status = (row or {}).get("pipeline_status")
     if not status or status == "idle":
         return {"overall_status": "not_started",
-                "message": "Aucun pipeline lancé. Appelez POST /user-scenarios/{id}/pipeline.",
+                "message": say("No pipeline started. Call POST /user-scenarios/{id}/pipeline.",
+                               "Aucun pipeline lancé. Appelez POST /user-scenarios/{id}/pipeline."),
                 "steps": {}}
     lang = row.get("pipeline_lang")
     out: dict[str, Any] = {
@@ -2612,7 +2629,8 @@ def start_user_scenario_pipeline(
         return {
             "scenario_id": scenario_id,
             "status": "already_running",
-            "message": "Un pipeline est déjà en cours pour ce scénario.",
+            "message": say("A pipeline is already running for this scenario.",
+                           "Un pipeline est déjà en cours pour ce scénario."),
             "current_step": job.get("current_step"),
         }
 
@@ -2621,11 +2639,16 @@ def start_user_scenario_pipeline(
         "status": "started",
         "query": row["query"],
         "max_results": max_results,
-        "message": f"Pipeline complet lancé pour '{row['name']}' "
-                   "(ingest → embeddings → score sémantique → cross-encoder → texte intégral → PICO → métadonnées → "
-                   "clustering → knowledge graph → evidence brief → variables & modèle → "
-                   "actions recommandées). "
-                   "Suivez la progression via GET /user-scenarios/{id}/pipeline/status.",
+        "message": say(f"Full pipeline started for '{row['name']}' "
+                       "(ingest → embeddings → semantic score → cross-encoder → full text → PICO → metadata → "
+                       "clustering → knowledge graph → evidence brief → variables & model → "
+                       "recommended actions). "
+                       "Follow its progress with GET /user-scenarios/{id}/pipeline/status.",
+                       f"Pipeline complet lancé pour '{row['name']}' "
+                       "(ingest → embeddings → score sémantique → cross-encoder → texte intégral → PICO → métadonnées → "
+                       "clustering → knowledge graph → evidence brief → variables & modèle → "
+                       "actions recommandées). "
+                       "Suivez la progression via GET /user-scenarios/{id}/pipeline/status."),
         # STEP_ORDER, la liste du pipeline : une copie s'arrêtait à « variables » alors
         # que l'étape « actions » tourne, donc la barre de progression annonçait un
         # scénario terminé pendant que les actions recommandées se généraient encore.

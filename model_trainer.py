@@ -17,7 +17,7 @@ import logging
 from typing import Any
 
 # Pure (the standard library only): the training job keeps a refusal in both languages.
-from api.messages import TwoLanguageError
+from api.messages import TwoLanguageError, both
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +660,7 @@ def regression_diagnostics(pipe, X, y, used: list[dict]) -> dict:
         resid = yv - pred
         n = int(len(resid))
         if n < 8 or float(np.sum(resid ** 2)) < 1e-12:
+            # fr-only: the diagnostics are written in the training's thread and stored in French.
             return {"checks": [], "applies": None, "note": "résidus insuffisants pour les diagnostics"}
 
         pre = pipe.named_steps["pre"]
@@ -949,6 +950,7 @@ def distribution_shift(X, used: list[dict]) -> dict:
              "status": "ok", "features": []}
     n = len(X)
     if n < 40:
+        # fr-only: the diagnostics are written in the training's thread and stored in French.
         check["detail"] = "Trop peu de lignes pour évaluer une dérive temporelle (min. 40)."
         return check
     time_col = next((u["machine_name"] for u in used
@@ -982,12 +984,12 @@ def distribution_shift(X, used: list[dict]) -> dict:
         check["status"] = "warn"
     if flagged:
         names = ", ".join(f"{c} (PSI {p:.2f})" for c, p in sorted(flagged, key=lambda x: -x[1])[:4])
-        check["detail"] = (
+        check["detail"] = (  # fr-only: written in the training's thread, stored in French
             f"Distribution décalée entre la 1re et la 2de moitié de la période : {names}. "
             "Le modèle entraîné sur le passé peut mal se généraliser au présent - "
             "envisager un ré-entraînement régulier / une fenêtre glissante.")
     else:
-        check["detail"] = "Distributions stables dans le temps (PSI < 0.25 pour toutes les variables)."
+        check["detail"] = "Distributions stables dans le temps (PSI < 0.25 pour toutes les variables)."  # fr-only
     return check
 
 
@@ -1278,7 +1280,9 @@ def compare_models(df, spec: dict, families: list[str] | None = None,
         try:
             r = train_model(df, _spec, n_trials=n_trials, random_state=random_state, test_size=test_size)
         except Exception as e:
-            entries.append({"family": fam, "error": str(e)[:300]})
+            # Both languages kept (`error_i18n`): this runs in the training's thread, and
+            # /model/run serves the reason in the language of the screen that reads it.
+            entries.append({"family": fam, "error": str(e)[:300], "error_i18n": both(e, 300)})
             continue
         metric_key = r["metric"]
         val = r["metrics"].get(metric_key)

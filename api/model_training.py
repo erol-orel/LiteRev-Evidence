@@ -328,6 +328,8 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
         # Both languages kept: the thread has no request, and the status route serves the
         # error in the language of the screen that polls it (`error_i18n`).
         _MODEL_TRAIN_JOBS[scenario_id] = {"status": "error", "error": str(e), "error_i18n": both(e)}
+        # The run's `error` column, which no route serves, keeps the thread's text: French,
+        # outside any request (api/messages.py), as it was before the two languages.
         try:
             with engine.begin() as conn:
                 if run_id:
@@ -453,10 +455,27 @@ def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[
         "metrics": row["metrics_json"],
         "best_params": row["best_params_json"],
         "feature_importances": row["feature_importance_json"],
-        "summary": row["summary_json"],
+        "summary": _summary_in_reader_lang(row["summary_json"]),
         "has_artifact": row["has_artifact"],
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }
+
+
+def _summary_in_reader_lang(summary: Any) -> Any:
+    """A run's summary with the reason of each failed family of its comparison in the
+    language of the request (`pick`): the comparison ran in the training's thread, outside
+    any request, and kept both (`model_trainer.compare_models`, `error_i18n`)."""
+    board = summary.get("leaderboard") if isinstance(summary, dict) else None
+    if not isinstance(board, list) or not any(isinstance(e, dict) and "error_i18n" in e for e in board):
+        return summary
+    served = []
+    for entry in board:
+        if isinstance(entry, dict) and "error_i18n" in entry:
+            texts = entry["error_i18n"]
+            entry = {k: v for k, v in entry.items() if k != "error_i18n"}
+            entry["error"] = pick(texts)
+        served.append(entry)
+    return {**summary, "leaderboard": served}
 
 
 def _jsonable(v):

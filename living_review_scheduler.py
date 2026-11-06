@@ -49,6 +49,7 @@ logger = logging.getLogger("living-review")
 # la contient.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from env_files import load_env  # noqa: E402
+from api.messages import say  # noqa: E402
 
 load_env()
 
@@ -849,7 +850,8 @@ def run_living_review_for_scenario(
         logger.info(f"[{requested}] ancienne clé du préréglage {scenario_id}")
     config = SCENARIO_QUERIES.get(scenario_id)
     if not config:
-        return {"scenario_id": scenario_id, "error": f"Scénario '{scenario_id}' inconnu"}
+        return {"scenario_id": scenario_id, "error": say(f"Unknown scenario '{scenario_id}'",
+                                                         f"Scénario '{scenario_id}' inconnu")}
 
     label = config["label"]
     # Fenêtre : celle de l'appelant s'il en donne une, sinon celle du préréglage

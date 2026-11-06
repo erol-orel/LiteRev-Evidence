@@ -684,8 +684,11 @@ def test_the_tally_names_the_new_dimensions():
 
 
 def test_selecting_nothing_at_all_is_still_refused():
-    with pytest.raises(ValueError, match="no dimension of selection"):
+    # Outside a request (a job, this test), the French one (api/messages.py); a request
+    # that names no language reads the English one.
+    with pytest.raises(ValueError, match="aucune dimension") as refused:
         plan_subset([1, 2])
+    assert refused.value.en.startswith("no dimension of selection")
 
 
 def test_the_reason_names_the_designs_in_words():
