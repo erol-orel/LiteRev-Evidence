@@ -311,14 +311,19 @@ _EPI_INTERVAL_KINDS = ("ci", "iqr", "range")
 
 def _epi_uncertainty_fields(p: dict, lo: float | None, hi: float | None) -> dict[str, Any]:
     """The uncertainty an extracted parameter carries beyond its bounds, cleaned: the kind
-    of its bounds (only with bounds), the level of a confidence interval, a positive
-    standard deviation, a whole sample size of at least 1. Pure."""
+    of its bounds (only with bounds), the level of a confidence interval in percent (one
+    written as a fraction, 0.9, is 90 percent), a positive standard deviation, a whole
+    sample size of at least 1. Pure."""
     import seir_model as _seir
     out: dict[str, Any] = {}
     kind = str(p.get("interval") or "").strip().lower()
     if lo is not None and hi is not None and kind in _EPI_INTERVAL_KINDS:
         out["interval"] = kind
         level = _seir._num_or_none(p.get("level"))
+        if level is not None and 0 < level < 1:
+            # A level written as a fraction (0.9) was dropped, and the interval then read
+            # as a 95 percent one: as seir_model.z_for_level reads it, it is 90 percent.
+            level *= 100.0
         if kind == "ci" and level is not None and 50 <= level < 100:
             out["level"] = level
     sd = _seir._num_or_none(p.get("sd"))
@@ -399,6 +404,8 @@ def _epi_extract_resilient(client, batch: list[dict], disease_hint: str | None) 
 
 
 #: Version du format mis en cache. L'incrémenter invalide les lignes déjà extraites.
+#: Not bumped for the per-parameter standard errors, the fractional level or the prediction
+#: draw: the cache keeps the raw answer, and each is applied when it is read.
 EPI_PARAM_VERSION = 1
 
 

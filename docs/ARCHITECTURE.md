@@ -316,11 +316,15 @@ erDiagram
   statistics of `meta_analysis.py`, shared with `api/pooling.py`): DerSimonian-Laird tau2,
   Hartung-Knapp-Sidik-Jonkman interval, prediction interval, I2, on the log scale for R0
   and the durations and the logit scale for the case fatality; each study's standard error
-  from its interval, its SD and n, or its IQR or range and n (Wan et al. 2014); quality is
-  a sensitivity analysis beside it. Under three, the quality-weighted mean
-  (`seir_model.pool_weighted`) stays, and the parameter says which method it used
-  (`method`, `pooling`). The value served to the model comes from real studies, each one
-  clickable, and the SEIR ensemble draws a pooled interval on its own scale. A
+  from its interval or a stated SE, then, for a duration measured on individual cases
+  only, its SD and n or its IQR or range and n (Wan et al. 2014), for a proportion its n
+  (binomial), and nothing more for R0, whose SD or range is a spread of estimates; quality
+  is a sensitivity analysis beside it (an unscored study takes the median score). Under
+  three, the quality-weighted mean (`seir_model.pool_weighted`) stays, and the parameter
+  says which method it used (`method`, `pooling`). The value served to the model comes
+  from real studies, each one clickable, and the SEIR ensemble draws each pooled
+  parameter from its 95% prediction interval (its interval when it has none), on its
+  own scale. A
   measured transmission parameter also settles `applicable`, whatever the first pass
   answered. `/scenarios/{id}/epidemic-parameters/candidates` lists what the corpus
   holds without calling any LLM; `POST …/extract` re-runs the extraction alone and

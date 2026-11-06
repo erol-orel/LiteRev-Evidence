@@ -117,6 +117,25 @@ def test_the_extraction_keeps_what_a_study_says_of_its_uncertainty(monkeypatch):
     assert p["pooling"]["se_from"] == {"ci": 1, "sd_n": 1, "iqr_n_wan": 1}
 
 
+def test_a_level_written_as_a_fraction_is_read_in_percent():
+    """A 90 percent interval written `level: 0.9` was dropped, and the interval then read
+    as a 95 percent one. A fraction (0 < x < 1) is now x * 100; a level out of 50 to 100
+    still means nothing."""
+    ci = {"interval": "ci"}
+    assert main._epi_uncertainty_fields({**ci, "level": 0.9}, 1.0, 2.0) == {"interval": "ci", "level": 90.0}
+    assert main._epi_uncertainty_fields({**ci, "level": 0.95}, 1.0, 2.0)["level"] == 95.0
+    assert main._epi_uncertainty_fields({**ci, "level": 90}, 1.0, 2.0)["level"] == 90
+    assert "level" not in main._epi_uncertainty_fields({**ci, "level": 0.3}, 1.0, 2.0)    # 30 percent
+    assert "level" not in main._epi_uncertainty_fields({**ci, "level": 1}, 1.0, 2.0)      # 1 percent
+    # And the pool reads it as 90 percent: the same standard error as `level: 90`.
+    import seir_model as sm
+    obs = {"value": 5.0, "ci_low": 4.0, "ci_high": 6.2}
+    as_fraction = {**obs, **main._epi_uncertainty_fields({**ci, "level": 0.9}, 4.0, 6.2)}
+    as_percent = {**obs, "interval": "ci", "level": 90}
+    assert (sm.observation_effect(as_fraction, "incubation_period_days")["se"]
+            == sm.observation_effect(as_percent, "incubation_period_days")["se"])
+
+
 def test_the_merge_keeps_the_reading_that_states_its_uncertainty():
     """The narrative pass gives a paper's value alone; the targeted pass, the same value with
     its interval. The interval stays, or the random-effects pool would lose the study."""

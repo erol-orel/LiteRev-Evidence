@@ -27,6 +27,7 @@ IDS = list(range(9460, 9472))           # 12 articles, a range no other test see
 @pytest.fixture()
 def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM fulltext_screening WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
@@ -49,6 +50,7 @@ def seeded(db_conn, engine):
         {"db_cache": 4, "openalex": 9, "pubmed": 7}, 14, 0, 12, removed_not_matching=2))
     yield db_conn
     with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM fulltext_screening WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
@@ -68,6 +70,27 @@ def _at(payload, path: str):
         if m.group(2) is not None:
             node = node[int(m.group(2))]
     return node
+
+
+def _assert_no_sub_line_exceeds_its_box(flow):
+    """Every sub-line (level 1 or 2) of a box is a part of it: never above the box's own
+    number, nor a level-2 line above the level-1 line it sits under."""
+    for stage in flow["stages"]:
+        for lines in (stage["main"], stage["side"]):
+            if not lines:
+                continue
+            head = lines[0]["n"]
+            parent = head
+            for ln in lines[1:]:
+                if ln["level"] == 0:
+                    parent = ln["n"]
+                    continue
+                if head is not None and ln["n"] is not None:
+                    assert ln["n"] <= head, (stage["label"], ln["field"], ln["n"], head)
+                if ln["level"] == 1:
+                    parent = ln["n"]
+                elif parent is not None and ln["n"] is not None:
+                    assert ln["n"] <= parent, (stage["label"], ln["field"], ln["n"], parent)
 
 
 def _svg_numbers(svg: bytes) -> dict[str, int]:
@@ -197,3 +220,89 @@ def test_the_flow_shows_only_fields_of_the_answer():
     assert lines["identification.records_identified_databases_all"]["n"] == 30
     assert lines["identification.records_identified_library_all"]["text"].startswith("From the local library")
     assert chr(0x2014) not in json.dumps(flow, ensure_ascii=False)     # no em dash in the file
+
+
+def _voted_payload():
+    """The figures of a review whose full-text stage has a vote: 467 records in the evidence
+    set, 400 of them with a full text, but only the 30 retained at title and abstract enter
+    the full-text stage, which included 12. The evidence split (450 selected, 17 rescued)
+    and the full texts retrieved are counted over the 467."""
+    return {"scenario_id": "s", "scenario_title": "T",
+            "identification": {"total_records": 900, "by_source": {"pubmed": 500, "openalex": 400},
+                               "records_screened": 800, "duplicates_removed": 100,
+                               "figures_from": "corpus"},
+            "semantic_screening": {"threshold": 0.45, "above_threshold": 480, "below_threshold": 320},
+            "manual_curation": {"included": 30, "excluded": 300, "pending": 470,
+                                "excluded_by_reason": [{"reason": "wrong population", "articles": 300}],
+                                "screening_complete": False, "screened": 330, "to_screen": 800},
+            "eligibility": {"fulltext_stage": True, "fulltext_assessed": 30, "fulltext_retrieved": 400,
+                            "fulltext_not_retrieved": 67, "fulltext_excluded": 10, "fulltext_included": 12,
+                            "fulltext_awaiting": 8,
+                            "fulltext_excluded_by_reason": [{"reason": "wrong_design", "articles": 6},
+                                                            {"reason": "wrong_outcome", "articles": 4}]},
+            "evidence": {"total": 467, "ai_auto_selected": 450, "manually_rescued": 17, "with_fulltext": 400},
+            "included": {"total_included": 12, "fulltext_awaiting": 8}}
+
+
+def test_with_a_full_text_vote_no_sub_line_exceeds_its_box():
+    """Pure. Once the full-text stage has a vote, its boxes are its own figures, as the card
+    shows them (PrismaFullTextCard): the records it assessed, of which those awaiting a
+    vote, the excluded with their reasons, the studies it included. The full texts retrieved
+    and the evidence split, counted over the evidence set, are no sub-lines of them."""
+    flow = review.prisma_flow(_voted_payload())
+    _assert_no_sub_line_exceeds_its_box(flow)
+    eligibility, included = flow["stages"][2], flow["stages"][3]
+    assert [ln["field"] for ln in eligibility["main"]] == ["eligibility.fulltext_assessed",
+                                                           "eligibility.fulltext_awaiting"]
+    assert [ln["field"] for ln in eligibility["side"]] == [
+        "eligibility.fulltext_excluded", "eligibility.fulltext_excluded_by_reason[0].articles",
+        "eligibility.fulltext_excluded_by_reason[1].articles"]
+    assert [ln["field"] for ln in included["main"]] == ["included.total_included"]
+    assert included["main"][0]["n"] == 12
+    # Before any vote, the same boxes keep their figures of before, each part of its box.
+    p = _voted_payload()
+    p["eligibility"] = {"fulltext_stage": False, "fulltext_assessed": 467, "fulltext_retrieved": 400,
+                        "fulltext_not_retrieved": 67, "fulltext_excluded": 0}
+    p["included"] = {"total_included": 467}
+    flow = review.prisma_flow(p)
+    _assert_no_sub_line_exceeds_its_box(flow)
+    assert [ln["field"] for ln in flow["stages"][2]["main"]] == [
+        "eligibility.fulltext_assessed", "eligibility.fulltext_retrieved", "eligibility.fulltext_not_retrieved"]
+    assert [ln["field"] for ln in flow["stages"][3]["main"]] == [
+        "included.total_included", "evidence.ai_auto_selected", "evidence.manually_rescued"]
+
+
+def test_the_totals_over_every_search_are_no_part_of_this_searchs_total():
+    """Pure. A review searched twice: the sums over both searches can exceed the records of
+    this one, so they are lines of their own (level 0), as the card sets them apart."""
+    p = _voted_payload()
+    p["identification"].update(rounds_count=2, records_identified_databases_all=1500,
+                               records_identified_library_all=40)
+    flow = review.prisma_flow(p)
+    _assert_no_sub_line_exceeds_its_box(flow)
+    lines = {ln["field"]: ln for ln in flow["stages"][0]["main"]}
+    assert lines["identification.records_identified_databases_all"]["level"] == 0
+    assert lines["identification.records_identified_library_all"]["level"] == 0
+
+
+def test_the_exported_diagram_of_a_review_with_a_full_text_vote_closes(seeded):
+    """Through the route: one full-text vote on the record included at title and abstract,
+    and every number of the SVG is a field of the answer, no sub-line above its box."""
+    with seeded.cursor() as cur:
+        cur.execute("INSERT INTO fulltext_screening (scenario_id, document_id, reviewer_1_status, "
+                    "reviewer_2_status, final_status) VALUES (%s, %s, 'included', 'included', 'included')",
+                    (SID, IDS[7]))
+    c = _client()
+    prisma = c.get(f"/user-scenarios/{SID}/prisma").json()
+    assert prisma["eligibility"]["fulltext_stage"] is True
+    assert prisma["eligibility"]["fulltext_assessed"] == 1
+    # The evidence set is larger than what the full-text stage assessed: the very case where
+    # its split and its full texts, as sub-lines, exceeded their boxes.
+    assert prisma["evidence"]["total"] > prisma["eligibility"]["fulltext_assessed"]
+    flow = review.prisma_flow(prisma)
+    _assert_no_sub_line_exceeds_its_box(flow)
+    numbers = _svg_numbers(c.get(f"/user-scenarios/{SID}/prisma/export?format=svg").content)
+    for field, n in numbers.items():
+        assert _at(prisma, field) == n, field
+    assert numbers["included.total_included"] == 1
+    assert "evidence.ai_auto_selected" not in numbers and "eligibility.fulltext_retrieved" not in numbers

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import random
+import statistics
 from dataclasses import dataclass
 from statistics import NormalDist
 
@@ -344,9 +345,10 @@ class ParamDist:
     sur laquelle la méta-analyse à effets aléatoires l'a calculé, « log » pour R0 et les
     durées, « logit » pour une proportion (cf. `random_effects_pool`). Un tel IC est
     asymétrique en clair : le tirage se fait alors sur son échelle, normale de centre
-    log(moyenne) ou logit(moyenne), puis se ramène en clair, et l'IC tiré est celui du
-    pool. Une échelle que les bornes ne permettent pas (borne nulle, proportion hors de
-    ]0, 1[) retombe sur la normale en clair."""
+    log(moyenne) ou logit(moyenne), puis se ramène en clair, et l'intervalle tiré est
+    celui que le pool lui donne (sa prédiction quand il en a une, cf.
+    `params_to_distributions`). Une échelle que les bornes ne permettent pas (borne nulle,
+    proportion hors de ]0, 1[) retombe sur la normale en clair."""
     mean: float
     ci_low: float | None = None
     ci_high: float | None = None
@@ -370,7 +372,8 @@ class ParamDist:
         if self.scale == "logit" and 0 < lo and hi < 1 and 0 < m < 1:
             def _lg(x: float) -> float:
                 return math.log(x / (1.0 - x))
-            return _lg(m), (_lg(hi) - _lg(lo)) / (2.0 * _Z), (lambda y: 1.0 / (1.0 + math.exp(-y)))
+            # `_expit` (below, read at call time) never overflows, whatever the draw.
+            return _lg(m), (_lg(hi) - _lg(lo)) / (2.0 * _Z), _expit
         return None
 
     def bounds(self) -> tuple[float, float]:
@@ -1123,8 +1126,17 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
 
 def params_to_distributions(params) -> dict:
     """Bloc `params` (cf. `normalize_extracted_parameters`) → dict d'entrée pour
-    `simulate_ensemble` : `ParamDist(moyenne, IC)` quand un IC est disponible, sinon la
-    valeur seule. Pur ; les paramètres non consommés par le modèle sont inoffensifs."""
+    `simulate_ensemble` : `ParamDist(moyenne, intervalle)` quand un intervalle est
+    disponible, sinon la valeur seule. Pur ; les paramètres non consommés par le modèle
+    sont inoffensifs.
+
+    Quel intervalle : celui de PRÉDICTION à 95 % d'une méta-analyse à effets aléatoires
+    quand elle en a un (k >= 3), son IC sinon. L'IC dit où est la MOYENNE des études, et se
+    resserre à mesure qu'elles s'accumulent ; une épidémie projetée est UN cadre de plus,
+    dont le paramètre tombe là où tomberait celui d'une nouvelle étude, ce que dit
+    l'intervalle de prédiction (tau2 compris). Tirer dans l'IC de la moyenne écrasait la
+    bande de la projection ; avant la méta-analyse, le tirage se faisait dans moyenne
+    ± 1.96 écarts-types entre études, qui se comportait déjà comme une prédiction."""
     out: dict = {}
     for name, blk in (params or {}).items():
         if not isinstance(blk, dict):
@@ -1134,10 +1146,16 @@ def params_to_distributions(params) -> dict:
             continue
         lo = _num_or_none(blk.get("ci_low"))
         hi = _num_or_none(blk.get("ci_high"))
+        # Un intervalle de méta-analyse à effets aléatoires est symétrique sur son échelle
+        # (log, logit) et se tire sur elle ; tout autre reste une normale en clair. Une
+        # valeur saisie à la main n'a plus d'échelle (api/seir.py la retire), donc plus de
+        # prédiction : son intervalle se lit tel qu'écrit.
+        scale = blk.get("scale") if blk.get("scale") in ("log", "logit") else "linear"
+        if scale != "linear":
+            p_lo, p_hi = _num_or_none(blk.get("pi_low")), _num_or_none(blk.get("pi_high"))
+            if p_lo is not None and p_hi is not None and p_hi > p_lo:
+                lo, hi = p_lo, p_hi
         if lo is not None and hi is not None and hi > lo:
-            # Un intervalle de méta-analyse à effets aléatoires est symétrique sur son échelle
-            # (log, logit) et se tire sur elle ; tout autre reste une normale en clair.
-            scale = blk.get("scale") if blk.get("scale") in ("log", "logit") else "linear"
             out[name] = ParamDist(mean=val, ci_low=lo, ci_high=hi, scale=scale)
         else:
             out[name] = val
@@ -1315,7 +1333,12 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
 #     weight multiplied by its quality score is reported beside the main estimate, with how
 #     far it moves it;
 #   - under `RE_MIN_STUDIES` studies with an uncertainty, the quality-weighted mean stays, and
-#     the parameter says it was pooled that way, and why.
+#     the parameter says it was pooled that way, and why;
+#   - what a study's spread means depends on the parameter (`observation_effect`): the SD,
+#     IQR or range of a duration describes the cases it was measured on, so SD / sqrt(n) is
+#     the standard error of their mean; an R0's SD or range describes estimates (a
+#     posterior, several settings), never n cases, so only its interval or stated SE count;
+#     a proportion's standard error is binomial, from its n.
 
 #: Studies WITH an uncertainty needed for a random-effects pool; under it, the
 #: quality-weighted mean (`pool_weighted`), labelled as such.
@@ -1323,13 +1346,25 @@ RE_MIN_STUDIES = 3
 #: The proportions, pooled on the logit scale; every other extracted parameter is strictly
 #: positive (R0, durations in days) and pooled on the log scale.
 _LOGIT_FIELDS = _FRACTION_FIELDS
+#: The durations measured on individual cases (an incubation period per patient, a serial
+#: interval per transmission pair): the only parameters whose SD, IQR or range is the
+#: spread of n individual values, so the only ones whose standard error is SD / sqrt(n),
+#: with the SD from an IQR or a range by Wan et al. (2014).
+_INDIVIDUAL_DURATION_FIELDS = frozenset((
+    "serial_interval_days", "incubation_period_days", "infectious_period_days",
+    "immunity_duration_days",
+))
 #: What the bounds of one observation can be: a confidence (or credible) interval, an
 #: interquartile range, or the minimum and maximum.
 INTERVAL_KINDS = ("ci", "iqr", "range")
-#: How the standard error of a study was obtained, in the order they are tried.
+#: How the standard error of a study can be obtained (which apply depends on the parameter,
+#: cf. `observation_effect`).
 SE_SOURCES = ("ci", "interval_assumed_ci95", "se", "sd_n", "iqr_n_wan", "range_n_wan",
               "binomial_n", "combined")
 _NORMAL = NormalDist()
+#: The largest argument `math.exp` takes without overflowing a double (exp(709.78) is
+#: the largest finite one): a back-transform is clamped there, never raised.
+_EXP_MAX = 709.0
 
 
 def pooling_scale(field: str) -> str:
@@ -1342,17 +1377,27 @@ def _logit(p: float) -> float:
 
 
 def _expit(y: float) -> float:
-    return 1.0 / (1.0 + math.exp(-y))
+    """The inverse logit, overflow-safe: exp is only ever taken of a non-positive number,
+    which underflows to 0 at worst, so a logit of -1000 is 0.0 and one of 1000 is 1.0."""
+    if y >= 0:
+        return 1.0 / (1.0 + math.exp(-y))
+    e = math.exp(y)
+    return e / (1.0 + e)
+
+
+def _exp_clamped(y: float) -> float:
+    """exp, clamped below overflow: a huge log-scale bound gives a huge finite number, never
+    an OverflowError (nor an infinity, which no JSON answer can carry)."""
+    return math.exp(min(y, _EXP_MAX))
 
 
 def _back(scale: str, y: float) -> float:
-    """From the analysis scale back to the parameter's own."""
+    """From the analysis scale back to the parameter's own. Never raises: a study's bound
+    y +/- 1.96 se with a huge delta-method SE (a case fatality of 0.00001 with an interval
+    of 0 to 0.02) must not take every parameter down with it."""
     if scale == "logit":
         return _expit(y)
-    try:
-        return math.exp(y)
-    except OverflowError:
-        return float("inf")
+    return _exp_clamped(y)
 
 
 def _positive(v) -> float | None:
@@ -1403,21 +1448,28 @@ def observation_effect(o: dict, field: str) -> dict | None:
     or None when it carries no usable uncertainty (or its value is outside the scale's
     domain). PURE.
 
-    The standard error is obtained, in this order:
+    The standard error is obtained, in this order, by what the parameter allows:
 
-      - ``ci``: from a confidence (or credible) interval at its level, 95 percent when none
-        is given, as (f(hi) - f(lo)) / (2 z) on the analysis scale f, or by the delta method
-        from (hi - lo) / (2 z) when a bound is outside f's domain (a symmetric interval of a
-        small R0 crossing zero);
-      - ``interval_assumed_ci95``: the same, from bounds whose kind the extraction did not
-        say (the extractions written before it was asked), read as a 95 percent interval
-        and named so;
-      - ``se``: a standard error given as such;
-      - ``sd_n``: a standard deviation and the sample size, SD / sqrt(n);
-      - ``iqr_n_wan``, ``range_n_wan``: an interquartile range or a range and the sample
+      - every parameter, first ``ci``: from a confidence (or credible) interval at its
+        level, 95 percent when none is given, as (f(hi) - f(lo)) / (2 z) on the analysis
+        scale f, or by the delta method from (hi - lo) / (2 z) when a bound is outside f's
+        domain (a symmetric interval of a small R0 crossing zero);
+      - every parameter, ``interval_assumed_ci95``: the same, from bounds whose kind the
+        extraction did not say (the extractions written before it was asked), read as a 95
+        percent interval and named so;
+      - every parameter, ``se``: a standard error given as such;
+      - a duration measured on individual cases only (`_INDIVIDUAL_DURATION_FIELDS`):
+        ``sd_n``, a standard deviation and the sample size, SD / sqrt(n); then
+        ``iqr_n_wan``, ``range_n_wan``, an interquartile range or a range and the sample
         size, the standard deviation by Wan et al. (2014), then SD / sqrt(n);
-      - ``binomial_n``: a proportion and its sample size, the binomial variance of its
-        logit, 1 / (n p) + 1 / (n (1 - p)), with 0.5 added to each cell at 0 or n.
+      - a proportion (the case fatality, a vaccine efficacy) only: ``binomial_n``, its
+        sample size, the binomial variance of its logit, 1 / x + 1 / (n - x) with x = n p
+        (0.5 added to each cell at 0 or n). Never SD / sqrt(n) nor Wan: the SD or range of
+        a proportion is that of several estimates (regions, periods), not of n cases;
+      - R0 (and any population-level parameter): nothing else. Its SD is already the
+        spread of an estimate (a posterior, a bootstrap) and its range a range of
+        estimates; divided by sqrt(n cases) they gave standard errors so small that one
+        study took nearly all the weight. Such a study is cited, without an uncertainty.
 
     A natural-scale standard error goes to the analysis scale by the delta method: divided
     by the value on the log scale, by p (1 - p) on the logit scale. Bounds that do not
@@ -1427,6 +1479,7 @@ def observation_effect(o: dict, field: str) -> dict | None:
     if v is None:
         return None
     n = _sample_size(o.get("n"))
+    individual = field in _INDIVIDUAL_DURATION_FIELDS
     if scale == "log":
         if v <= 0:
             return None
@@ -1459,16 +1512,22 @@ def observation_effect(o: dict, field: str) -> dict | None:
         how = "ci" if kind == "ci" else "interval_assumed_ci95"
     if se is None and (s := _positive(o.get("se"))) is not None:
         se, how = s / deriv, "se"
-    if se is None and n is not None and n >= 2 and (sd := _positive(o.get("sd"))) is not None:
-        se, how = sd / math.sqrt(n) / deriv, "sd_n"
-    if se is None and bounds and n is not None and kind in ("iqr", "range"):
-        sd = wan_sd_from_iqr(lo, hi, n) if kind == "iqr" else wan_sd_from_range(lo, hi, n)
-        if sd is not None:
-            se, how = sd / math.sqrt(n) / deriv, f"{kind}_n_wan"
-    if se is None and scale == "logit" and n is not None:
-        x = v * n
-        if 0.0 < x < n:
-            se, how = math.sqrt(1.0 / x + 1.0 / (n - x)), "binomial_n"
+    if scale == "logit":
+        # A proportion: the binomial standard error from its n, and nothing from its SD,
+        # IQR or range (the spread of several estimates, not of n cases).
+        if se is None and n is not None:
+            x = v * n
+            if 0.0 < x < n:
+                se, how = math.sqrt(1.0 / x + 1.0 / (n - x)), "binomial_n"
+    elif individual:
+        # A duration measured on n individual cases: its SD, IQR or range is theirs.
+        if se is None and n is not None and n >= 2 and (sd := _positive(o.get("sd"))) is not None:
+            se, how = sd / math.sqrt(n) / deriv, "sd_n"
+        if se is None and bounds and n is not None and kind in ("iqr", "range"):
+            sd = wan_sd_from_iqr(lo, hi, n) if kind == "iqr" else wan_sd_from_range(lo, hi, n)
+            if sd is not None:
+                se, how = sd / math.sqrt(n) / deriv, f"{kind}_n_wan"
+    # R0 and any population-level parameter: an interval or a stated SE, nothing else.
     if se is None or not math.isfinite(se) or se <= 0.0:
         return None
     return {"y": y, "se": se, "se_from": how}
@@ -1523,16 +1582,28 @@ def study_effects(observations, field: str) -> tuple[list[dict], list[dict]]:
     return with_se, without
 
 
-def _quality_of(aid, quality_by_id) -> float:
-    """A study's quality score as a weight multiplier: the score when it is a positive
-    number, 1.0 otherwise (the default of `pool_weighted`)."""
+def _quality_score(aid, quality_by_id) -> float | None:
+    """A study's quality score when it has one (a positive finite number), else None."""
     if aid is None or not quality_by_id:
-        return 1.0
+        return None
     try:
         q = float(quality_by_id.get(aid))
     except (TypeError, ValueError):
-        return 1.0
-    return q if math.isfinite(q) and q > 0 else 1.0
+        return None
+    return q if math.isfinite(q) and q > 0 else None
+
+
+def _quality_multipliers(article_ids, quality_by_id) -> tuple[list[float], int]:
+    """Each study's quality multiplier for the sensitivity analysis, and how many had no
+    score. An unscored study takes the MEDIAN of the scored studies of the same pool: it
+    stays in the analysis, neither favoured nor penalised. It took 1.0, above every real
+    score (they lie in 0..1), so the analysis meant to lean on the best studies leaned on
+    those nobody had scored. With no study scored, every multiplier is 1.0 and the analysis
+    is the main estimate."""
+    scores = [_quality_score(aid, quality_by_id) for aid in article_ids]
+    scored = [q for q in scores if q is not None]
+    fill = statistics.median(scored) if scored else 1.0
+    return [q if q is not None else fill for q in scores], sum(1 for q in scores if q is None)
 
 
 def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
@@ -1544,15 +1615,19 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
     sensitivity analysis. PURE.
 
     The sensitivity analysis keeps tau2 and multiplies each study's random-effects weight
-    1 / (v + tau2) by its quality score; its variance is sum(w^2 (v + tau2)) / (sum w)^2,
-    its interval on t with k-1 degrees of freedom."""
+    1 / (v + tau2) by its quality score (an unscored study: the median of the scored ones,
+    `_quality_multipliers`); its model variance is sum(w^2 (v + tau2)) / (sum w)^2, scaled by
+    the same Hartung-Knapp factor as the main interval, max(1, q_HK) = (se / se_DL)^2, and its
+    interval is on t with k-1 degrees of freedom. With equal quality scores it is exactly the
+    main estimate and interval."""
     scale = pooling_scale(field)
     ys = [s["y"] for s in effects]
     vs = [s["se"] ** 2 for s in effects]
     p = pool_effects(ys, vs)
     lo, hi = p["ci"]
+    quality, n_unscored = _quality_multipliers([s["article_id"] for s in effects], quality_by_id)
     studies = []
-    for s, wt in zip(effects, p["weights_pct"], strict=True):
+    for s, wt, q in zip(effects, p["weights_pct"], quality, strict=True):
         studies.append({
             "article_id": s["article_id"],
             "value": _back(scale, s["y"]),
@@ -1560,12 +1635,16 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
             "ci_high": _back(scale, s["y"] + _Z * s["se"]),
             "se": s["se"], "se_from": s["se_from"],
             "weight_pct": wt,
-            "quality": _quality_of(s["article_id"], quality_by_id),
+            "quality": q,
+            "quality_scored": _quality_score(s["article_id"], quality_by_id) is not None,
         })
-    qw = [st["quality"] / (v + p["tau2"]) for st, v in zip(studies, vs, strict=True)]
+    qw = [q / (v + p["tau2"]) for q, v in zip(quality, vs, strict=True)]
     sqw = sum(qw)
     mu_q = sum(w * y for w, y in zip(qw, ys, strict=True)) / sqw
-    se_q = math.sqrt(sum(w * w * (v + p["tau2"]) for w, v in zip(qw, vs, strict=True))) / sqw
+    se_q_model = math.sqrt(sum(w * w * (v + p["tau2"]) for w, v in zip(qw, vs, strict=True))) / sqw
+    # The Hartung-Knapp factor of the main interval (pool_effects: se = se_DL * sqrt(max(1,
+    # q_HK))), applied to the same model variance here, so the two intervals are of one method.
+    se_q = se_q_model * (p["se"] / p["se_dl"])
     tq = t975(p["df"])
     value, value_q = _back(scale, p["mu"]), _back(scale, mu_q)
     left_out = list(without_uncertainty or [])
@@ -1585,6 +1664,9 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
             "value": value_q,
             "ci_low": _back(scale, mu_q - tq * se_q), "ci_high": _back(scale, mu_q + tq * se_q),
             "shift_pct": (value_q - value) / value * 100.0 if value else None,
+            "interval": "hartung_knapp",
+            "unscored": "median_of_scored",
+            "n_unscored": n_unscored,
         },
         "studies": studies,
         "se_from": {how: sum(1 for st in studies if st["se_from"] == how)

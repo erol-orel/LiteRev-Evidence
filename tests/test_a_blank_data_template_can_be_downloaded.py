@@ -117,6 +117,37 @@ def test_the_csv_template_filled_under_its_header_passes_the_upload(scenario):
     _passes(up.json()["validation"])
 
 
+def test_a_definition_written_over_several_lines_keeps_the_template_readable(scenario):
+    """A newline inside a column's meaning or label made its # cell a multi-line quoted one:
+    its second line did not start with #, and the upload took it for the header. Each note
+    is one physical line now, whatever whitespace its text holds."""
+    import main
+    from sqlalchemy import text
+    cl, sid = scenario
+    variables = _variables()
+    variables["primary_outcome"]["definition"] = "Visits to the emergency department,\nin the week.\r\n\tAll ages."
+    variables["predictor_variables"][0]["name"] = "Influenza\npositivity"
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE scenario_settings SET variables_json = CAST(:v AS JSONB) WHERE scenario_id = :s"),
+                  {"s": sid, "v": json.dumps(variables)})
+    r = cl.get(f"/scenarios/{sid}/model/data/template?format=csv", headers=WRITE_HEADERS)
+    assert r.status_code == 200, r.text
+    body = r.content.decode("utf-8-sig")
+    lines = body.splitlines()
+    header_at = lines.index(",".join(HEADERS))
+    # Every line above the header is a note, on its own line, and the definition is whole.
+    assert all(ln.lstrip('"').startswith("#") for ln in lines[:header_at])
+    assert "Visits to the emergency department, in the week. All ages. Counted at triage." in body
+    assert "Influenza positivity" in body
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows(_rows())
+    up = cl.post(f"/scenarios/{sid}/model/data?auto_train=false", headers=WRITE_HEADERS,
+                 files={"file": ("filled.csv", (body + out.getvalue()).encode("utf-8"), "text/csv")})
+    assert up.status_code == 200, up.text
+    assert up.json()["n_rows"] == 24 and up.json()["n_cols"] == 4
+    _passes(up.json()["validation"])
+
+
 def test_the_excel_template_filled_on_its_first_sheet_passes_the_upload(scenario):
     openpyxl = pytest.importorskip("openpyxl")
     cl, sid = scenario

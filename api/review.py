@@ -797,7 +797,14 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
     list of lines ``{text, n, field, level, bold}``, where `field` is the path of `n` in `p`
     (`identification.by_source.pubmed`, `manual_curation.excluded_by_reason[0].articles`).
     Nothing is counted here: a line shows a field of `p`, and a line whose field is absent
-    is left out, as the card leaves it out."""
+    is left out, as the card leaves it out.
+
+    A sub-line (level 1 or 2) is always a part of its box, counted over the same records:
+    a figure over another population (the searches before this one, the evidence set once
+    the full-text stage has a vote) is no sub-line of a box it could exceed. With a vote,
+    the eligibility and inclusion boxes are the full-text stage's, as the card shows them
+    (PrismaFullTextCard): assessed, of which awaiting, then excluded with its reasons, and
+    the studies it included."""
     T = _PRISMA_TEXT["fr" if lang == "fr" else "en"]
     ident = p.get("identification") or {}
     sem = p.get("semantic_screening") or {}
@@ -828,12 +835,14 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
            "level": 2 if has_library else 1, "bold": False} for k, n in sources],
         line(T["library"], ident, "records_identified_library", "identification", 1) if has_library else None,
         # Over every search of a review searched more than once: the databases and the library
-        # apart, as the card's sum is their sum.
-        line(T["all_searches"].format(n=rounds), ident, "records_identified_databases_all", "identification", 1)
+        # apart, as the card's sum is their sum. Another population than this search's total
+        # (they can exceed it), so lines of their own, not parts of it, as the card sets
+        # them apart.
+        line(T["all_searches"].format(n=rounds), ident, "records_identified_databases_all", "identification", 0)
         if rounds > 1 else None,
         line(T["all_searches_library"].format(n=rounds), ident, "records_identified_library_all",
-             "identification", 1, keep_zero=False) if rounds > 1 else None,
-        line(T["floor"], ident, "records_identified_floor", "identification", 1, keep_zero=False)
+             "identification", 0, keep_zero=False) if rounds > 1 else None,
+        line(T["floor"], ident, "records_identified_floor", "identification", 0, keep_zero=False)
         if rounds <= 1 else None,
     )
     run = ident.get("figures_from") == "search_run"
@@ -887,21 +896,29 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
                    "field": f"eligibility.fulltext_excluded_by_reason[{i}].articles", "level": 1, "bold": False}
                   for i, r in enumerate(el.get("fulltext_excluded_by_reason") or [])
                   if isinstance(r, dict) and _prisma_n(r.get("articles")) is not None]
+    # Once the full-text stage has a vote, `fulltext_assessed` and `total_included` are its
+    # own figures (the records retained at title and abstract, those it included), while
+    # `fulltext_retrieved` and the evidence split stay counted over the evidence set: as
+    # sub-lines they exceeded their box. The card shows neither at that stage.
+    ft_vote = bool(el.get("fulltext_stage"))
     assessed = box(
         line(T["assessed"], el, "fulltext_assessed", "eligibility", bold=True),
-        line(T["retrieved"], el, "fulltext_retrieved", "eligibility", 1),
-        line(T["not_retrieved"], el, "fulltext_not_retrieved", "eligibility", 1),
+        *([line(T["ft_awaiting"], el, "fulltext_awaiting", "eligibility", 1)] if ft_vote else
+          [line(T["retrieved"], el, "fulltext_retrieved", "eligibility", 1),
+           line(T["not_retrieved"], el, "fulltext_not_retrieved", "eligibility", 1)]),
     )
+    # What leaves the stage: the excluded and their reasons (the awaiting are no part of
+    # them, and sit under the records assessed).
     ft_excluded = box(
         line(T["ft_excluded"], el, "fulltext_excluded", "eligibility", bold=True),
         *ft_reasons,
-        line(T["ft_awaiting"], el, "fulltext_awaiting", "eligibility", 1),
-    ) if el.get("fulltext_stage") else []
+    ) if ft_vote else []
     # ── Included ──
     included = box(
         line(T["included"], inc, "total_included", "included", bold=True),
-        line(T["auto_selected"], ev, "ai_auto_selected", "evidence", 1),
-        line(T["rescued"], ev, "manually_rescued", "evidence", 1),
+        *([] if ft_vote else
+          [line(T["auto_selected"], ev, "ai_auto_selected", "evidence", 1),
+           line(T["rescued"], ev, "manually_rescued", "evidence", 1)]),
     )
     notes = []
     if not mc.get("screening_complete") and _prisma_n(mc.get("to_screen")):

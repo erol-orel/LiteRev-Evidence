@@ -3,9 +3,10 @@
 The parameters (R0, incubation and infectious periods, serial interval, case fatality,
 immunity) were pooled by a quality-weighted mean +/- 1.96 standard deviations of the study
 values: the spread between studies stood for the uncertainty of their mean, whatever each
-study's own precision. When at least three studies carry an uncertainty (an interval, a
-standard deviation and a sample size, an interquartile range or a range and a sample size,
-a proportion and its sample size), the parameter is now a random-effects meta-analysis:
+study's own precision. When at least three studies carry an uncertainty (an interval or a
+stated standard error; for a duration measured on individual cases, a standard deviation, an
+interquartile range or a range and a sample size; for a proportion, its sample size), the
+parameter is now a random-effects meta-analysis:
 DerSimonian-Laird tau2, a Hartung-Knapp-Sidik-Jonkman interval, a prediction interval, on the
 log scale for the positive quantities and the logit scale for proportions. Quality becomes a
 sensitivity analysis. Under three, the old mean stays, and says so.
@@ -15,12 +16,14 @@ the usual benchmark of a random-effects model: DerSimonian-Laird tau2 = 0.3663 a
 log odds ratio -0.7474, as `metafor::rma(method = "DL")` and `statsmodels` give them) and
 against a hand calculation written out in the test. Pure: no database, no network.
 """
+import json
 import math
 import random
 from statistics import NormalDist
 
 import pytest
 
+import meta_analysis
 import seir_model as sm
 
 Z = NormalDist().inv_cdf(0.975)
@@ -139,6 +142,67 @@ def test_each_conversion_to_a_standard_error_is_the_textbook_one():
     assert e["se"] == pytest.approx((1.3 + 0.1) / (2 * Z) / 0.6)
 
 
+def test_a_spread_gives_a_standard_error_only_where_it_is_the_spread_of_cases():
+    """SD / sqrt(n), and the SD from an IQR or a range (Wan), hold for a duration measured on
+    n individual cases. An R0's SD or range is the spread of estimates (a posterior, several
+    settings), never of n cases: divided by sqrt(n) it gave one study nearly all the weight.
+    A proportion's standard error is binomial, from its n, before any such step."""
+    phi_inv = NormalDist().inv_cdf
+    # R0: a range of estimates and a large n, an SD and n, an IQR and n: no standard error,
+    # so never one below what an interval would give. The study is cited without one.
+    assert sm.observation_effect({"value": 3.2, "ci_low": 2.0, "ci_high": 4.5, "interval": "range", "n": 1000},
+                                 "r0") is None
+    assert sm.observation_effect({"value": 2.2, "sd": 0.3, "n": 425}, "r0") is None
+    assert sm.observation_effect({"value": 2.2, "ci_low": 1.9, "ci_high": 2.6, "interval": "iqr", "n": 425},
+                                 "r0") is None
+    # Its interval, or a standard error stated as such, still count.
+    e = sm.observation_effect({"value": 3.2, "ci_low": 2.0, "ci_high": 4.5, "interval": "ci", "n": 1000}, "r0")
+    assert e["se_from"] == "ci" and e["se"] == pytest.approx((math.log(4.5) - math.log(2.0)) / (2 * Z))
+    e = sm.observation_effect({"value": 2.2, "se": 0.15, "sd": 0.3, "n": 425}, "r0")
+    assert e["se_from"] == "se" and e["se"] == pytest.approx(0.15 / 2.2)
+    # A case fatality of 3% (range 1 to 5%) over 1,000 cases: the binomial standard error of
+    # its logit, 1/x + 1/(n - x) with x = 30, not Wan's from the range.
+    e = sm.observation_effect({"value": 0.03, "ci_low": 0.01, "ci_high": 0.05, "interval": "range", "n": 1000},
+                              "cfr")
+    assert e["se_from"] == "binomial_n" and e["se"] == pytest.approx(math.sqrt(1 / 30 + 1 / 970))
+    # Its SD is never divided by sqrt(n) either; nor an IQR of a vaccine efficacy.
+    e = sm.observation_effect({"value": 0.03, "sd": 0.01, "n": 1000}, "cfr")
+    assert e["se_from"] == "binomial_n" and e["se"] == pytest.approx(math.sqrt(1 / 30 + 1 / 970))
+    e = sm.observation_effect({"value": 0.9, "ci_low": 0.85, "ci_high": 0.95, "interval": "iqr", "n": 200},
+                              "vaccine_efficacy")
+    assert e["se_from"] == "binomial_n" and e["se"] == pytest.approx(math.sqrt(1 / 180 + 1 / 20))
+    # A range of a proportion without n gives nothing.
+    assert sm.observation_effect({"value": 0.03, "ci_low": 0.01, "ci_high": 0.05, "interval": "range"},
+                                 "cfr") is None
+    # Each duration measured on individual cases: SD / sqrt(n), and Wan from a range.
+    for field in ("serial_interval_days", "incubation_period_days", "infectious_period_days",
+                  "immunity_duration_days"):
+        e = sm.observation_effect({"value": 5.0, "sd": 2.0, "n": 100}, field)
+        assert e["se_from"] == "sd_n" and e["se"] == pytest.approx(2.0 / 10 / 5.0), field
+        e = sm.observation_effect({"value": 5.0, "ci_low": 2.0, "ci_high": 14.0, "interval": "range", "n": 40},
+                                  field)
+        sd = (14.0 - 2.0) / (2 * phi_inv((40 - 0.375) / (40 + 0.25)))
+        assert e["se_from"] == "range_n_wan" and e["se"] == pytest.approx(sd / math.sqrt(40) / 5.0), field
+
+
+def test_an_r0_range_or_sd_with_a_large_n_is_cited_not_pooled():
+    """The reviewer's case: a study of R0 3.2 (range 2.0 to 4.5) on 1,000 cases took 99.6%
+    of the weight once its range was divided by sqrt(1000). It is now cited, without an
+    uncertainty, with the R0 2.2 (SD 0.3) of 425 cases, and the three studies with an
+    interval share the weight."""
+    obs = _three_r0()[:3] + [
+        {"article_id": 5, "value": 3.2, "ci_low": 2.0, "ci_high": 4.5, "interval": "range", "n": 1000},
+        {"article_id": 6, "value": 2.2, "sd": 0.3, "n": 425}]
+    out = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
+                                            {1, 2, 3, 5, 6}, {})
+    r0 = out["params"]["r0"]
+    assert r0["method"] == "random_effects" and r0["n_studies"] == 3
+    assert sorted(r0["pooling"]["without_uncertainty"]) == [5, 6]
+    assert r0["pooling"]["se_from"] == {"ci": 3}
+    assert max(st["weight_pct"] for st in r0["pooling"]["studies"]) < 60
+    assert {5, 6} <= set(out["cited"])
+
+
 def test_what_carries_no_uncertainty_gets_none():
     assert sm.observation_effect({"value": 2.0}, "r0") is None
     assert sm.observation_effect({"value": 2.0, "sd": 1.0}, "r0") is None          # no n
@@ -219,6 +283,70 @@ def test_quality_moves_the_sensitivity_analysis_never_the_main_estimate():
     assert tilted["n_studies"] == 3 and tilted["provenance"] == [1, 2, 3]
 
 
+def test_an_unscored_study_takes_the_median_of_the_scored_ones():
+    """1.0 sat above every real score (they lie in 0..1): the analysis meant to lean on the
+    best studies leaned on the one nobody had scored. It now takes the median of the scored
+    studies of the pool, and the analysis says so."""
+    block = {"applicable": True, "r0": {"observations": _three_r0()}}
+    ids = {1, 2, 3, 4}
+    partly = sm.normalize_extracted_parameters(block, ids, {1: 0.9, 2: 0.3})["params"]["r0"]
+    filled = sm.normalize_extracted_parameters(block, ids, {1: 0.9, 2: 0.3, 3: 0.6})["params"]["r0"]
+    as_one = sm.normalize_extracted_parameters(block, ids, {1: 0.9, 2: 0.3, 3: 1.0})["params"]["r0"]
+    q = partly["pooling"]["quality"]
+    assert q["unscored"] == "median_of_scored" and q["n_unscored"] == 1
+    third = next(st for st in partly["pooling"]["studies"] if st["article_id"] == 3)
+    assert third["quality"] == pytest.approx(0.6) and third["quality_scored"] is False
+    assert q["value"] == pytest.approx(filled["pooling"]["quality"]["value"])
+    # Scored 1.0, the unscored study (the highest R0) pulled the analysis up.
+    assert q["value"] < as_one["pooling"]["quality"]["value"]
+    # Nobody scored: every multiplier is 1.0, and the analysis is the main estimate.
+    none = sm.normalize_extracted_parameters(block, ids, {})["params"]["r0"]
+    assert none["pooling"]["quality"]["n_unscored"] == 3
+    assert none["pooling"]["quality"]["value"] == pytest.approx(none["value"])
+
+
+def test_the_quality_interval_is_hartung_knapp_like_the_main_one():
+    """With equal scores the sensitivity analysis is the main pool, interval included: the
+    same Hartung-Knapp factor scales its variance. Without it, on heterogeneous studies,
+    its interval was narrower than the main one."""
+    # One very precise study among dispersed ones: the Hartung-Knapp factor is about 1.2.
+    obs = [{"article_id": 1, "value": 2.0, "ci_low": 1.95, "ci_high": 2.05, "interval": "ci"},
+           {"article_id": 2, "value": 2.6, "ci_low": 2.0, "ci_high": 3.4, "interval": "ci"},
+           {"article_id": 3, "value": 3.0, "ci_low": 2.3, "ci_high": 3.9, "interval": "ci"},
+           {"article_id": 4, "value": 1.5, "ci_low": 1.1, "ci_high": 2.0, "interval": "ci"}]
+    block = {"applicable": True, "r0": {"observations": obs}}
+    r0 = sm.normalize_extracted_parameters(block, {1, 2, 3, 4}, {i: 0.5 for i in range(1, 5)})["params"]["r0"]
+    effects, _ = sm.study_effects(obs, "r0")
+    p = meta_analysis.pool_effects([e["y"] for e in effects], [e["se"] ** 2 for e in effects])
+    assert p["se"] > 1.15 * p["se_dl"]                  # the factor matters on these studies
+    q = r0["pooling"]["quality"]
+    assert q["interval"] == "hartung_knapp"
+    assert q["ci_low"] == pytest.approx(r0["ci_low"], rel=1e-9)
+    assert q["ci_high"] == pytest.approx(r0["ci_high"], rel=1e-9)
+
+
+def test_a_huge_standard_error_never_overflows_the_back_transform():
+    """A case fatality of 0.00001 with an interval of 0 to 0.02: its delta-method SE on the
+    logit scale is about 510, and expit(y - 1.96 se) raised OverflowError out of the
+    normalisation, losing every parameter of the block. It is a study with no weight."""
+    obs = [{"article_id": 1, "value": 0.00001, "ci_low": 0.0, "ci_high": 0.02},
+           {"article_id": 2, "value": 0.02, "ci_low": 0.01, "ci_high": 0.03, "interval": "ci"},
+           {"article_id": 3, "value": 0.03, "ci_low": 0.02, "ci_high": 0.05, "interval": "ci"}]
+    out = sm.normalize_extracted_parameters(
+        {"applicable": True, "cfr": {"observations": obs}, "r0": {"value": 2.5}}, {1, 2, 3}, {})
+    assert set(out["params"]) == {"cfr", "r0"}
+    cfr = out["params"]["cfr"]
+    assert cfr["method"] == "random_effects"
+    tiny = next(st for st in cfr["pooling"]["studies"] if st["article_id"] == 1)
+    assert tiny["se"] > 100 and tiny["weight_pct"] < 0.01
+    assert tiny["ci_low"] == 0.0 and tiny["ci_high"] == 1.0
+    json.dumps(out, allow_nan=False)                   # every number can be served
+    # The back-transforms themselves: clamped, never raised, never infinite.
+    assert sm._back("logit", -1e4) == 0.0 and sm._back("logit", 1e4) == 1.0
+    assert math.isfinite(sm._back("log", 1e4)) and sm._back("log", 1e4) > 1e300
+    assert sm._back("log", -1e4) == 0.0
+
+
 def test_grey_literature_never_enters_a_random_effects_pool():
     obs = _three_r0()[:3] + [{"article_id": 99, "value": 6.0, "ci_low": 5.5, "ci_high": 6.5, "interval": "ci"}]
     out = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
@@ -233,30 +361,80 @@ def test_grey_literature_never_enters_a_random_effects_pool():
 
 
 # ── The SEIR projection reads the pooled values ──────────────────────────────
-def test_the_seir_ensemble_draws_a_pooled_parameter_on_its_own_scale():
-    r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": _three_r0()}},
-                                           {1, 2, 3, 4}, {})["params"]["r0"]
+def _eight_r0():
+    vals = [(1.8, 1.5, 2.2), (2.1, 1.8, 2.5), (2.4, 2.0, 2.9), (2.6, 2.2, 3.1), (2.9, 2.4, 3.5),
+            (3.1, 2.6, 3.7), (3.4, 2.8, 4.1), (2.2, 1.9, 2.6)]
+    return [{"article_id": i, "value": v, "ci_low": lo, "ci_high": hi, "interval": "ci"}
+            for i, (v, lo, hi) in enumerate(vals, start=1)]
+
+
+def _quantile(draws, q):
+    return draws[int(q * len(draws))]
+
+
+def test_the_seir_ensemble_draws_a_pooled_parameter_from_its_prediction_interval():
+    """The projection is one more setting, whose parameter falls where a new study's would:
+    the 95% prediction interval, on the pool's own scale. Drawing in the interval of the
+    MEAN collapsed the band; before the meta-analysis the draw was the mean +/- 1.96
+    between-study SDs, which behaved like a prediction interval already."""
+    r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": _eight_r0()}},
+                                           set(range(1, 9)), {})["params"]["r0"]
+    assert r0["method"] == "random_effects" and r0["pi_low"] < r0["ci_low"] < r0["ci_high"] < r0["pi_high"]
     dist = sm.params_to_distributions({"r0": r0})["r0"]
     assert isinstance(dist, sm.ParamDist) and dist.scale == "log"
+    assert (dist.ci_low, dist.ci_high) == (r0["pi_low"], r0["pi_high"])
     rng = random.Random(7)
     draws = sorted(dist.sample(rng) for _ in range(20_000))
-    # The draws reproduce the pooled interval, asymmetric on the natural scale, and stay positive.
-    assert draws[int(0.025 * len(draws))] == pytest.approx(r0["ci_low"], rel=0.03)
-    assert draws[int(0.975 * len(draws))] == pytest.approx(r0["ci_high"], rel=0.03)
-    assert draws[len(draws) // 2] == pytest.approx(r0["value"], rel=0.02)
+    # The draws reproduce the prediction interval, asymmetric on the natural scale, and stay
+    # positive; they reach well past the interval of the mean.
+    assert _quantile(draws, 0.025) == pytest.approx(r0["pi_low"], rel=0.03)
+    assert _quantile(draws, 0.975) == pytest.approx(r0["pi_high"], rel=0.03)
+    assert _quantile(draws, 0.5) == pytest.approx(r0["value"], rel=0.02)
+    assert _quantile(draws, 0.025) < r0["ci_low"] and _quantile(draws, 0.975) > r0["ci_high"]
     assert draws[0] > 0
-    # A whole projection runs on it, with a proportion drawn on the logit scale.
+    # A whole projection runs on it, with a proportion drawn on the logit scale from its own
+    # prediction interval (three studies: one exists).
     cfr = sm.normalize_extracted_parameters(
         {"applicable": True, "cfr": {"observations": [{"article_id": i, "value": x / n, "n": n}
                                                       for i, (x, n) in enumerate([(2, 50), (10, 120), (9, 60)], 1)]}},
         {1, 2, 3}, {})["params"]["cfr"]
     dists = sm.params_to_distributions({"r0": r0, "cfr": cfr, "infectious_period_days": {"value": 5.0}})
-    assert dists["cfr"].scale == "logit"
+    assert dists["cfr"].scale == "logit" and (dists["cfr"].ci_low, dists["cfr"].ci_high) == (cfr["pi_low"], cfr["pi_high"])
     dists.update({"population": 1_000_000, "initial_infected": 20})
-    ens = sm.simulate_ensemble(dists, days=200, n_samples=60, seed=3)
+    ens = sm.simulate_ensemble(dists, days=200, n_samples=200, seed=3)
     assert ens["model"] == "SIRD"
     band = ens["summary"]["r0"]
-    assert r0["ci_low"] * 0.9 <= band["lower"] <= band["median"] <= band["upper"] <= r0["ci_high"] * 1.1
+    assert band["lower"] < r0["ci_low"] and band["upper"] > r0["ci_high"]       # not the mean's band
+    assert r0["pi_low"] * 0.85 <= band["lower"] <= band["median"] <= band["upper"] <= r0["pi_high"] * 1.15
+
+
+def test_three_studies_draw_from_their_prediction_interval_too():
+    r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": _three_r0()}},
+                                           {1, 2, 3, 4}, {})["params"]["r0"]
+    assert r0["n_studies"] == 3 and r0["pi_low"] is not None
+    dist = sm.params_to_distributions({"r0": r0})["r0"]
+    assert (dist.ci_low, dist.ci_high, dist.scale) == (r0["pi_low"], r0["pi_high"], "log")
+
+
+def test_without_a_prediction_interval_the_draw_is_from_the_interval():
+    # A quality-weighted mean has no scale and no prediction interval: its own interval,
+    # drawn as a normal on the natural scale.
+    obs = [{"article_id": 1, "value": 2.0, "ci_low": 1.8, "ci_high": 2.2, "interval": "ci"},
+           {"article_id": 2, "value": 2.6}, {"article_id": 3, "value": 3.1}]
+    mean = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
+                                             {1, 2, 3}, {1: 0.7, 2: 0.7, 3: 0.7})["params"]["r0"]
+    assert mean["method"] == "quality_weighted_mean"
+    d = sm.params_to_distributions({"r0": mean})["r0"]
+    assert (d.ci_low, d.ci_high, d.scale) == (mean["ci_low"], mean["ci_high"], "linear")
+    # A pool stored without a prediction interval: its interval, on its scale.
+    d = sm.params_to_distributions({"r0": {"value": 2.5, "ci_low": 2.0, "ci_high": 3.1, "scale": "log",
+                                           "pi_low": None, "pi_high": None}})["r0"]
+    assert (d.ci_low, d.ci_high, d.scale) == (2.0, 3.1, "log")
+    # A value typed by hand over a pool (api/seir.py drops the scale): the interval as typed,
+    # never the pool's prediction interval it replaced.
+    d = sm.params_to_distributions({"r0": {"value": 2.0, "ci_low": 1.9, "ci_high": 2.1, "pi_low": 0.5,
+                                           "pi_high": 9.0, "overridden": True}})["r0"]
+    assert (d.ci_low, d.ci_high, d.scale) == (1.9, 2.1, "linear")
 
 
 def test_a_linear_interval_is_drawn_as_before():

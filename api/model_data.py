@@ -716,8 +716,8 @@ def data_template_columns(data_template: dict, variables: dict | None, lang: str
 
 def data_template_csv(columns: list[dict], scenario: str, lang: str = "en") -> str:
     """The CSV template: the description block, each line one quoted cell starting with #
-    (a spreadsheet keeps it in column A, and never reads it as a formula), then the header.
-    PURE."""
+    (a spreadsheet keeps it in column A, and never reads it as a formula) and held on one
+    line, then the header. PURE."""
     import csv
     import io
     T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
@@ -736,7 +736,10 @@ def data_template_csv(columns: list[dict], scenario: str, lang: str = "en") -> s
         sentences.append(f"{T['h_source']}: {c['source']}")
         notes.append(" ".join(s if s.endswith((".", "!", "?")) else s + "." for s in sentences))
     for note in notes:
-        w.writerow([f"# {note}".rstrip()])
+        # One physical line per note: a newline inside a meaning or a label made the cell a
+        # multi-line quoted one, whose second line does not start with #, and the upload
+        # (`without_leading_comments`) took it for the header. All whitespace is collapsed.
+        w.writerow([" ".join(f"# {note}".split())])
     w.writerow([c["name"] for c in columns])
     return "﻿" + buf.getvalue()
 
