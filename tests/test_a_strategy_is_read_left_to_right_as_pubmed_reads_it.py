@@ -62,3 +62,13 @@ def test_every_part_sent_to_a_database_keeps_the_hantavirus_condition():
         assert sent, row["source"]
         for part in sent:
             assert "hantavirus" in part.lower(), (row["source"], part[:200])
+
+
+def test_the_cache_key_says_how_the_strategy_is_read():
+    # A database's answer cached for a query built from the old reading, or its records kept
+    # as returned in `search_returned_docs`, must never be replayed for the new reading: the
+    # key carries the reading, so every search reads its databases again once.
+    import inspect
+
+    from api import pipeline as P
+    assert '_p["rd"] = 2' in inspect.getsource(P._source_query_hash)
