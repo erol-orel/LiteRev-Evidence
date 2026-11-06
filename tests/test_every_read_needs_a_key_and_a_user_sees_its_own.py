@@ -127,9 +127,14 @@ def test_a_scenario_in_a_query_string_or_a_body_is_checked_too(gate):
 
 def test_a_user_cannot_act_on_the_whole_server(gate):
     h = {"X-API-Key": A_KEY}
-    # The preset list (/gesica/scenarios) is read by the home page: a user key gets it, empty
-    # (tests/test_a_user_counts_only_its_own_scenarios.py); a preset's own routes stay 403.
-    for method, path in (("GET", "/llm-usage"), ("GET", "/gesica/scenarios/x/detail"), ("GET", "/enrichment/jobs"),
+    # The preset list (/gesica/scenarios) is read by the home page: a user key gets it
+    # (tests/test_a_user_counts_only_its_own_scenarios.py). A preset's own routes are no longer
+    # 403: changed on purpose, every key now reads a built-in scenario and only the master key
+    # changes one (tests/test_a_built_in_scenario_opens_every_panel.py). Under the old prefix,
+    # as under /user-scenarios, a scenario that does not exist answers the gate's 404.
+    r = gate.get("/gesica/scenarios/x/detail", headers=h)
+    assert r.status_code == 404 and r.json()["detail"] == "Scenario not found"
+    for method, path in (("GET", "/llm-usage"), ("GET", "/enrichment/jobs"),
                          ("GET", "/alerts/subscriptions"), ("GET", "/corpus/fulltext-stats"),
                          ("POST", "/admin/corpus-maintenance"), ("POST", "/living-review/run"),
                          ("GET", "/openapi.json")):

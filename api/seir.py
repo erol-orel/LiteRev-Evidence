@@ -14,7 +14,7 @@ from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, coded, engine, logger, require_api_key
+from .core import app, coded, engine, logger, refuse_read_only, require_api_key
 from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
 from .search import _combined_query_text
 from .model_data import _get_model_spec
@@ -477,11 +477,14 @@ def get_seir_projection(
 
     La projection par défaut reste ouverte. Toute autre (une population, un horizon, un
     nombre de tirages saisis, ou `refresh`, qui réécrit le cache servi à tous) calcule à
-    la demande jusqu'à 1 000 tirages sur dix ans : elle demande la clé (audit A6-07)."""
+    la demande jusqu'à 1 000 tirages sur dix ans : elle demande la clé (audit A6-07).
+    `refresh` rewrites the cache everyone is served: a write, so a read-only key is refused it
+    (403), as every other recomputation is (`require_api_key_if_refresh`)."""
     if (days == 365 and start_date is None and population is None
             and initial_infected is None and n_samples == 300):
         if refresh:
             require_api_key(x_api_key)
+            refuse_read_only(x_api_key)
         return _default_seir_projection(scenario_id, refresh=refresh)
     require_api_key(x_api_key)
     return _seir_projection_payload(scenario_id, days, start_date, population,

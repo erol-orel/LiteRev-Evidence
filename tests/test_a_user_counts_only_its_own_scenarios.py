@@ -108,11 +108,13 @@ def test_the_lists_of_the_home_page(two_users):
         assert r.status_code == 200 and _ours(s["id"] for s in r.json()) == mine
         running = {i["scenario_id"] for i in c.get("/activity", headers=h).json()["running"]}
         assert _ours(running) == mine
-    # The presets are the master key's: a user key reads an empty list, not a 403 that failed
-    # the home page's whole list.
-    r = c.get("/gesica/scenarios", headers=HA)
-    assert r.status_code == 200 and PRESET not in {s["id"] for s in r.json()}
-    assert PRESET in {s["id"] for s in c.get("/gesica/scenarios", headers=HM).json()}
+    # The presets: never a 403 that failed the home page's whole list. Changed on purpose: a
+    # user key reads them too, as shared showcases that only the master key changes
+    # (api/core.py, `scenario_refusal`; tests/test_a_built_in_scenario_opens_every_panel.py).
+    # It read an empty list before.
+    for h in (HA, HM):
+        r = c.get("/gesica/scenarios", headers=h)
+        assert r.status_code == 200 and PRESET in {s["id"] for s in r.json()}
 
 
 def test_a_folder_counts_only_what_its_owner_sees(two_users):

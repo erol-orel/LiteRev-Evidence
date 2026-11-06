@@ -12,9 +12,11 @@ import {
   fetchUnmappedLabelsUpTo,
   startEnrichmentBatch,
   fetchConceptGraph,
+  fetchExtractionStatus,
   fetchGesicaScenarios,
   fetchScenarioCorpus,
   fetchScenarioDetail,
+  fetchScenarioOutputs,
   fetchSearchLimits,
   fetchThresholdCurve,
   fetchUserScenarios,
@@ -301,21 +303,28 @@ describe("scenario endpoints", () => {
     expect(await out.blob.text()).toBe("TY  - JOUR");
   });
 
-  it("reads the concept map from the scenario's own base path", async () => {
+  it("reads the concept map of a built-in and of a user scenario under one prefix", async () => {
     const fetchMock = stubFetch(reply(200, { kind: "concepts", nodes: [] }), reply(200, { kind: "concepts", nodes: [] }));
     await fetchConceptGraph("usr-abc");
     await fetchConceptGraph("influenza-surveillance", true);
     expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/concept-graph");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/gesica/scenarios/influenza-surveillance/concept-graph?refresh=true");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/concept-graph?refresh=true");
   });
 
-  it("routes built-in and user scenarios to their own base path, with the language", async () => {
+  it("routes built-in and user scenarios to the same base path, with the language", async () => {
+    // A built-in scenario went to /gesica/scenarios, where most of its panels answered 404
+    // (audit A7-10): every scenario now has the /user-scenarios family.
     localStorage.setItem("literev-lang", "en");
-    const fetchMock = stubFetch(reply(200, {}), reply(200, {}));
+    const fetchMock = stubFetch(reply(200, {}), reply(200, {}), reply(200, {}), reply(200, {}));
     await fetchScenarioDetail("usr-abc");
     await fetchScenarioDetail("influenza-surveillance");
+    await fetchExtractionStatus("influenza-surveillance");
+    await fetchScenarioOutputs("influenza-surveillance", "en");
     expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/detail?lang=en");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/gesica/scenarios/influenza-surveillance/detail?lang=en");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/detail?lang=en");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/user-scenarios/influenza-surveillance/extraction/status");
+    expect(fetchMock.mock.calls[3][0]).toBe("/api/user-scenarios/influenza-surveillance/outputs?lang=en");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/gesica/"))).toBe(false);
   });
 
   it("asks for the catalogue in the interface language and maps the rows", async () => {

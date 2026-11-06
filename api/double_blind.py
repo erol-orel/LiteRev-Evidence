@@ -11,7 +11,7 @@ from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import actor_name_sql, actor_of, app, engine, require_api_key
+from .core import actor_name_sql, actor_of, app, caller_of, caller_owns, engine, require_api_key
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -661,6 +661,7 @@ def get_user_scenario_double_blind_queue(
     scenario_id: str,
     reviewer_code: str,
     limit: int = 25,
+    request: Request = None,
 ) -> dict[str, Any]:
     """Les articles sur lesquels CE relecteur n'a pas encore voté.
 
@@ -678,9 +679,22 @@ def get_user_scenario_double_blind_queue(
     d'audit est allumé, ses articles s'y ajoutent, marqués `audit_sample`, et sont
     intercalés à proportion (chaque partie avance au même rythme : un article d'audit
     tous les dix, pour mille pertinents et cent d'audit), pour que les deux kappas se
-    remplissent ensemble au lieu que l'audit attende la fin du sous-ensemble pertinent."""
+    remplissent ensemble au lieu que l'audit attende la fin du sous-ensemble pertinent.
+
+    Only a caller that may change the scenario records what the queue served (below): for a
+    user key on a built-in scenario, or the read-only key, this GET writes nothing."""
     _get_user_scenario_or_404(scenario_id)
     code = _normalise_reviewer_code(reviewer_code)
+    # Served, not recorded, to a caller that may not change the scenario: a user key on a
+    # built-in (`caller_owns` is the master's there) or the read-only key. The recording below
+    # only freezes the stratum each served article was seen under, so that the vote cast on it
+    # is ranked there in the kappa; such a caller cannot vote here (its POSTs are refused, 403),
+    # so there is nothing to freeze, and its read must not write into a scenario it may not
+    # change. Serving rather than refusing keeps the double-blind panel readable, as every
+    # other panel of a built-in is to every key. The page is the same either way: the pool is
+    # read before anything is recorded.
+    caller = caller_of(request)
+    records_what_it_serves = caller_owns(caller, scenario_id) and not caller.read_only
     thr = _get_scenario_threshold(scenario_id)
     n_audit = _audit_sample_size(scenario_id)
     with engine.begin() as conn:
@@ -777,7 +791,7 @@ def get_user_scenario_double_blind_queue(
         for _table, _flag in (("double_blind_audit", "audit_sample"),
                               ("double_blind_suggested", "below_threshold")):
             _served = [int(r["id"]) for r in rows if r[_flag]]
-            if _served:
+            if _served and records_what_it_serves:
                 conn.execute(text(f"""
                     INSERT INTO {_table} (scenario_id, document_id)
                     SELECT :sid, unnest(CAST(:ids AS bigint[]))

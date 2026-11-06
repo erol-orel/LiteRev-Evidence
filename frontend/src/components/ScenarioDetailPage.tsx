@@ -191,8 +191,8 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     [caps],
   );
   // "Filter the corpus by this concept", from the concept map: the review tab opens on its
-  // corpus, which takes the request and says so (`consume`). Only a user scenario has the
-  // concept table the filter reads.
+  // corpus, which takes the request and says so (`consume`). Every scenario has the concept
+  // table the filter reads, a built-in one included (its routes are the /user-scenarios ones).
   const [corpusRequest, setCorpusRequest] = useState<CorpusConceptRequest | null>(null);
   const requestNonce = useRef(0);
   useEffect(() => { setCorpusRequest(null); }, [scenarioId]);
@@ -206,9 +206,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   }, []);
   const corpusNav = useMemo<CorpusNav>(() => ({
     request: corpusRequest,
-    filterCorpus: isUserScenario(scenarioId) ? filterCorpus : null,
+    filterCorpus,
     consume: consumeCorpusRequest,
-  }), [corpusRequest, scenarioId, filterCorpus, consumeCorpusRequest]);
+  }), [corpusRequest, filterCorpus, consumeCorpusRequest]);
   // Si la nature change pendant qu'on est sur un onglet qui disparaît, on revient
   // au corpus plutôt que de laisser une page vide.
   React.useEffect(() => {
@@ -235,8 +235,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
       .catch(() => {});
   }, [resources, scenarioId]);
   // The counts: read at once, then every 5 s while a search or a pipeline runs. The poll
-  // writes into a store that only the header and the review tab read (audit A8-12).
-  const countsStore = useCountsPoll(scenarioId, isUserScenario(scenarioId), () => {
+  // writes into a store that only the header and the review tab read (audit A8-12). Every
+  // scenario has its counts, a built-in one included (`/user-scenarios/{id}/counts`).
+  const countsStore = useCountsPoll(scenarioId, true, () => {
     setJustFinished(true);
     reloadAll();
   });

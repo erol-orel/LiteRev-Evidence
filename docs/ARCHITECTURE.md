@@ -65,7 +65,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   68,000 lines of Python in the `api` package, 61 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 285 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 286 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -685,7 +685,13 @@ delegator: e.g. `POST /gesica/.../rag` is literally
 with `is_system = TRUE`, so there is **one** pipeline behind both URL families.
 (Not every `/gesica/*` route is a forwarder: the catalogue's list, detail and corpus
 live in `api/gesica.py`, its exports in `api/exports.py`, and the living review trigger
-in `api/living_review.py`.)
+in `api/living_review.py`.) The interface no longer calls the family: it reaches a
+built-in scenario through `/user-scenarios/{id}/*` like any other (the old family held
+about twenty of the seventy-odd paths the client builds, audit A7-10), and
+`/user-scenarios/{id}/detail` serves a built-in its catalogue detail, with `kind` and
+`capabilities`. The forwarders keep answering, and any other
+`GET /gesica/scenarios/{id}/{path}` answers 307 to `../user-scenarios/{id}/{path}`
+(relative, for nginx's `/api/` prefix), so that a saved link still opens.
 
 **The background-job pattern.** Expensive work runs in daemon threads tracked by
 in-memory dicts keyed by `scenario_id`: `_RERANK_JOBS`, `_BRIEF_GENERATION_JOBS`,
@@ -836,8 +842,8 @@ graph TD
   `import.meta.env.VITE_API_BASE_URL ?? "/api"` - **relative `/api`** by default,
   so it just works behind nginx. A `safeFetch` wrapper retries transient errors
   (429/502/503/504). The write key is attached as the **`X-API-Key`** header via
-  `authHeaders()`. A `scenarioBase(id)` helper routes to `/user-scenarios` for
-  `usr-*` ids and `/gesica/scenarios` otherwise. Functions cover every area:
+  `authHeaders()`. A `scenarioBase(id)` helper gives every scenario, a built-in
+  (GESICA) one included, the `/user-scenarios` prefix. Functions cover every area:
   `createUserScenario`, `populateUserScenario`, `fetchScenarioCorpus`,
   `screenArticle`, `fetchScenarioPrisma`, `extractPicoBatch`,
   `generateEvidenceBrief`, `askScenarioRagStreamFiltered` (SSE),

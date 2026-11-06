@@ -1610,16 +1610,31 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   before the keys, answers 404 to it, as if it did not exist; a route that acts on the whole
   server answers 403 (the list is `_USER_ROUTES` in `api/core.py`: what is not there and is not
   a scenario's own route stays the master key's).
+- The **built-in scenarios** (the GESICA catalogue, `is_system`) are shared showcases: every
+  valid key reads them, the master, a user's and a read-only one, every panel included; only
+  the master key changes them. A user key that sends anything but a read to one (or a GET that
+  asks a recomputation) gets 403, "Built-in scenarios are shared showcases" (`scenario_refusal`
+  in `api/core.py`), its alert subscriptions included (a list the showcase shares); the few
+  POSTs that only read (a question to the assistant, an export of named articles, a subset
+  previewed or exported, a SEIR projection) pass. A recomputation is any `refresh` or
+  `force_refresh` set to a value other than a false one (`0`, `false`, `f`, `no`, `n`, `off`,
+  empty): the handlers read `t`, `y` and `on` as true. Its double-blind queue is served to a
+  user key without recording what it served: only a key that may change a scenario records
+  there (the read-only key never does, on any scenario). The admin
+  panel does not hand one over, and `PUT /admin/scenario-owners/{id}` answers 409 to a
+  hand-over of one; `{"user_id": null}` still clears an owner set on one before.
 - A **read-only** user key (the box "Read only" when issuing it, `api_users.read_only`) sees
   the same, and can only read: every request but a GET is refused 403 before the router, and so
-  is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`). A plain GET that
+  is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`: the concept map,
+  the clustering, the portrait's recount, the SEIR projection's default cache). A plain GET that
   would produce on a cache miss what it shows, and pay for it (the recommended actions, the
   variables or the cluster summaries in the other language, the clustering, a corpus page's
   scoring pass), serves it what is stored and starts nothing (`may_spend` in `api/core.py`,
   pinned by `tests/test_a_read_only_key_spends_nothing.py`). The key of the public demo tour.
 - Every list or count over several scenarios (the list, the folders and their counts,
-  `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
-  through one condition, `visible_scenarios_sql` (`api/core.py`).
+  `/activity`, the Stats tab's matrices) keeps a user key's own scenarios through one
+  condition, `visible_scenarios_sql` (`api/core.py`); the list of the built-ins
+  (`/gesica/scenarios`) keeps them all, through the same condition (`system=`).
 - A decision on an extracted observation (`extraction_review`) belongs to the scenario it was
   made in, keyed (scenario, article, observation, reviewer) since 4 November 2026: an article
   in two users' scenarios shows each only its own decisions. The rows keyed per article before

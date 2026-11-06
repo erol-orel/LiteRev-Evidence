@@ -7,7 +7,7 @@ import { useI18n } from "../../../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { ExternalLink, Filter, Loader2, Network } from "lucide-react";
 import {
-  errorText, fetchConceptGraph, exportConceptArticles, isUserScenario, type ConceptGraphData, type ConceptNode,
+  errorText, fetchConceptGraph, exportConceptArticles, type ConceptGraphData, type ConceptNode,
   type ConceptType,
 } from "../../../lib/api";
 import { pollJob, type PollHandle } from "../../../lib/poll";
@@ -47,8 +47,10 @@ function conceptLabel(n: ConceptNode, lang: string): string {
 /** The modes of the section: the evidence gap map (the default), the concept browser, the
  *  concept map in columns, the article similarity network, and the neighbours of each article
  *  (pairwise similarity read per article). The gap map, the browser and the neighbours read
- *  tables of a user scenario (api/concept_gaps.py, api/concept_table.py, api/neighbours.py). */
+ *  the `/user-scenarios` routes (api/concept_gaps.py, api/concept_table.py, api/neighbours.py),
+ *  which every scenario has, a built-in one included. */
 type KnowledgeMode = "gaps" | "browser" | "concepts" | "articles" | "neighbours";
+const MODES: KnowledgeMode[] = ["gaps", "browser", "concepts", "articles", "neighbours"];
 const MODE_LABEL: Record<KnowledgeMode, string> = {
   gaps: "scenarioDetail.knowledgeGraph.modeGaps",
   browser: "scenarioDetail.knowledgeGraph.modeBrowser",
@@ -59,10 +61,8 @@ const MODE_LABEL: Record<KnowledgeMode, string> = {
 
 export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
-  const table = isUserScenario(scenarioId);
-  const modes: KnowledgeMode[] = table
-    ? ["gaps", "browser", "concepts", "articles", "neighbours"] : ["concepts", "articles"];
-  const [mode, setMode] = React.useState<KnowledgeMode>(table ? "gaps" : "concepts");
+  const modes = MODES;
+  const [mode, setMode] = React.useState<KnowledgeMode>("gaps");
   const shown = modes.includes(mode) ? mode : modes[0];
   return (
     <div className="space-y-4">

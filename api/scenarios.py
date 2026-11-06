@@ -67,6 +67,7 @@ from .search import (
     source_counters,
 )
 from .alerts import _clean_email, _ensure_alert_subscription
+from .gesica import GESICA_FOLDER_ID, get_scenario_detail
 from .concept_table import (check_concept_mode, concept_filter_sql, ensure_scenario_concepts,
                             parse_concept_param, scenario_synonyms)
 
@@ -1559,8 +1560,14 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
     """
     Retourne les informations enrichies d'un scénario utilisateur au format ScenarioDetail.
     Compatible avec ScenarioDetailPage (boolean_queries, nl_queries, corpus_stats, etc.)
+
+    A built-in scenario (the GESICA catalogue) is served here too, with its catalogue detail
+    (api/gesica.py, `get_scenario_detail`): the interface reaches every scenario through the
+    `/user-scenarios/{id}/...` family.
     """
     row = _get_user_scenario_or_404(scenario_id)
+    if row.get("is_system") and row.get("folder_id") == GESICA_FOLDER_ID:
+        return get_scenario_detail(scenario_id, lang=lang)
     # UN seul comptage pour toute l'application (cf. scenario_counts) : le bandeau de
     # cette page annonçait 433 articles pendant que le titre du corpus en annonçait 449,
     # chacun ayant compté de son côté à son propre instant.
