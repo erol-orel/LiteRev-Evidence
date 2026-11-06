@@ -2,9 +2,10 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  errorText, fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
+  errorText, fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest,
   runExtractionForNewVariables, variablesOfInterestExportUrl,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type {
   ModelEvidence, SubsetCondition, VariableGap, VoiRegister, VoiVariable,
 } from "../lib/api";
@@ -29,6 +30,8 @@ import { ExportButton } from "./ExportButton";
  *  qu'elle ne fait pas encore. */
 export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  // A reading pass writes and pays: never offered to a read-only key.
+  const mayWrite = useCanWrite();
   const T = (k: string) => t(`scenarioDetail.register.${k}`);
   const [reg, setReg] = React.useState<VoiRegister | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -191,8 +194,8 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
             </p>
           )}
           <div className="flex flex-wrap items-center gap-2">
-            <button onClick={askNewVariables} disabled={asking || !hasApiKey()}
-              title={hasApiKey() ? undefined : T("gapNeedsKey")}
+            <button onClick={askNewVariables} disabled={asking || !mayWrite}
+              title={mayWrite ? undefined : T("gapNeedsKey")}
               className="rounded-lg border border-gold-400/40 bg-gold-500/20 px-2.5 py-1 text-[11px] font-semibold text-gold-100 hover:bg-gold-500/30 disabled:opacity-40">
               {T("gapAsk").replace("{papers}", gap.n_papers_missing_a_variable.toLocaleString())}
             </button>

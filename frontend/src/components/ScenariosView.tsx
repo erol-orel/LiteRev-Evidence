@@ -13,7 +13,7 @@ import {
   type GesicaScenario, isCopyRelated, isKeptApart, isUserScenarioCard, errorText, type UserScenario, type ScenarioFolder,
   type SubQuery,
 } from "../lib/api";
-import { useKeyMayWrite } from "../lib/access";
+import { useCanWrite } from "../lib/access";
 import { compactQueryText, scenarioQueryText } from "../lib/searchText";
 import { readUrlParam, writeUrlParam } from "../lib/urlParams";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
@@ -104,7 +104,7 @@ export function ScenariosView({
   const { t, lang } = useI18n();
   // A read-only key (the demo tour's) is not shown the rename and the copy, which it would be
   // refused; nor is anyone, until the server has said what the key may do.
-  const mayWrite = useKeyMayWrite();
+  const mayWrite = useCanWrite();
   const renameScenario = mayWrite ? onRenameScenario : undefined;
   const duplicateScenario = mayWrite ? onDuplicateScenario : undefined;
   // The scenario the copy dialog is open for, from its card.
@@ -488,8 +488,12 @@ export function ScenariosView({
               </p>
             )}
 
-            {/* Actions recommandées (hooks isolés dans le composant hoisté) */}
-            <RecommendedActions scenario={scenario} isUser={isUser} />
+            {/* Actions recommandées (hooks isolés dans le composant hoisté). Not on a literature
+                review: they serve the forecast, its pipeline skips them, and a read would start
+                nothing (the server answers `not_applicable`). */}
+            {!(user && user.kind === "review") && (
+              <RecommendedActions scenario={scenario} isUser={isUser} />
+            )}
 
             {/* Modèle Prédictif - carte générique (scénarios utilisateur). Pas sur
                 une revue de littérature : son bouton « Entraîner & prédire » ouvrait

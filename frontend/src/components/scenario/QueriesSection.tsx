@@ -10,11 +10,12 @@ import {
   Loader2,
 } from "lucide-react";
 import {
-  errorText, hasApiKey, searchLive, ingestLiveRecords, getSearchStrategy, type LiveSearchResult,
+  errorText, searchLive, ingestLiveRecords, getSearchStrategy, type LiveSearchResult,
   type LiveSearchResponse, type SearchStrategy, type ScenarioDetail, isUserScenario,
   fetchSourceQueryPlan, putSearchStrategy, putScoringQuestion, rerunScenarioSource,
   type SourceQueryPlan, type SavedSearchStrategy, type SavedScoringQuestion,
 } from "../../lib/api";
+import { useCanWrite } from "../../lib/access";
 import { SectionHeader } from "./shared";
 import { DEFAULT_SIMILARITY_THRESHOLD } from "./sharedValues";
 
@@ -26,6 +27,8 @@ const LIVE_PANEL_PER_SOURCE = 50;
 
 export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenarioId: string }) {
   const { t } = useI18n();
+  // Adding the records a live search found writes on this scenario: never for a read-only key.
+  const mayWrite = useCanWrite();
   // Le cross-encoder éteint, un seul score lit la question : les textes le disent.
   const ceOn = useCrossEncoderOn();
   const [showPrompt, setShowPrompt] = useState(false);
@@ -704,7 +707,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                     {liveData.new_count} {t("scenarioDetail.queries.newUnindexed")}
                   </span>
                 )}
-                {liveData.new_count > 0 && hasApiKey() && (
+                {liveData.new_count > 0 && mayWrite && (
                   <button
                     type="button"
                     onClick={ingestNewLiveRecords}

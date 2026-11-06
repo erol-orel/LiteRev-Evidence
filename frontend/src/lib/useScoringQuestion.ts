@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchScoringQuestionFor, hasApiKey } from "./api";
+import { keyRole } from "./access";
 
 /** Below this many characters the search page proposes nothing for its query: neither the
  *  plan per source nor the scoring question. */
@@ -65,7 +66,9 @@ export function useScoringQuestion(): ScoringQuestion {
   const ask = useCallback((query: string, again = false): Promise<string | null> => {
     const text = query.trim();
     if (!again && reviewerRef.current) return Promise.resolve(questionRef.current);
-    if (text.length < QUESTION_MIN_CHARS || !hasApiKey()) return Promise.resolve(null);
+    // A proposal is a POST: never without a key (its 401 would bring the access key screen), and
+    // never for a read-only key, which the server refuses (it cannot start a search either).
+    if (text.length < QUESTION_MIN_CHARS || !hasApiKey() || keyRole() === "read_only") return Promise.resolve(null);
     const current = asked.current;
     if (!again && current?.text === text) return current.promise;
     current?.controller.abort();

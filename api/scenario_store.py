@@ -601,10 +601,19 @@ KIND_PREDICTIVE = "predictive"
 KINDS = (KIND_REVIEW, KIND_PREDICTIVE)
 DEFAULT_KIND = KIND_PREDICTIVE          # NULL en base : rien ne change pour l'existant
 
+#: The nature a NEW search writes on the scenario it creates: a literature review (the owner's
+#: decision of 6 November 2026). Most questions end in a synthesis, and every search paid, after
+#: its corpus, the two steps that only serve a forecast: the variables and model spec, and the
+#: recommended actions. A scenario becomes predictive when someone says so, from its header,
+#: and the switch starts those two steps then (`scenarios.start_predictive_steps`). Written
+#: explicitly at the INSERT: NULL keeps meaning `DEFAULT_KIND`, so every scenario that exists
+#: keeps its nature, and a search run again on an existing scenario does not change it.
+NEW_SCENARIO_KIND = KIND_REVIEW
+
 # Les deux seules capacités qui RETIRENT quelque chose. Tout le reste (corpus,
 # seuil, screening, PICO, concepts, synthèse, graphes, assistant, questions,
 # exports, revue vivante, enrichissement) appartient aux deux natures.
-CAP_MODEL = "model_spec"                # variables prédictives, spec, entraînement, SEIR
+CAP_MODEL = "model_spec"                # variables prédictives, spec, actions, entraînement, SEIR
 CAPABILITIES = (CAP_MODEL,)
 
 # Il y en avait une deuxième, `field_data`, qui retirait l'onglet des rapports de
@@ -697,9 +706,9 @@ def capability_refusal(scenario_id: str, capability: str) -> dict[str, Any]:
         "kind": KIND_REVIEW,
         "reason_code": "review_scenario",
         "reason": ("Ce scénario est une revue de littérature : la moitié prédictive "
-                   "(variables candidates, spécification de modèle, entraînement, "
-                   "projection) n'y est pas activée. Changez sa nature pour l'ouvrir ; "
-                   "rien de ce qui a déjà été produit n'est supprimé."),
+                   "(variables candidates, spécification de modèle, actions recommandées, "
+                   "entraînement, projection) n'y est pas activée. Changez sa nature pour "
+                   "l'ouvrir ; rien de ce qui a déjà été produit n'est supprimé."),
     }
 
 

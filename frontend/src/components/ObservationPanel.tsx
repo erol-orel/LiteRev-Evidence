@@ -3,7 +3,8 @@ import { AlertTriangle, BookOpen, Check, CheckCheck, CheckCircle2, Pencil, Rotat
 import { SourceTextDrawer } from "./SourceTextDrawer";
 import { useI18n } from "../i18n/LanguageProvider";
 import { formatDate } from "../lib/formatDate";
-import { errorText, hasApiKey, reviewBulk, reviewObservation } from "../lib/api";
+import { errorText, reviewBulk, reviewObservation } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type { ArticleExtraction, ExtractionObservation, ReviewStatus } from "../lib/api";
 import { editIsValid, editPayload } from "../lib/extraction";
 import { actorLabel } from "../lib/actor";
@@ -32,7 +33,8 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
   const [busy, setBusy] = React.useState(false);
   const [msg, setMsg] = React.useState<string | null>(null);
   const [viewing, setViewing] = React.useState<string | null>(null);      // the quote being read in the paper
-  const keyed = hasApiKey();
+  // A review is a write: a user key on its own scenario, or the master key.
+  const keyed = useCanWrite();
   const named = reviewer.trim().length >= 2;
   const can = keyed && named;
 

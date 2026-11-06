@@ -171,10 +171,13 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "knowledge_graph", FREE,
               "Concept map", "Carte des concepts",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+    # The predictive half, like the spec below: a literature review's pipeline skips them, and
+    # a switch to predictive starts them (`scenarios.start_predictive_steps`).
     _artefact("actions", "recommended_actions_json", "actions_generated_at",
               "actions", ONE_CALL,
               "Recommended actions", "Actions recommandées",
-              "POST /user-scenarios/{id}/outputs/rebuild", "review"),
+              "POST /user-scenarios/{id}/outputs/rebuild", "review",
+              needs=CAP_MODEL),
     _artefact("variables", "variables_json", SPEC_CURRENT_AT,
               "variables", ONE_CALL,
               "Variables and model spec", "Variables et spec du modèle",

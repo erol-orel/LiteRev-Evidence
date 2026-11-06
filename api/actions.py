@@ -308,6 +308,12 @@ def get_recommended_actions(scenario_id: str, lang: str | None = Query(None)) ->
                 "generated_at": row["actions_generated_at"].isoformat() if row["actions_generated_at"] else None,
                 "stale": is_stale(row["actions_generated_at"], row["corpus_moved_at"]),
                 "corpus_moved_at": row["corpus_moved_at"].isoformat() if row["corpus_moved_at"] else None}
+    # A literature review has no recommended actions to make: they serve the forecast, and a
+    # read must not pay for them where its pipeline skipped them. Said in the shape the
+    # variables use (`not_applicable`); those a predictive past produced are served above.
+    from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
+    if not scenario_can(scenario_id, CAP_MODEL):
+        return {"status": "not_applicable", "actions": [], **capability_refusal(scenario_id, CAP_MODEL)}
     started = _maybe_generate_actions(scenario_id, lang=lang)
     job = _ACTIONS_JOBS.get(f"{scenario_id}:{_lang_norm}", {})
     if job.get("status") == "error":
