@@ -160,6 +160,11 @@ def _check_projection_inputs(population, initial_infected, overrides) -> None:
                     _finite(f"overrides.{name}.{k}", ov.get(k), low=0.0)
 
 
+#: What a random-effects pool adds to a parameter and a value typed by hand drops: its scale,
+#: its prediction interval, and the interval the projection draws from.
+SEIR_POOL_ONLY_KEYS = ("scale", "pi_low", "pi_high", "draw_low", "draw_high")
+
+
 def _seir_projection_payload(
     scenario_id: str, days: int = 365, start_date: str | None = None,
     population: float | None = None, initial_infected: float | None = None,
@@ -196,6 +201,11 @@ def _seir_projection_payload(
         blk["value"] = v
         blk["ci_low"] = seir_model._num_or_none(ov.get("ci_low"))
         blk["ci_high"] = seir_model._num_or_none(ov.get("ci_high"))
+        # The interval typed by the user is read as written, on the natural scale: the log or
+        # logit scale of a random-effects pool, its prediction interval and the interval the
+        # projection draws from (seir_model.params_to_distributions) belong to the pool alone.
+        for _k in SEIR_POOL_ONLY_KEYS:
+            blk.pop(_k, None)
         blk["overridden"] = True
         blk.setdefault("unit", (src_params.get(name) or {}).get("unit", ""))
         blk.setdefault("provenance", [])

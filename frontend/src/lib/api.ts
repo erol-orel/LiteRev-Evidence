@@ -1817,6 +1817,12 @@ export async function fetchScenarioClusteringStatus(scenarioId: string): Promise
   return response.json();
 }
 
+/** The PRISMA 2020 diagram as a file, drawn from the same answer as the card. Its route lives
+ *  with the PRISMA route of every scenario, built-in or not (api/review.py). */
+export function prismaExportUrl(scenarioId: string, format: "svg" | "png" | "docx", lang: string): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/prisma/export?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
+}
+
 export async function fetchScenarioPrisma(scenarioId: string): Promise<ScenarioPrisma> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/prisma`);
@@ -2151,6 +2157,12 @@ export interface ModelDataUploadResponse {
   n_cols?: number;
   validation?: ModelDataset['validation'];
   training_started?: boolean;
+}
+
+/** The blank data template of the scenario's model, to fill and upload: the exact headers the
+ *  upload expects, and what each column is (api/model_data.py). */
+export function modelDataTemplateUrl(scenarioId: string, format: "csv" | "xlsx", lang: string): string {
+  return `${API_BASE_URL}/scenarios/${scenarioId}/model/data/template?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
 }
 
 // Branche les données sur le pipeline modèle (valide vs data_template, stocke,
@@ -5090,12 +5102,44 @@ export interface ScenarioVariables {
 /** Un paramètre épidémiologique mis en commun sur le corpus pertinent : la valeur
  *  pondérée par la qualité, son intervalle, le nombre d'études. Produit de REVUE
  *  autant que de prévision, d'où un accès qui ne passe pas par le modèle. */
+/** How a parameter was pooled (seir_model.normalize_extracted_parameters): a random-effects
+ *  meta-analysis, a quality-weighted mean (fewer than `min_studies` studies give an
+ *  uncertainty), one study, or the model's narrative estimate. */
+export type EpiPoolingMethod = "random_effects" | "quality_weighted_mean" | "single_study" | "narrative";
+
+export interface EpiPooling {
+  method: Exclude<EpiPoolingMethod, "narrative">;
+  /** Random effects: the studies pooled, the scale, the heterogeneity (tau2 on that scale). */
+  k?: number;
+  scale?: "log" | "logit";
+  pi_low?: number | null;
+  pi_high?: number | null;
+  /** What the SEIR projection draws from: mu +/- 1.96 sqrt(tau2 + se^2) on the pool's scale,
+   *  never narrower than its interval (the t-based prediction interval is for display). */
+  draw_low?: number | null;
+  draw_high?: number | null;
+  heterogeneity?: { Q: number; df: number; p: number; I2: number; tau2: number; band: string };
+  /** Quality: a sensitivity analysis beside a random-effects pool, the weights of the mean. */
+  quality?: { role: "sensitivity" | "weights"; value?: number; ci_low?: number; ci_high?: number;
+              shift_pct?: number | null };
+  se_from?: Record<string, number>;
+  n_interval_assumed?: number;
+  n_without_uncertainty?: number;
+  /** The fallback: how many studies give an uncertainty, against the minimum. */
+  k_with_uncertainty?: number;
+  min_studies?: number;
+}
+
 export interface PooledEpidemicParameter {
   value: number | null;
   ci_low: number | null;
   ci_high: number | null;
   n_studies: number | null;
   unit: string | null;
+  method?: EpiPoolingMethod | null;
+  pi_low?: number | null;
+  pi_high?: number | null;
+  pooling?: EpiPooling | null;
 }
 
 export interface EpidemicParameterCandidates {
@@ -5407,6 +5451,12 @@ export interface SeirParamValue {
   n_studies?: number;
   provenance?: number[];
   overridden?: boolean;
+  method?: EpiPoolingMethod | null;
+  pooling?: EpiPooling | null;
+  /** The interval the projection draws this parameter from (a random-effects pool only;
+   *  a value typed by hand has none). */
+  draw_low?: number | null;
+  draw_high?: number | null;
 }
 export interface SeirOverride { value: number; ci_low?: number | null; ci_high?: number | null; }
 export interface SeirProjection {

@@ -5,10 +5,77 @@ import { formatEpiInterval, formatEpiNumber } from "../../../lib/epiFormat";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import {
   errorText, getScenarioVariables, fetchEpidemicParameterCandidates, extractEpidemicParameters,
-  type EpidemicParameterCandidates, type PooledEpidemicParameter,
+  type EpidemicParameterCandidates, type EpiPooling, type EpiPoolingMethod,
+  type PooledEpidemicParameter,
 } from "../../../lib/api";
 import { useCanWrite } from "../../../lib/access";
 import { unitLabel } from "../sharedValues";
+
+/** How a parameter was pooled, said beside its value: a random-effects meta-analysis (its
+ *  studies, scale, heterogeneity, prediction interval and the quality sensitivity analysis),
+ *  the quality-weighted mean and why (too few studies give an uncertainty), one study, or the
+ *  model's narrative estimate. Nothing for a parameter that carries no method (a spec written
+ *  before the methods were recorded, a value typed by hand). */
+export function EpiMethodNote({ p }: {
+  p: { method?: EpiPoolingMethod | null; pooling?: EpiPooling | null; n_studies?: number | null;
+       unit?: string | null };
+}) {
+  const { t } = useI18n();
+  const method = p.method ?? p.pooling?.method ?? null;
+  if (!method) return null;
+  const pl: EpiPooling = p.pooling ?? { method: "single_study" };
+  const key = "scenarioDetail.epiParams";
+  const parts: string[] = [];
+  if (method === "random_effects") {
+    parts.push(t(`${key}.method.random_effects`)
+      .replace("{k}", String(pl.k ?? p.n_studies ?? "-"))
+      .replace("{scale}", t(`${key}.scale.${pl.scale === "logit" ? "logit" : "log"}`)));
+    if (pl.heterogeneity) {
+      parts.push(t(`${key}.heterogeneity`)
+        .replace("{i2}", pl.heterogeneity.I2.toFixed(0))
+        .replace("{band}", t(`${key}.bands.${pl.heterogeneity.band}`)));
+    }
+    if (pl.pi_low != null && pl.pi_high != null) {
+      parts.push(t(`${key}.prediction`).replace("{pi}", formatEpiInterval(pl.pi_low, pl.pi_high, p.unit)));
+    }
+    if (pl.quality?.role === "sensitivity" && pl.quality.value != null) {
+      parts.push(t(`${key}.quality`)
+        .replace("{value}", formatEpiNumber(pl.quality.value, p.unit))
+        .replace("{ci}", formatEpiInterval(pl.quality.ci_low, pl.quality.ci_high, p.unit)));
+    }
+    if (pl.n_interval_assumed) parts.push(t(`${key}.assumed`).replace("{n}", String(pl.n_interval_assumed)));
+    if (pl.n_without_uncertainty) {
+      parts.push(t(`${key}.withoutUncertainty`).replace("{n}", String(pl.n_without_uncertainty)));
+    }
+  } else if (method === "quality_weighted_mean") {
+    parts.push(t(`${key}.method.quality_weighted_mean`)
+      .replace("{k}", String(pl.k_with_uncertainty ?? 0))
+      .replace("{n}", String(p.n_studies ?? "-"))
+      .replace("{min}", String(pl.min_studies ?? 3)));
+  } else {
+    parts.push(t(`${key}.method.${method}`));
+  }
+  return (
+    <p data-testid="epi-method" data-method={method} className="text-[10px] leading-4 text-muted">
+      {parts.join(" · ")}
+    </p>
+  );
+}
+
+/** What the SEIR projection draws a pooled parameter from, said beside it in the SEIR tab
+ *  so the tab and the projection agree. Nothing for a parameter without that interval (not
+ *  a random-effects pool, or a value typed by hand). */
+export function EpiDrawNote({ p }: {
+  p: { draw_low?: number | null; draw_high?: number | null; overridden?: boolean; unit?: string | null };
+}) {
+  const { t } = useI18n();
+  if (p.overridden || p.draw_low == null || p.draw_high == null) return null;
+  return (
+    <p data-testid="epi-draw" className="text-[10px] leading-4 text-muted">
+      {t("scenarioDetail.epiParams.drawn").replace("{interval}", formatEpiInterval(p.draw_low, p.draw_high, p.unit))}
+    </p>
+  );
+}
 
 /** Les paramètres épidémiologiques mis en commun sur le corpus pertinent.
  *
@@ -111,6 +178,9 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
                   ? t("scenarioDetail.epiParams.studies").replace("{n}", String(p.n_studies))
                   : ""}
               </span>
+              <div className="col-span-12">
+                <EpiMethodNote p={p} />
+              </div>
             </div>
           ))}
         </div>

@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-286 routes (one per method and path), in the modules of the `api` package
+288 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -194,6 +194,8 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
 | GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
+| GET | `/user-scenarios/{id}/prisma/export?format=svg\|png\|docx&lang=en\|fr` | open | the PRISMA 2020 flow diagram as a file, drawn from this scenario's `/prisma` answer at the same `threshold`: SVG (each number names its field, `data-field`), PNG (matplotlib; 501 `png_unavailable` without it), Word (the picture and the table of its figures) |
+| GET | `/scenarios/{id}/model/data/template?format=csv\|xlsx&lang=en\|fr` | key | the blank data template: the exact headers of the spec's `data_template`, and each column's role, type, unit and meaning (a block of `#` lines above the CSV header, which the upload reads past; a second Excel sheet) |
 
 ---
 
