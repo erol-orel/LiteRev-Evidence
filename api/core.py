@@ -1348,7 +1348,23 @@ _BUILT_IN_POST_READS = re.compile(
 #: The query flags that make a GET recompute and store what everyone is served (the concept
 #: map's `refresh`, the clustering's `force_refresh`...): on a built-in, a write.
 _RECOMPUTE_FLAGS = ("refresh", "force_refresh")
-_TRUE_FLAG = frozenset({"1", "true", "yes", "on"})
+#: The values of such a flag that ask for NO recomputation. Read as a denylist, not as a list
+#: of true values: the handler parses the flag with pydantic, which takes "t", "y", "on" and
+#: any case of them as true, so a list of true values let `?force_refresh=y` pass here while
+#: the handler recomputed. Any other value present (a true one, or one pydantic refuses with a
+#: 422) counts as a recomputation, and is compared unstripped, as pydantic reads it.
+_FALSE_FLAG = frozenset({"", "0", "false", "f", "no", "n", "off"})
+
+
+def _asks_a_recomputation(query: Any) -> bool:
+    """Does this query string set a recompute flag to anything but a false value? Every value
+    of a repeated flag is read (the handler reads one of them)."""
+    getlist = getattr(query, "getlist", None)
+    for name in _RECOMPUTE_FLAGS:
+        values = getlist(name) if callable(getlist) else [query.get(name)]
+        if any(v is not None and str(v).lower() not in _FALSE_FLAG for v in values):
+            return True
+    return False
 
 
 def _changes_a_scenario(method: str, path: str, query: Any) -> bool:
@@ -1356,7 +1372,7 @@ def _changes_a_scenario(method: str, path: str, query: Any) -> bool:
     Every method but a read, except the reads sent as POST (`_BUILT_IN_POST_READS`), and a read
     that asks for a recomputation (`_RECOMPUTE_FLAGS`)."""
     if method in _READ_METHODS:
-        return any(str(query.get(f) or "").strip().lower() in _TRUE_FLAG for f in _RECOMPUTE_FLAGS)
+        return _asks_a_recomputation(query)
     return not (method == "POST" and _BUILT_IN_POST_READS.match(path))
 
 

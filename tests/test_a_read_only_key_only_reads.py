@@ -110,6 +110,25 @@ def test_a_read_that_recomputes_is_a_write(keys):
     assert _refused_as_read_only(r), (r.status_code, r.text[:200])
 
 
+@pytest.mark.parametrize("value", ["true", "1", "t", "y", "T", "Y", "on"])
+def test_every_recomputation_is_refused_however_it_is_spelt(keys, value):
+    """The SEIR projection's `refresh` rewrote the default projection everyone is served, and
+    the portrait's recount (`evidence-brief?refresh=`) the portrait, for the read-only key on
+    its own scenario: only the key was asked. Each is refused it now, as the concept map and
+    the clustering are, with every value pydantic reads as true."""
+    c = keys
+    for path in (f"/scenarios/{SR}/seir/projection?refresh={value}",
+                 f"/user-scenarios/{SR}/evidence-brief?refresh={value}",
+                 f"/gesica/scenarios/{SR}/evidence-brief?refresh={value}",
+                 f"/user-scenarios/{SR}/concept-graph?refresh={value}",
+                 f"/user-scenarios/{SR}/clustering?force_refresh={value}"):
+        r = c.get(path, headers=HR)
+        assert _refused_as_read_only(r), (path, r.status_code, r.text[:200])
+    # The plain read stays a read.
+    r = c.get(f"/user-scenarios/{SR}/evidence-brief?refresh=false", headers=HR)
+    assert r.status_code == 200, r.text[:200]
+
+
 def test_the_admin_panel_issues_and_lists_a_read_only_key(keys):
     c = keys
     adm = {"X-Admin-Key": ADMIN}

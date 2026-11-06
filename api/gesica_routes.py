@@ -130,7 +130,8 @@ def get_scenario_pico_bulk(scenario_id: str, limit: int = 100000, offset: int = 
 
 # ─── Evidence Brief PDF ───────────────────────────────────────────────────────
 @app.get("/gesica/scenarios/{scenario_id}/evidence-brief")
-def get_evidence_brief(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
+def get_evidence_brief(scenario_id: str, refresh: bool = False,
+                       _: None = Depends(require_api_key_if_refresh)) -> dict[str, Any]:
     """Delegue a l'implementation user-scenario unifiee (pipeline unique). `refresh` passe
     tel quel : le bouton « Recompter » de l'onglet Preuves l'envoie, et l'alias le perdait,
     si bien qu'il resservait le portrait en cache sur un scenario GESICA."""

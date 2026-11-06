@@ -1049,7 +1049,8 @@ def list_scenario_owners() -> dict[str, Any]:
 @app.put("/admin/scenario-owners/{scenario_id}", dependencies=[Depends(require_admin_key)],
          include_in_schema=False)
 async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, Any]:
-    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone."""
+    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone.
+    A built-in scenario only goes back (null); handing one to a user answers 409."""
     try:
         body = await request.json()
     except Exception:                                        # noqa: BLE001
@@ -1062,15 +1063,28 @@ async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, An
             if user_id and not conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"),
                                             {"id": user_id}).first():
                 return "no_user"
-            # Never a built-in scenario: it belongs to no user, every key reads it and only
-            # the master key changes it (api/core.py, `scenario_refusal`).
-            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id "
-                                  "AND COALESCE(is_system, FALSE) = FALSE"),
+            # A built-in scenario is never handed to a user: it belongs to no user, every key
+            # reads it and only the master key changes it (api/core.py, `scenario_refusal`).
+            # Handing one back to the master key alone (null) stays open, so that a hand-over
+            # made before built-ins were refused can still be cleared. The condition is chosen
+            # here rather than written `:u IS NULL OR ...`, whose NULL parameter Postgres
+            # cannot type.
+            only_a_user_scenario = " AND COALESCE(is_system, FALSE) = FALSE" if user_id else ""
+            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"
+                                  + only_a_user_scenario),
                              {"u": user_id, "id": scenario_id}).rowcount
-            return "ok" if n else "no_scenario"
+            if n:
+                return "ok"
+            exists = conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"),
+                                  {"id": scenario_id}).first()
+            return "built_in" if exists else "no_scenario"
     outcome = await run_in_threadpool(_set)
     if outcome == "no_user":
         raise HTTPException(status_code=422, detail="Unknown user")
+    if outcome == "built_in":
+        raise HTTPException(status_code=409, detail=(
+            "A built-in scenario belongs to no user: every key reads it and only the master "
+            "key changes it. It can only be handed back to the master key alone (null)."))
     if outcome == "no_scenario":
         raise HTTPException(status_code=404, detail="Unknown scenario")
     forget_access_cache()
