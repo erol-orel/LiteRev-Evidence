@@ -1061,6 +1061,9 @@ export interface ScenarioCorpus {
    *  articles only. The counters, the filtered total and the distributions are the first
    *  page's, absent here, and kept by `appendCorpusPage`. */
   page_only?: boolean;
+  /** With a concept filter: the corpus's records whose concepts the background worker has
+   *  still to index (never a relevant one: those are indexed before the list is read). */
+  concepts_pending?: number;
 }
 
 /** "Load more": the next page's articles after those shown. A later page omits what it
@@ -1487,8 +1490,21 @@ export async function fetchScenarioCorpus(
      *  before the server learned it still gets whole pages. Merge the answer over the
      *  first page with `appendCorpusPage`. */
     pageOnly?: boolean;
+    /** Only the records carrying these concepts (`type:label`, the label the map's
+     *  canonical English one), any of them or all (`conceptMode`): api/concept_table.py. */
+    concepts?: string[];
+    conceptMode?: ConceptMode;
   }
 ): Promise<ScenarioCorpus> {
+  const base = scenarioBase(scenarioId);
+  const url = `${base}/${scenarioId}/corpus?${corpusParams(options)}`;
+  const response = await safeFetch(url);
+  if (!response.ok) throw await fail(response);
+  return response.json();
+}
+
+/** The query string of a corpus view: the list's, and the ids' of the whole view. */
+function corpusParams(options?: Parameters<typeof fetchScenarioCorpus>[1]): URLSearchParams {
   const params = new URLSearchParams();
   if (options?.limit) params.set('limit', String(options.limit));
   if (options?.sort && options.sort !== "relevance") params.set('sort', options.sort);
@@ -1508,11 +1524,80 @@ export async function fetchScenarioCorpus(
   // Truncate abstracts server-side when only an excerpt is displayed (search results
   // page): 10,000 full abstracts weighed tens of MB for a 600-character snippet.
   if (options?.abstractChars != null) params.set('abstract_chars', String(options.abstractChars));
-  const base = scenarioBase(scenarioId);
-  const url = `${base}/${scenarioId}/corpus?${params}`;
-  const response = await safeFetch(url);
+  if (options?.concepts?.length) params.set('concepts', options.concepts.join('|'));
+  if (options?.concepts?.length && options.conceptMode === 'all') params.set('concept_mode', 'all');
+  return params;
+}
+
+/** The ids of the WHOLE corpus view these options describe, in its order: the records the
+ *  list shows, every page of them, for an export of exactly that set. At most `max`
+ *  (the export by ids' own bound), `truncated` beyond. */
+export async function fetchCorpusIds(
+  scenarioId: string, options: Omit<NonNullable<Parameters<typeof fetchScenarioCorpus>[1]>,
+                                     "limit" | "offset" | "pageOnly" | "abstractChars">,
+): Promise<{ ids: number[]; truncated: boolean; max: number }> {
+  const params = corpusParams(options);
+  params.set('ids_only', 'true');
+  const response = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/corpus?${params}`);
   if (!response.ok) throw await fail(response);
-  return response.json();
+  const body = await response.json();
+  return { ids: Array.isArray(body?.ids) ? body.ids : [], truncated: body?.truncated === true,
+           max: Number(body?.max) || 0 };
+}
+
+// ─── The concepts of a scenario's relevant papers (api/concept_table.py) ─────
+
+/** How a concept filter combines its concepts: the papers carrying any of them, or all. */
+export type ConceptMode = "any" | "all";
+
+/** A concept as a filter names it: its type and its canonical labels; the server reads the
+ *  English one (`type:label`), a place being its ISO2 code. */
+export interface ConceptRef {
+  type: string;
+  label: { en: string; fr: string };
+}
+
+/** The concept filter of the corpus list: the concepts picked and how they combine. */
+export interface CorpusConceptFilter {
+  concepts: ConceptRef[];
+  mode: ConceptMode;
+}
+
+/** One concept of the relevant papers, with the number of relevant papers carrying it. */
+export interface ScenarioConcept extends ConceptRef {
+  key: string;
+  n: number;
+}
+
+export interface ScenarioConcepts {
+  scenario_id: string;
+  threshold: number;
+  /** The relevant papers the counts are over. */
+  n_relevant: number;
+  /** How many concepts match the search (the list stops at `limit`). */
+  total: number;
+  concepts: ScenarioConcept[];
+  /** The corpus's other records the background worker has still to index. */
+  pending: number;
+  pending_relevant: number;
+}
+
+/** The concepts of the scenario's relevant papers, most frequent first, searched by `q`
+ *  (a label, or a country's English name), of one `type` or all. */
+export async function fetchScenarioConcepts(
+  scenarioId: string,
+  opts: { q?: string; type?: string; limit?: number; threshold?: number } = {},
+): Promise<ScenarioConcepts> {
+  const params = new URLSearchParams();
+  if (opts.q && opts.q.trim()) params.set("q", opts.q.trim());
+  if (opts.type) params.set("type", opts.type);
+  if (opts.limit) params.set("limit", String(opts.limit));
+  if (opts.threshold != null) params.set("threshold", String(opts.threshold));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concepts?${params}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  if (!Array.isArray(body?.concepts)) throw new ApiError(httpMessage(502), 502);
+  return body as ScenarioConcepts;
 }
 
 /** The scenario's clustering, from the cache when there is one. `forceRefresh` computes it
@@ -1752,6 +1837,7 @@ export async function fetchCorpusFacets(scenarioId: string, threshold?: number):
 
 /** What excluding the records the filters hold would do (writes nothing). */
 export interface BulkExclusionPreview {
+  /** `concept` when the concepts picked are the criterion (no other filter makes one). */
   criteria: string[];
   /** The PRISMA reason recorded, in English as PRISMA reports it. */
   reason: string;
@@ -1768,6 +1854,8 @@ export interface BulkExclusionPreview {
   languages_pending: number;
   ready: boolean;
   blocked: "no_criterion" | "languages_pending" | null;
+  /** The concepts the preview is scoped to, by their English labels. */
+  concept_labels?: string[];
 }
 
 export interface BulkExclusionResult {
@@ -1790,18 +1878,34 @@ export interface BulkExclusionAction {
   undone_at: string | null;
   restored: number | null;
   still_excluded: number;
+  /** The concepts the exclusion was scoped to, or excluded by, by their English labels. */
+  concept_labels?: string[];
 }
 
-function bulkParams(f: CorpusFilterState): URLSearchParams {
+/** The `type:label` items a concept filter sends. */
+export function conceptRefs(f: CorpusConceptFilter | null | undefined): string[] {
+  return (f?.concepts ?? []).map(c => `${c.type}:${c.label.en}`);
+}
+
+function bulkParams(f: CorpusFilterState, concepts?: CorpusConceptFilter | null): URLSearchParams {
   const p = new URLSearchParams();
   if (f.abstract != null) p.set("abstract", String(f.abstract));
   if (f.language) p.set("language", f.language);
   if (f.fulltext != null) p.set("fulltext", String(f.fulltext));
+  const refs = conceptRefs(concepts);
+  if (refs.length) {
+    p.set("concepts", refs.join("|"));
+    if (concepts?.mode === "all") p.set("concept_mode", "all");
+  }
   return p;
 }
 
-export async function previewBulkExclusion(scenarioId: string, filters: CorpusFilterState): Promise<BulkExclusionPreview> {
-  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/preview?${bulkParams(filters)}`);
+/** What excluding the records the filters hold would do (writes nothing). `concepts`: only
+ *  the records carrying them; alone, they are the criterion. */
+export async function previewBulkExclusion(
+  scenarioId: string, filters: CorpusFilterState, concepts?: CorpusConceptFilter | null,
+): Promise<BulkExclusionPreview> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/preview?${bulkParams(filters, concepts)}`);
   if (!r.ok) throw await fail(r);
   return r.json();
 }
@@ -1809,11 +1913,13 @@ export async function previewBulkExclusion(scenarioId: string, filters: CorpusFi
 /** Exclude the records the filters hold. `expected` is the number the confirmation stated:
  *  when the corpus moved meanwhile, nothing is written and the API answers 409. */
 export async function applyBulkExclusion(
-  scenarioId: string, filters: CorpusFilterState, expected: number,
+  scenarioId: string, filters: CorpusFilterState, expected: number, concepts?: CorpusConceptFilter | null,
 ): Promise<BulkExclusionResult> {
+  const refs = conceptRefs(concepts);
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`, {
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ ...filters, expected }),
+    body: JSON.stringify({ ...filters, expected,
+                           ...(refs.length ? { concepts: refs, concept_mode: concepts?.mode ?? "any" } : {}) }),
   });
   if (!r.ok) throw await fail(r);
   return r.json();

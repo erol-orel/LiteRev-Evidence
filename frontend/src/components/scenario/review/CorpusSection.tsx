@@ -1,5 +1,6 @@
 // The corpus of a scenario: its list, search, filters and pages, the papers added by hand
-// and the decisions imported from another review.
+// and the decisions imported from another review. The concept filter (ConceptFilter.tsx) can
+// be set from the concept map, which asks for it through the page (lib/corpusConcepts.ts).
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useScoresStatus } from "../../useEmbeddingStatus";
 import { useI18n } from "../../../i18n/LanguageProvider";
@@ -14,6 +15,7 @@ import {
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
   type CorpusCounts, fetchCorpusFacets, listBulkExclusions, NO_CORPUS_FILTER,
   type BulkExclusionAction, type CorpusFacets, type CorpusFilterState, screeningDecisionsExportUrl,
+  type CorpusConceptFilter, exportArticleIds, fetchCorpusIds, isUserScenario,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
 import { relevantFormula } from "../../../lib/extractionProgress";
@@ -25,6 +27,8 @@ import { ArticleRow } from "./ArticleRow";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { BulkExclusionBar, CorpusFilterBar, RelevanceExplanation } from "./CorpusFilters";
 import { corpusFilterQuery, hasCorpusFilter } from "../../../lib/corpusFilters";
+import { NO_CONCEPT_FILTER, conceptFilterQuery, useCorpusNav } from "../../../lib/corpusConcepts";
+import { ConceptFilterBar } from "./ConceptFilter";
 
 // ─── Section: Corpus ──────────────────────────────────────────────────────────
 
@@ -68,6 +72,41 @@ export function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: stri
         })),
       }}
     />
+  );
+}
+
+/** "Export the N papers listed": every record of the filtered view, all its pages, in its
+ *  order, read by its ids (`fetchCorpusIds`) and exported by them (POST .../articles/export).
+ *  Beyond what one export by ids takes, it says so instead of exporting a part. */
+function ListedExportMenu({ scenarioId, n, search, threshold }: {
+  scenarioId: string;
+  n: number;
+  search: Parameters<typeof fetchCorpusIds>[1];
+  threshold?: number;
+}) {
+  const { t } = useI18n();
+  const [max, setMax] = useState<number | null>(null);
+  const tooMany = max != null && n > max;
+  return (
+    <span className="flex items-center gap-2">
+      <SubsetExportMenu
+        title={t("scenarioDetail.corpus.exportListed").replace("{n}", n.toLocaleString())}
+        disabled={n === 0 || tooMany}
+        run={async (format) => {
+          const got = await fetchCorpusIds(scenarioId, { ...search, ...(threshold != null ? { threshold } : {}) });
+          if (got.truncated) {
+            setMax(got.max);
+            throw new Error("too many records listed");
+          }
+          return exportArticleIds(scenarioId, got.ids, format, { label: "corpus-filtered" });
+        }}
+      />
+      {tooMany && (
+        <span className="text-[10px] text-gold-300">
+          {t("scenarioDetail.corpus.exportListedTooMany").replace("{max}", (max ?? 0).toLocaleString())}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -529,7 +568,11 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // within a minute, it is shown as it was left and nothing is read; later, it is shown at
   // once and read again behind it (audit A8-13).
   const resources = useResourceCache();
-  const [kept] = useState(() => resources.peek<ScenarioCorpus>(corpusKey(threshold)));
+  // A concept map that asked, before this section was opened, for the corpus filtered by a
+  // concept: the section opens on that filter, never on the whole list kept by the page.
+  const nav = useCorpusNav();
+  const [opened] = useState(() => nav.request);
+  const [kept] = useState(() => (opened ? undefined : resources.peek<ScenarioCorpus>(corpusKey(threshold))));
   const [data, setData] = useState<ScenarioCorpus | null>(kept?.value ?? null);
   const [loading, setLoading] = useState(!kept);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -556,20 +599,45 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // Recherche DANS le corpus. La liste est paginée côté serveur, donc la recherche
   // l'est aussi : filtrer ici n'aurait cherché que dans les cent articles affichés.
   const [query, setQuery] = useState("");
-  const [relevantOnly, setRelevantOnly] = useState(false);
+  const [relevantOnly, setRelevantOnly] = useState(opened != null);
   // The filters on a record's own properties (an abstract, its language, a full text held).
   // Les notices SANS résumé y sont une valeur : gardées au corpus, jamais pertinentes sur
   // leur score, elles attendent un relecteur qui les juge sur leur titre.
   const [filters, setFilters] = useState<CorpusFilterState>(NO_CORPUS_FILTER);
   const noAbstractOnly = filters.abstract === false;
+  // The concepts the records listed carry (api/concept_table.py); the bulk exclusion and the
+  // export of the list act on the same set.
+  const [conceptFilter, setConceptFilter] = useState<CorpusConceptFilter>(
+    () => (opened ? { concepts: opened.concepts, mode: "any" } : NO_CONCEPT_FILTER));
   const [searching, setSearching] = useState(false);
   const search = useMemo(
     () => ({ ...(query.trim() ? { q: query.trim() } : {}), ...(relevantOnly ? { relevantOnly: true } : {}),
-             ...corpusFilterQuery(filters) }),
-    [query, relevantOnly, filters]);
+             ...corpusFilterQuery(filters), ...conceptFilterQuery(conceptFilter) }),
+    [query, relevantOnly, filters, conceptFilter]);
 
   const onToggleRelevant = useCallback(() => setRelevantOnly((v) => !v), []);
-  const onClearSearch = useCallback(() => { setQuery(""); setRelevantOnly(false); setFilters(NO_CORPUS_FILTER); }, []);
+  const onClearSearch = useCallback(() => {
+    setQuery(""); setRelevantOnly(false); setFilters(NO_CORPUS_FILTER); setConceptFilter(NO_CONCEPT_FILTER);
+  }, []);
+
+  // "Filter the corpus by this concept", asked from the concept map: the relevant papers
+  // carrying it, the other filters cleared, the concept bar brought into view. A request the
+  // section opened on is already applied; either way it is consumed once.
+  const conceptBar = useRef<HTMLDivElement>(null);
+  const applied = useRef<number | null>(opened?.nonce ?? null);
+  const { request: conceptRequest, consume: consumeRequest } = nav;
+  useEffect(() => {
+    if (!conceptRequest) return;
+    if (applied.current !== conceptRequest.nonce) {
+      applied.current = conceptRequest.nonce;
+      setQuery("");
+      setFilters(NO_CORPUS_FILTER);
+      setRelevantOnly(true);
+      setConceptFilter({ concepts: conceptRequest.concepts, mode: "any" });
+    }
+    consumeRequest(conceptRequest.nonce);
+    conceptBar.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [conceptRequest, consumeRequest]);
 
   // What each filter value counts, and what "relevant" holds, at the threshold on screen;
   // read again while the languages are being determined, and after a bulk exclusion.
@@ -631,6 +699,15 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
     firstRead.current = false;
     setError(null);
     const opts = { abstractChars: ABSTRACT_EXCERPT_CHARS, ...(threshold != null ? { threshold } : {}) };
+    // Opened on a concept the map asked for: the filtered list, never the page's whole one.
+    if (opening && opened) {
+      setLoading(true);
+      fetchScenarioCorpus(scenarioId, { ...opts, limit: CORPUS_PAGE_SIZE, ...search })
+        .then((d) => { if (alive) setData(d); })
+        .catch((e) => { if (alive) setError(errorText(e)); })
+        .finally(() => { if (alive) setLoading(false); });
+      return () => { alive = false; };
+    }
     // Opened again on a list the page kept: it is on screen already. Past its freshness, the
     // pages it holds are read again behind it, without a spinner.
     if (opening && kept) {
@@ -1023,16 +1100,30 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
                 .replace("{n}", data.filtered_total.toLocaleString())
                 .replace("{total}", n.total.toLocaleString())
             : null}
-          filtersOn={relevantOnly || hasCorpusFilter(filters)} onClear={onClearSearch} />
+          filtersOn={relevantOnly || hasCorpusFilter(filters) || conceptFilter.concepts.length > 0}
+          onClear={onClearSearch} />
         {/* The filters on a record's own properties, counted, and the bulk exclusion of the
             records they hold: the same conditions on the server for both. */}
         <CorpusFilterBar facets={facets} value={filters} onChange={setFilters} />
+        {/* The concepts of the relevant papers, counted in SQL over all of them; the list,
+            the bulk exclusion and the export below follow the concepts picked. */}
+        {isUserScenario(scenarioId) && (
+          <div ref={conceptBar}>
+            <ConceptFilterBar scenarioId={scenarioId} threshold={threshold} value={conceptFilter}
+              onChange={setConceptFilter} pending={data.concepts_pending} />
+          </div>
+        )}
+        {/* Exactly the records listed, every page of them: offered once the list is filtered. */}
+        {data.filtered_total != null && Object.keys(search).length > 0 && (
+          <ListedExportMenu scenarioId={scenarioId} n={data.filtered_total} search={search} threshold={threshold} />
+        )}
         {/* Offered once the counts are read: a scenario whose counts cannot be read (the
             GESICA library's) has no bulk exclusion. */}
         {facets && <BulkExclusionBar
           scenarioId={scenarioId}
           facets={facets}
           filters={filters}
+          concepts={conceptFilter}
           last={lastBulk}
           onChanged={() => {
             const shown = pageOf(data.articles.length);

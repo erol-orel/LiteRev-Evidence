@@ -268,6 +268,10 @@ def get_scenario_corpus(
     with_abstract: bool = False,
     language: str | None = None,
     no_fulltext: bool = False,
+    # The concept filter and the ids of the whole view (api/concept_table.py), passed on.
+    concepts: str | None = None,
+    concept_mode: str = "any",
+    ids_only: bool = False,
 ) -> dict[str, Any]:
     """Delegue a l'implementation user-scenario unifiee (pipeline unique).
 
@@ -282,7 +286,8 @@ def get_scenario_corpus(
     return get_user_scenario_corpus(
         scenario_id, limit=limit, offset=offset, year_from=year_from, year_to=year_to,
         fulltext_only=fulltext_only, source=source, threshold=threshold, abstract_chars=None,
-        page_only=page_only, with_abstract=with_abstract, language=language, no_fulltext=no_fulltext)
+        page_only=page_only, with_abstract=with_abstract, language=language, no_fulltext=no_fulltext,
+        concepts=concepts, concept_mode=concept_mode, ids_only=ids_only)
 
 
 def _get_scenario_name(scenario_id: str) -> str:

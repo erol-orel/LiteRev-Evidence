@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  60,000 lines of Python in the `api` package, 58 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 272 routes (one per method and path of `main.app.routes`),
+  60,000 lines of Python in the `api` package, 59 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 273 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -328,6 +328,15 @@ erDiagram
   latest year. Served from cache; when articles still lack concepts the endpoint
   answers at once from the structured fields and normalises the rest in the
   background (`enriching`), the interface re-reading until it is done.
+  The same concepts are also a table (`concept_table.py`, `document_concepts`): one
+  row per (article, concept), per article and not per scenario, with the key of the
+  map and its export. Triggers on `literature_document` mark an article stale
+  whoever writes the columns its concepts are read from; the background worker reads
+  the stale articles again (and walks the library once per version of the reading,
+  the one-time backfill), and every read for a scenario first indexes its relevant
+  articles still stale, so none is ever missing. The Corpus tab's concept filter,
+  its counts (`GET /user-scenarios/{id}/concepts`) and the bulk exclusion on the
+  filtered set are computed from it in SQL, over every relevant paper.
   The built-in (GESICA) catalogue is stored in French; `gesica_i18n.py` carries
   its English titles, descriptions and recommended actions, applied by the list
   and detail endpoints when `lang=en`. Status labels and messages that the
@@ -335,8 +344,8 @@ erDiagram
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
 
-> **Schema note (real, worth knowing):** the code creates 40 tables, and no single file
-> holds them all. A fresh database gets 35 of them from `schema.sql` plus the startup DDL;
+> **Schema note (real, worth knowing):** the code creates 42 tables, and no single file
+> holds them all. A fresh database gets 37 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
@@ -352,6 +361,8 @@ erDiagram
 > | `api_users` | `api/scenarios.py` |
 > | `article_scenarios` | `schema.sql`, `api/schema_boot.py` |
 > | `document_chunk` | `schema.sql` |
+> | `document_concepts` | `api/schema_boot.py` |
+> | `document_concepts_state` | `api/schema_boot.py` |
 > | `document_merge_link_log` | `api/schema_boot.py`, at the first merge |
 > | `document_merge_log` | `api/schema_boot.py`, at the first merge |
 > | `document_merge_ref_log` | `api/schema_boot.py`, at the first merge |
@@ -528,6 +539,7 @@ for the scripts, tools and tests.
 | `living_review` | living review status, run and trigger |
 | `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
+| `concept_table` | the concepts of every article as a table, one row per (article, concept) (`document_concepts`), with the key of the map and its export; kept by triggers on `literature_document` that mark an article stale whoever writes it (`document_concepts_state`), read again by the background worker and, for a scenario's relevant articles, by every read before it counts; the one-time walk of the library per version of the reading; `GET /user-scenarios/{id}/concepts` (the concepts of the relevant papers with their counts) and the concept filter of the corpus list and of the bulk exclusion |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa, `_write_ars_screening` (every screening decision goes through it); the queue follows `learned_score` once a model is trained |
 | `fulltext_stage` | the full-text stage of the double blind: the records retained at title and abstract read in full by the same two reviewers, their votes with a reason from a closed list (`fulltext_screening`), conflicts and arbitration, the kappa, and the full-text figures of PRISMA once the stage has a vote; an exclusion becomes the review's decision |
 | `alerts` | alert subscriptions, digests (the articles a scenario's links gained since the last one), SMTP |
@@ -730,7 +742,7 @@ sub-queries in `frontend/src/components/search/`; the Scenarios and Corpus pages
 each.
 The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 500
 lines), over one module per tab and section under `frontend/src/components/scenario/`, the
-largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,050 lines), with
+largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,200 lines), with
 what the tabs share in `scenario/shared.tsx`, `scenario/palettes.ts` and
 `scenario/sharedValues.ts` (WP-37). The API client `frontend/src/lib/api.ts` (about 6,200
 lines) and the panels of `frontend/src/components/` hold the rest.

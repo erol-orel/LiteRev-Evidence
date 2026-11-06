@@ -7,6 +7,7 @@ import { FileText, Shield, Users } from "lucide-react";
 import type { CorpusCounts } from "../../../lib/api";
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { useScenarioCounts } from "../../../lib/scenarioCounts";
+import { useCorpusNav } from "../../../lib/corpusConcepts";
 import { SubTabs } from "../shared";
 import { CORPUS_KEY } from "../sharedValues";
 import { CorpusSection } from "./CorpusSection";
@@ -42,6 +43,12 @@ export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: re
     if (next !== sub) { setLiveThreshold(undefined); setAskedThreshold(undefined); }
     setSub(next);
   };
+  // The concept map asked for the corpus filtered by a concept: the corpus sub-tab opens,
+  // and its list takes the request (CorpusSection).
+  const conceptRequest = useCorpusNav().request;
+  React.useEffect(() => {
+    if (conceptRequest) setSub("corpus");
+  }, [conceptRequest]);
   const SUB = [
     { key: "corpus" as const,    label: t("scenarioDetail.review.subCorpus"),    icon: <FileText size={12} /> },
     { key: "prisma" as const,    label: t("scenarioDetail.review.subPrisma"),    icon: <Shield size={12} /> },

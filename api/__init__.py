@@ -29,6 +29,9 @@ MODULES = (
     "living_review",
     "clustering",
     "knowledge_graph",
+    # The concepts of every article as a table, kept by triggers and read again by the
+    # worker; the concept filter of the Corpus tab and its counts read it in SQL.
+    "concept_table",
     "double_blind",
     # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
     "fulltext_stage",

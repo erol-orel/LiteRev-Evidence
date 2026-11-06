@@ -32,6 +32,13 @@ a batch number on each link, so that one call undoes exactly that batch. Three r
 A record's language unknown, or not yet classified, is never excluded as "not English", and a
 bulk exclusion by language waits until the scenario's records are classified (a background
 pass started by the filters' route, `maybe_classify_languages`).
+
+The concept filter of the Corpus tab (`concepts`, `concept_mode`: api/concept_table.py) scopes
+the preview and the exclusion as it scopes the list: only the records carrying the concepts
+picked are counted and excluded. A concept is something a record HAS, so beside a criterion it
+only narrows what the criterion reaches ("No abstract", among the papers on malaria); alone, it
+is the criterion itself, and PRISMA records it ("Concept: malaria (pathogen)"), for the
+reviewer who excludes every paper on a wrong population at once.
 """
 from __future__ import annotations
 
@@ -44,6 +51,8 @@ from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
+from .concept_table import (check_concept_mode, concept_filter_sql, concepts_phrase,
+                            ensure_scenario_concepts, parse_concept_param)
 from .core import actor_name_sql, actor_of, app, coded, engine, logger, may_spend, require_api_key
 from .languages import classify_language
 from .scenario_store import (CORPUS_LANGUAGE_FILTERS, _get_user_scenario_or_404, corpus_change,
@@ -103,6 +112,7 @@ BULK_REASONS = {
     "language_other": "Language other than English",
     "language_unknown": "Language not determined",
     "no_fulltext": "No full text available",
+    "concept": "Concept",
 }
 
 
@@ -113,12 +123,14 @@ def check_filters(abstract: bool | None, language: str | None, fulltext: bool | 
                             detail=f"language must be one of {', '.join(CORPUS_LANGUAGE_FILTERS)}")
 
 
-def bulk_criteria(abstract: bool | None, language: str | None, fulltext: bool | None) -> list[str]:
+def bulk_criteria(abstract: bool | None, language: str | None, fulltext: bool | None,
+                  concepts: list[tuple[str, str]] | None = None) -> list[str]:
     """The exclusion criteria these filters make, in BULK_REASONS order: what a record
     lacks (an abstract, a full text), or a language other than English, or none known. A
     filter on what a record HAS (an abstract, English, a full text) narrows the records a
     criterion reaches but is no criterion itself: excluding every English record is not a
-    screening rule. Pure."""
+    screening rule. The concepts picked (`concepts`) are the criterion only when no other
+    filter makes one: beside one, they narrow it. Pure."""
     out: list[str] = []
     if abstract is False:
         out.append("no_abstract")
@@ -128,19 +140,28 @@ def bulk_criteria(abstract: bool | None, language: str | None, fulltext: bool | 
         out.append("language_unknown")
     if fulltext is False:
         out.append("no_fulltext")
+    if not out and concepts:
+        out.append("concept")
     return out
 
 
-def bulk_reason(criteria: list[str]) -> str:
-    """The PRISMA reason a rule records: its criteria's reasons, joined. Pure."""
-    return "; ".join(BULK_REASONS[c] for c in criteria)
+def bulk_reason(criteria: list[str], concepts: list[tuple[str, str]] | None = None,
+                concept_mode: str = "any") -> str:
+    """The PRISMA reason a rule records: its criteria's reasons, joined; the concept
+    criterion names its concepts. Pure."""
+    return "; ".join(f"{BULK_REASONS[c]}: {concepts_phrase(concepts, concept_mode)}"
+                     if c == "concept" and concepts else BULK_REASONS[c] for c in criteria)
 
 
-def _scope_where(abstract: bool | None, language: str | None, fulltext: bool | None) -> str:
+def _scope_where(abstract: bool | None, language: str | None, fulltext: bool | None,
+                 concept_sql: str = "") -> str:
     """The records of `:sid` the filters hold, never a duplicate: the WHERE of the preview
-    and of the exclusion, over `ars` (article_scenarios) and `d` (literature_document)."""
+    and of the exclusion, over `ars` (article_scenarios) and `d` (literature_document).
+    `concept_sql`: the concept filter's condition (`concept_filter_sql`), its parameters
+    bound by the caller."""
     return " AND ".join(["ars.scenario_id = :sid", not_duplicate_sql("d"),
-                         *corpus_filter_conditions(abstract, language, fulltext, "d")])
+                         *corpus_filter_conditions(abstract, language, fulltext, "d"),
+                         *([concept_sql] if concept_sql else [])])
 
 
 #: The relevance gate at the scenario's threshold, read in the statement (one InitPlan).
@@ -166,9 +187,10 @@ def _unclassified(conn, scenario_id: str) -> int:
 
 
 def _preview(conn, scenario_id: str, abstract: bool | None, language: str | None,
-             fulltext: bool | None) -> dict[str, Any]:
+             fulltext: bool | None, concept: tuple[str, dict[str, Any]] = ("", {})) -> dict[str, Any]:
     """What the exclusion of these filters would do, in one statement: the records that
-    match, those it would exclude (no reviewer decision), and those it leaves alone."""
+    match, those it would exclude (no reviewer decision), and those it leaves alone.
+    `concept`: the concept filter's (condition, parameters)."""
     status = screening_status_sql("d", "ars")
     decided = reviewer_decision_sql("ars")
     row = conn.execute(text(f"""
@@ -183,8 +205,8 @@ def _preview(conn, scenario_id: str, abstract: bool | None, language: str | None
                                   AND d.language_source = 'detected') AS language_detected
         FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id
-        WHERE {_scope_where(abstract, language, fulltext)}
-    """), {"sid": scenario_id}).mappings().first() or {}
+        WHERE {_scope_where(abstract, language, fulltext, concept[0])}
+    """), {"sid": scenario_id, **concept[1]}).mappings().first() or {}
     return {k: int(row.get(k) or 0) for k in ("matching", "excludable", "kept_included",
                                                "already_excluded", "kept_votes", "relevant_now",
                                                "language_detected")}
@@ -316,17 +338,24 @@ def get_corpus_facets(scenario_id: str, threshold: float | None = None) -> dict[
 
 
 def _plan(conn, scenario_id: str, abstract: bool | None, language: str | None,
-          fulltext: bool | None, counts: bool = True) -> dict[str, Any]:
+          fulltext: bool | None, counts: bool = True, concepts: list[tuple[str, str]] | None = None,
+          concept_mode: str = "any") -> dict[str, Any]:
     """The preview of a bulk exclusion: its criteria and reason, its counts (unless
     `counts` is false: the exclusion counts what it writes), the double-blind mode, and
-    whether it can be applied now (`ready`, else `blocked`)."""
+    whether it can be applied now (`ready`, else `blocked`). `concepts` scope it to the
+    records carrying them (`concept_mode`: any or all); the caller has brought the concept
+    table up to date (`ensure_scenario_concepts`)."""
     check_filters(abstract, language, fulltext)
-    criteria = bulk_criteria(abstract, language, fulltext)
+    concepts = list(concepts or [])
+    criteria = bulk_criteria(abstract, language, fulltext, concepts)
     out: dict[str, Any] = {
         "scenario_id": scenario_id,
-        "filters": {"abstract": abstract, "language": language, "fulltext": fulltext},
-        "criteria": criteria, "reason": bulk_reason(criteria),
-        **(_preview(conn, scenario_id, abstract, language, fulltext) if counts else {}),
+        "filters": {"abstract": abstract, "language": language, "fulltext": fulltext,
+                    "concepts": [f"{t}:{lab}" for t, lab in concepts], "concept_mode": concept_mode},
+        "concept_labels": [lab for _t, lab in concepts],
+        "criteria": criteria, "reason": bulk_reason(criteria, concepts, concept_mode),
+        **(_preview(conn, scenario_id, abstract, language, fulltext,
+                    concept_filter_sql(concepts, concept_mode)) if counts else {}),
         "double_blind": _double_blind(conn, scenario_id),
         "languages_pending": 0, "ready": True, "blocked": None,
     }
@@ -346,20 +375,29 @@ def preview_bulk_exclusion(
     abstract: bool | None = Query(None, description="false: the records without an abstract"),
     language: str | None = Query(None, description="en, other or unknown"),
     fulltext: bool | None = Query(None, description="false: the records without a full text"),
+    concepts: str | None = Query(None, description="type:label items separated by |: only the records carrying them"),
+    concept_mode: str = Query("any", description="any: at least one of the concepts; all: every one"),
 ) -> dict[str, Any]:
-    """What excluding the records these filters hold would do. Writes nothing.
+    """What excluding the records these filters hold would do. Writes nothing (but the
+    concept table, brought up to date for the scenario before it counts).
 
     `excludable` is the number the exclusion writes: the matching records no reviewer has
     decided. `kept_included`, `already_excluded` and `kept_votes` (a double-blind vote or an
     arbitration without a final inclusion or exclusion) are left as they are. `relevant_now`
     says how many of the excludable records the analyses read today. `ready` is false, with
     `blocked`, when the filters make no exclusion criterion (`no_criterion`) or when the
-    scenario's languages are still being classified (`languages_pending`)."""
+    scenario's languages are still being classified (`languages_pending`). With `concepts`,
+    only the records carrying them are counted; alone, they are the criterion."""
     _get_user_scenario_or_404(scenario_id)
+    refs = parse_concept_param(concepts)
+    concept_mode = check_concept_mode(concept_mode)
+    if refs:
+        ensure_scenario_concepts(scenario_id)
     with engine.connect() as conn:
         # A short count never pays back its JIT compilation (cf. corpus_facets).
         conn.execute(text("SET LOCAL jit = off"))
-        return _plan(conn, scenario_id, abstract, language, fulltext)
+        return _plan(conn, scenario_id, abstract, language, fulltext, concepts=refs,
+                     concept_mode=concept_mode)
 
 
 class BulkExclusionIn(BaseModel):
@@ -367,6 +405,9 @@ class BulkExclusionIn(BaseModel):
     abstract: bool | None = None
     language: str | None = None
     fulltext: bool | None = None
+    #: The concept filter of the list (`type:label` items) and how it combines them.
+    concepts: list[str] | None = None
+    concept_mode: str = "any"
     #: The count the person confirmed (`excludable` of the preview): when the corpus moved
     #: meanwhile, nothing is written (409) and the answer says the new count.
     expected: int | None = None
@@ -381,18 +422,25 @@ def apply_bulk_exclusion(scenario_id: str, payload: BulkExclusionIn, request: Re
 
     Refused (nothing written): without an exclusion criterion (422), while the scenario's
     languages are being classified for a rule on the language (409), and when the number
-    of records differs from `expected` (409, with the new count)."""
+    of records differs from `expected` (409, with the new count). With `concepts`, only the
+    records carrying them are excluded; alone, they are the criterion PRISMA records."""
     _get_user_scenario_or_404(scenario_id)
     f = payload
+    refs = parse_concept_param(f.concepts)
+    concept_mode = check_concept_mode(f.concept_mode)
+    concept = concept_filter_sql(refs, concept_mode)
+    if refs:
+        ensure_scenario_concepts(scenario_id)
     by = actor_of(request)
     with engine.begin() as conn:
         conn.execute(text("SET LOCAL jit = off"))
-        plan = _plan(conn, scenario_id, f.abstract, f.language, f.fulltext, counts=False)
+        plan = _plan(conn, scenario_id, f.abstract, f.language, f.fulltext, counts=False,
+                     concepts=refs, concept_mode=concept_mode)
         if plan["blocked"] == "no_criterion":
             raise HTTPException(status_code=422, detail=coded(
                 "bulk_no_criterion",
                 "A bulk exclusion needs an exclusion criterion: no abstract, a language other "
-                "than English, an undetermined language, or no full text."))
+                "than English, an undetermined language, no full text, or concepts picked."))
         if plan["blocked"] == "languages_pending":
             raise HTTPException(status_code=409, detail=coded(
                 "bulk_languages_pending",
@@ -402,16 +450,17 @@ def apply_bulk_exclusion(scenario_id: str, payload: BulkExclusionIn, request: Re
             INSERT INTO screening_bulk_action (scenario_id, criteria, reason, double_blind, created_by)
             VALUES (:sid, CAST(:c AS jsonb), :reason, :db, :by)
             RETURNING id
-        """), {"sid": scenario_id, "c": json.dumps({**plan["filters"], "criteria": plan["criteria"]}),
+        """), {"sid": scenario_id, "c": json.dumps({**plan["filters"], "criteria": plan["criteria"],
+                                                    "concept_labels": plan["concept_labels"]}),
                "reason": plan["reason"], "db": plan["double_blind"], "by": by}).scalar())
         # The records the rule reaches, found first by a read that PostgreSQL runs in
         # parallel (a locking read cannot be): it tests every abstract of the scenario.
         ids = [int(i) for i in conn.execute(text(f"""
             SELECT ars.document_id FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
-            WHERE {_scope_where(f.abstract, f.language, f.fulltext)}
+            WHERE {_scope_where(f.abstract, f.language, f.fulltext, concept[0])}
               AND NOT {reviewer_decision_sql('ars')}
-        """), {"sid": scenario_id}).scalars().all()]
+        """), {"sid": scenario_id, **concept[1]}).scalars().all()]
         # Then ONE statement on those links alone: locked, their state kept, excluded. The
         # decision predicate is read again on the locked rows (READ COMMITTED re-checks a
         # row a concurrent decision changed), so a decision made meanwhile is never
@@ -489,7 +538,9 @@ def list_bulk_exclusions(scenario_id: str, limit: int = 20) -> dict[str, Any]:
         """), {"sid": scenario_id, "n": max(1, min(int(limit), 200))}).mappings().all()
     return {"scenario_id": scenario_id, "actions": [
         {"id": int(r["id"]), "criteria": (r["criteria"] or {}).get("criteria", []),
-         "filters": {k: (r["criteria"] or {}).get(k) for k in ("abstract", "language", "fulltext")},
+         "filters": {k: (r["criteria"] or {}).get(k)
+                     for k in ("abstract", "language", "fulltext", "concepts", "concept_mode")},
+         "concept_labels": (r["criteria"] or {}).get("concept_labels") or [],
          "reason": r["reason"], "excluded": int(r["excluded"] or 0),
          "was_relevant": int(r["was_relevant"] or 0), "double_blind": bool(r["double_blind"]),
          "created_at": r["created_at"].isoformat() if r["created_at"] else None,

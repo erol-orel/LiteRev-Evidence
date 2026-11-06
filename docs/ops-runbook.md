@@ -1347,6 +1347,18 @@ the extraction's rules (`_stop_of`, `_resume_at`); the worker's `resume_requeste
 resumes in a row that annotated nothing make the request give up until the next click. Not
 carried under a positive `CONCEPT_MAX_ARTICLES`. The map page says when a request resumes.
 
+**The concept table (`document_concepts`) is kept by the database and read again for free.**
+Three triggers on `literature_document` keep one row per article in `document_concepts_state`:
+stale at insert and whenever `concepts_json`, `pico_json`, `metadata_json`, `keywords`, `country`,
+`study_design` or `is_duplicate` changes, whoever writes it; a delete takes its rows along. The
+worker's phase `concept_index` (every cycle, no key needed, about 8 s at most) reads the stale
+articles again, newest first. After a deploy that brings a new `CONCEPT_TABLE_VERSION`
+(api/concept_table.py), the same phase first walks the library once (5,000 ids per batch) and
+records `document_concepts_v<N>` in `schema_migration`; until then, every read for a scenario
+(`GET /user-scenarios/{id}/concepts`, the corpus list with `concepts=`, the bulk exclusion with
+concepts) indexes that scenario's relevant articles itself before it counts. To see where it
+stands: `SELECT COUNT(*) FROM document_concepts_state WHERE stale`; nothing to do by hand.
+
 **A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
 dates no move: until a full score pass answers the new question, the relevant subset is still the
 old question's, and a run paid for all of it (the bill's articles that no scenario counted as
