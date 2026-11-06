@@ -164,8 +164,11 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "knowledge_graph", FREE,
               "Similarity graph", "Graphe de similarité",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+    # The map is a count of the concepts stored on each article: free to recount, dropped
+    # when the corpus moves and recomputed on read (FREE_CACHE_RESET). What it costs, one
+    # annotation per article, is the `concepts` coverage below, with its own endpoint.
     _artefact("concept_graph", "concept_graph_json", "concept_graph_generated_at",
-              "knowledge_graph", ONE_PASS,
+              "knowledge_graph", FREE,
               "Concept map", "Carte des concepts",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
     _artefact("actions", "recommended_actions_json", "actions_generated_at",
@@ -254,7 +257,7 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     _coverage("concepts", "jsonb_typeof(d.concepts_json->'concepts') = 'array'",
               OF_RELEVANT, "knowledge_graph", ONE_PASS,
               "Concepts of each paper", "Concepts de chaque article",
-              "POST /user-scenarios/{id}/outputs/rebuild", "viz",
+              "POST /user-scenarios/{id}/concept-graph/annotate", "viz",
               done=f"jsonb_typeof(d.concepts_json->'concepts') = 'array'"
                    f" OR NOT ({concepts_annotatable_sql('d')})"),
     # `n` reste le RENDEMENT : combien d'articles rapportent un paramètre (221 sur 819 sur
@@ -300,6 +303,8 @@ NOT_AN_OUTPUT = {
     "seir_observed_json": "data a reviewer uploads, not something we produce",
     "extraction_request": "the state of an extraction someone asked for, carried to its end; "
                           "its result is the extraction declared above",
+    "concept_request": "the state of a concept annotation someone asked for, carried to its end; "
+                       "its result is the concepts declared above",
 }
 
 
@@ -567,8 +572,10 @@ def _rebuild_steps(scenario_id: str, lang: str) -> dict[str, Any]:
         _precompute_user_kg(scenario_id)
 
     def _concepts() -> None:
+        # The recount only: the annotation each article lacks is the `concepts` coverage,
+        # paid on its own endpoint, never by rebuilding a free map.
         from .knowledge_graph import _precompute_concept_graph
-        _precompute_concept_graph(scenario_id, extract=True)
+        _precompute_concept_graph(scenario_id, extract=False)
 
     def _actions() -> None:
         from .actions import _generate_recommended_actions

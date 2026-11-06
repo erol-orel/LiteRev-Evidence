@@ -149,8 +149,9 @@ def test_a_corpus_that_moves_drops_what_is_free_and_dates_what_was_paid_for():
     their own tab recomputes them on finding them absent, so dropping them IS refreshing
     them.
 
-    DATE what was paid for (the clustering's written summaries, the concept map's
-    annotation pass, the recommended actions): measured in production, one article
+    DATE what was paid for (the clustering's written summaries, the recommended actions;
+    the concept map's annotation pass is stored on each article and never dropped, the map
+    itself is a free count of it): measured in production, one article
     receiving its similarity score destroyed a dozen model calls' worth of them, twice in
     four days, on two of the partners' reviews.
 
@@ -163,9 +164,10 @@ def test_a_corpus_that_moves_drops_what_is_free_and_dates_what_was_paid_for():
     from api import actions, clustering, relevance
     from api.scenario_store import FREE_CACHE_RESET, mark_corpus_moved
 
-    for column in ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json"):
+    for column in ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json",
+                   "concept_graph_json"):
         assert f"{column} = NULL" in FREE_CACHE_RESET, f"{column} costs nothing: drop it"
-    for column in ("clustering_json", "concept_graph_json", "recommended_actions_json"):
+    for column in ("clustering_json", "recommended_actions_json"):
         assert column not in FREE_CACHE_RESET, f"{column} is paid for: date it, never drop it"
 
     # The date is written by the ONE function every path goes through: the two SQL

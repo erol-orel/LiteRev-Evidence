@@ -341,7 +341,7 @@ def test_a_search_leaves_clustering_and_the_graph_to_the_pipeline_that_follows(m
     monkeypatch.setattr(R, "needs_full_score_pass", lambda sid, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
                         lambda sid, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: counts.__setitem__("kg", counts["kg"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid, **_k: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline",
                         lambda sid, lang=None, **k: counts.__setitem__("pipeline", counts["pipeline"] + 1) or "started")
     P._user_scenario_populate_jobs.pop("usr-wp08-plan", None)
@@ -379,7 +379,7 @@ def test_the_search_computes_the_maps_a_pipeline_will_not(monkeypatch):
     monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
                         lambda s, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s, **_k: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline", _launch)
 
     def _running(**steps):
@@ -436,7 +436,7 @@ def test_a_map_the_host_reaches_during_the_search_cross_encoder_stays_with_the_h
     monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
                         lambda s, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s, **_k: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline", lambda s, lang=None, **k: "already_running")
 
     def _host(**steps):
@@ -1171,7 +1171,7 @@ def _light_pipeline(monkeypatch, *, during_evidence=None):
                         {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0})
     monkeypatch.setattr(EX, "extraction_status", lambda sid: {})
     monkeypatch.setattr(P, "_clustering_docs", lambda sid, thr: ([], 0))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: None)
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid, **_k: None)
     monkeypatch.setattr(KG, "_precompute_concept_graph", lambda sid, extract=True: {})
 
     def _evidence(sid, lang, waits, reason, update_step):

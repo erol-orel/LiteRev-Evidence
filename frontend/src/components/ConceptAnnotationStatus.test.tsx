@@ -34,6 +34,27 @@ afterEach(() => {
 });
 
 describe("ConceptAnnotationStatus", () => {
+  it("says when a saved request resumes, in place of the note on the last pass", () => {
+    const req = { requested_at: null, stop: "ceiling", reason: "cost ceiling", resume_at: "2999-01-01T00:00:00+00:00",
+      remaining: 7, resumes: 0, gave_up: false };
+    const { view } = show({ n_missing_concepts: 7, request: req,
+      annotation: { status: "paused", reason: "x", annotated: 0, charged: 0, pending: 7 } });
+    const text = view.container.textContent ?? "";
+    expect(text).toContain(A.request.ceiling.split("{when}")[0]);
+    expect(text).toContain("with 7 articles left");
+    expect(text).not.toContain(A.lastPaused.split("(")[0]);
+  });
+
+  it("says when a request gave up, and says nothing of it while a pass runs", () => {
+    const req = { requested_at: null, stop: "failures", reason: null, resume_at: null, remaining: 3, resumes: 5,
+      gave_up: true };
+    const { view } = show({ n_missing_concepts: 3, request: req });
+    expect(view.container.textContent).toContain("after 5 attempts that annotated nothing");
+    view.unmount();
+    const running = show({ n_missing_concepts: 3, enriching: true, request: { ...req, gave_up: false } });
+    expect(running.view.container.textContent).not.toContain("resumes by itself");
+  });
+
   it("says nothing when every relevant article is annotated", () => {
     const { view } = show({});
     expect(view.container.textContent).toBe("");

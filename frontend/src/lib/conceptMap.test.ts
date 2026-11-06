@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ConceptGraphData, ConceptNode, ConceptType } from "./api";
 import {
-  CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter, indexTotal,
+  CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter, conceptKey, indexTotal,
 } from "./conceptMap";
 
 const ORDER: ConceptType[] = ["pathogen", "vector", "outcome", "topic"];
@@ -31,7 +31,9 @@ function map(withCounts = true): ConceptGraphData {
   };
 }
 
-const none = { hiddenTypes: new Set<ConceptType>(), hiddenNodes: new Set<number>(), minArticles: 1 };
+const none = { hiddenTypes: new Set<ConceptType>(), hiddenConcepts: new Set<string>(), minArticles: 1 };
+const AEGYPTI = "vector:Aedes aegypti";
+const ALBOPICTUS = "vector:Aedes albopictus";
 
 describe("composeConceptMap", () => {
   it("draws at most fourteen per type and says how many the index holds", () => {
@@ -47,13 +49,14 @@ describe("composeConceptMap", () => {
     expect(composeConceptMap(map(), none, ORDER).filtersActive).toBe(false);
     expect(composeConceptMap(map(), { ...none, minArticles: 3 }, ORDER).filtersActive).toBe(true);
     expect(composeConceptMap(map(), { ...none, hiddenTypes: new Set<ConceptType>(["topic"]) }, ORDER).filtersActive).toBe(true);
-    expect(composeConceptMap(map(), { ...none, hiddenNodes: new Set([1]) }, ORDER).filtersActive).toBe(true);
-    // A removed id that no longer names a node (the map was recomputed) is not a choice.
-    expect(composeConceptMap(map(), { ...none, hiddenNodes: new Set([999]) }, ORDER).filtersActive).toBe(false);
+    expect(composeConceptMap(map(), { ...none, hiddenConcepts: new Set([AEGYPTI]) }, ORDER).filtersActive).toBe(true);
+    // A concept removed by its key stays removed when it is no longer among the drawn nodes:
+    // the server excludes it from the full index.
+    expect(composeConceptMap(map(), { ...none, hiddenConcepts: new Set(["outcome:not drawn"]) }, ORDER).filtersActive).toBe(true);
   });
 
   it("applies the minimum and the removals to the index totals too", () => {
-    const f = { ...none, minArticles: 2, hiddenNodes: new Set([1]) };
+    const f = { ...none, minArticles: 2, hiddenConcepts: new Set([AEGYPTI]) };
     expect(indexTotal(map(), "vector", f)).toBe(1);        // 2 cited twice or more, minus Aedes aegypti
     expect(indexTotal(map(), "outcome", f)).toBe(25);
     const m = composeConceptMap(map(), f, ORDER);
@@ -70,17 +73,34 @@ describe("composedConceptCount", () => {
   it("counts what the export will read, types the map does not draw included", () => {
     expect(composedConceptCount(map(), none)).toBe(41);
     expect(composedConceptCount(map(), { ...none, hiddenTypes: new Set<ConceptType>(["outcome"]) })).toBe(6);
-    expect(composedConceptCount(map(), { ...none, minArticles: 2, hiddenNodes: new Set([1]) })).toBe(25 + 1 + 1);
+    expect(composedConceptCount(map(), { ...none, minArticles: 2, hiddenConcepts: new Set([AEGYPTI]) })).toBe(25 + 1 + 1);
     expect(composedConceptCount(map(false), none)).toBe(23);
   });
 });
 
 describe("composedFilter", () => {
   it("sends the user's filters, by label, never the drawn set", () => {
-    const f = { hiddenTypes: new Set<ConceptType>(["topic", "place"]), hiddenNodes: new Set([2, 999]), minArticles: 3 };
+    const f = { hiddenTypes: new Set<ConceptType>(["topic", "place"]), hiddenConcepts: new Set([ALBOPICTUS]), minArticles: 3 };
     expect(composedFilter(map(), f)).toEqual({
       exclude_types: ["place", "topic"], min_count: 3, exclude: ["vector:Aedes albopictus"],
     });
     expect(composedFilter(map(), none)).toEqual({ exclude_types: [], min_count: 1, exclude: [] });
+  });
+});
+
+describe("a removed concept is the same concept after the map is recomputed", () => {
+  it("excludes what the reviewer removed, never the concept that took its position", () => {
+    // The reviewer removes Aedes albopictus, node 2 of this computation.
+    const before = map();
+    const removed = new Set([conceptKey(before.nodes.find(n => n.id === 2)!)]);
+    // The corpus moves and the map is recomputed: the ids are positions, and node 2 is now
+    // another concept while Aedes albopictus became node 1.
+    const after = map();
+    after.nodes = after.nodes.map(n => (n.id === 1 ? { ...n, label: { en: "Aedes albopictus", fr: "Aedes albopictus" } }
+      : n.id === 2 ? { ...n, label: { en: "Culex pipiens", fr: "Culex pipiens" } } : n));
+    const f = { ...none, hiddenConcepts: removed };
+    expect(composedFilter(after, f).exclude).toEqual(["vector:Aedes albopictus"]);
+    const drawn = composeConceptMap(after, f, ORDER).byType.vector!.map(n => n.label.en);
+    expect(drawn).toEqual(["Culex pipiens"]);
   });
 });
