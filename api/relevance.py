@@ -2511,7 +2511,8 @@ _SETTINGS_BLOB_COLUMNS = ("evidence_brief_json", "evidence_brief_llm_json",
                           "variables_json", "variables_proposal_json",
                           "variables_i18n", "clustering_json", "knowledge_graph_json",
                           "concept_graph_json", "seir_projection_json", "seir_observed_json",
-                          "codebook_json", "recommended_actions_json", "extraction_request")
+                          "codebook_json", "recommended_actions_json", "extraction_request",
+                          "concept_request")
 
 
 def _blob_key(column: str) -> str:

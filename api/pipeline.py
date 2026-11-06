@@ -5917,7 +5917,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # ── Knowledge graph (cache DB) - visualisation prête ──────────────────
         try:
             update_step("knowledge_graph", "running")
-            _precompute_user_kg(scenario_id)
+            _precompute_user_kg(scenario_id, concepts=False)     # the concept map is computed below, once
             # Carte des concepts : annotation LLM (une fois par article) des articles
             # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
             # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble

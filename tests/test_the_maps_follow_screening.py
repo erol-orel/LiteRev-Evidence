@@ -62,10 +62,12 @@ def _caches(conn) -> tuple:
         dates partent avec le payload, cf. `_load_viz_cache`) ;
       - "gone"  : effacée, parce qu'elle ne coûte rien à refaire.
 
-    Suivre le corpus ne veut plus dire disparaître : le clustering porte un résumé écrit
-    par groupe et la carte des concepts une annotation par article, et un seul article
-    changeant de côté les détruisait tous les deux. Ce qui compte, et que ce fichier
-    vérifie, est qu'AUCUNE ne continue de passer pour celle du corpus actuel."""
+    Suivre le corpus ne veut plus dire disparaître pour ce qui a été payé : le clustering
+    porte un résumé écrit par groupe, et un seul article changeant de côté le détruisait.
+    La carte des concepts, elle, n'est qu'un comptage des annotations rangées sur chaque
+    article (le payé, jamais effacé) : elle est effacée et recomptée à la lecture, sans
+    appel au modèle (6 novembre 2026). Ce qui compte, et que ce fichier vérifie, est
+    qu'AUCUNE ne continue de passer pour celle du corpus actuel."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT clustering_json, clustering_generated_at,
@@ -92,7 +94,7 @@ def test_a_hand_inclusion_moves_the_three_maps(corpus):
     assert _caches(corpus) == ("fresh", "fresh", "fresh")
     r = _client().post(f"/user-scenarios/{SID}/articles/3/screen?status=included", headers=KEY)
     assert r.status_code == 200, r.text
-    assert _caches(corpus) == ("stale", "gone", "stale"), "a map still passes for the current corpus"
+    assert _caches(corpus) == ("stale", "gone", "gone"), "a map still passes for the current corpus"
     assert SID not in main._clustering_jobs, "the clustering held in memory would be served again"
 
 
@@ -111,7 +113,7 @@ def test_a_decision_is_a_move_only_when_it_crosses_the_gate(corpus):
     assert _caches(corpus) == ("fresh", "fresh", "fresh"), "a decision that moved no article dated the maps"
     # Excluding a paper that was IN (above the threshold) moves it out.
     assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=excluded", headers=KEY).status_code == 200
-    assert _caches(corpus) == ("stale", "gone", "stale")
+    assert _caches(corpus) == ("stale", "gone", "gone")
 
 
 def _moved_at(conn):
@@ -130,12 +132,12 @@ def test_an_inclusion_inside_the_gate_reorders_and_the_graph_follows(corpus):
     again."""
     c = _client()
     assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=included", headers=KEY).status_code == 200
-    assert _caches(corpus) == ("fresh", "gone", "fresh"), "the graph kept the order of before"
+    assert _caches(corpus) == ("fresh", "gone", "gone"), "the graph kept the order of before"
     assert _moved_at(corpus) is None, "a reorder dated the paid maps"
     assert SID in main._clustering_jobs, "a paid clustering was dropped for a reorder"
     _fill_caches()
     assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=pending", headers=KEY).status_code == 200
-    assert _caches(corpus) == ("fresh", "gone", "fresh")
+    assert _caches(corpus) == ("fresh", "gone", "gone")
     assert _moved_at(corpus) is None
 
 
@@ -147,7 +149,7 @@ def test_a_double_blind_agreement_and_an_arbitration_move_them_too(corpus):
     assert vote(1, "excluded", R1).status_code == 200
     assert _caches(corpus) == ("fresh", "fresh", "fresh")          # one vote decides nothing
     vote(1, "excluded", R2)
-    assert _caches(corpus) == ("stale", "gone", "stale")
+    assert _caches(corpus) == ("stale", "gone", "gone")
     _fill_caches()
     vote(2, "included", R1)
     vote(2, "excluded", R2)                               # a conflict: still pending
@@ -155,7 +157,7 @@ def test_a_double_blind_agreement_and_an_arbitration_move_them_too(corpus):
     r = c.post(f"/user-scenarios/{SID}/double-blind/resolve?article_id=2&final_status=excluded",
                headers=KEY)
     assert r.status_code == 200, r.text
-    assert _caches(corpus) == ("stale", "gone", "stale")
+    assert _caches(corpus) == ("stale", "gone", "gone")
 
 
 class _SyncThread:
@@ -189,7 +191,7 @@ def test_a_corpus_rebuild_moves_them(corpus, monkeypatch):
     """Even when the scoring that follows changes nothing: a relevant paper left the
     corpus with its link (paper 2, above the threshold)."""
     _rebuild_dropping(corpus, monkeypatch, [2])
-    assert _caches(corpus) == ("stale", "gone", "stale")
+    assert _caches(corpus) == ("stale", "gone", "gone")
 
 
 def test_a_rebuild_that_moves_only_links_outside_the_gate_keeps_them(corpus, monkeypatch):
@@ -202,7 +204,7 @@ def test_a_rebuild_that_moves_only_links_outside_the_gate_keeps_them(corpus, mon
 def test_moving_the_threshold_also_forgets_the_clustering_held_in_memory(corpus):
     r = _client().patch(f"/scenarios/{SID}/settings", json={"similarity_threshold": 0.5}, headers=KEY)
     assert r.status_code == 200, r.text
-    assert _caches(corpus) == ("stale", "gone", "stale") and SID not in main._clustering_jobs
+    assert _caches(corpus) == ("stale", "gone", "gone") and SID not in main._clustering_jobs
 
 
 def test_a_cleared_cache_is_not_resurrected_from_memory(corpus, monkeypatch):

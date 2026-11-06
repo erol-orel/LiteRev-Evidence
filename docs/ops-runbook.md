@@ -1337,6 +1337,16 @@ kind: `timeout`, `cut_off`, `unavailable`, `declined`, `cut_twice`, `unreadable`
 article list carries `error_kind` and `error`, and the panel says "X of Y relevant articles
 extracted, Z queued, W failed" with the reasons, and what the request waits for.
 
+**A concept annotation someone asked for is carried to its end the same way.** The map's paid
+pass (`POST /user-scenarios/{id}/concept-graph/annotate`) writes `scenario_settings.concept_request`
+(`stop`, `reason`, `remaining`, `resume_at`, `resumes`, `gave_up`) before it starts, and also when
+no call can start now (the answer's `request` says when it resumes). At the end of the pass
+`_settle_concept_request` clears it when nothing is left to annotate, else dates its resume with
+the extraction's rules (`_stop_of`, `_resume_at`); the worker's `resume_requested_concept_passes`
+(every 60 s) starts the due ones again. A paper is tried three times in all, then given up; five
+resumes in a row that annotated nothing make the request give up until the next click. Not
+carried under a positive `CONCEPT_MAX_ARTICLES`. The map page says when a request resumes.
+
 **A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
 dates no move: until a full score pass answers the new question, the relevant subset is still the
 old question's, and a run paid for all of it (the bill's articles that no scenario counted as

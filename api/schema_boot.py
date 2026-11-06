@@ -2026,7 +2026,8 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
       1. relance, le lendemain, le pipeline d'un scénario neuf arrêté par le plafond
          quotidien de dépense (relaunch_budget_paused_pipelines), puis redemande les textes
          intégraux en attente sur une erreur (follow_up_fulltext_errors), puis reprend les
-         extractions demandées et pas finies (resume_requested_extractions) ;
+         extractions demandées et pas finies (resume_requested_extractions), et les
+         annotations de concepts demandées (resume_requested_concept_passes) ;
       2. embède les chunks title_abstract/fulltext_section sans embedding
          (background_embedding_sql) ;
       3. extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql).
@@ -2104,6 +2105,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["extractions_resumed"] = int(resume_requested_extractions().get("started") or 0)
     except Exception as _ree:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG reprise des extractions demandées: {_ree}")
+    # The concept annotation someone asked for, carried to its end the same way.
+    try:
+        from .knowledge_graph import resume_requested_concept_passes  # lazy, as above
+        _did["concept_passes_resumed"] = int(resume_requested_concept_passes().get("started") or 0)
+    except Exception as _rcp:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des annotations de concepts demandées: {_rcp}")
 
     # ── 2. EMBEDDING ──────────────────────────────────────────────────────────
     # On embède TOUS les chunks standard sans embedding - y compris le title_abstract des
@@ -3102,6 +3109,9 @@ def _ensure_scenario_settings_table():
         # `resume_requested_extractions`). The job lives in memory: without this, a restart,
         # the daily cost ceiling or a provider outage left the rest to a second click.
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_request JSONB",
+        # The same for the concept annotation someone asked for (api/knowledge_graph.py,
+        # `resume_requested_concept_passes`).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_request JSONB",
         # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
         # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
         # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
