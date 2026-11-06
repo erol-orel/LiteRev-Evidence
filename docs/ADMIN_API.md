@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-285 routes (one per method and path), in the modules of the `api` package
+286 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -24,12 +24,16 @@ its credential) alone answer without one. The key goes in the **`X-API-Key`** he
 - the **master key**, the running service's `WRITE_API_KEY` (compared in constant time): it
   sees and does everything, as before;
 - a **user key** (`lrk_...`), issued from the admin panel (`#admin`, "Users and keys") or by
-  `POST /admin/users`: it sees the shared library and the scenarios its user owns, nothing
-  else. A scenario of another user, or one created before the keys (no owner), answers 404 to
-  it, by path, by query string (`scenario_id=`) and by request body; a route that acts on the
-  whole server (`/admin/*`, `/llm-usage`, `/gesica/*`, `/alerts/subscriptions`, ingest,
-  living review) answers 403. The lists and counts over several scenarios (the home page, the
-  Stats tab's matrices, the folders, `/activity`) keep its own. A **read-only** user key
+  `POST /admin/users`: it sees the shared library, the scenarios its user owns and the
+  built-in scenarios (GESICA, `is_system`), nothing else. A scenario of another user, or one
+  created before the keys (no owner), answers 404 to it, by path, by query string
+  (`scenario_id=`) and by request body; a built-in scenario is read by every key and changed
+  by the master key only (any other method than a read, and a GET that asks a recomputation,
+  answers 403 to a user key: `scenario_refusal` in `api/core.py`); a route that acts on the
+  whole server (`/admin/*`, `/llm-usage`, `/gesica/living-review/trigger`,
+  `/alerts/subscriptions`, ingest, living review) answers 403. The lists and counts over
+  several scenarios (the home page, the Stats tab's matrices, the folders, `/activity`) keep
+  its own, and the list of the built-ins (`/gesica/scenarios`) holds them all. A **read-only** user key
   (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
   that asks a recomputation. A plain GET that would produce on a cache miss what it shows
   (the recommended actions, the variables or the cluster summaries in the other language, the

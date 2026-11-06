@@ -3786,22 +3786,26 @@ export async function fetchDoubleBlindConflicts(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Retourne true si l'ID est un scénario utilisateur (préfixe "usr-").
- * Utilisé pour router vers /user-scenarios/... au lieu de /gesica/scenarios/...
+ * Retourne true si l'ID est un scénario utilisateur (préfixe "usr-"), false pour un scénario
+ * du catalogue (GESICA). It says what the scenario is (a user's search, or a catalogue entry
+ * with its own description and keywords), never which URL to call: that is `scenarioBase`.
  */
 export function isUserScenario(scenarioId: string): boolean {
   return scenarioId.startsWith('usr-');
 }
 
 /**
- * Retourne le préfixe d'URL correct selon le type de scénario.
- * - Scénario GESICA : /gesica/scenarios
- * - Scénario utilisateur : /user-scenarios
+ * The URL prefix of a scenario's routes: `/user-scenarios`, for every scenario. A built-in
+ * (GESICA) scenario was sent to `/gesica/scenarios`, where about twenty of the seventy-odd
+ * paths built here existed: its extraction, codebook, geography, pooled estimates, variables
+ * register, readiness strip, double-blind queue, corpus facets and bulk exclusions answered
+ * 404 (audit A7-10). The `/user-scenarios` routes resolve a built-in by id like any scenario,
+ * and every key reads one (api/core.py, `scenario_refusal`). The old prefix still answers, by
+ * a 307 to this one (api/gesica_routes.py), for the links saved from it. The argument stays
+ * so that each call names the scenario it builds a URL for.
  */
-function scenarioBase(scenarioId: string): string {
-  return isUserScenario(scenarioId)
-    ? `${API_BASE_URL}/user-scenarios`
-    : `${API_BASE_URL}/gesica/scenarios`;
+function scenarioBase(_scenarioId: string): string {
+  return `${API_BASE_URL}/user-scenarios`;
 }
 
 // ─── Types user-scenarios ─────────────────────────────────────────────────────
@@ -5552,9 +5556,8 @@ async function _exportResponse(
 // selection cannot judge (outside the capped clustering, or with no extracted concepts).
 // They are kept unless `unassigned: "exclude"` says otherwise.
 //
-// These four go to /user-scenarios directly rather than through `scenarioBase`: that is
-// the only prefix the routes are registered under, and the lookup behind them resolves a
-// system scenario by id just as well, so the gesica prefix would only produce a 404.
+// These four go to /user-scenarios directly, the prefix `scenarioBase` gives every scenario:
+// the lookup behind them resolves a built-in scenario by id just as well.
 
 export interface SubsetSelection {
   clusters?: number[];

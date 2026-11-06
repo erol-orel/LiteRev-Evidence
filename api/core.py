@@ -1057,7 +1057,10 @@ def require_admin_key(request: Request, x_admin_key: str | None = Header(default
 #    it sees the shared library and the scenarios it owns (`user_scenarios.owner_user_id`),
 #    nothing else, and the routes that act on the whole server stay the master's.
 # The scenarios created before the keys have no owner: the master key alone sees them, until
-# the admin panel hands one to a user. /health stays open (the deploy and the monitors read
+# the admin panel hands one to a user. The built-in scenarios (`is_system`, the GESICA
+# catalogue) are the exception: shared showcases, every valid key reads them (the master, a
+# user's, a read-only one) and only the master key changes them (`scenario_refusal`).
+# /health stays open (the deploy and the monitors read
 # it), and the admin routes keep their own key (X-Admin-Key), gated before this one.
 
 def access_gate_enabled() -> bool:
@@ -1081,7 +1084,8 @@ MASTER_CALLER = Caller("master")
 USER_KEY_PREFIX = "lrk_"
 _ACCESS_CACHE_TTL_S = 30.0
 _user_keys: dict[str, tuple[float, Caller | None]] = {}
-_scenario_owners: dict[str, tuple[float, str | None]] = {}
+#: scenario id -> (expiry, owner's id or None, is a built-in scenario).
+_scenario_owners: dict[str, tuple[float, str | None, bool]] = {}
 _access_lock = threading.Lock()
 
 
@@ -1147,25 +1151,33 @@ def _resolve_caller_without_flag(digest: str) -> Caller | None:
     return Caller("user", row[0], row[1]) if row else None
 
 
-def scenario_owner(scenario_id: str) -> tuple[bool, str | None]:
-    """(the scenario exists among the user scenarios, its owner's id or None). An owner found
-    is kept 30 s; an absence is not kept, so a scenario just created is seen at once."""
+def scenario_record(scenario_id: str) -> tuple[bool, str | None, bool]:
+    """(the scenario exists among the user scenarios, its owner's id or None, it is a built-in
+    scenario: `is_system`, the GESICA catalogue). A scenario found is kept 30 s; an absence is
+    not kept, so a scenario just created is seen at once."""
     now = time.time()
     with _access_lock:
         hit = _scenario_owners.get(scenario_id)
     if hit and hit[0] > now:
-        return True, hit[1]
+        return True, hit[1], hit[2]
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("SELECT owner_user_id FROM user_scenarios WHERE id = :id"),
-                               {"id": scenario_id}).first()
+            row = conn.execute(text(
+                "SELECT owner_user_id, COALESCE(is_system, FALSE) FROM user_scenarios WHERE id = :id"),
+                {"id": scenario_id}).first()
     except Exception:                                        # noqa: BLE001
-        return False, None
+        return False, None, False
     if row is None:
-        return False, None
+        return False, None, False
     with _access_lock:
-        _scenario_owners[scenario_id] = (now + _ACCESS_CACHE_TTL_S, row[0])
-    return True, row[0]
+        _scenario_owners[scenario_id] = (now + _ACCESS_CACHE_TTL_S, row[0], bool(row[1]))
+    return True, row[0], bool(row[1])
+
+
+def scenario_owner(scenario_id: str) -> tuple[bool, str | None]:
+    """(the scenario exists among the user scenarios, its owner's id or None)."""
+    exists, owner, _system = scenario_record(scenario_id)
+    return exists, owner
 
 
 def caller_of(request: Request | None) -> Caller:
@@ -1196,22 +1208,43 @@ def actor_name_sql(column: str) -> str:
 
 
 def caller_owns(caller: Caller, scenario_id: str | None) -> bool:
+    """May this caller change this scenario: the master key always, a user key its own. A
+    built-in scenario belongs to no user, even one the admin panel once handed over: only the
+    master key changes it (`scenario_refusal`)."""
     if caller.kind == "master" or not scenario_id:
         return caller.kind == "master" or not scenario_id
-    exists, owner = scenario_owner(str(scenario_id))
-    return exists and owner == caller.user_id
+    exists, owner, system = scenario_record(str(scenario_id))
+    return exists and not system and owner == caller.user_id
 
 
-def require_scenario_access(request: Request | None, scenario_id: str | None) -> None:
+def caller_may_read(caller: Caller, scenario_id: str | None) -> bool:
+    """May this caller read this scenario: what it owns (`caller_owns`), and every built-in
+    scenario, which every valid key reads."""
+    if caller_owns(caller, scenario_id):
+        return True
+    exists, _owner, system = scenario_record(str(scenario_id))
+    return exists and system
+
+
+def require_scenario_access(request: Request | None, scenario_id: str | None, *,
+                            writes: bool = False) -> None:
     """For a scenario named in a request BODY (the gate reads paths and query strings only):
-    404 for a user that does not own it, as if it did not exist."""
-    if scenario_id and not caller_owns(caller_of(request), str(scenario_id)):
+    404 for a user that may not read it, as if it did not exist. A route that only reads it (a
+    question to the assistant, the facets of a search) lets a built-in scenario pass; one that
+    `writes` what the scenario holds (its alert subscriptions) leaves a built-in to the master
+    key (403, `BUILT_IN_REFUSAL`)."""
+    if not scenario_id:
+        return
+    caller = caller_of(request)
+    if not caller_may_read(caller, str(scenario_id)):
         raise HTTPException(status_code=404, detail="Scenario not found")
+    if writes and not caller_owns(caller, str(scenario_id)):
+        raise HTTPException(status_code=403, detail=BUILT_IN_REFUSAL)
 
 
 def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = None,
                           scenario_id: str | None = None, param: str = "visible_uid",
-                          ) -> tuple[str, dict[str, Any]]:
+                          system: str | None = None) -> tuple[str, dict[str, Any]]:
     """The one condition that keeps, of what a list or a count reads over SEVERAL scenarios,
     the scenarios this caller may see: (SQL to AND into a WHERE or a JOIN, its parameters).
 
@@ -1222,6 +1255,10 @@ def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = N
     another user's, nor those made before the keys (no owner). The shared library is the
     documents, which this condition never touches.
 
+    `system`, with `owner`, names the column that marks a built-in scenario
+    (`user_scenarios.is_system`): every key reads the built-ins (`scenario_refusal`), so a
+    list that holds them keeps them for a user key too.
+
     Every route that counts or lists over several scenarios at once goes through here, so
     that the rule is written once (`tests/test_a_user_counts_only_its_own_scenarios.py`)."""
     caller = who if isinstance(who, Caller) else caller_of(who)
@@ -1229,14 +1266,20 @@ def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = N
         return "TRUE", {}
     if (owner is None) == (scenario_id is None):
         raise ValueError("visible_scenarios_sql: name exactly one of owner= or scenario_id=")
+    if system is not None and owner is None:
+        raise ValueError("visible_scenarios_sql: system= goes with owner=")
+    if system is not None:
+        return f"({owner} = :{param} OR COALESCE({system}, FALSE))", {param: caller.user_id}
     if owner is not None:
         return f"{owner} = :{param}", {param: caller.user_id}
     return (f"{scenario_id} IN (SELECT id FROM user_scenarios WHERE owner_user_id = :{param})",
             {param: caller.user_id})
 
 
-#: A scenario's own routes, under either prefix; `by-owner` is a list, not a scenario.
-_SCENARIO_PATH = re.compile(r"^/(?:user-scenarios|scenarios)/([^/]+)(?:/.*)?$")
+#: A scenario's own routes, under any of its prefixes (`/gesica/scenarios/{id}/...` is the
+#: built-ins' older family, kept for the links people saved); `by-owner` is a list, not a
+#: scenario.
+_SCENARIO_PATH = re.compile(r"^/(?:user-scenarios|scenarios|gesica/scenarios)/([^/]+)(?:/.*)?$")
 _NOT_A_SCENARIO = frozenset({"by-owner"})
 #: What a user key may call besides its scenarios' routes: the shared library, the helpers of
 #: a new search, its own lists (filtered by their handlers) and the assistant. Everything else
@@ -1293,11 +1336,50 @@ def may_spend() -> bool:
     return not _read_only_request.get()
 
 
+#: The answer to a key that is not the master's and asks to change a built-in scenario.
+BUILT_IN_REFUSAL = ("Built-in scenarios are shared showcases: every key reads them, only the "
+                    "master key changes them.")
+#: The requests that read a built-in scenario without being a GET: a question to the assistant,
+#: an export of articles named in the body, a subset previewed or exported, a SEIR projection
+#: with other parameters. Each writes nothing the scenario holds; any other method is a write.
+_BUILT_IN_POST_READS = re.compile(
+    r"^/(?:user-scenarios|gesica/scenarios|scenarios)/[^/]+/"
+    r"(?:rag|articles/export|subset/preview|subset/export|seir/projection)$")
+#: The query flags that make a GET recompute and store what everyone is served (the concept
+#: map's `refresh`, the clustering's `force_refresh`...): on a built-in, a write.
+_RECOMPUTE_FLAGS = ("refresh", "force_refresh")
+_TRUE_FLAG = frozenset({"1", "true", "yes", "on"})
+
+
+def _changes_a_scenario(method: str, path: str, query: Any) -> bool:
+    """Would this request change the scenario its path names, or what everyone is served of it?
+    Every method but a read, except the reads sent as POST (`_BUILT_IN_POST_READS`), and a read
+    that asks for a recomputation (`_RECOMPUTE_FLAGS`)."""
+    if method in _READ_METHODS:
+        return any(str(query.get(f) or "").strip().lower() in _TRUE_FLAG for f in _RECOMPUTE_FLAGS)
+    return not (method == "POST" and _BUILT_IN_POST_READS.match(path))
+
+
+def scenario_refusal(caller: Caller, scenario_id: str, method: str, path: str,
+                     query: Any) -> tuple[int, str] | None:
+    """The one rule of a scenario's routes, for a key that is not the master's (the master
+    passes before): a built-in scenario (`is_system`) is read by every valid key and changed by
+    the master key only (403, `BUILT_IN_REFUSAL`); a user's scenario is its owner's, and does
+    not exist for anyone else (404)."""
+    exists, owner, system = scenario_record(scenario_id)
+    if exists and system:
+        return (403, BUILT_IN_REFUSAL) if _changes_a_scenario(method, path, query) else None
+    if exists and owner is not None and owner == caller.user_id:
+        return None
+    return 404, "Scenario not found"
+
+
 def access_refusal(request: Request) -> tuple[int, str] | None:
     """Why the gate refuses this request, as (status, detail), or None; on a pass, the caller
     goes to `request.state.caller`. 401 without a valid key; for a user key, 404 on a scenario
     it does not own (a scenario of another user does not exist for it) and 403 on a route that
-    acts on the whole server."""
+    acts on the whole server. A built-in scenario is read by every key and changed by the master
+    key only (`scenario_refusal`)."""
     ip = client_ip(request)
     if user_key_failures.blocked(ip):
         return 429, "Too many refused keys; try again later."
@@ -1312,12 +1394,20 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
     if caller.read_only and method not in _READ_METHODS:
         return 403, READ_ONLY_REFUSAL
     query = request.query_params
+    # A scenario named in the query string: a read may name a built-in one (a count, a list of
+    # batches); any other method changes what the scenario holds (its alert subscriptions), which
+    # for a built-in is the master key's.
     for name in ("scenario_id", "sid"):
-        if query.get(name) and not caller_owns(caller, query.get(name)):
+        sid = query.get(name)
+        if not sid:
+            continue
+        if not caller_may_read(caller, sid):
             return 404, "Scenario not found"
+        if method not in _READ_METHODS and not caller_owns(caller, sid):
+            return 403, BUILT_IN_REFUSAL
     m = _SCENARIO_PATH.match(path)
     if m and m.group(1) not in _NOT_A_SCENARIO:
-        return None if caller_owns(caller, m.group(1)) else (404, "Scenario not found")
+        return scenario_refusal(caller, m.group(1), method, path, query)
     if any(meth == method and rx.match(path) for meth, rx in _USER_ROUTES):
         return None
     if query.get("scenario_id") and any(meth == method and rx.match(path)

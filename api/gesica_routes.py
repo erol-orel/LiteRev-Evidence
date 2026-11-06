@@ -6,13 +6,13 @@ tools and tests.
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, quote, urlencode
 
-from fastapi import Depends, Query, Request
+from fastapi import Depends, HTTPException, Query, Request
 from fastapi import UploadFile, File
 from fastapi.responses import RedirectResponse
 
-from .core import app, require_api_key, require_api_key_if_forced, require_api_key_if_refresh
+from .core import _route_path, app, require_api_key, require_api_key_if_forced, require_api_key_if_refresh
 from .gesica import _get_db_gesica_scenario_or_404
 from .clustering import get_user_scenario_clustering, get_user_scenario_clustering_status
 from .knowledge_graph import (_KG_MAX_NODES, KG_DEFAULT_K, KG_DEFAULT_NODES, KG_MAX_K,
@@ -219,3 +219,32 @@ del _alias_path, _alias_target, _alias_extra
 
 # The root alias `GET /gesica/scenarios/{id}` (the detail under a second name) is gone:
 # no caller, the screen reads `/detail` (audit A7-24, WP-16).
+
+
+# ─── Every other old URL of a built-in: 307 to the same path under /user-scenarios ─────
+# The interface reaches every scenario, a built-in one included, through the
+# `/user-scenarios/{id}/...` family (frontend `scenarioBase`), whose handlers resolve a built-in
+# by id like any scenario, and whose access rule lets every key read it (api/core.py,
+# `scenario_refusal`). It used to send a built-in to `/gesica/scenarios/{id}/...`, where about
+# twenty of the seventy-odd paths it builds existed: extraction, codebook, geography, pooled
+# estimates, the variables register, the readiness strip, the double blind's queue, the corpus
+# facets and the bulk exclusions answered 404 there (audit A7-10). The routes above keep
+# answering as they did; any other GET under the old prefix answers 307 to its twin, so that a
+# link saved from the old family, or a tab still open on the previous interface, opens. This
+# route is registered after every other `/gesica/scenarios/...` route (the modules that declare
+# them are imported before this one: api/__init__.py), so it never shadows one of them.
+
+def _user_scenarios_location(path: str, scenario_id: str, rest: str) -> str:
+    """The twin of `path` under /user-scenarios, RELATIVE to `path` (nginx serves the API
+    under `/api/`, which uvicorn never sees): up to the API's root, then down again."""
+    up = "../" * (path.count("/") - 1)
+    return f"{up}user-scenarios/{quote(scenario_id, safe='')}/{quote(rest, safe='/')}"
+
+
+@app.get("/gesica/scenarios/{scenario_id}/{rest:path}", response_class=RedirectResponse,
+         include_in_schema=False)
+def redirect_builtin_to_user_scenarios(scenario_id: str, rest: str, request: Request) -> RedirectResponse:
+    """307 to `/user-scenarios/{scenario_id}/{rest}`, with the same query string."""
+    if not rest:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return _redirect_307(request, _user_scenarios_location(_route_path(request), scenario_id, rest), {})

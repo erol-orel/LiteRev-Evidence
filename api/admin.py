@@ -1033,7 +1033,8 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
 @app.get("/admin/scenario-owners", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def list_scenario_owners() -> dict[str, Any]:
     """Every user scenario with its owner (None: the master key's alone), for the panel's
-    hand-over list. System scenarios (GESICA) stay the master key's and are not listed."""
+    hand-over list. System scenarios (GESICA) are not listed: every key reads them and only the
+    master key changes them, so there is nothing to hand over."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT id, name, owner_user_id, created_at FROM user_scenarios
@@ -1061,7 +1062,10 @@ async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, An
             if user_id and not conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"),
                                             {"id": user_id}).first():
                 return "no_user"
-            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"),
+            # Never a built-in scenario: it belongs to no user, every key reads it and only
+            # the master key changes it (api/core.py, `scenario_refusal`).
+            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id "
+                                  "AND COALESCE(is_system, FALSE) = FALSE"),
                              {"u": user_id, "id": scenario_id}).rowcount
             return "ok" if n else "no_scenario"
     outcome = await run_in_threadpool(_set)

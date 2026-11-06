@@ -121,7 +121,9 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
     # Une ancienne clé de préréglage s'enregistre sous l'identifiant d'aujourd'hui : aucune
     # ligne nouvelle ne nomme un scénario par un nom qu'il ne porte plus.
     scenario_id = canonical_scenario_id(payload.scenario_id)
-    require_scenario_access(request, scenario_id)   # une clé d'utilisateur : ses scénarios
+    # Une clé d'utilisateur : ses scénarios ; un scénario intégré, à la clé maîtresse (sa liste
+    # d'abonnés est partagée).
+    require_scenario_access(request, scenario_id, writes=True)
     email = _clean_email(payload.email) or payload.email
     with engine.begin() as conn:
         _ensure_alert_subscription(conn, email, scenario_id, payload.frequency)
