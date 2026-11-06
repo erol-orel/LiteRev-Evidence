@@ -5,6 +5,7 @@ import { errorText, hasApiKey, startConceptAnnotation } from "../lib/api";
 import type { ConceptGraphData } from "../lib/api";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import { conceptRequestSentence } from "../lib/conceptMap";
+import { DATE_TIME, formatDate } from "../lib/formatDate";
 
 /** Where the concept annotation stands: how many relevant articles are not annotated yet, how many
  *  cannot be, and a button to run the pass. Reading the map never starts it: it is paid, and it
@@ -21,7 +22,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
   const givenUp = data.n_concepts_given_up ?? 0;
   // A request someone made is saved and resumes by itself: its sentence replaces the note on
   // the last pass, which only described this server process.
-  const when = (iso: string) => new Date(iso).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" });
+  const when = (iso: string) => formatDate(iso, lang, DATE_TIME);
   const requestLine = conceptRequestSentence(data.request, !!data.enriching,
     data.request?.remaining ?? missing, T, when);
   const paused = !data.enriching && !requestLine && data.annotation?.status === "paused";
