@@ -15,8 +15,8 @@ from fastapi.responses import RedirectResponse
 from .core import app, require_api_key, require_api_key_if_forced, require_api_key_if_refresh
 from .gesica import _get_db_gesica_scenario_or_404
 from .clustering import get_user_scenario_clustering, get_user_scenario_clustering_status
-from .knowledge_graph import (_KG_MAX_NODES, get_user_scenario_concept_graph_payload,
-                              get_user_scenario_knowledge_graph)
+from .knowledge_graph import (_KG_MAX_NODES, KG_DEFAULT_K, KG_DEFAULT_NODES, KG_MAX_K,
+                              get_user_scenario_concept_graph_payload, get_user_scenario_knowledge_graph)
 from .double_blind import get_user_scenario_conflicts, get_user_scenario_kappa
 from .review import (
     extract_user_scenario_article_pico,
@@ -155,11 +155,12 @@ def get_knowledge_graph(
     # Les mêmes bornes que la jumelle : l'alias appelait `_compute_user_kg` directement,
     # donc sans le cache ni les bornes, et un `max_nodes=20000` recalculait une matrice
     # n x n à chaque appel.
-    max_nodes: int = Query(400, ge=10, le=_KG_MAX_NODES),
-    min_similarity: float = Query(0.35, ge=0.0, le=1.0),
+    max_nodes: int = Query(KG_DEFAULT_NODES, ge=10, le=_KG_MAX_NODES),
+    min_similarity: float = Query(0.0, ge=0.0, le=1.0),
+    k: int = Query(KG_DEFAULT_K, ge=1, le=KG_MAX_K),
 ) -> dict[str, Any]:
     """Delegue a la route user-scenario, qui sert le cache et borne les parametres."""
-    return get_user_scenario_knowledge_graph(scenario_id, max_nodes, min_similarity)
+    return get_user_scenario_knowledge_graph(scenario_id, max_nodes, min_similarity, k)
 
 
 @app.get("/gesica/scenarios/{scenario_id}/concept-graph")

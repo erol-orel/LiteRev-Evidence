@@ -25,40 +25,159 @@ from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
 # ─── KNOWLEDGE GRAPH (réseau de similarité sémantique) ───────────────────────
+#
+# The articles of the relevant set as nodes, each linked to its k nearest neighbours by
+# the cosine of their embeddings.
+#
+# A link used to join every pair of drawn articles at cosine >= 0.35. The drawn articles
+# are the most relevant ones of a single topic, so nearly every pair passed: 400 nodes and
+# about 80,000 links, one connected component, the same degree for every node, and "hub
+# articles" that were the first five by relevance. A nearest-neighbour graph says
+# something about each article whatever the corpus's overall cosine level: these are the
+# k articles it is most like. The positions come from a force layout of those links,
+# computed here once, seeded by the similarity itself, so the drawing is the same at every
+# opening and two articles side by side are linked or share neighbours.
 
 #: Plafond de nœuds du graphe. La similarité est calculée par une matrice n × n : 1 000
 #: nœuds font un million de paires, ce qui tient ; 20 000 en font quatre cents millions,
 #: ce qui ne tient pas. `max_nodes` était un paramètre de requête sans borne.
 _KG_MAX_NODES = int(os.getenv("KG_MAX_NODES", "1000") or 1000)
-
-# Mots vides (EN + FR + remplissage scientifique) pour étiqueter les communautés
-# thématiques à partir des titres d'articles.
-_KG_STOPWORDS: set[str] = {
-    # anglais courant
-    "the", "and", "for", "with", "from", "this", "that", "study", "studies",
-    "using", "based", "between", "among", "during", "after", "before", "into",
-    "their", "these", "those", "which", "while", "about", "versus", "over",
-    "analysis", "review", "systematic", "meta", "trial", "trials", "randomized",
-    "randomised", "controlled", "results", "methods", "patients", "patient",
-    "outcomes", "outcome", "associated", "association", "effect", "effects",
-    "evaluation", "assessment", "comparison", "clinical", "data", "report",
-    "case", "cases", "cohort", "prospective", "retrospective", "evidence",
-    # français courant
-    "les", "des", "une", "dans", "pour", "avec", "sur", "par", "aux", "leur",
-    "étude", "analyse", "revue", "résultats", "méthode", "méthodes",
-    "effet", "effets", "entre", "chez", "selon", "lors",
-}
+#: Articles drawn by default: the route's default and the graph the cache holds.
+KG_DEFAULT_NODES = 400
+#: Links per article (the `k` of the k nearest neighbours): the default, and the bound of
+#: the query parameter. The cache keeps every article's KG_MAX_K nearest neighbours, so
+#: any k up to it is served from the cache without reading a vector again.
+KG_DEFAULT_K = 5
+KG_MAX_K = 15
+#: The payload's version. A graph cached under another one (the all-pairs graph, without
+#: positions) is computed again rather than served.
+KG_VERSION = 2
+#: Hub articles listed: the most connected by weighted degree.
+KG_HUBS = 5
 
 
-def _kg_cluster_label(titles: list[str], top_k: int = 3) -> str:
-    """Étiquette thématique d'une communauté : termes les plus fréquents des titres."""
-    from collections import Counter
-    cnt: Counter = Counter()
-    for t in titles:
-        for tok in re.findall(r"[a-zàâäéèêëïîôöùûüç]{4,}", (t or "").lower()):
-            if tok not in _KG_STOPWORDS:
-                cnt[tok] += 1
-    return ", ".join(w for w, _ in cnt.most_common(top_k))
+def _kg_neighbours(sim: Any, k_max: int) -> tuple[Any, Any]:
+    """Each row's `k_max` nearest neighbours: (indices, cosines), both n × k, the nearest
+    first, ties broken by the lower index so the answer does not depend on the sort. The
+    diagonal (an article and itself) is never a neighbour. Fewer columns when n - 1 < k_max."""
+    import numpy as np
+    n = sim.shape[0]
+    k = max(0, min(int(k_max), n - 1))
+    if k == 0:
+        return np.zeros((n, 0), dtype=np.int64), np.zeros((n, 0), dtype=np.float32)
+    s = np.array(sim, dtype=np.float32, copy=True)
+    np.fill_diagonal(s, -np.inf)
+    if k < n - 1:
+        cand = np.argpartition(-s, k - 1, axis=1)[:, :k]
+    else:                                              # everyone else; the diagonal sorts last
+        cand = np.argsort(-s, axis=1, kind="stable")[:, :k]
+    cand = np.sort(cand, axis=1)                       # lower index first among equals
+    w = np.take_along_axis(s, cand, axis=1)
+    order = np.argsort(-w, axis=1, kind="stable")
+    return np.take_along_axis(cand, order, axis=1), np.take_along_axis(w, order, axis=1)
+
+
+def _kg_pairs(knn_idx: list[list[int]], knn_w: list[list[float]], k: int,
+              floor: float = 0.0) -> list[tuple[int, int, float]]:
+    """The links at `k`: i and j are linked when one is among the other's k nearest
+    neighbours (and their cosine reaches `floor`), each pair once, as (i, j, cosine) with
+    i < j, sorted. At most n × k links, whatever the corpus."""
+    seen: dict[tuple[int, int], float] = {}
+    for i, (row, ws) in enumerate(zip(knn_idx, knn_w, strict=True)):
+        for j, w in zip(row[:k], ws[:k], strict=True):
+            if w < floor or i == j:
+                continue
+            seen[(min(i, j), max(i, j))] = float(w)
+    return [(i, j, w) for (i, j), w in sorted(seen.items())]
+
+
+def _kg_layout_iterations(n: int) -> int:
+    """A few hundred passes up to 400 nodes; fewer above, where each pass costs n²."""
+    return int(max(100, min(300, 300 * 400 / max(n, 1))))
+
+
+def _kg_layout(sim: Any, pairs: list[tuple[int, int, float]], iterations: int | None = None) -> Any:
+    """Positions in the unit square, n × 2, by a force layout (Fruchterman-Reingold) of the
+    links: linked articles pull together, every pair pushes apart, a weak pull to the centre
+    keeps separate pieces in sight.
+
+    DETERMINISTIC: no random start. The start is the classical multidimensional scaling of
+    the cosine matrix (its two leading eigenvectors, signs fixed), so similar articles
+    already start side by side and the same corpus always gives the same drawing."""
+    import numpy as np
+    n = sim.shape[0]
+    if n == 0:
+        return np.zeros((0, 2))
+    if n == 1:
+        return np.array([[0.5, 0.5]])
+    g = np.asarray(sim, dtype=np.float64)
+    g = g - g.mean(axis=0, keepdims=True) - g.mean(axis=1, keepdims=True) + g.mean()
+    vals, vecs = np.linalg.eigh(g)
+    pos = vecs[:, -2:][:, ::-1] * np.sqrt(np.clip(vals[-2:][::-1], 1e-12, None))
+    for c in range(2):                                 # an eigenvector's sign is arbitrary
+        if pos[int(np.argmax(np.abs(pos[:, c]))), c] < 0:
+            pos[:, c] *= -1
+    span = pos.max(axis=0) - pos.min(axis=0)
+    span[span == 0] = 1.0
+    pos = (pos - pos.min(axis=0)) / span
+    # Identical vectors would start on one point and never part: a fixed tiny offset.
+    pos = pos + (np.arange(n)[:, None] * np.array([0.6180339887, 0.7548776662]) % 1.0) * 1e-3
+    pos = pos.astype(np.float32)
+
+    if pairs:
+        src = np.array([p[0] for p in pairs], dtype=np.int64)
+        dst = np.array([p[1] for p in pairs], dtype=np.int64)
+        wts = np.array([max(p[2], 0.05) for p in pairs], dtype=np.float32)[:, None]
+    ideal = np.float32(1.0 / np.sqrt(n))               # the ideal link length in a unit square
+    iters = _kg_layout_iterations(n) if iterations is None else max(1, int(iterations))
+    temp = 0.1
+    cool = temp / (iters + 1)
+    ideal2 = ideal * ideal
+    for _ in range(iters):
+        # Repulsion k²/d along each pair, summed for each node without an n × n × 2 array:
+        # sum_j (k²/d²)(x_i - x_j) = x_i · rowsum - (R @ x), d² by the expansion |x|² + |y|² - 2x·y.
+        sq = (pos * pos).sum(axis=1)
+        d2 = sq[:, None] + sq[None, :] - np.float32(2.0) * (pos @ pos.T)
+        np.maximum(d2, np.float32(1e-6), out=d2)
+        rep = ideal2 / d2
+        np.fill_diagonal(rep, 0.0)
+        disp = pos * rep.sum(axis=1)[:, None] - rep @ pos
+        if pairs:                                                                 # attraction d²/k
+            e = pos[src] - pos[dst]
+            f = e * (np.sqrt((e * e).sum(axis=1)) / ideal)[:, None] * wts
+            for c in range(2):
+                disp[:, c] += np.bincount(dst, f[:, c], n) - np.bincount(src, f[:, c], n)
+        disp -= (pos - np.float32(0.5)) * np.float32(2.0)                           # the centre
+        length = np.sqrt((disp * disp).sum(axis=-1))[:, None]
+        length[length == 0] = 1.0
+        pos = pos + disp / length * np.minimum(length, np.float32(temp))
+        temp -= cool
+    span = pos.max(axis=0) - pos.min(axis=0)
+    span[span == 0] = 1.0
+    return (pos - pos.min(axis=0)) / span
+
+
+def _kg_empty(scenario_id: str, min_similarity: float, n_total: int, k: int,
+              counts: dict | None, max_nodes: int | None) -> dict[str, Any]:
+    """The full payload's shape with nothing in it: the interface and the scripts read
+    n_nodes/n_edges/n_clusters without a special case."""
+    return _kg_select({"version": KG_VERSION, "scenario_id": scenario_id, "nodes": [],
+                       "_knn": {"k_max": KG_MAX_K, "idx": [], "w": []},
+                       **_kg_counts(n_total, 0, counts, max_nodes)}, k, min_similarity)
+
+
+def _kg_counts(n_total: int, n_drawn: int, counts: dict | None, max_nodes: int | None) -> dict[str, Any]:
+    """What the graph draws of what: `n_relevant` articles pass the gate, `n_total` of them
+    can be drawn (an abstract and an embedding), `n_not_drawable` cannot (and
+    `n_included_not_drawable` of those were included by hand), `n_capped` could be but the
+    `max_nodes` cap left them out."""
+    c = counts or {}
+    relevant = int(c.get("relevant", n_total) or 0)
+    return {"n_total": int(n_total), "n_relevant": relevant,
+            "n_not_drawable": max(0, relevant - int(n_total)),
+            "n_included_not_drawable": int(c.get("included_not_drawable", 0) or 0),
+            "n_capped": max(0, int(n_total) - int(n_drawn)),
+            "max_nodes": int(max_nodes) if max_nodes is not None else None}
 
 
 def _build_knowledge_graph(
@@ -66,149 +185,214 @@ def _build_knowledge_graph(
     rows: list,
     min_similarity: float,
     n_total: int,
+    *,
+    k: int = KG_DEFAULT_K,
+    counts: dict | None = None,
+    max_nodes: int | None = None,
 ) -> dict[str, Any]:
     """
-    Construit un graphe de connaissance à partir d'articles + embeddings.
+    Construit le graphe de similarité à partir d'articles + embeddings.
 
-    Nœuds = articles ; taille = centralité (degré) ; couleur = communauté thématique.
-    Arêtes = paires d'articles dont la similarité cosinus des embeddings ≥ min_similarity.
-    Communautés = détection greedy ; chacune reçoit une étiquette de mots-clés (titres).
-    `n_total` = nombre total d'articles éligibles (pour signaler un éventuel sous-ensemble).
+    Nœuds = articles, posés par une disposition de forces (`_kg_layout`) ; arêtes = les k
+    plus proches voisins de chaque article (cosinus), symétrisées et dédoublonnées ;
+    `min_similarity` est un plancher optionnel sur ces liens (0 : aucun). Le résultat porte
+    aussi les KG_MAX_K plus proches voisins de chaque article (`_knn`) : `_kg_select` en
+    tire le graphe d'un autre k sans relire un seul vecteur. Les groupes (couleurs) ne sont
+    PAS calculés ici : ils viennent de l'onglet Clusters, au moment de servir (`_kg_overlay`).
+    `n_total` = articles dessinables (résumé + embedding) ; `counts` détaille le reste.
     """
-    if not rows:
-        # Même forme que la charge utile pleine : l'interface et les scripts lisent
-        # n_nodes/n_edges/n_clusters sans avoir à traiter un cas particulier.
-        return {"scenario_id": scenario_id, "n_nodes": 0, "n_edges": 0, "n_clusters": 0,
-                "n_total": n_total, "min_similarity": min_similarity,
-                "nodes": [], "edges": [], "clusters": []}
-
     import numpy as np
 
     nodes_data = []
+    vectors = []
     for r in rows:
         try:
             # Le littéral pgvector, « [0.1,0.2,...] », lu par numpy en float32 (comme le
             # clustering) : la liste de flottants Python construite par expression régulière
             # coûtait le tiers du calcul. Les mêmes float32 (tests/test_the_heavy_reads_read_once.py).
             emb = np.fromstring(str(r["emb_str"]).strip().strip("[]"), sep=",", dtype=np.float32)
-            if len(emb) > 0:
-                nodes_data.append({
-                    "id": r["id"],
-                    "title": r["title"] or "",
-                    "year": r["year"],
-                    "journal": r["journal"],
-                    "design": r["design"],
-                    "quality": float(r["quality_score"] or 0),
-                    "emb": emb,
-                })
         except Exception:
             continue
+        if len(emb) == 0 or (vectors and len(emb) != len(vectors[0])):
+            continue
+        title = r["title"] or ""
+        get = r.get
+        nodes_data.append({
+            "id": r["id"],
+            "title": title[:80] + ("..." if len(title) > 80 else ""),
+            "year": r["year"],
+            "journal": r["journal"],
+            "design": r["design"],
+            "quality": float(r["quality_score"] or 0),
+            "doi": get("doi") or None,
+            "pmid": (str(get("pmid")).strip() or None) if get("pmid") is not None else None,
+            "screening_status": get("screening_status") or None,
+        })
+        vectors.append(emb)
 
     if not nodes_data:
-        return {"scenario_id": scenario_id, "n_nodes": 0, "n_edges": 0, "n_clusters": 0,
-                "n_total": n_total, "min_similarity": min_similarity,
-                "nodes": [], "edges": [], "clusters": []}
+        return _kg_empty(scenario_id, min_similarity, n_total, k, counts, max_nodes)
 
-    embeddings = np.array([n["emb"] for n in nodes_data])
+    embeddings = np.array(vectors)
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
     norms[norms == 0] = 1
     embeddings_norm = embeddings / norms
-    sim_matrix = embeddings_norm @ embeddings_norm.T
+    sim = embeddings_norm @ embeddings_norm.T
 
-    n = len(nodes_data)
-    # Arêtes (vectorisé : on ne garde que le triangle supérieur au-dessus du seuil)
+    knn_idx, knn_w = _kg_neighbours(sim, KG_MAX_K)
+    idx_rows = knn_idx.tolist()
+    w_rows = [[round(float(w), 3) for w in row] for row in knn_w]
+    # The positions are those of the default k, without a floor: the same drawing at every
+    # slider position, so an article does not jump when the number of links changes.
+    pos = _kg_layout(sim, _kg_pairs(idx_rows, w_rows, KG_DEFAULT_K))
+    for nd, (x, y) in zip(nodes_data, pos.tolist(), strict=True):
+        nd["x"] = round(float(x), 4)
+        nd["y"] = round(float(y), 4)
+
+    base = {"version": KG_VERSION, "scenario_id": scenario_id, "layout": "force",
+            "nodes": nodes_data, "_knn": {"k_max": KG_MAX_K, "idx": idx_rows, "w": w_rows},
+            **_kg_counts(n_total, len(nodes_data), counts, max_nodes)}
+    return _kg_select(base, k, min_similarity)
+
+
+def _kg_select(base: dict[str, Any], k: int = KG_DEFAULT_K, min_similarity: float = 0.0) -> dict[str, Any]:
+    """The graph at `k` links per article (and a cosine floor), from a payload carrying its
+    nearest neighbours (`_knn`): the links, each node's degree and weighted degree
+    (`strength`, the sum of its links' cosines), the hub articles by weighted degree. A new
+    dict; the nodes are copies, so the cached payload is never altered. No group yet: every
+    node is in none (-1) until `_kg_overlay` reads the Clusters tab's."""
+    knn = base.get("_knn") or {}
+    k_max = int(knn.get("k_max") or KG_MAX_K)
+    k = max(1, min(int(k), k_max))
+    floor = max(0.0, min(float(min_similarity), 1.0))
+    nodes = [{**nd, "cluster": -1, "degree": 0, "strength": 0.0} for nd in base.get("nodes") or []]
+    pairs = _kg_pairs(knn.get("idx") or [], knn.get("w") or [], k, floor) if nodes else []
+    strength = [0.0] * len(nodes)
     edges = []
-    iu, ju = np.triu_indices(n, k=1)
-    mask = sim_matrix[iu, ju] >= min_similarity
-    for i, j, w in zip(iu[mask], ju[mask], sim_matrix[iu, ju][mask], strict=True):
-        edges.append({
-            "source": nodes_data[int(i)]["id"],
-            "target": nodes_data[int(j)]["id"],
-            "weight": round(float(w), 3),
-        })
+    for i, j, w in pairs:
+        nodes[i]["degree"] += 1
+        nodes[j]["degree"] += 1
+        strength[i] += w
+        strength[j] += w
+        edges.append({"source": nodes[i]["id"], "target": nodes[j]["id"], "weight": round(w, 3)})
+    for nd, s in zip(nodes, strength, strict=True):
+        nd["strength"] = round(s, 3)
+    # Hub articles: the most connected by weighted degree; equal ones in relevance order.
+    hubs = [nodes[i]["id"] for i in sorted(range(len(nodes)), key=lambda i: (-strength[i], i))
+            if strength[i] > 0][:KG_HUBS]
+    out = {key: v for key, v in base.items() if key not in ("nodes", "edges", "clusters")}
+    out.update({"version": KG_VERSION, "k": k, "k_max": k_max, "min_similarity": floor,
+                "n_nodes": len(nodes), "n_edges": len(edges), "n_clusters": 0, "n_ungrouped": len(nodes),
+                "nodes": nodes, "edges": edges, "clusters": [], "hubs": hubs,
+                "groups": {"source": None, "stale": False, "built_at": None}})
+    return out
 
-    # ── Communautés = composantes CONNEXES du graphe affiché ─────────────────
-    # Elles étaient calculées sur un seuil de 0,5 codé en dur, quel que soit le
-    # `min_similarity` de la requête : le curseur du panneau changeait les arêtes
-    # dessinées et ne touchait PAS les communautés qu'il colore et dénombre. Pire, le
-    # parcours était un seul balayage en avant - un voisin déjà numéroté n'absorbait pas
-    # sa propre composante - donc deux articles reliés pouvaient porter deux couleurs.
-    # Une union-find sur les arêtes retenues : la légende décrit ce qui est à l'écran.
-    parent = list(range(n))
 
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+def _kg_apply_status(payload: dict[str, Any], status: dict[int, str | None]) -> None:
+    """Each node's screening status in this review as it is NOW, not when the graph was
+    cached: a decision taken from the graph's panel, or elsewhere, shows at the next read."""
+    for nd in payload.get("nodes") or []:
+        if nd["id"] in status:
+            nd["screening_status"] = status[nd["id"]]
 
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
 
-    for i, j in zip(iu[mask], ju[mask], strict=True):
-        _union(int(i), int(j))
-    _root_to_cluster: dict[int, int] = {}
-    cluster_ids = [-1] * n
-    for i in range(n):
-        r = _find(i)
-        if r not in _root_to_cluster:
-            _root_to_cluster[r] = len(_root_to_cluster)
-        cluster_ids[i] = _root_to_cluster[r]
+def _kg_apply_groups(payload: dict[str, Any], membership: list[dict], *,
+                     built_at: str | None = None, stale: bool = False) -> None:
+    """The colours of the graph are the groups of the Clusters tab, read from its cache.
 
-    # Degré (centralité) par nœud
-    degree: dict[int, int] = {nd["id"]: 0 for nd in nodes_data}
-    for e in edges:
-        degree[e["source"]] += 1
-        degree[e["target"]] += 1
-
-    nodes = []
-    for idx, nd in enumerate(nodes_data):
-        title = nd["title"]
-        nodes.append({
-            "id": nd["id"],
-            "title": title[:80] + ("..." if len(title) > 80 else ""),
-            "year": nd["year"],
-            "journal": nd["journal"],
-            "design": nd["design"],
-            "quality": nd["quality"],
-            "cluster": cluster_ids[idx],
-            "degree": degree[nd["id"]],
-        })
-
-    # Résumé des communautés + étiquette thématique
-    from collections import defaultdict
-    members_map: dict[int, list] = defaultdict(list)
-    titles_map: dict[int, list] = defaultdict(list)
-    for idx, nd in enumerate(nodes_data):
-        cid = cluster_ids[idx]
-        members_map[cid].append(nodes[idx])
-        titles_map[cid].append(nd["title"])
-
+    The groups used to be the connected components of the graph: one, on a topical corpus,
+    labelled by the three most frequent title words. Now a node takes the cluster the
+    Clusters tab put it in, under that tab's name and key words. A node the clustering left
+    unclustered (its noise group), did not reach (its cap), or that has no clustering at
+    all is in no group (-1); so is a node whose cluster has no other drawn member: a group
+    of one is not a group. `membership` rows carry `id`, `cid`, `noise`, `name`, `words`."""
+    from collections import Counter
+    nodes = payload.get("nodes") or []
+    drawn = {nd["id"] for nd in nodes}
+    of: dict[int, int] = {}
+    info: dict[int, dict] = {}
+    for m in membership:
+        if m.get("id") not in drawn or m.get("cid") is None or m.get("noise") or int(m["cid"]) < 0:
+            continue
+        cid = int(m["cid"])
+        of[m["id"]] = cid
+        info.setdefault(cid, {"name": m.get("name"), "words": list(m.get("words") or [])})
+    size = Counter(of.values())
+    members: dict[int, list[dict]] = {}
+    for nd in nodes:
+        cid = of.get(nd["id"], -1)
+        nd["cluster"] = cid if size.get(cid, 0) >= 2 else -1
+        if nd["cluster"] >= 0:
+            members.setdefault(cid, []).append(nd)
     clusters = []
-    for cid, members in sorted(members_map.items(), key=lambda x: -len(x[1])):
-        label = _kg_cluster_label(titles_map[cid])
+    for cid, ms in sorted(members.items(), key=lambda x: (-len(x[1]), x[0])):
+        words = [str(w) for w in info[cid]["words"] if w][:3]
         clusters.append({
             "id": cid,
-            "size": len(members),
-            "label": label,
-            "years": sorted(set(m["year"] for m in members if m["year"])),
-            "designs": list(set(m["design"] for m in members if m["design"] and m["design"] != "unknown")),
-            "top_articles": [m["title"] for m in sorted(members, key=lambda x: -x["quality"])[:3]],
+            "size": len(ms),
+            "name": info[cid]["name"] or None,
+            "label": ", ".join(words),
+            "years": sorted({m["year"] for m in ms if m["year"]}),
+            "designs": sorted({m["design"] for m in ms if m["design"] and m["design"] != "unknown"}),
+            "top_articles": [m["title"] for m in sorted(ms, key=lambda x: -x["quality"])[:3]],
         })
+    payload["clusters"] = clusters
+    payload["n_clusters"] = len(clusters)
+    payload["n_ungrouped"] = sum(1 for nd in nodes if nd["cluster"] < 0)
+    payload["groups"] = {"source": "clustering" if membership else None,
+                         "stale": bool(stale) if membership else False,
+                         "built_at": built_at if membership else None}
 
-    return {
-        "scenario_id": scenario_id,
-        "n_nodes": len(nodes),
-        "n_edges": len(edges),
-        "n_clusters": len(clusters),
-        "n_total": n_total,
-        "min_similarity": min_similarity,
-        "nodes": nodes,
-        "edges": edges,
-        "clusters": clusters,
-    }
+
+def _kg_overlay(scenario_id: str, payload: dict[str, Any]) -> None:
+    """What changes without the graph changing, read at every serving: the screening
+    status of the drawn articles and their groups in the Clusters tab's cache (only the
+    drawn ids are read out of it, not its megabytes of points). Never raises: without the
+    database the graph is served as it was computed."""
+    ids = [int(nd["id"]) for nd in payload.get("nodes") or []]
+    if not ids:
+        _kg_apply_groups(payload, [])
+        return
+    from .clustering import _VIZ_COLS, VIZ_CACHE_TTL_S
+    from .scenario_store import is_stale
+    _jc, _at = _VIZ_COLS["clustering"]
+    try:
+        with engine.connect() as conn:
+            status = {int(r[0]): r[1] for r in conn.execute(text(f"""
+                SELECT ars.document_id, {screening_status_sql('d', 'ars')}
+                FROM article_scenarios ars
+                WHERE ars.scenario_id = :sid AND ars.document_id = ANY(:ids)
+            """), {"sid": scenario_id, "ids": ids}).all()}
+            rows = conn.execute(text(f"""
+                SELECT pid AS id, (c->>'cluster_id')::int AS cid,
+                       COALESCE((c->>'is_noise')::boolean, FALSE) AS noise,
+                       c->>'cluster_name' AS name, c->'top_words' AS words,
+                       s.{_at} AS at, s.corpus_moved_at AS moved
+                FROM scenario_settings s
+                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.{_jc}->'clusters') = 'array'
+                                                             THEN s.{_jc}->'clusters' ELSE '[]'::jsonb END) c
+                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c->'points') = 'array'
+                                                             THEN c->'points' ELSE '[]'::jsonb END) p
+                CROSS JOIN LATERAL (SELECT CASE WHEN (p->>'id') ~ '^[0-9]+$'
+                                                THEN (p->>'id')::bigint END AS pid) q
+                WHERE s.scenario_id = :sid AND q.pid = ANY(:ids)
+            """), {"sid": scenario_id, "ids": ids}).mappings().all()
+    except Exception as _e:                               # noqa: BLE001 - the graph is still served
+        logger.warning(f"Graphe de similarité {scenario_id}: statut et groupes non lus: {_e}")
+        _kg_apply_groups(payload, [])
+        return
+    _kg_apply_status(payload, status)
+    at = rows[0]["at"] if rows else None
+    if at is not None:
+        from datetime import datetime as _dt, timezone as _tz
+        _ts = at if at.tzinfo else at.replace(tzinfo=_tz.utc)
+        if (_dt.now(_tz.utc) - _ts).total_seconds() >= VIZ_CACHE_TTL_S:
+            rows = []                                     # the Clusters tab would not show it either
+    membership = [{"id": int(r["id"]), "cid": r["cid"], "noise": bool(r["noise"]), "name": r["name"],
+                   "words": r["words"] if isinstance(r["words"], list) else []} for r in rows]
+    _kg_apply_groups(payload, membership,
+                     built_at=at.isoformat() if (rows and at is not None) else None,
+                     stale=bool(rows) and is_stale(at, rows[0]["moved"]))
 
 
 # SQL partagé : un embedding par article, les plus PERTINENTS d'abord. Le tri se faisait
@@ -235,12 +419,13 @@ def _kg_node_sql() -> str:
     # et converti en texte, que pour les `max_nodes` articles retenus : la requête joignait
     # CHAQUE passage de chaque article pertinent et convertissait chacun de leurs vecteurs
     # en texte avant le DISTINCT ON (audit A5-19), 0,62 s sur 12 000 passages en local.
+    # The DOI and the PMID travel with the node: the panel links to the article.
     return f"""
     SELECT top.*, ch.embedding::text AS emb_str
     FROM (
         SELECT * FROM (
             SELECT d.id, d.title, d.year, d.journal, d.study_design, d.quality_score,
-                   d.citation_count, pick.chunk_id,
+                   d.citation_count, d.doi, d.pmid::text AS pmid, pick.chunk_id,
                    {screening_status_sql('d', 'ars')} AS screening_status,
                    ars.rerank_score, ars.similarity_score,
                    COALESCE((d.pico_json->>'study_design'), d.study_design, 'unknown') AS design
@@ -265,7 +450,8 @@ def _kg_node_sql() -> str:
 """
 
 
-def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: float = 0.35) -> dict[str, Any]:
+def _compute_user_kg(scenario_id: str, max_nodes: int = KG_DEFAULT_NODES, min_similarity: float = 0.0,
+                     k: int = KG_DEFAULT_K) -> dict[str, Any]:
     """Calcul du knowledge graph d'un scénario utilisateur (un seul endroit, réutilisé
     par l'endpoint ET le précalcul).
 
@@ -276,32 +462,45 @@ def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: flo
     « ce corpus n'a pas de graphe », et CHAQUE affichage recalculait tout (5,2 s et
     3,9 Mo sur un scénario de 9 389 articles).
 
-    Les bornes de `max_nodes` et `min_similarity` sont aussi appliquées ICI : la matrice
-    est de taille n × n, et un appelant direct ne doit pas pouvoir la faire exploser."""
+    Les bornes de `max_nodes`, `k` et `min_similarity` sont aussi appliquées ICI : la
+    matrice est de taille n × n, et un appelant direct ne doit pas pouvoir la faire exploser.
+
+    Two statements besides the threshold: the drawn articles, and one count of what the
+    graph does not draw (relevant, drawable, included by hand but not drawable)."""
     max_nodes = max(10, min(int(max_nodes), _KG_MAX_NODES))
     min_similarity = max(0.0, min(float(min_similarity), 1.0))
-    # Le clustering porte sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique OU inclus
+    k = max(1, min(int(k), KG_MAX_K))
+    # Le graphe porte sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique OU inclus
     # manuellement ; jamais les exclus), PAS sur tout le corpus - même définition que
-    # corpus_above et l'Assistant RAG. Sinon les communautés étaient diluées par des
-    # centaines d'articles hors-sujet ramenés par la fédération.
+    # corpus_above et l'Assistant RAG.
     _thr = _get_scenario_threshold(scenario_id)
-    _relevant = " AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
+    _gate = relevant_gate_tail_sql('d', 'ars', ':thr')
     sql = _kg_node_sql().format(
         join="JOIN article_scenarios ars ON ars.document_id = d.id",
-        where="ars.scenario_id = :sid" + _relevant,
+        where="ars.scenario_id = :sid AND " + _gate,
     )
     with engine.connect() as conn:
         rows = conn.execute(text(sql), {"sid": scenario_id, "max_nodes": max_nodes, "thr": _thr}).mappings().all()
-        n_total = conn.execute(text(f"""
-            SELECT COUNT(*) FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE ars.scenario_id = :sid
-              AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
-              AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-              AND EXISTS (SELECT 1 FROM document_chunk c
-                          WHERE c.document_id = d.id AND c.embedding IS NOT NULL)
-        """), {"sid": scenario_id, "thr": _thr}).scalar() or 0
-    return _build_knowledge_graph(scenario_id, rows, min_similarity, int(n_total))
+        c = conn.execute(text(f"""
+            SELECT COUNT(*) AS relevant,
+                   COUNT(*) FILTER (WHERE drawable) AS drawable,
+                   COUNT(*) FILTER (WHERE included AND NOT drawable) AS included_not_drawable
+            FROM (
+                SELECT (d.abstract IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM document_chunk c
+                            WHERE c.document_id = d.id AND c.embedding IS NOT NULL)) AS drawable,
+                       COALESCE({screening_status_sql('d', 'ars')} = 'included', FALSE) AS included
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  AND {_gate}
+            ) x
+        """), {"sid": scenario_id, "thr": _thr}).mappings().first() or {}
+    counts = {"relevant": int(c.get("relevant") or 0),
+              "included_not_drawable": int(c.get("included_not_drawable") or 0)}
+    return _build_knowledge_graph(scenario_id, rows, min_similarity, int(c.get("drawable") or 0),
+                                  k=k, counts=counts, max_nodes=max_nodes)
 
 
 def _precompute_user_kg(scenario_id: str) -> None:
@@ -315,27 +514,42 @@ def _precompute_user_kg(scenario_id: str) -> None:
     _precompute_concept_graph(scenario_id, extract=False)
 
 
+def _kg_cache_usable(cached: dict | None) -> bool:
+    """A cached graph serves every k when it is of this version, carries its neighbours,
+    and describes the current corpus (a graph costs seconds to recompute, never a model)."""
+    return (isinstance(cached, dict) and cached.get("version") == KG_VERSION
+            and isinstance(cached.get("_knn"), dict) and not cached.get("stale"))
+
+
 @app.get("/user-scenarios/{scenario_id}/knowledge-graph")
 def get_user_scenario_knowledge_graph(
     scenario_id: str,
-    # Bornés : `max_nodes` alimente une matrice n × n et une liste d'arêtes en
-    # np.triu_indices(n, 1). Un GET avec max_nodes=20000 allouait des gigaoctets dans
-    # le processus de l'API, et comme la route n'était pas celle qui cache, le travail
-    # était refait à chaque appel.
-    max_nodes: int = Query(400, ge=10, le=_KG_MAX_NODES),
-    min_similarity: float = Query(0.35, ge=0.0, le=1.0),
+    # Bornés : `max_nodes` alimente une matrice n × n. Un GET avec max_nodes=20000
+    # allouait des gigaoctets dans le processus de l'API, et comme la route n'était pas
+    # celle qui cache, le travail était refait à chaque appel.
+    max_nodes: int = Query(KG_DEFAULT_NODES, ge=10, le=_KG_MAX_NODES),
+    # A floor on the links, kept for the callers that sent the old cut-off: a link is one of
+    # an article's k nearest neighbours AND reaches this cosine. 0 by default: no floor.
+    min_similarity: float = Query(0.0, ge=0.0, le=1.0),
+    # Links per article: each article is linked to its k nearest neighbours.
+    k: int = Query(KG_DEFAULT_K, ge=1, le=KG_MAX_K),
 ) -> dict[str, Any]:
-    """Graphe de connaissance d'un scénario utilisateur (réseau de similarité sémantique)."""
+    """Graphe de similarité d'un scénario utilisateur : chaque article relié à ses k plus
+    proches voisins. Le cache (aux `max_nodes` par défaut) sert TOUS les k ; le statut de
+    screening et les groupes de l'onglet Clusters sont relus à chaque appel."""
     _get_user_scenario_or_404(scenario_id)
-    # Cache DB durable aux paramètres par défaut (précalculé par le pipeline/populate).
-    _default = (max_nodes == 400 and abs(min_similarity - 0.35) < 1e-6)
-    if _default:
-        _db = _load_viz_cache(scenario_id, "kg")
-        if _db:
-            return _db
-    kg = _compute_user_kg(scenario_id, max_nodes, min_similarity)
-    if _default:
-        _save_viz_cache(scenario_id, "kg", kg)
+    base = None
+    if max_nodes == KG_DEFAULT_NODES:
+        cached = _load_viz_cache(scenario_id, "kg")
+        if _kg_cache_usable(cached):
+            base = cached
+    if base is None:
+        base = _compute_user_kg(scenario_id, max_nodes)
+        if max_nodes == KG_DEFAULT_NODES:
+            _save_viz_cache(scenario_id, "kg", base)
+    kg = _kg_select(base, k, min_similarity)
+    kg.pop("_knn", None)                     # the neighbours behind every k stay in the cache
+    _kg_overlay(scenario_id, kg)
     return kg
 
 
