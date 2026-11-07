@@ -426,7 +426,7 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
             <p className="text-[10px] text-faint mt-1">
               {t("scenarioDetail.evidences.generatedOn")} {formatDate(briefData.generated_at, lang, LONG_DATE)}
               {/* The recount writes the portrait: not offered to a key that would be refused it
-                  (a read-only key; a user key on a built-in scenario). */}
+                  (a read-only key). */}
               {mayWrite && (
                 <>
                   {" · "}

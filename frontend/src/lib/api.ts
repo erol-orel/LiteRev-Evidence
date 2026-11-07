@@ -485,40 +485,21 @@ export interface CorpusStats {
   byYear: Record<string, number>;
 }
 
-export interface GesicaScenario {
+/** The fields of a scenario's card on the dashboard that every card has (`UserScenario` adds
+ *  the rest). It was `GesicaScenario`, the card of a built-in scenario of the GESICA
+ *  catalogue, whose fields the user scenario's card copied; the built-in scenarios were
+ *  removed on 7 November 2026, and with them the catalogue's own fields (the short label, the
+ *  living-evidence note, the cached actions, the article list, the hidden flag, the kappa). */
+export interface ScenarioCard {
   id: string;
   title: string;
-  labelShort?: string | null;
   description: string;
-  query?: string;   // requête d'origine (user scenarios) - pour un libellé localisé
+  query?: string;   // requête d'origine - pour un libellé localisé
   cluster: string;
   articleCount: number;
-  livingEvidenceNote: string;
-  recommendedActions: string[];
   model?: { has_model: boolean; family?: string; metric?: string; metric_value?: number | null };
-  hidden?: boolean;
   included_count?: number;
   excluded_count?: number;
-  kappa_score?: number | null;
-  relevantArticles: Array<{
-    id: number;
-    title: string;
-    abstract: string | null;
-    year: number | null;
-    source: string;
-    url: string | null;
-    authors: string | null;
-    doi: string | null;
-    journal: string | null;
-    keywords: string | null;
-    language: string | null;
-    study_design: string | null;
-    sample_size: number | null;
-    country: string | null;
-    citation_count: number | null;
-    open_access: boolean | null;
-    has_fulltext?: boolean;
-  }>;
 }
 
 // ─── Fulltext Stats ───────────────────────────────────────────────────────────
@@ -640,52 +621,6 @@ export interface CorpusStatsByYear {
   scenarioByYear: Record<string, Record<string, number>>;
   // Clé = scenario_id ; valeur = nom + par source {total, texte intégral}.
   heatmapScenarioSource: Record<string, HeatmapScenarioEntry>;
-}
-
-export async function fetchGesicaScenarios(): Promise<GesicaScenario[]> {
-  // The built-in catalogue is stored in French; the server renders it in the UI language.
-  const response = await safeFetch(`${API_BASE_URL}/gesica/scenarios?lang=${currentLang()}`);
-  if (!response.ok) throw await fail(response);
-  const data: Array<{
-    id: string;
-    title: string;
-    label_short?: string | null;
-    description: string;
-    cluster: string;
-    article_count: number;
-    living_evidence_note: string;
-    recommended_actions: string[];
-    relevant_articles: Array<{
-      id: number;
-      title: string;
-      abstract: string | null;
-      year: number | null;
-      source: string;
-      url: string | null;
-      authors: string | null;
-      doi: string | null;
-      journal: string | null;
-      keywords: string | null;
-      language: string | null;
-      study_design: string | null;
-      sample_size: number | null;
-      country: string | null;
-      citation_count: number | null;
-      open_access: boolean | null;
-      has_fulltext?: boolean;
-    }>;
-  }> = await response.json();
-  return data.map((s) => ({
-    id: s.id,
-    title: s.title,
-    labelShort: s.label_short ?? null,
-    description: s.description,
-    cluster: s.cluster,
-    articleCount: s.article_count,
-    livingEvidenceNote: s.living_evidence_note,
-    recommendedActions: s.recommended_actions,
-    relevantArticles: s.relevant_articles,
-  }));
 }
 
 // Actions recommandées (génération LLM paresseuse + cache côté serveur).
@@ -1818,7 +1753,7 @@ export async function fetchScenarioClusteringStatus(scenarioId: string): Promise
 }
 
 /** The PRISMA 2020 diagram as a file, drawn from the same answer as the card. Its route lives
- *  with the PRISMA route of every scenario, built-in or not (api/review.py). */
+ *  with the PRISMA route of every scenario (api/review.py). */
 export function prismaExportUrl(scenarioId: string, format: "svg" | "png" | "docx", lang: string): string {
   return `${API_BASE_URL}/user-scenarios/${scenarioId}/prisma/export?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
 }
@@ -3224,8 +3159,7 @@ export async function fetchConceptGraph(scenarioId: string, refresh = false): Pr
 
 /** Starts the concept annotation of the relevant articles that have none (needs the admin key).
  *  `status`: started, running, no_llm, or paused with a `reason` (switch, budget, quota breaker).
- *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures.
- *  One route for every scenario: the built-in ones are scenarios of the same table. */
+ *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
 export async function startConceptAnnotation(
   scenarioId: string, retryGivenUp = false,
 ): Promise<{ status: string; reason?: string; n_reset?: number; request?: ConceptRequest | null }> {
@@ -3255,7 +3189,7 @@ export async function fetchKnowledgeGraph(
 // read four ways: near-duplicates, possibly missed papers, outliers, one article's
 // neighbours. The first three answer `{status: "computing"}` while the server computes the
 // graph (the screen polls), and say what the graph covers. These routes are registered under
-// /user-scenarios only, which resolves a built-in scenario by its id as well.
+// /user-scenarios, the prefix of every scenario.
 
 /** An article as the neighbour lists show it. */
 export interface NeighbourArticle {
@@ -3805,23 +3739,11 @@ export async function fetchDoubleBlindConflicts(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Retourne true si l'ID est un scénario utilisateur (préfixe "usr-"), false pour un scénario
- * du catalogue (GESICA). It says what the scenario is (a user's search, or a catalogue entry
- * with its own description and keywords), never which URL to call: that is `scenarioBase`.
- */
-export function isUserScenario(scenarioId: string): boolean {
-  return scenarioId.startsWith('usr-');
-}
-
-/**
- * The URL prefix of a scenario's routes: `/user-scenarios`, for every scenario. A built-in
- * (GESICA) scenario was sent to `/gesica/scenarios`, where about twenty of the seventy-odd
- * paths built here existed: its extraction, codebook, geography, pooled estimates, variables
- * register, readiness strip, double-blind queue, corpus facets and bulk exclusions answered
- * 404 (audit A7-10). The `/user-scenarios` routes resolve a built-in by id like any scenario,
- * and every key reads one (api/core.py, `scenario_refusal`). The old prefix still answers, by
- * a 307 to this one (api/gesica_routes.py), for the links saved from it. The argument stays
- * so that each call names the scenario it builds a URL for.
+ * The URL prefix of a scenario's routes: `/user-scenarios`, for every scenario. Every scenario
+ * is a user scenario: the built-in scenarios of the GESICA catalogue, and the `/gesica` prefix
+ * of their routes, were removed on 7 November 2026, and no code tells two kinds of scenario
+ * apart by the prefix of an id any more. The argument stays so that each call names the
+ * scenario it builds a URL for.
  */
 function scenarioBase(_scenarioId: string): string {
   return `${API_BASE_URL}/user-scenarios`;
@@ -3829,7 +3751,7 @@ function scenarioBase(_scenarioId: string): string {
 
 // ─── Types user-scenarios ─────────────────────────────────────────────────────
 
-export interface UserScenario extends GesicaScenario {
+export interface UserScenario extends ScenarioCard {
   query: string;
   // Multi-facet search: the saved facets and combinator, so that a replay can restore
   // them; absent on single-query searches. The full expression "(A) AND (B)" shown on the
@@ -3875,12 +3797,6 @@ export interface PredictiveSteps {
   variables: string | null;
   actions: string | null;
   reason: string | null;
-}
-
-/** Is this card of the dashboard a user scenario (a search saved as a scenario), rather
- *  than a built-in one? The card reads the fields of a user scenario through this guard. */
-export function isUserScenarioCard(s: GesicaScenario): s is UserScenario {
-  return ("is_user_scenario" in s && s.is_user_scenario === true) || s.cluster === "user";
 }
 
 /** A copy, or a scenario a copy was made from: they share their query by design, and neither
@@ -4082,9 +3998,8 @@ export interface EmbeddingStatus {
 
 // One row of `GET /user-scenarios` (or the card a creation or a patch answers) as the
 // dashboard reads it. The row carries what the card shows and nothing twice (WP-14): the
-// title is the name, a user scenario's cluster is "user", its description is its query
-// text, and what the card never read (the living-evidence note, the cached actions, the
-// article list) is no longer sent; the card reads the actions from their own route.
+// title is the name, a scenario's cluster is "user", its description is its query text; the
+// card reads the recommended actions from their own route.
 function _mapUserScenario(u: any): UserScenario {
   // article_count = articles réellement en DB après ingestion + nettoyage
   // result_count  = snapshot du nombre de résultats au moment de la recherche
@@ -4095,10 +4010,6 @@ function _mapUserScenario(u: any): UserScenario {
     ...u,
     articleCount,
     resultCount: u.result_count ?? u.resultCount ?? 0,
-    livingEvidenceNote: '',
-    recommendedActions: [],
-    relevantArticles: [],
-    hidden: false,
     cluster: 'user',
     title: u.name ?? '',
     description: scenarioQueryText(u),
@@ -4450,7 +4361,7 @@ export async function triggerLivingReview(
 ): Promise<{ status: string; message: string; scenarios: any[] }> {
   const params = new URLSearchParams({ dry_run: String(dryRun), lang: currentLang() });
   if (scenarioId) params.set("scenario_id", scenarioId);
-  const r = await safeFetch(`${API_BASE_URL}/gesica/living-review/trigger?${params}`, { method: 'POST', headers: authHeaders() });
+  const r = await safeFetch(`${API_BASE_URL}/living-review/trigger?${params}`, { method: 'POST', headers: authHeaders() });
   if (!r.ok) throw await fail(r);
   return r.json();
 }
@@ -5711,8 +5622,7 @@ async function _exportResponse(
 // selection cannot judge (outside the capped clustering, or with no extracted concepts).
 // They are kept unless `unassigned: "exclude"` says otherwise.
 //
-// These four go to /user-scenarios directly, the prefix `scenarioBase` gives every scenario:
-// the lookup behind them resolves a built-in scenario by id just as well.
+// These four go to /user-scenarios directly, the prefix `scenarioBase` gives every scenario.
 
 export interface SubsetSelection {
   clusters?: number[];

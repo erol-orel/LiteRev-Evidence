@@ -38,7 +38,7 @@ describe("the extraction's own calls", () => {
     expect(await startExtraction("usr-abc")).toEqual({ status: "paused", reason: "calls refused: budget" });
   });
 
-  it("starts the concept annotation of a built-in scenario through the same route", async () => {
+  it("starts the concept annotation of any scenario, whatever its id, through the same route", async () => {
     setApiKey("secret");
     const fetchMock = vi.fn().mockResolvedValue(reply(200, { status: "started" }));
     vi.stubGlobal("fetch", fetchMock);

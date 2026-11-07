@@ -647,7 +647,6 @@ export const fr = {
     includedPct: "Inclus",
     excludedPct: "Exclus",
     pendingPct: "En attente",
-    kappa: "Kappa:",
     maint: {
       title: "Maintenance de la bibliothèque",
       subtitle: "Supprimer les doublons et nettoyer les chunks « Autres » hérités. L'aperçu est obligatoire avant application ; une sauvegarde restaurable est créée d'abord.",
@@ -680,7 +679,6 @@ export const fr = {
     loadErrorTitle: "Erreur de chargement des scénarios",
     loadErrorHint1: "Vérifiez que le service API est démarré et que",
     loadErrorHint2: "répond correctement.",
-    loadWhatBuiltIn: "Les scénarios intégrés",
     loadWhatUser: "Vos scénarios",
     loadWhatFolders: "Vos dossiers",
     loadFailedLine: "{what} : {reason}",
@@ -726,7 +724,6 @@ export const fr = {
     searchNoMatch: "Aucun scénario ne correspond à \u00ab {q} \u00bb.",
     scenariosCount: "scénarios",
     newFolder: "Nouveau dossier",
-    livingReview: "Revue vivante",
     newFolderName: "Nom du dossier",
     folderColorTitle: "Couleur du dossier",
     renameTooltip: "Renommer",
@@ -1010,9 +1007,6 @@ export const fr = {
       facetBoolean: "Booléen",
       facetNatural: "Langage naturel",
       combinedExpression: "Expression complète",
-      hidePrompt: "Masquer",
-      showPrompt: "Afficher",
-      extractionPromptSuffix: "le prompt d'extraction d'évidence",
       strategyLoading: "Chargement de la stratégie booléenne\u2026",
       strategyIsWhatWasSent: "La requête a été posée en langage naturel, puis traduite en booléen : c'est la requête ci-dessous qui a été envoyée aux bases et qui définit le corpus.",
 scenarioQuery: "La requête de ce scénario",
@@ -2179,7 +2173,7 @@ copyQuery: "Copier",
       livingReviewDesc:
         "La Living Review interroge PubMed avec la requête de ce scénario sur les N derniers jours, lit toutes les notices de cette fenêtre, ajoute à la bibliothèque les articles qu'elle ne détient pas déjà et les lie à ce scénario. Elle n'interroge PAS les autres sources fédérées, et ne produit ni embeddings, ni PICO, ni textes intégraux : le worker d'arrière-plan et l'onglet Enrichissement s'en chargent ensuite. Les vues dérivées (clustering, graphe, carte des concepts, actions recommandées, projection SEIR) sont invalidées pour les scénarios qui ont réellement gagné un article.",
       stepMultiSource:
-        "Requête : PubMed (scénario utilisateur) ; PubMed plus les préprints (bioRxiv, medRxiv et d'autres, via Europe PMC) pour les scénarios GESICA dont le planificateur a les requêtes",
+        "Requête : PubMed, avec la requête de ce scénario (les préprints que PubMed indexe sont écartés quand le scénario écarte les préprints)",
       stepInsert:
         "Insertion dans la bibliothèque des articles non déjà détenus (dédupliqués comme par une recherche : identifiant, DOI ou titre), et lien à ce scénario",
       stepInvalidate:
@@ -3360,7 +3354,6 @@ copyQuery: "Copier",
       note: "Modèle compartimental auto-sélectionné et paramétré par le corpus de ce scénario ; la bande grisée représente l'incertitude sur les paramètres extraits. Population exposée dérivée de la portée géographique du corpus.",
     },
     page: {
-      builtInReadOnly: "Un scénario intégré : toute clé le lit, seule la clé maîtresse le modifie.",
       sections: {
         reports: "Rapports de situation",
         review: "Corpus & Revue",
@@ -3392,7 +3385,6 @@ copyQuery: "Copier",
       scenarioNotFound: "Scénario introuvable",
       back: "Retour",
       articles: "articles",
-      clinicalStake: "Enjeu Clinique & Décisionnel :",
       pipelineRunning: "Pipeline en cours (étape : {step}). Les nombres d'articles peuvent différer d'un panneau à l'autre jusqu'à la fin ; tout est rechargé et vérifié à ce moment-là.",
       pipelineDoneConsistent: "Pipeline terminé. Compteurs vérifiés : {n} articles dans la liste des scénarios, l'en-tête, le PRISMA et l'étape sémantique.",
     queryInStrategy: "La stratégie de recherche complète, {chars} caractères, est dans l'onglet Stratégie.",

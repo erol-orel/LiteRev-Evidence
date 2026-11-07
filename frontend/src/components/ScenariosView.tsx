@@ -7,10 +7,10 @@ import { ActionError } from "./ActionError";
 import { useAction } from "../lib/useAction";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  Activity, Copy, FolderOpen, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap,
+  Activity, Copy, FolderOpen, RotateCcw, Search, ChevronDown, ChevronUp, Zap,
 } from "lucide-react";
 import {
-  type GesicaScenario, isCopyRelated, isKeptApart, isUserScenarioCard, errorText, type UserScenario, type ScenarioFolder,
+  isCopyRelated, isKeptApart, errorText, type UserScenario, type ScenarioFolder,
   type SubQuery,
 } from "../lib/api";
 import { useCanWrite } from "../lib/access";
@@ -51,7 +51,6 @@ export interface ScenarioListError {
 }
 
 export function ScenariosView({
-  scenarios,
   loading,
   refreshing = false,
   error,
@@ -72,7 +71,6 @@ export function ScenariosView({
   onRenameScenario,
   onDuplicateScenario,
 }: {
-  scenarios: GesicaScenario[];
   /** The first read of the list: nothing to show yet. */
   loading?: boolean;
   /** A read again behind the list on screen. */
@@ -165,7 +163,7 @@ export function ScenariosView({
   // The same for a folder's header (delete, rename).
   const folderAction = useAction((op: () => Promise<void>) => op());
   // Deleting cannot be undone: it asks first, naming what goes and how much of it.
-  const confirmScenarioDelete = (s: GesicaScenario) => window.confirm(
+  const confirmScenarioDelete = (s: UserScenario) => window.confirm(
     t("scenarios.deleteScenarioConfirm")
       .replace("{name}", s.title)
       .replace("{n}", (s.articleCount ?? 0).toLocaleString()));
@@ -173,12 +171,12 @@ export function ScenariosView({
     t("scenarios.deleteFolderConfirm")
       .replace("{name}", f.name)
       .replace("{n}", userScenarios.filter((s) => s.folder_id === f.id).length.toLocaleString()));
-  const deleteFromCard = (s: GesicaScenario) => {
+  const deleteFromCard = (s: UserScenario) => {
     if (!onDeleteSearch || !confirmScenarioDelete(s)) return;
     void cardAction.runOn(s.id, () => onDeleteSearch(s.id));
   };
 
-  // Page détail d'un scénario (GESICA ou utilisateur)
+  // Page détail d'un scénario
   if (detailScenarioId) {
     return (
       <Suspense fallback={
@@ -208,12 +206,12 @@ export function ScenariosView({
     );
   }
 
-  const listShown = scenarios.length > 0 || (userScenarios?.length ?? 0) > 0 || (savedSearches?.length ?? 0) > 0;
+  const listShown = (userScenarios?.length ?? 0) > 0 || (savedSearches?.length ?? 0) > 0;
   const errorPanel = error && (
     <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 max-w-xl text-center">
       <p className="font-semibold mb-1">{t("scenarios.loadErrorTitle")}</p>
-      {/* The call that failed, by name: the hint named /api/gesica/scenarios whichever
-          of the three reads had failed. */}
+      {/* The call that failed, by name: the hint named one route whichever of the reads had
+          failed. */}
       <p className="text-sm text-red-400 break-words">
         {t("scenarios.loadFailedLine").replace("{what}", error.what).replace("{reason}", error.message)}
       </p>
@@ -231,12 +229,9 @@ export function ScenariosView({
     );
   }
 
-  // Une liste GESICA vide n'est PAS un chargement (bug : la vue restait bloquée
-  // sur un spinner « Chargement… » dès qu'il n'y avait plus de scénario GESICA,
-  // masquant aussi les scénarios utilisateur). On n'affiche l'état vide QUE si
-  // rien n'existe (ni GESICA, ni scénarios utilisateur, ni recherches) ; sinon on
-  // rend la vue normale, qui inclut la section des scénarios utilisateur.
-  if (scenarios.length === 0 && (userScenarios?.length ?? 0) === 0 && (savedSearches?.length ?? 0) === 0) {
+  // Une liste vide n'est PAS un chargement : l'état vide s'affiche quand rien n'existe (ni
+  // scénario, ni recherche) ; sinon on rend la vue normale.
+  if ((userScenarios?.length ?? 0) === 0 && (savedSearches?.length ?? 0) === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-16 text-forest-400 gap-3">
         <FolderOpen size={22} className="opacity-50" />
@@ -249,12 +244,9 @@ export function ScenariosView({
   // remontée à chaque rendu de ScenariosView - ce remont permanent faisait « perdre »
   // le 1er clic du bouton dossier (il fallait cliquer deux fois). Les hooks vivent
   // désormais dans le composant hoisté RecommendedActions.
-  const renderScenarioCard = (scenario: GesicaScenario) => {
+  const renderScenarioCard = (scenario: UserScenario) => {
     const isExpanded = expandedId === scenario.id;
     const hasArticles = scenario.articleCount > 0;
-    // The fields of a user scenario, read through the guard; null on a built-in scenario.
-    const user = isUserScenarioCard(scenario) ? scenario : null;
-    const isUser = user !== null;
 
     return (
       <div key={scenario.id} data-testid="scenario-card" data-scenario-id={scenario.id} className={`rounded-3xl border p-5 shadow-xl transition ${
@@ -275,7 +267,7 @@ export function ScenariosView({
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <ScenarioNameEditor name={scenario.title} headingClassName="text-base font-semibold text-white"
-                onRename={isUser && renameScenario ? (name) => renameScenario(scenario.id, name) : undefined} />
+                onRename={renameScenario ? (name) => renameScenario(scenario.id, name) : undefined} />
               {/* One style for every cluster: the colours were keyed on French names that no
                   cluster the server sends has ever carried. */}
               <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs font-medium text-forest-400">
@@ -293,7 +285,7 @@ export function ScenariosView({
               {/* La nature de la question. Seule la revue porte une pastille : le
                   scénario prédictif est le cas par défaut, et marquer les deux
                   ferait du bruit sur chaque carte. */}
-              {user?.kind === "review" && (
+              {scenario.kind === "review" && (
                 <span className="rounded-full border border-gold-500/25 bg-gold-500/10 px-2 py-0.5 text-xs text-gold-300">
                   {t("scenarioDetail.page.kindReview")}
                 </span>
@@ -302,8 +294,8 @@ export function ScenariosView({
             <p className="mt-1 text-sm leading-5 text-forest-400 line-clamp-2">
               {/* Every facet and every AND/OR in view: a pasted first facet of thousands of
                   characters filled the two clamped lines, and the others never showed. */}
-              {user && user.query
-                ? `${t("scenarios.savedSearchPrefix")}${compactQueryText(user, 240)}`
+              {scenario.query
+                ? `${t("scenarios.savedSearchPrefix")}${compactQueryText(scenario, 240)}`
                 : scenario.description}
             </p>
           </div>
@@ -315,48 +307,39 @@ export function ScenariosView({
             >
               {t("scenarios.detailPage")}
             </button>
-            {isUser && (
-              <>
-                {onPopulateUserScenario && (
-                  // Busy until the server has answered the launch: the spinner came back
-                  // at once, before the request had even left, and a refused launch said
-                  // nothing.
-                  <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onPopulateUserScenario(scenario.id)); }}
-                    disabled={cardAction.busyOn(scenario.id)}
-                    className="rounded-xl border border-forest-500/30 px-2 py-1 text-[10px] text-forest-300 hover:bg-forest-500/10 transition disabled:opacity-50"
-                    title={t("scenarios.ingestArticlesTooltip")} aria-label={t("scenarios.ingestArticlesTooltip")}>
-                    {cardAction.busyOn(scenario.id) ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
-                  </button>
-                )}
-                {onReplaySearch && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); const saved = savedSearches.find(ss => ss.id === scenario.id); if (saved) onReplaySearch(saved); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-muted hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")} aria-label={t("scenarios.replaySearchTooltip")}>↻</button>
-                )}
-                {duplicateScenario && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); setDuplicatingId(scenario.id); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition"
-                    title={t("scenarios.duplicateTooltip")} aria-label={t("scenarios.duplicateTooltip")}><Copy size={11} /></button>
-                )}
-                {onAssignFolder && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(scenario.id); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")} aria-label={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
-                )}
-                {onTogglePin && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onTogglePin(scenario.id)); }}
-                    disabled={cardAction.busyOn(scenario.id)}
-                    className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${user?.pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-faint hover:text-gold-300 hover:bg-white/10"}`}
-                    aria-pressed={!!user?.pinned}
-                    title={user?.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}
-                    aria-label={user?.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
-                )}
-                {onDeleteSearch && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
-                    disabled={cardAction.busyOn(scenario.id)}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
-                )}
-              </>
+            {onPopulateUserScenario && (
+              // Busy until the server has answered the launch: the spinner came back
+              // at once, before the request had even left, and a refused launch said
+              // nothing.
+              <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onPopulateUserScenario(scenario.id)); }}
+                disabled={cardAction.busyOn(scenario.id)}
+                className="rounded-xl border border-forest-500/30 px-2 py-1 text-[10px] text-forest-300 hover:bg-forest-500/10 transition disabled:opacity-50"
+                title={t("scenarios.ingestArticlesTooltip")} aria-label={t("scenarios.ingestArticlesTooltip")}>
+                {cardAction.busyOn(scenario.id) ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
+              </button>
             )}
-            {!isUser && onDeleteSearch && (
+            {onReplaySearch && (
+              <button type="button" onClick={(e) => { e.stopPropagation(); const saved = savedSearches.find(ss => ss.id === scenario.id); if (saved) onReplaySearch(saved); }}
+                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-muted hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")} aria-label={t("scenarios.replaySearchTooltip")}>↻</button>
+            )}
+            {duplicateScenario && (
+              <button type="button" onClick={(e) => { e.stopPropagation(); setDuplicatingId(scenario.id); }}
+                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition"
+                title={t("scenarios.duplicateTooltip")} aria-label={t("scenarios.duplicateTooltip")}><Copy size={11} /></button>
+            )}
+            {onAssignFolder && (
+              <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(scenario.id); }}
+                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")} aria-label={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
+            )}
+            {onTogglePin && (
+              <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onTogglePin(scenario.id)); }}
+                disabled={cardAction.busyOn(scenario.id)}
+                className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${scenario.pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-faint hover:text-gold-300 hover:bg-white/10"}`}
+                aria-pressed={!!scenario.pinned}
+                title={scenario.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}
+                aria-label={scenario.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
+            )}
+            {onDeleteSearch && (
               <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
                 disabled={cardAction.busyOn(scenario.id)}
                 className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
@@ -410,7 +393,7 @@ export function ScenariosView({
         )}
         {/* Un pipeline interrompu par un redémarrage et non relancé n'est ni en cours ni en
             erreur : il a sa propre note, plus bas, sans roue qui tourne. */}
-        {isUser && pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done'
+        {pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done'
           && !pipelineStatuses[scenario.id].interrupted && (
           <div className="mt-2 flex items-center gap-2 pl-12">
             <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
@@ -429,10 +412,10 @@ export function ScenariosView({
             le PICO et les métadonnées attendent qu'on le choisisse, et la carte le dit, avec
             le nombre d'articles que le seuil par défaut garderait. Aucun article scoré (les
             embeddings refusés) : aucun seuil n'y peut rien, et la carte dit la vraie raison. */}
-        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && pipelineStatuses[scenario.id]?.unranked && (
+        {pipelineStatuses[scenario.id]?.overall_status === 'done' && pipelineStatuses[scenario.id]?.unranked && (
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineUnranked")}</div>
         )}
-        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && !pipelineStatuses[scenario.id]?.unranked
+        {pipelineStatuses[scenario.id]?.overall_status === 'done' && !pipelineStatuses[scenario.id]?.unranked
           && pipelineStatuses[scenario.id]?.waiting_threshold && (
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
             {pipelineStatuses[scenario.id]?.waiting_threshold_articles != null && pipelineStatuses[scenario.id]?.auto_enrich_max
@@ -448,12 +431,12 @@ export function ScenariosView({
             qu'on le relance. Le frein d'urgence du panneau d'administration de même, mais la
             reprise vient quand il est desserré, pas à minuit. Lu dans le statut suivi pendant
             cette session, sinon dans la liste. */}
-        {user && (() => {
+        {(() => {
           const live = pipelineStatuses[scenario.id];
           const resume = live
             ? (live.overall_status === 'done' ? live.waiting_budget : null)
-            : (user.pipeline_budget_paused_at ? (user.pipeline_budget_resume ?? 'manual') : null);
-          const brake = (live ? live.waiting_for : user.pipeline_budget_paused_by) === 'brake';
+            : (scenario.pipeline_budget_paused_at ? (scenario.pipeline_budget_resume ?? 'manual') : null);
+          const brake = (live ? live.waiting_for : scenario.pipeline_budget_paused_by) === 'brake';
           const key = brake
             ? (resume === 'auto' ? "scenarios.pipelineWaitingBrakeAuto" : "scenarios.pipelineWaitingBrakeManual")
             : (resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual");
@@ -467,16 +450,16 @@ export function ScenariosView({
             dans le statut suivi pendant cette session (une page restée ouverte pendant le
             déploiement suivait ce pipeline, et le serveur lui répond `interrupted`), sinon
             dans la liste. */}
-        {user && (pipelineStatuses[scenario.id]
+        {(pipelineStatuses[scenario.id]
           ? pipelineStatuses[scenario.id].interrupted === true
-          : user.pipeline_interrupted) && (
+          : scenario.pipeline_interrupted) && (
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineInterrupted")}</div>
         )}
 
         {/* Recherche en cours (populate lancé depuis la page Recherche, pas un pipeline) :
             l'état est persisté par le serveur, la carte le montre même après un
             changement de page ou un rechargement. */}
-        {user && !pipelineStatuses[scenario.id] && user.populate_status === 'running' && (
+        {!pipelineStatuses[scenario.id] && scenario.populate_status === 'running' && (
           <div className="mt-2 flex items-center gap-2 pl-12">
             <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
             <span className="text-xs text-brand-300">{t("scenarios.searchRunning")}</span>
@@ -489,24 +472,24 @@ export function ScenariosView({
             {/* Provenance : quand la recherche a été créée. Posée en tête du dépliant
                 plutôt que sur la carte fermée. L'adresse du poste qui l'a créée ne s'affiche
                 plus ici : elle ne se lit que par la clé d'administration, dans le moniteur. */}
-            {user?.created_at && (
+            {scenario.created_at && (
               <p className="text-[11px] text-faint font-mono">
                 {t("scenarios.createdOn")
-                  .replace("{date}", formatDate(user.created_at, lang, DATE_TIME))}
+                  .replace("{date}", formatDate(scenario.created_at, lang, DATE_TIME))}
               </p>
             )}
 
             {/* Actions recommandées (hooks isolés dans le composant hoisté). Not on a literature
                 review: they serve the forecast, its pipeline skips them, and a read would start
                 nothing (the server answers `not_applicable`). */}
-            {!(user && user.kind === "review") && (
-              <RecommendedActions scenario={scenario} isUser={isUser} />
+            {scenario.kind !== "review" && (
+              <RecommendedActions scenarioId={scenario.id} />
             )}
 
-            {/* Modèle Prédictif - carte générique (scénarios utilisateur). Pas sur
-                une revue de littérature : son bouton « Entraîner & prédire » ouvrait
-                un onglet que la revue n'a pas, et la page retombait sur le corpus. */}
-            {user && user.kind !== "review" && (
+            {/* Modèle Prédictif. Pas sur une revue de littérature : son bouton « Entraîner &
+                prédire » ouvrait un onglet que la revue n'a pas, et la page retombait sur le
+                corpus. */}
+            {scenario.kind !== "review" && (
               <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 p-4">
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
@@ -534,34 +517,30 @@ export function ScenariosView({
     );
   };
 
-  // Construire les dossiers GESICA (un par cluster)
-  const gesicaClusters = Array.from(new Set(scenarios.map(s => s.cluster))).sort();
-  const totalArticles = scenarios.reduce((a, s) => a + s.articleCount, 0)
-    + userScenarios.reduce((a, s) => a + (s.articleCount ?? 0), 0);
-  const totalScenarios = scenarios.length + userScenarios.length;
+  const totalArticles = userScenarios.reduce((a, s) => a + (s.articleCount ?? 0), 0);
+  const totalScenarios = userScenarios.length;
 
   // ── Chercher parmi les scénarios ────────────────────────────────────────────
   // Nom, requête (expression complète), description et cluster. La liste est déjà
   // entièrement chargée, donc le filtre est posé ici, sans aller-retour serveur. Il
   // s'applique AVANT le groupement, si bien que dossiers, épinglés et recherches
   // récentes ne montrent que ce qui correspond.
-  const scenarioMatches = (s: GesicaScenario | UserScenario) => {
+  const scenarioMatches = (s: UserScenario) => {
     // La nature de la question d'abord : c'est la coupe la plus large, et c'est
     // celle que l'on vient chercher quand on veut « mes revues ».
     if (kindFilter !== "all") {
-      const kind = isUserScenarioCard(s) && s.kind === "review" ? "review" : "predictive";
+      const kind = s.kind === "review" ? "review" : "predictive";
       if (kind !== kindFilter) return false;
     }
     if (!scenarioTerms.length) return true;
-    // A user scenario's title is its name (`_mapUserScenario`).
+    // A scenario's title is its name (`_mapUserScenario`).
     const hay = [
-      s.title, s.query, isUserScenarioCard(s) ? scenarioQueryText(s) : "", s.description, s.cluster,
+      s.title, s.query, scenarioQueryText(s), s.description, s.cluster,
     ].filter(Boolean).join(" ").toLowerCase();
     return scenarioTerms.every(term => hay.includes(term));
   };
   const allRecent = userScenarios.filter(scenarioMatches);
-  const matchingScenarios = userScenarios.filter(scenarioMatches).length
-    + scenarios.filter(scenarioMatches).length;
+  const matchingScenarios = allRecent.length;
 
   // Un scénario SAUVEGARDÉ (épinglé) est UNIQUE : on masque toute recherche récente
   // (non épinglée) qui doublonne un scénario épinglé de même query (+ mode) - la 2e carte
@@ -670,28 +649,6 @@ export function ScenariosView({
           {t("scenarios.searchNoMatch").replace("{q}", scenarioQuery.trim())}
         </p>
       )}
-
-      {/* ── Dossiers GESICA (un par cluster) ── */}
-      {gesicaClusters.map(cluster => {
-        const clusterScenarios = scenarios.filter(s => s.cluster === cluster && scenarioMatches(s));
-        // Pendant une recherche, un groupe sans correspondance est masqué : afficher
-        // dix en-têtes vides ferait passer le résultat pour une liste vide.
-        if (scenarioTerms.length && clusterScenarios.length === 0) return null;
-        return (
-          <div key={cluster} className="rounded-2xl border border-brand-500/20 bg-brand-500/5 p-4 space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold flex items-center gap-1.5 text-brand-300">
-                <FolderOpen size={14} />
-                {cluster} <span className="text-xs font-normal opacity-60">({clusterScenarios.length})</span>
-              </h3>
-              <span className="rounded-full border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-[10px] text-brand-400 font-medium">
-                <RefreshCw size={8} className="inline mr-1" />{t("scenarios.livingReview")}
-              </span>
-            </div>
-            {clusterScenarios.map(s => renderScenarioCard(s))}
-          </div>
-        );
-      })}
 
       {/* ── Dossiers personnels + scénarios utilisateur ── */}
       <div className="space-y-4">

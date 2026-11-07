@@ -48,7 +48,7 @@ function conceptLabel(n: ConceptNode, lang: string): string {
  *  concept map in columns, the article similarity network, and the neighbours of each article
  *  (pairwise similarity read per article). The gap map, the browser and the neighbours read
  *  the `/user-scenarios` routes (api/concept_gaps.py, api/concept_table.py, api/neighbours.py),
- *  which every scenario has, a built-in one included. */
+ *  which every scenario has. */
 type KnowledgeMode = "gaps" | "browser" | "concepts" | "articles" | "neighbours";
 const MODES: KnowledgeMode[] = ["gaps", "browser", "concepts", "articles", "neighbours"];
 const MODE_LABEL: Record<KnowledgeMode, string> = {

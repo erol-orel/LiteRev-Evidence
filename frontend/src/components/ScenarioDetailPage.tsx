@@ -15,9 +15,9 @@ import {
 } from "lucide-react";
 import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
-  type ScenarioDetail, isUserScenario,
+  type ScenarioDetail,
 } from "../lib/api";
-import { ScenarioWritersContext, useCanWrite, useIsKnownNotMaster } from "../lib/access";
+import { useCanWrite } from "../lib/access";
 import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
@@ -25,7 +25,7 @@ import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scena
 import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
 import { CorpusNavContext, type CorpusConceptRequest, type CorpusNav } from "../lib/corpusConcepts";
 import type { ConceptMode, ConceptRef } from "../lib/api";
-import { ErrorBox, LoadingSpinner, MoreList } from "./scenario/shared";
+import { ErrorBox, LoadingSpinner } from "./scenario/shared";
 import { ReviewTab } from "./scenario/review/ReviewTab";
 import { EvidenceTab } from "./scenario/evidence/EvidenceTab";
 import { VizTab } from "./scenario/viz/VizTab";
@@ -160,9 +160,6 @@ function CountsBanners({ justFinished, onDismiss, onRefreshAll }: {
 
 export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, onDuplicate }: ScenarioDetailPageProps) {
   const { t, lang } = useI18n();
-  // A built-in scenario is read by every key and changed by the master only: a key the server
-  // has named is told so, rather than shown a page whose writes are gone without a word.
-  const builtInNotMaster = useIsKnownNotMaster() && !isUserScenario(scenarioId);
   const [detail, setDetail] = useState<ScenarioDetail | null>(null);
   // The copy dialog, opened from the header.
   const [duplicateOpen, setDuplicateOpen] = useState(false);
@@ -192,7 +189,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   );
   // "Filter the corpus by this concept", from the concept map: the review tab opens on its
   // corpus, which takes the request and says so (`consume`). Every scenario has the concept
-  // table the filter reads, a built-in one included (its routes are the /user-scenarios ones).
+  // table the filter reads.
   const [corpusRequest, setCorpusRequest] = useState<CorpusConceptRequest | null>(null);
   const requestNonce = useRef(0);
   useEffect(() => { setCorpusRequest(null); }, [scenarioId]);
@@ -236,7 +233,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   }, [resources, scenarioId]);
   // The counts: read at once, then every 5 s while a search or a pipeline runs. The poll
   // writes into a store that only the header and the review tab read (audit A8-12). Every
-  // scenario has its counts, a built-in one included (`/user-scenarios/{id}/counts`).
+  // scenario has its counts (`/user-scenarios/{id}/counts`).
   const countsStore = useCountsPoll(scenarioId, true, () => {
     setJustFinished(true);
     reloadAll();
@@ -372,9 +369,6 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     // L'interrupteur du cross-encoder, lu une fois dans le détail du scénario, pour toute la
     // page : éteint, aucune section ne montre rien du rerank (lib/crossEncoder.ts).
     <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
-    {/* A built-in scenario is changed by the master key only (api/core.py, scenario_refusal):
-        inside it, every button that writes asks for the master key (lib/access.ts). */}
-    <ScenarioWritersContext.Provider value={isUserScenario(scenarioId) ? "any" : "master"}>
     <ScenarioResourceContext.Provider value={resources}>
     <ScenarioCountsContext.Provider value={countsStore}>
     <CorpusNavContext.Provider value={corpusNav}>
@@ -390,7 +384,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <ScenarioNameEditor as="h2" name={detail.title} headingClassName="text-xl font-semibold text-white"
-              onRename={isUserScenario(scenarioId) && onRename ? async (name) => {
+              onRename={onRename ? async (name) => {
                 const kept = await onRename(name);
                 setDetail((d) => (d ? { ...d, title: kept.title } : d));
               } : undefined} />
@@ -400,7 +394,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
             <HeaderCorpusSize fallback={detail.corpus_stats.total} />
             {/* La nature de la question se lit avec le nom et la taille du corpus : c'est
                 l'identité du scénario, pas un réglage de la rangée d'onglets. */}
-            {isUserScenario(scenarioId) && detail && (
+            {detail && (
               <div className="flex items-center gap-1 rounded-xl border border-white/8 bg-white/3 p-0.5"
                    title={t("scenarioDetail.page.kindHint")}>
                 {(["review", "predictive"] as ScenarioKind[]).map(k => (
@@ -430,7 +424,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               <span role="status" data-testid="predictive-steps-note"
                 className="max-w-xl text-[11px] leading-4 text-gold-300/90">{kindNote}</span>
             )}
-            {isUserScenario(scenarioId) && onDuplicate && (
+            {onDuplicate && (
               <button type="button" onClick={() => setDuplicateOpen(true)}
                 className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition"
                 title={t("scenarios.duplicateTooltip")}>
@@ -447,53 +441,11 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               flottaison et ne se lisait pas. Sa place est l'onglet Stratégie, qui la montre
               en entier avec ce que chaque base en recevra. Ici, de quoi se repérer. */}
           <p className="mt-1 text-sm text-white/50 leading-5">
-            {isUserScenario(scenarioId) && detail.query
+            {detail.query
               ? t("scenarioDetail.page.queryInStrategy")
                   .replace("{chars}", (detail.combined_query || detail.query || "").length.toLocaleString())
               : detail.description}
           </p>
-          {builtInNotMaster && (
-            <p className="mt-1 text-xs text-muted">{t("scenarioDetail.page.builtInReadOnly")}</p>
-          )}
-
-          {/* Mots-clés : sur un scénario utilisateur ils sont découpés dans le booléen et
-              donnent des bribes comme « #((("Disease », qui n'aident personne. */}
-          {!isUserScenario(scenarioId) && detail.keywords && detail.keywords.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {detail.keywords.map((kw, i) => (
-                <span key={i} className="rounded-md border border-white/5 bg-white/2 px-1.5 py-0.5 text-[10px] text-muted font-medium tracking-wide">
-                  #{kw}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {/* Contexte Clinique */}
-          {detail.clinical_rationale && (
-            <div className="mt-3 rounded-xl border border-brand-500/10 bg-brand-500/3 p-3.5 text-xs text-brand-200/90 leading-relaxed flex gap-2.5 items-start">
-              <span className="mt-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-brand-500/10 text-brand-400 shrink-0 text-[10px] font-bold">i</span>
-              <div>
-                <strong className="text-brand-300 font-semibold block mb-0.5">{t("scenarioDetail.page.clinicalStake")}</strong>
-                {detail.clinical_rationale}
-              </div>
-            </div>
-          )}
-
-          {/* Actions recommandées */}
-          {/* Les deux premières, coupées à 80 caractères pour tenir dans l'en-tête : le
-              texte entier en infobulle, et les autres derrière « +N ». */}
-          {detail.recommended_actions.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-2">
-              <MoreList items={detail.recommended_actions} initial={2}
-                buttonClassName="rounded-xl border border-white/5 bg-white/3 px-2.5 py-1 text-xs text-brand-300/80 hover:text-brand-300"
-                render={(action, i) => (
-                  <span key={i} title={action} className="flex items-center gap-1.5 rounded-xl border border-white/5 bg-white/3 px-2.5 py-1 text-xs text-white/70">
-                    <span className="h-1.5 w-1.5 rounded-full bg-brand-400 shrink-0" />
-                    {action.length > 80 ? action.slice(0, 80) + "..." : action}
-                  </span>
-                )} />
-            </div>
-          )}
         </div>
       </div>
 
@@ -557,7 +509,6 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     </CorpusNavContext.Provider>
     </ScenarioCountsContext.Provider>
     </ScenarioResourceContext.Provider>
-    </ScenarioWritersContext.Provider>
     </CrossEncoderContext.Provider>
   );
 }

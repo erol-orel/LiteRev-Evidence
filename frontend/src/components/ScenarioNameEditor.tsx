@@ -7,7 +7,7 @@ import { ActionError } from "./ActionError";
 
 /** The name, and a pencil that opens a field in its place: Enter saves, Escape gives the field
  *  up, and an empty name is refused before anything is sent. Without `onRename` (a key that
- *  only reads, a built-in scenario) the name alone. Inside a card whose header opens on a
+ *  only reads) the name alone. Inside a card whose header opens on a
  *  click, a click in the field or on its buttons stays theirs. */
 export function ScenarioNameEditor({ name, onRename, headingClassName, as: Heading = "h3" }: {
   name: string;

@@ -6,7 +6,7 @@ import { EnrichmentSection } from "./scenario/EnrichmentSection";
 import { useI18n } from "../i18n/LanguageProvider";
 import { Activity, BarChart2, BookOpen, AlertTriangle, RefreshCw, Lock, Wrench, Trash2 } from "lucide-react";
 import {
-  corpusMaintenance, embedPending, type CorpusStats, type CorpusStatsByYear, type GesicaScenario,
+  corpusMaintenance, embedPending, type CorpusStats, type CorpusStatsByYear, type ScenarioCard,
   type FulltextStats, type CorpusMaintenanceReport, errorText,
 } from "../lib/api";
 import { useIsMaster } from "../lib/access";
@@ -178,7 +178,7 @@ function CorpusMaintenancePanel({ onRefresh }: { onRefresh?: () => void }) {
   );
 }
 
-export function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefresh }: { corpusStats: CorpusStats | null; fulltextStats: FulltextStats | null; scenarios?: GesicaScenario[]; statsByYear?: CorpusStatsByYear | null; onRefresh?: () => void }) {
+export function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefresh }: { corpusStats: CorpusStats | null; fulltextStats: FulltextStats | null; scenarios?: ScenarioCard[]; statsByYear?: CorpusStatsByYear | null; onRefresh?: () => void }) {
   const { t } = useI18n();
   if (!corpusStats) {
     return <div className="text-sm text-forest-400">{t("stats.loading")}</div>;
@@ -202,7 +202,7 @@ export function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, 
               <p className="mt-1 text-xs text-forest-400">{t("stats.chunks")}</p>
             </div>
             <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{(scenarios ?? []).filter(s => !s.hidden).length}</p>
+              <p className="text-2xl font-bold text-brand-300">{(scenarios ?? []).length}</p>
               <p className="mt-1 text-xs text-forest-400">{t("stats.scenarios")}</p>
             </div>
             <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
@@ -455,7 +455,7 @@ export function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, 
             {t("stats.screeningProgress")}
           </h3>
           <div className="space-y-2">
-            {scenarios.filter(s => !s.hidden && s.articleCount > 0).map(s => {
+            {scenarios.filter(s => s.articleCount > 0).map(s => {
               const total = s.articleCount ?? 0;
               const included = s.included_count ?? 0;
               const excluded = s.excluded_count ?? 0;
@@ -483,7 +483,6 @@ export function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, 
                     <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-brand-500 inline-block"/>{t("stats.includedPct")} {pctIncluded}%</span>
                     <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-red-500/60 inline-block"/>{t("stats.excludedPct")} {pctExcluded}%</span>
                     <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-white/10 inline-block"/>{t("stats.pendingPct")} {pctPending}%</span>
-                    {s.kappa_score != null && <span className="ml-auto text-muted">{t("stats.kappa")} <span className="font-mono">{s.kappa_score.toFixed(2)}</span></span>}
                   </div>
                 </div>
               );

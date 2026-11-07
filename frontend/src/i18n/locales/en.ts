@@ -646,7 +646,6 @@ export const en: Translations = {
     includedPct: "Included",
     excludedPct: "Excluded",
     pendingPct: "Pending",
-    kappa: "Kappa:",
     maint: {
       title: "Library maintenance",
       subtitle: "Remove duplicates and clean up legacy “Other” chunks. A preview is required before applying; a restorable backup is created first.",
@@ -679,7 +678,6 @@ export const en: Translations = {
     loadErrorTitle: "Failed to load scenarios",
     loadErrorHint1: "Check that the API service is running and that",
     loadErrorHint2: "responds correctly.",
-    loadWhatBuiltIn: "The built-in scenarios",
     loadWhatUser: "Your scenarios",
     loadWhatFolders: "Your folders",
     loadFailedLine: "{what}: {reason}",
@@ -725,7 +723,6 @@ export const en: Translations = {
     searchNoMatch: "No scenario matches \u201c{q}\u201d.",
     scenariosCount: "scenarios",
     newFolder: "New folder",
-    livingReview: "Living Review",
     newFolderName: "Folder name",
     folderColorTitle: "Folder color",
     renameTooltip: "Rename",
@@ -1009,9 +1006,6 @@ export const en: Translations = {
       facetBoolean: "Boolean",
       facetNatural: "Natural language",
       combinedExpression: "Full expression",
-      hidePrompt: "Hide",
-      showPrompt: "Show",
-      extractionPromptSuffix: "the evidence extraction prompt",
       strategyLoading: "Loading the boolean strategy\u2026",
       strategyIsWhatWasSent: "The query was written in natural language, then translated into boolean: the query below is the one sent to the databases, and it defines the corpus.",
 scenarioQuery: "The query of this scenario",
@@ -2178,7 +2172,7 @@ copyQuery: "Copy",
       livingReviewDesc:
         "The Living Review queries PubMed with this scenario's query over the last N days, reads every record of that window, adds to the library the articles it does not already hold and links them to this scenario. It does NOT query the other federated sources, and it does not generate embeddings, PICO or full texts: the background worker and the enrichment tab do that afterwards. The derived views (clustering, graph, concept map, recommended actions, SEIR projection) are invalidated for the scenarios that actually gained an article.",
       stepMultiSource:
-        "Query: PubMed (a user scenario); PubMed plus preprints (bioRxiv, medRxiv and others, through Europe PMC) for the GESICA scenarios the scheduler has queries for",
+        "Query: PubMed, with this scenario's query (the preprints PubMed indexes are left out when the scenario leaves preprints out)",
       stepInsert:
         "Insertion into the library of the articles not already held (deduplicated as a search does: identifier, DOI or title), and a link to this scenario",
       stepInvalidate:
@@ -3359,7 +3353,6 @@ copyQuery: "Copy",
       note: "Compartmental model auto-selected and parameterized from this scenario's corpus; the shaded band is the uncertainty across the extracted parameters. Exposed population derived from the corpus's geographic scope.",
     },
     page: {
-      builtInReadOnly: "A built-in scenario: every key reads it, only the master key changes it.",
       sections: {
         reports: "Situation reports",
         review: "Corpus & Review",
@@ -3391,7 +3384,6 @@ copyQuery: "Copy",
       scenarioNotFound: "Scenario not found",
       back: "Back",
       articles: "articles",
-      clinicalStake: "Clinical & Decision Stake:",
       pipelineRunning: "Pipeline in progress (step: {step}). Article counts may differ between panels until it finishes; everything is refreshed and verified at the end.",
       pipelineDoneConsistent: "Pipeline finished. Counts verified: {n} articles in the scenario list, the header, PRISMA and the semantic stage.",
     queryInStrategy: "The full search strategy, {chars} characters, is in the Strategy tab.",

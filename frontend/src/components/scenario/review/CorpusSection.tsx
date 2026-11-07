@@ -1110,7 +1110,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         <CorpusFilterBar facets={facets} value={filters} onChange={setFilters} />
         {/* The concepts of the relevant papers, counted in SQL over all of them; the list,
             the bulk exclusion and the export below follow the concepts picked. Every scenario
-            has them, a built-in one included (its routes are the /user-scenarios ones). */}
+            has them. */}
         <div ref={conceptBar}>
           <ConceptFilterBar scenarioId={scenarioId} threshold={threshold} value={conceptFilter}
             onChange={setConceptFilter} pending={data.concepts_pending} />
