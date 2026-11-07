@@ -187,15 +187,20 @@ _NON_CONTENT_UNIT_RE = re.compile(
     + "|".join(re.escape(t) for t in _NON_CONTENT_TAGS) + r')\s*\]',
     re.IGNORECASE,
 )
-_EMPTY_GROUP_RE = re.compile(r"\(\s*(?:(?:AND|OR|NOT)\s*)*\)", re.IGNORECASE)
+#: Les opérateurs tels que PubMed les lit : AND en capitales seulement (un « and » en
+#: minuscules est un mot, cf. `_tokenize_boolean`), OR et NOT dans toutes les casses.
+_OP_AND_OR = r"(?:AND|(?i:OR))"
+_OP_NOT = r"(?i:NOT)"
+_OP_ANY = r"(?:AND|(?i:OR|NOT))"
+_EMPTY_GROUP_RE = re.compile(rf"\(\s*(?:{_OP_ANY}\s*)*\)")
 _DANGLING_OPERATOR_RES = (
-    (re.compile(r"\(\s*(?:AND|OR)\b", re.IGNORECASE), "("),                 # « ( OR x »
-    (re.compile(r"\b(?:AND|OR|NOT)\s*\)", re.IGNORECASE), ")"),             # « x AND ) »
-    (re.compile(r"\b(?:AND|OR)\s+(?=(?:AND|OR)\b)", re.IGNORECASE), ""),    # « x AND OR y »
-    (re.compile(r"\bNOT\s+(?=NOT\b)", re.IGNORECASE), ""),                  # « x NOT NOT (y) »
-    (re.compile(r"\bNOT\s*(?=(?:AND|OR)\b|$)", re.IGNORECASE), ""),         # « NOT AND y », « NOT » final
-    (re.compile(r"^\s*(?:AND|OR)\b", re.IGNORECASE), ""),                   # « OR x » en tête
-    (re.compile(r"\b(?:AND|OR)\s*$", re.IGNORECASE), ""),                   # « x AND » en queue
+    (re.compile(rf"\(\s*{_OP_AND_OR}\b"), "("),                              # « ( OR x »
+    (re.compile(rf"\b{_OP_ANY}\s*\)"), ")"),                                 # « x AND ) »
+    (re.compile(rf"\b{_OP_AND_OR}\s+(?={_OP_AND_OR}\b)"), ""),                # « x AND OR y »
+    (re.compile(rf"\b{_OP_NOT}\s+(?={_OP_NOT}\b)"), ""),                     # « x NOT NOT (y) »
+    (re.compile(rf"\b{_OP_NOT}\s*(?={_OP_AND_OR}\b|$)"), ""),                # « NOT AND y », « NOT » final
+    (re.compile(rf"^\s*{_OP_AND_OR}\b"), ""),                                 # « OR x » en tête
+    (re.compile(rf"\b{_OP_AND_OR}\s*$"), ""),                                 # « x AND » en queue
 )
 
 
@@ -261,8 +266,11 @@ class _BooleanTerm(str):
     """Un terme normalisé, ce que lisent le parseur et les compilateurs locaux, qui garde
     sa graphie d'origine (`raw`, en minuscules) pour les API qui l'apparient mieux telle
     quelle : « 2.3.4.4b » est un seul mot pour OpenAlex, quatre une fois découpé. Une
-    sous-classe de `str`, pour que l'arbre garde sa forme et ses comparaisons."""
+    sous-classe de `str`, pour que l'arbre garde sa forme et ses comparaisons. `lead` :
+    le mot de liaison écrit devant lui dans la stratégie (« and » en minuscules, que PubMed
+    lit comme un mot, pas comme un opérateur), rendu dans une phrase qui le contient."""
     raw: str = ""
+    lead: str = ""
 
 
 #: Une ponctuation à ses deux bouts, retirée de la graphie d'origine.
@@ -409,6 +417,7 @@ def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
     apostrophe orpheline au bord d'un mot est ignorée (`_read_single_quotes`), AVANT le
     retrait des tags : « 'case reports'[pt] » part en entier avec son tag."""
     toks: list[tuple[str, str | None]] = []
+    pending_and = False
     # A bare word never takes a double quote: in « OR" Close Contact Transmission*" » (no space
     # after OR, in two ISS strategies) the word swallowed the opening quote, the phrase fell
     # apart into loose words, and « or » became a TERM: the reading was « ... AND or AND
@@ -418,13 +427,27 @@ def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
         raw = m.group(0)
         if raw in ("(", ")"):
             toks.append((raw, None))
+            pending_and = False
             continue
         if raw.startswith('"') and raw.endswith('"'):
             phrase = _clean_boolean_term(raw[1:-1])
             if phrase:
                 toks.append(("TERM", phrase))
+            pending_and = False
             continue
         up = raw.upper()
+        if up == "AND" and raw != "AND":
+            # PubMed reads AND as an operator only in capitals. A lowercase « and » is a
+            # word: ignored between two words, which stay joined (« mpox OR covid and
+            # vaccine » is mpox OR (covid AND vaccine)), and part of the name in a tagged
+            # heading (« Sexual and Gender Minorities[Mesh] » is the heading « sexual and
+            # gender minorities »). Read as a left-to-right AND, it broke every heading that
+            # holds one: ISS e4ef was searched as ((Sexual) AND (Gender Minorities OR Ethnic))
+            # AND (Racial Minorities ...). The word after it remembers it (`lead`), so a
+            # heading written as a phrase keeps its « and » (CORE: 1,859 records for
+            # "sexual and gender minorities", 55 without the « and », 7 November 2026).
+            pending_and = True
+            continue
         if up in ("AND", "OR", "NOT"):
             toks.append((up, None))
         elif raw == "-":
@@ -432,7 +455,10 @@ def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
         else:
             term = _clean_boolean_term(raw)
             if term:
+                if pending_and and toks and toks[-1][0] == "TERM":
+                    term.lead = "and"
                 toks.append(("TERM", term))
+        pending_and = False
     return toks
 
 
@@ -866,7 +892,12 @@ def _core_word_phrases(node, in_or: bool = False):
     kids = [_core_word_phrases(c, in_or=(node[0] == "or")) for c in node[1]]
     if (in_or and node[0] == "and" and kids
             and all(k[0] == "term" and " " not in _api_phrase(k[1]).strip() for k in kids)):
-        return ("term", " ".join(_api_phrase(k[1]) for k in kids))
+        words = []
+        for k in kids:
+            if words and getattr(k[1], "lead", ""):
+                words.append(k[1].lead)
+            words.append(_api_phrase(k[1]))
+        return ("term", " ".join(words))
     return (node[0], kids)
 
 
@@ -3286,7 +3317,9 @@ _STRATEGY_SYSTEM_PROMPT = (
     "- CHECK it for real errors only: unbalanced parentheses or double quotes; operators that "
     "make no sense (an operator doubled, an operator at the start or the end of a group, NOT "
     "with nothing after it); misspelled or lowercase operators clearly meant as operators "
-    "(ANDD, OT, \"and\" between two parenthesized groups); a group that cannot match anything "
+    "(ANDD, OT, \"and\" between two parenthesized groups), but a lowercase \"and\" inside a "
+    "heading or a tagged phrase (Sexual and Gender Minorities[Mesh]) is part of its name, as "
+    "PubMed reads it, and is not an error; a group that cannot match anything "
     "(an empty group, X AND NOT X); a misused PubMed field tag (a tag that does not exist, "
     "such as [tiabs], or a tag placed on an operator). Style, synonyms, missing concepts and "
     "breadth are NOT errors.\n"
