@@ -1827,6 +1827,11 @@ UNPLANNED = object()
 #: n'est pas rejouée.
 CORE_QUERY_FORM = 2
 
+#: La forme de la requête d'OpenAlex, gardée avec sa réponse en cache. 2 : la stratégie
+#: raccourcie (plan `reduced`) lue sur le titre et le résumé, plus en texte intégral
+#: (7 novembre 2026). Une réponse en cache d'une autre forme n'est pas rejouée.
+OPENALEX_QUERY_FORM = 2
+
 
 class SourceQueries:
     """Ce que chaque source reçoit, tel que la recherche l'a préparé : le booléen de PubMed,
@@ -2453,15 +2458,20 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
     # booléen, et le passage en texte intégral se partage le plafond classé entre les
     # morceaux.
     _oa_split = list(q.openalex_parts)
+    # Ce que valent ses notices : le booléen entier ou ses morceaux y répondent tels quels
+    # (natifs) ; la forme réduite, plus large que la stratégie, passe par le même filtre
+    # titre et résumé, et ses notices sont ré-appariées localement (`native` du plan).
+    _ox_plan_native = bool((getattr(q, "oa_plan", None) or {}).get("native", True))
     if "openalex" in run.title_abstract_sources and _oa_split:
         _top_each = max(1, math.ceil(run.cap_ranked / len(_oa_split)))
-        _passes = ([("scoped", p, True, run.cap_strategy) for p in _oa_split]
-                   + [("fulltext_top", p, True, _top_each) for p in _oa_split])
+        _passes = ([("scoped", p, _ox_plan_native, run.cap_strategy) for p in _oa_split]
+                   + [("fulltext_top", p, _ox_plan_native, _top_each) for p in _oa_split])
     elif "openalex" in run.title_abstract_sources:
-        _passes = [("scoped", q.oa_plan["sent"][0], True, run.cap_strategy),
-                   ("fulltext_top", q.oa_plan["sent"][0], True, run.cap_ranked)]
+        _passes = [("scoped", q.oa_plan["sent"][0], _ox_plan_native, run.cap_strategy),
+                   ("fulltext_top", q.oa_plan["sent"][0], _ox_plan_native, run.cap_ranked)]
     else:
-        # La forme réduite, ou les mots-clés : ce que `openalex_source_query` a écrit.
+        # Les mots-clés (pas de booléen) : ce que `openalex_source_query` a écrit, par la
+        # recherche par défaut.
         _passes = [("fulltext_all", q.oa_plan["sent"][0], q.oa_plan["native"], run.cap_strategy)]
     _seen: set = set()
     # Reprise : OpenAlex lit passage par passage (un par morceau du booléen découpé),
@@ -3876,6 +3886,10 @@ def _run_user_scenario_populate(
         # ce que chaque source reçoit.
         if (_cached.get("_fetch_core", {}).get("meta") or {}).get("core_form") != CORE_QUERY_FORM:
             _cached.pop("_fetch_core", None)
+        # De même pour OpenAlex : une réponse lue en texte intégral sur la stratégie
+        # raccourcie (des dizaines de milliers de notices) n'est pas rejouée.
+        if (_cached.get("_fetch_openalex", {}).get("meta") or {}).get("oa_form") != OPENALEX_QUERY_FORM:
+            _cached.pop("_fetch_openalex", None)
         # D'où chaque source coupée doit repartir. `force_live` veut dire « relis tout
         # depuis le début », donc il oublie aussi les positions : sans cela, une relance
         # demandée pour repartir à neuf aurait sauté ce qui avait déjà été lu.
@@ -3978,6 +3992,8 @@ def _run_user_scenario_populate(
                     _meta_now["query_fallbacks"] = {"pubmed": dict(fed.query_fallbacks["pubmed"])}
                 if _fname == "_fetch_core":
                     _meta_now["core_form"] = CORE_QUERY_FORM
+                if _fname == "_fetch_openalex":
+                    _meta_now["oa_form"] = OPENALEX_QUERY_FORM
             _save_source_cache(_fname, _qhash, query, _links_now, totals=_totals_now, meta=_meta_now)
         # ── L'issue de CHAQUE source, nommée ─────────────────────────────────
         # `_queried` ne distinguait pas « a répondu » de « a échoué » : un fetcher qui

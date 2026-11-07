@@ -4301,8 +4301,12 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
     - `parts`: the boolean split under the URL limit AND the operator cap
       (`_url_source_parts`); their union is the boolean;
     - `reduced`: over the URL limit and unsplittable, the reduced form under the URL limit
-      (`_shorten_boolean`, no operator cap: a refused query is halved too), through
-      `search`, its records re-matched locally;
+      (`_shorten_boolean`, no operator cap: a refused query is halved too), through the
+      title-and-abstract filter like the boolean it stands for, its records re-matched
+      locally. It went through `search`, which reads full texts too, and the search read
+      every match: 62,627 records for ISS bcf0 (7 November 2026), where PubMed finds 2,026
+      for the same strategy on title and abstract, and OpenAlex's daily allowance was spent
+      before the other searches ran;
     - `keywords`: no boolean, the keyword bag through `search`.
 
     `plain` is the keyword bag of the caller (the populate's falls back on the typed query).
@@ -4323,8 +4327,9 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
     if parts:
         return {"how": "parts", "sent": parts, "param": "title_and_abstract", "native": True}
     short = _shorten_boolean(portable, limits["cap"], render=limits["render"], measure=limits["measure"])
-    return {"how": "reduced" if short else "keywords", "sent": [short or plain], "param": "search",
-            "native": False}
+    if short:
+        return {"how": "reduced", "sent": [short], "param": "title_and_abstract", "native": False}
+    return {"how": "keywords", "sent": [plain], "param": "search", "native": False}
 
 
 #: The live panel's five sources and the query each one receives, built by the SAME
