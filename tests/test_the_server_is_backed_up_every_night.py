@@ -14,8 +14,6 @@ import stat
 import subprocess
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "literev_backup.sh"
 UNITS = ROOT / "scripts" / "systemd"
@@ -109,12 +107,16 @@ def test_the_runbook_says_what_it_covers_and_what_it_does_not():
         assert words in section, words
 
 
-@pytest.mark.parametrize("line", [
-    l for l in (ROOT / "docs" / "GESICA_User_Guide.md").read_text().splitlines()
-    if "living_review_scheduler.py" in l and l.lstrip().startswith("0 0 ")
-])
-def test_the_documented_cron_line_uses_the_api_venv(line):
-    assert "python3 living_review_scheduler.py" not in line
-    assert "/opt/literev-api/.venv/bin/python living_review_scheduler.py" in line
-    # the alert digests are subscribed to user scenarios: the nightly run must reach them
-    assert "--all-scenarios --user-scenarios" in line
+def test_the_documented_cron_line_uses_the_api_venv():
+    """The crontab line the runbook documents (section 30, the line to remove from the root
+    crontab). It was read from docs/GESICA_User_Guide.md, kept as history since the built-in
+    scenarios were removed (7 November 2026); the runbook is the maintained copy."""
+    lines = [l for l in (ROOT / "docs" / "ops-runbook.md").read_text().splitlines()
+             if "living_review_scheduler.py" in l and l.lstrip().startswith("0 0 ")]
+    assert lines, "the runbook no longer documents the crontab line of the living review"
+    for line in lines:
+        assert "python3 living_review_scheduler.py" not in line
+        assert "/opt/literev-api/.venv/bin/python living_review_scheduler.py" in line
+        # the alert digests are subscribed to user scenarios: the nightly run must reach them
+        # (`--all-scenarios`, the old name of `--user-scenarios`, runs the same watch)
+        assert "--user-scenarios" in line

@@ -50,7 +50,7 @@ def seeded(db_conn, engine):
 
 
 def test_the_double_blind_block_counts_what_the_reviewers_really_did(seeded):
-    st = main.get_evidence_brief(SID)["double_blind_stats"]
+    st = main.get_user_scenario_evidence_brief(SID)["double_blind_stats"]
     assert st["reviewer_1_done"] == 3
     assert st["reviewer_2_done"] == 2
     assert st["both_done"] == 2
@@ -63,12 +63,12 @@ def test_a_scenario_nobody_screened_twice_still_reads_as_zero(seeded, db_conn):
     with db_conn.cursor() as cur:
         cur.execute("UPDATE article_scenarios SET reviewer_1_status = NULL,"
                     " reviewer_2_status = NULL WHERE scenario_id = %s", (SID,))
-    st = main.get_evidence_brief(SID)["double_blind_stats"]
+    st = main.get_user_scenario_evidence_brief(SID)["double_blind_stats"]
     assert set(st.values()) == {0}
 
 
 def test_pico_coverage_is_counted_over_the_relevant_subset(seeded):
     """Three articles are relevant and two carry a PICO: two thirds, not two fifths."""
-    cs = main.get_evidence_brief(SID)["corpus_stats"]
+    cs = main.get_user_scenario_evidence_brief(SID)["corpus_stats"]
     assert cs["relevant"] == 3 and cs["relevant_with_pico"] == 2
     assert cs["pico_coverage_pct"] == 66.7            # et non 40.0 sur les cinq

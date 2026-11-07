@@ -1,5 +1,12 @@
 # Guide de l'Utilisateur - Module Prédictif & Décisionnel GESICA (v8.0)
 
+> **Document historique (7 novembre 2026).** Les scénarios intégrés que ce document décrit
+> (le catalogue GESICA : `user_scenarios.is_system`, le dossier `fld-gesica-main`, les routes
+> `/gesica/...` et les préréglages de la revue vivante) ont été retirés du code le 7 novembre
+> 2026 ; la production n'en avait plus aucun. Tout scénario est désormais un scénario
+> utilisateur. Le document est conservé comme trace ; l'application telle qu'elle est se lit
+> dans `docs/ARCHITECTURE.md`.
+
 Ce guide décrit le fonctionnement, la base scientifique, les données requises et l'interprétation des **11 scénarios prédictifs et décisionnels** intégrés dans la plateforme **LiteRev-Evidence** pour le projet **GESICA**.
 
 Chaque scénario est conçu comme une boucle fermée : il s'appuie sur la littérature scientifique la plus récente (mise à jour en continu via le module **Living Review**), collecte des données opérationnelles réelles (météo, flux de patients, temps de parcours) et exécute des modèles d'intelligence artificielle de pointe pour guider les décisions des Services d'Aide Médicale Urgente (SAMU / EMS).

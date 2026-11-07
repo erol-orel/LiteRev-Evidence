@@ -296,10 +296,11 @@ def test_the_corpus_list_keeps_the_papers_carrying_any_or_all_of_the_concepts(co
     assert whole["ids"] == page and whole["truncated"] is False
     r = c.post(f"/user-scenarios/{SID}/articles/export", json={"ids": whole["ids"], "format": "json"})
     assert r.status_code == 200 and "X-Missing-Ids" not in r.headers
-    # The GESICA alias passes the filter on.
-    from api.gesica import get_scenario_corpus
-    alias = get_scenario_corpus(SID, limit=50, concepts="vector:Aedes albopictus", concept_mode="any")
-    assert {a["id"] for a in alias["articles"]} == {99501, 99503}
+    # A direct call (as the GESICA alias, removed with the built-in scenarios, made one) passes
+    # the filter on.
+    from api.scenarios import get_user_scenario_corpus
+    direct = get_user_scenario_corpus(SID, limit=50, concepts="vector:Aedes albopictus", concept_mode="any")
+    assert {a["id"] for a in direct["articles"]} == {99501, 99503}
     # A form the filter cannot read is said, never ignored.
     assert c.get(f"/user-scenarios/{SID}/corpus?concepts=dengue").status_code == 400
     assert c.get(f"/user-scenarios/{SID}/corpus?concepts=planet:mars").status_code == 422

@@ -11,8 +11,9 @@ Kept on purpose, because something still calls them (each reason below, in `KEPT
 `GET /user-scenarios/{id}/model-status` (scripts/bench_scenario.py measures it),
 `GET /scenarios/{id}/change-report` (frontend/src/lib/api.ts, `getChangeReport`),
 `POST /living-review/run` (docs/ADMIN_API.md, the operator's launcher) beside
-`POST /gesica/living-review/trigger` (the interface's), and `embed_corpus.py` (the root
-crontab runs it every night: it leaves with its cron line, a server change first).
+`POST /living-review/trigger` (the interface's, under the GESICA prefix until the built-in
+scenarios were removed on 7 November 2026), and `embed_corpus.py` (the root crontab runs it
+every night: it leaves with its cron line, a server change first).
 """
 import inspect
 import re
@@ -32,6 +33,9 @@ DELETED_ROUTES = {
     ("POST", "/user-scenarios/{scenario_id}/model-run"): "A4-25",
     ("POST", "/scenarios/{scenario_id}/model/predict"): "A6-21",
     ("POST", "/model/connectors/{connector_id}/fetch"): "A6-21",
+    # The built-in scenarios, their list and the old name of the trigger (7 November 2026).
+    ("GET", "/gesica/scenarios"): "built-in scenarios removed",
+    ("POST", "/gesica/living-review/trigger"): "built-in scenarios removed",
 }
 
 #: (method, path) -> who still calls it.
@@ -39,7 +43,7 @@ KEPT = {
     ("GET", "/user-scenarios/{scenario_id}/model-status"): "scripts/bench_scenario.py",
     ("GET", "/scenarios/{scenario_id}/change-report"): "frontend/src/lib/api.ts",
     ("POST", "/living-review/run"): "docs/ADMIN_API.md",
-    ("POST", "/gesica/living-review/trigger"): "frontend/src/lib/api.ts",
+    ("POST", "/living-review/trigger"): "frontend/src/lib/api.ts",
 }
 
 #: Names `main` re-exported and nothing but their own test read (or nothing at all).
@@ -50,6 +54,10 @@ DELETED_NAMES = (
     "_live_fetch_pubmed_term", "_parse_openaire", "corpus_search_sql", "_fulltext_types_sql",
     # the catalogue copies and the stale id list (A7-23, A7-25)
     "GESICA_SCENARIO_METADATA", "_GESICA_ENRICHED_LEGACY", "SCENARIO_LIVING_REVIEW_IDS",
+    # the built-in scenarios themselves (7 November 2026)
+    "GESICA_FOLDER_ID", "get_gesica_scenarios", "_get_db_gesica_scenario_or_404",
+    "_list_db_gesica_scenarios", "BUILT_IN_REFUSAL", "built_in_refusal", "caller_may_read",
+    "canonical_scenario_id", "scenario_id_aliases",
     # no caller anywhere
     "articles_by_ids", "_process_upload", "visible_scenario_ids", "_openai_pause_until",
     "param_terms_state",
@@ -60,6 +68,8 @@ DELETED_FILES = (
     "ingest_pubmed.py", "scripts/ingest_gesica.py",  # A7-40, A10-27: deduplicated through a removed route
     "scripts/ingest_pipeline.py",                    # A10-26: the same
     "scripts/generate_schema.py",                    # A10-25: would overwrite the hand-kept schema.sql
+    # The built-in scenarios (7 November 2026): their catalogue, its English and their routes.
+    "api/gesica.py", "api/gesica_routes.py", "gesica_i18n.py",
 )
 
 #: A10-28 and A10-29: run once, kept as a record, no longer beside the maintained tools.
@@ -102,7 +112,9 @@ def test_no_client_script_or_guide_calls_a_deleted_route():
     guards = {"/scenarios/{scenario_id}/full-pipeline": r"/full-pipeline\b",
               "/user-scenarios/{scenario_id}/model-run": r"/model-run\b",
               "/scenarios/{scenario_id}/model/predict": r"/model/predict\b",
-              "/model/connectors/{connector_id}/fetch": r"/model/connectors/[^\s\"'`)]*/fetch\b"}
+              "/model/connectors/{connector_id}/fetch": r"/model/connectors/[^\s\"'`)]*/fetch\b",
+              "/gesica/scenarios": r"/gesica/scenarios\b",
+              "/gesica/living-review/trigger": r"/gesica/living-review/trigger\b"}
     assert set(guards) == {path for _m, path in DELETED_ROUTES}
     for path, rx in guards.items():
         for p, text in texts:

@@ -71,7 +71,7 @@ def test_the_pdf_lists_fifty_and_says_where_the_rest_is(seeded, tmp_path):
     assert "Cohort" in txt and "Étude de cohorte" not in txt, "the design in the reader's language"
     assert "Articles pertinents" not in txt
 
-    fr = " ".join(_text(client.get(f"/gesica/scenarios/{SID}/evidence-brief/pdf").content, tmp_path).split())
+    fr = " ".join(_text(client.get(f"/user-scenarios/{SID}/evidence-brief/pdf").content, tmp_path).split())
     assert "Articles les plus pertinents" in fr and "Les 50 articles les plus pertinents sur 60" in fr
     assert "Généré le" in fr and "UTC" in fr
 

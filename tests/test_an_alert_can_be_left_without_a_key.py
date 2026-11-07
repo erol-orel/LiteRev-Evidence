@@ -1,14 +1,14 @@
-"""An alert can be left without a key, the subscription list shows only what the key owns,
-and a renamed preset keeps its subscribers (WP-33).
+"""An alert can be left without a key, and the subscription list shows only what the key owns
+(WP-33).
 
 What was wrong:
   - a digest had no way out: every route needs a key since 31 October 2026, and the only
     unsubscribe route took the key, an address and a scenario id;
   - GET /alerts/subscriptions had no key of its own and leaned on the access gate: with the
     gate off, anyone read which scenarios an address follows;
-  - three presets of the living review carried keys that no scenario bears (audit A7-26).
-    Renamed to the catalogue's ids, a subscription stored under an old key is still served,
-    and nothing is rewritten.
+  - (three presets of the living review carried keys that no scenario bore, audit A7-26;
+    the presets, their renames and the reading of an old key were removed with the built-in
+    scenarios on 7 November 2026.)
 
 What this file pins:
   - the token is an HMAC over (subscription id, address) under ALERT_UNSUBSCRIBE_SECRET: it
@@ -191,27 +191,22 @@ def test_without_the_secret_the_digest_says_how_to_leave_from_the_app(monkeypatc
     assert "tab Alerts" in html2 and "tab Alerts" in text2, "the renderer's default"
 
 
-# ── a subscription stored under an old preset key ───────────────────────────────────
-def test_a_subscription_under_an_old_preset_key_is_served_as_its_scenario(monkeypatch, secret):
-    """'mass-casualty' became 'mass-casualty-triage'. The row is read as the scenario of today
-    (its articles, its name, its link), sent once even when the same address also follows the
-    new id, and never rewritten."""
-    assert main.canonical_scenario_id("mass-casualty") == "mass-casualty-triage"
-    assert main.canonical_scenario_id("usr-1") == "usr-1"
-    assert main.scenario_id_aliases("mass-casualty-triage") == ["mass-casualty-triage", "mass-casualty"]
-    subs = [_sub(3, "ann@example.org", "mass-casualty"),
-            _sub(9, "Ann@Example.org", "mass-casualty-triage")]
+# ── one digest per address and scenario ──────────────────────────────────────────────
+def test_one_address_in_two_spellings_gets_one_digest(monkeypatch, secret):
+    """Two rows of the same address, written with other capitals, on the same scenario: one
+    digest, from the first row, whose own link it carries; nothing is rewritten."""
+    subs = [_sub(3, "ann@example.org", "usr-mass1"), _sub(9, "Ann@Example.org", "usr-mass1")]
     out, sent, asked, eng = _drive_digest(monkeypatch, subs)
-    assert asked == ["mass-casualty-triage"], "one digest, on the scenario of today"
+    assert asked == ["usr-mass1"], "one digest"
     assert out["sent"] == 1 and len(sent) == 1
-    assert {"email": "Ann@Example.org", "scenario_id": "mass-casualty-triage",
-            "skipped": "duplicate"} in out["results"]
-    assert main.unsubscribe_url(3, "ann@example.org") in sent[0][0][5], "the stored row's own link"
+    assert {"email": "Ann@Example.org", "scenario_id": "usr-mass1", "skipped": "duplicate"} in out["results"]
+    assert main.unsubscribe_url(3, "ann@example.org") in sent[0][0][5], "the first row's own link"
     assert not [q for q, _ in eng.sql if "SET scenario_id" in q], "nothing is rewritten"
-    # Asked for the scenario of today, the run reads the rows under the old key as well.
-    _o, _s, _a, eng2 = _drive_digest(monkeypatch, subs, scenario_id="mass-casualty-triage")
-    picked = [p for q, p in eng2.sql if "ANY(:sids)" in q]
-    assert picked and picked[0]["sids"] == ["mass-casualty-triage", "mass-casualty"]
+    # Asked for one scenario, the run reads that scenario's rows, under its one id.
+    _o, _s, _a, eng2 = _drive_digest(monkeypatch, subs, scenario_id="usr-mass1")
+    picked = [p for q, p in eng2.sql if "scenario_id = :sid" in q]
+    assert picked and picked[0]["sid"] == "usr-mass1"
+    assert not hasattr(main, "canonical_scenario_id") and not hasattr(main, "scenario_id_aliases")
 
 
 # ── the routes, on a real database with the gate on ─────────────────────────────────

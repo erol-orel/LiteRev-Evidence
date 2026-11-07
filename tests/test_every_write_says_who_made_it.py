@@ -235,8 +235,8 @@ def test_every_reviewer_write_records_its_author():
                main.edit_scenario_model_spec, main.decide_proposal, main.apply_scenario_subset,
                main.undo_scenario_subset, main.decide_duplicate_pair):
         assert "actor_of(request)" in inspect.getsource(fn), fn.__name__
-    for fn in (main.submit_user_scenario_double_blind_decision, main.resolve_user_scenario_conflict,
-               main.screen_scenario_article):
+    # (`screen_scenario_article`, the GESICA forwarder, went with the built-in scenarios.)
+    for fn in (main.submit_user_scenario_double_blind_decision, main.resolve_user_scenario_conflict):
         assert "request)" in inspect.getsource(fn), f"{fn.__name__} passes the request on"
     assert "screened_by" in inspect.getsource(main._write_ars_screening)
 

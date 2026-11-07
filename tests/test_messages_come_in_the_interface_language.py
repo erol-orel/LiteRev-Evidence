@@ -585,6 +585,15 @@ def test_msg_follows_the_route_then_the_request_then_french():
         M._request_lang.reset(token)
 
 
+def test_msg_picks_the_language():
+    """Moved from tests/test_gesica_i18n.py, deleted with the built-in catalogue."""
+    import main
+    assert main._msg("en", "Bonjour", "Hello") == "Hello"
+    assert main._msg("EN-GB", "Bonjour", "Hello") == "Hello"
+    for lang in ("fr", None, "", object()):
+        assert main._msg(lang, "Bonjour", "Hello") == "Bonjour"
+
+
 def test_the_api_s_own_refusals_follow_the_header(monkeypatch):
     import main
     from api import core as C
@@ -683,7 +692,7 @@ def test_a_failed_training_is_told_in_the_language_of_the_screen_that_polls_it(m
     assert client.get(url, headers={"X-LiteRev-Lang": "fr"}).json()["error"] == "La cible n'a qu'une seule classe."
 
 
-# ── The labels of the built-in catalogues ─────────────────────────────────────
+# ── The labels of the outcome templates ───────────────────────────────────────
 
 def test_an_outcome_template_s_bands_come_in_both_languages():
     import outcome_templates as ot
@@ -703,24 +712,3 @@ def test_an_outcome_template_s_bands_come_in_both_languages():
     written = {"alert_thresholds": {"red": {"label": "Alerte"}}}            # a band the model wrote
     assert ot.localize_bands(written, "en") is written and ot.localize_bands(spec, None) is spec
     assert ot.band_label({"label": "Alerte"}, "en") == "Alerte"
-
-
-def test_a_gesica_rationale_and_its_keywords_come_in_english():
-    from gesica_i18n import _CONTEXT_EN, GESICA_EN, localize_gesica
-
-    assert len(_CONTEXT_EN) == 11
-    for sid, context in _CONTEXT_EN.items():
-        assert GESICA_EN[sid]["clinical_rationale"] == context["clinical_rationale"]
-        assert not looks_french(context["clinical_rationale"]), sid
-    stored = {"id": "stroke-detection", "title": "Détection Préhospitalière de l'AVC",
-              "clinical_rationale": "Dans l'accident vasculaire cérébral (AVC), chaque minute ...",
-              "keywords": ["AVC", "Thrombolyse", "Thrombectomie", "Score FAST", "Score NIHSS",
-                           "Occlusion grand vaisseau", "Time is brain"]}
-    en = localize_gesica(stored, "en")
-    assert en["clinical_rationale"].startswith("In stroke, every minute lost")
-    assert en["keywords"][:3] == ["Stroke", "Thrombolysis", "Thrombectomy"]
-    assert localize_gesica(stored, "fr") is stored
-    # What the row does not carry is not added; keywords edited on the server stay.
-    bare = {"id": "stroke-detection", "title": "T", "keywords": ["AVC"]}
-    out = localize_gesica(bare, "en")
-    assert "clinical_rationale" not in out and out["keywords"] == ["AVC"]

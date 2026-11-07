@@ -22,7 +22,9 @@ And the review of WP-13 (28 October):
   so an off-gate arrival still staled every paid artefact. One rule now: the corpus is
   dated only when an article crosses the gate (`in_gate_sql`).
 - The brief's "not stated" design bucket left out the articles with no design at all.
-- The GESICA alias of the portrait dropped `refresh`, so "Recount" served the cache.
+- The GESICA alias of the portrait dropped `refresh`, so "Recount" served the cache (the
+  alias went with the built-in scenarios on 7 November 2026; the route that remains is
+  pinned).
 - The targeted quality recompute missed the designs that changed tier without reading
   as a synthesis ("systematic literature review").
 - The library-wide enrichment status probed `document_chunk` twice per row.
@@ -577,26 +579,27 @@ def test_every_writer_of_the_move_date_applies_the_one_rule():
     assert "in_gate_sql" in inspect.getsource(subsets.undo_scenario_subset)
 
 
-# ── The GESICA alias of the portrait passes `refresh` through ───────────────
+# ── The portrait recounts when asked, with a key ────────────────────────────
 
-def test_the_gesica_alias_of_the_portrait_recounts_when_asked(monkeypatch, write_headers):
+def test_the_portrait_recounts_when_asked(monkeypatch, write_headers):
     from fastapi.testclient import TestClient
 
     from conftest import patch_app
-    seen: list = []
-    patch_app(monkeypatch, "get_user_scenario_evidence_brief",
-              lambda sid, refresh=False: seen.append((sid, refresh)) or {"scenario_id": sid})
-    # The recount rewrites the portrait everyone is served: it asks a key, as its twin does
+    built: list = []
+    patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid})
+    patch_app(monkeypatch, "cached_evidence_brief", lambda sid: {"scenario_id": sid})
+    patch_app(monkeypatch, "_build_evidence_brief", lambda sid: built.append(sid) or {"scenario_id": sid})
+    patch_app(monkeypatch, "store_evidence_brief", lambda sid, out: None)
+    c = TestClient(main.app)
+    # The recount rewrites the portrait everyone is served: it asks a key
     # (`require_api_key_if_refresh`), and the read-only key is refused it.
-    assert TestClient(main.app).get(
-        "/gesica/scenarios/gesica-wp13/evidence-brief?refresh=true").status_code == 401
-    assert seen == []
-    r = TestClient(main.app).get("/gesica/scenarios/gesica-wp13/evidence-brief?refresh=true",
-                                 headers=write_headers)
-    assert r.status_code == 200, r.text
-    assert seen == [("gesica-wp13", True)], "the Recount button served the cached portrait"
-    TestClient(main.app).get("/gesica/scenarios/gesica-wp13/evidence-brief")
-    assert seen[-1] == ("gesica-wp13", False)
+    assert c.get("/user-scenarios/usr-wp13-brief/evidence-brief?refresh=true").status_code == 401
+    assert built == []
+    r = c.get("/user-scenarios/usr-wp13-brief/evidence-brief?refresh=true", headers=write_headers)
+    assert r.status_code == 200 and r.json()["cached"] is False, r.text
+    assert built == ["usr-wp13-brief"], "the Recount button served the cached portrait"
+    assert c.get("/user-scenarios/usr-wp13-brief/evidence-brief").json()["cached"] is True
+    assert built == ["usr-wp13-brief"]
 
 
 # ── The targeted recompute reaches every design whose tier changed ──────────

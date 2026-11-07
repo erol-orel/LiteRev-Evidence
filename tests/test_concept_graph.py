@@ -125,7 +125,7 @@ def test_the_endpoint_serves_the_cache_and_recomputes_without_it(monkeypatch):
     cached = dict(saved["concepts"], n_missing_concepts=0)
     patch_app(monkeypatch, "_load_viz_cache", lambda sid, col, ttl=None: cached)
     patch_app(monkeypatch, "_concept_rows", lambda sid: (_ for _ in ()).throw(AssertionError("must not recompute")))
-    r = client.get("/gesica/scenarios/influenza-surveillance/concept-graph")
+    r = client.get("/user-scenarios/usr-flu/concept-graph")
     assert r.status_code == 200 and r.json()["nodes"][0]["label"]["en"] == "dengue virus"
 
 

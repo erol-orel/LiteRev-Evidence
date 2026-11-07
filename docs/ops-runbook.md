@@ -209,22 +209,22 @@ from sqlalchemy import create_engine, text
 e = create_engine(os.environ["DB_URL"])
 with e.connect() as c:
     rows = c.execute(text("""
-        SELECT s.id, s.is_system,
-               COALESCE(s.name, s.title) AS label,
+        SELECT s.id,
+               s.name AS label,
                (SELECT count(*) FROM article_scenarios ars WHERE ars.scenario_id = s.id) AS members,
                (SELECT count(*) FROM literature_document d
                   WHERE d.scenario_type = s.id AND d.project_context = 'literev') AS ingest_docs
         FROM user_scenarios s
         ORDER BY members ASC, ingest_docs ASC, s.id
     """)).mappings().all()
-    print(f"{'id':28} sys   members  ingest  label")
+    print(f"{'id':28} members  ingest  label")
     for r in rows:
         flag = "  <== EMPTY" if (r['members'] == 0 and r['ingest_docs'] == 0) else ""
-        print(f"{r['id']:28} {str(r['is_system'])[:1]:3} {r['members']:8} {r['ingest_docs']:7}  {r['label']}{flag}")
+        print(f"{r['id']:28} {r['members']:8} {r['ingest_docs']:7}  {r['label']}{flag}")
 PY
 ```
-Paste the output here. I'll mark which `<== EMPTY` rows are safe to delete (the known fake
-GESICA stubs vs any legitimately-new-but-unpopulated user scenario), then hand you a guarded
+Paste the output here. I'll mark which `<== EMPTY` rows are safe to delete (a fake stub vs a
+legitimately-new-but-unpopulated scenario), then hand you a guarded
 `DELETE` wrapped in a transaction with a row-count assertion so it can't over-delete.
 
 ---
@@ -1483,7 +1483,7 @@ article have a stored full text" reads it: a per-row EXISTS on `document_chunk` 
 plans (the PICO worker's query went from 2 s to 10 s, the library status from 1.3 s to 5.2 s). So
 do the counters: the variable register's full-text coverage and modality (which read the
 Unpaywall link flag `has_fulltext`), the assistant's "with full text", the corpus tab's filter and
-column, the PRISMA card, the GESICA counters and `/corpus/fulltext-stats`, which counted
+column, the PRISMA card, the GESICA counters (since removed) and `/corpus/fulltext-stats`, which counted
 `fulltext_section` chunks only and called an article holding legacy `full_text` chunks
 abstract-only while the extraction read its text.
 Check it if a count looks wrong:
@@ -1604,19 +1604,13 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   before the keys, answers 404 to it, as if it did not exist; a route that acts on the whole
   server answers 403 (the list is `_USER_ROUTES` in `api/core.py`: what is not there and is not
   a scenario's own route stays the master key's).
-- The **built-in scenarios** (the GESICA catalogue, `is_system`) are shared showcases: every
-  valid key reads them, the master, a user's and a read-only one, every panel included; only
-  the master key changes them. A user key that sends anything but a read to one (or a GET that
-  asks a recomputation) gets 403, "Built-in scenarios are shared showcases" (`scenario_refusal`
-  in `api/core.py`), its alert subscriptions included (a list the showcase shares); the few
-  POSTs that only read (a question to the assistant, an export of named articles, a subset
-  previewed or exported, a SEIR projection) pass. A recomputation is any `refresh` or
-  `force_refresh` set to a value other than a false one (`0`, `false`, `f`, `no`, `n`, `off`,
-  empty): the handlers read `t`, `y` and `on` as true. Its double-blind queue is served to a
-  user key without recording what it served: only a key that may change a scenario records
-  there (the read-only key never does, on any scenario). The admin
-  panel does not hand one over, and `PUT /admin/scenario-owners/{id}` answers 409 to a
-  hand-over of one; `{"user_id": null}` still clears an owner set on one before.
+- Every scenario is a user scenario. The **built-in scenarios** of the GESICA catalogue
+  (`is_system`), shared showcases that every key read and only the master key changed, were
+  removed from the code on 7 November 2026, with their `/gesica` routes, the 403 "Built-in
+  scenarios are shared showcases" and the 409 of the admin panel's hand-over (production held
+  none of them any more). The columns `is_system`, `hidden` and `title` stay on
+  `user_scenarios` in production (no DROP), unread. The double-blind queue records what it
+  served only for a key that may change the scenario: the read-only key never does.
 - A **read-only** user key (the box "Read only" when issuing it, `api_users.read_only`) sees
   the same, and can only read: every request but a GET is refused 403 before the router, and so
   is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`: the concept map,
@@ -1627,8 +1621,7 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   pinned by `tests/test_a_read_only_key_spends_nothing.py`). The key of the public demo tour.
 - Every list or count over several scenarios (the list, the folders and their counts,
   `/activity`, the Stats tab's matrices) keeps a user key's own scenarios through one
-  condition, `visible_scenarios_sql` (`api/core.py`); the list of the built-ins
-  (`/gesica/scenarios`) keeps them all, through the same condition (`system=`).
+  condition, `visible_scenarios_sql` (`api/core.py`).
 - A decision on an extracted observation (`extraction_review`) belongs to the scenario it was
   made in, keyed (scenario, article, observation, reviewer) since 4 November 2026: an article
   in two users' scenarios shows each only its own decisions. The rows keyed per article before
@@ -1869,32 +1862,30 @@ ended on `No module named 'fastapi'` in `/var/log/literev-living-review.log`, an
 PubMed update ran. Both commands of that line (`living_review_scheduler.py` and
 `embed_corpus.py`) now run with `/opt/literev-api/.venv/bin/python`; the crontab before is in
 `/root/crontab-*.bak`, and `.venv/bin/python living_review_scheduler.py --list-scenarios`
-starts with it. The line now also passes `--user-scenarios`: `--all-scenarios` takes only the
-preset scenarios, while the alert digests (`/usr/local/bin/literev-alerts`, 07:10) are
-subscribed to user scenarios, so without it no subscriber could ever receive a new article
-(their log read `no_new_articles` every day). It searches PubMed for the user scenarios that
+(the scenarios the watch reads) starts with it. The line now also passes `--user-scenarios`:
+`--all-scenarios` took only the preset scenarios, while the alert digests
+(`/usr/local/bin/literev-alerts`, 07:10) are subscribed to user scenarios, so without it no
+subscriber could ever receive a new article (their log read `no_new_articles` every day).
+Since the presets were removed (below), `--all-scenarios` is an old name of
+`--user-scenarios`, kept so that a crontab line written before still runs the watch. It searches PubMed for the user scenarios that
 have an owner's address, links what is new to them with no score yet, and pays nothing itself:
 the worker embeds the new chunks and the next scoring scores them (WP-33). Since delivery 1 the
 API's own worker runs it every day and records each run, and that crontab line is to be
 removed right after the deploy: section 30.
 
-**Every preset of the living review is a scenario of the catalogue** (WP-33, audit A7-26).
-Three presets carried keys no scenario bears, so every night ingested their articles linked
-to nothing and paid the embedding of their chunks: `undertriage-risk`, `trauma-care` and
-`mass-casualty` are now `undertriage-detection`, `trauma-severity-assessment` and
-`mass-casualty-triage`, and their articles are linked to those scenarios (with no score until
-the next scoring; two of the three are marked hidden in the catalogue). The run report's
-`presets_without_scenario` is empty on a database that holds the catalogue. An old key still
-works (`PRESET_RENAMES` in `living_review_scheduler.py`): `--scenario mass-casualty` runs the
-renamed preset, and an alert subscription stored under an old key is served as the scenario
-of today, its row and its `last_notified_at` untouched. Nothing is rewritten in the database.
-To see whether any stored row names an old key (read-only):
+**The presets of the living review are gone** (7 November 2026). The scheduler carried ten
+preset queries for the built-in scenarios of the GESICA catalogue, three of them renamed to the
+catalogue's ids by WP-33 (audit A7-26), and searched the preprints (Europe PMC) for them alone.
+The catalogue was removed from the code, its rows were already gone from production, and the
+presets, their renames, their preprint search and the report's `presets_without_scenario`
+went with it: the watch reads the scenarios that have a query and an owner's address
+(`--user-scenarios`), or the one asked for (`--scenario <id>`). An alert subscription or a
+link stored under an old preset key names no scenario now. To see whether any stored row
+names one (read-only):
 
 ```sql
 SELECT scenario_id, count(*) FROM alert_subscriptions
- WHERE scenario_id IN ('undertriage-risk', 'trauma-care', 'mass-casualty') GROUP BY 1;
-SELECT scenario_id, count(*) FROM article_scenarios
- WHERE scenario_id IN ('undertriage-risk', 'trauma-care', 'mass-casualty') GROUP BY 1;
+ WHERE scenario_id NOT IN (SELECT id FROM user_scenarios) GROUP BY 1;
 ```
 
 **What this backup does not cover.** It lives on the app server: losing that machine loses the
@@ -2155,7 +2146,7 @@ look a minute), together with a third job, the stored monitor of every trained m
 
 | Job | Hour in Geneva (variable) | What it does |
 |---|---|---|
-| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every preset and every user scenario with an owner, over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`), as the crontab line did |
+| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every scenario with a query and an owner's address, over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`), as the crontab line did |
 | `model_monitor` | 06:00 (`MODEL_MONITOR_SCHEDULE_AT`) | the monitor of every scenario with an active trained model, stored in `model_monitor_runs` |
 | `alert_digests` | 07:10 (`ALERT_DIGESTS_SCHEDULE_AT`) | every subscription due by its frequency |
 
@@ -2206,8 +2197,10 @@ above shows its runs with `triggered_by = 'worker'` from the next hour of each j
 remove them at once:
 
 1. **The living review line of root's crontab.** Show it: `sudo crontab -l | grep -n living_review_scheduler`.
-   The line to remove is this one (as `docs/GESICA_User_Guide.md` set it; the audit of 28 October
-   found it there twice, so remove every line that runs `living_review_scheduler.py`):
+   The line to remove is this one (as `docs/GESICA_User_Guide.md`, now kept as history, set it;
+   the audit of 28 October found it there twice, so remove every line that runs
+   `living_review_scheduler.py`; its `--all-scenarios` is the old name of `--user-scenarios`,
+   still accepted):
 
    ```
    0 0 * * * cd /opt/literev-api && /opt/literev-api/.venv/bin/python living_review_scheduler.py --all-scenarios --user-scenarios --days 7 >> /var/log/literev-living-review.log 2>&1 && /opt/literev-api/.venv/bin/python embed_corpus.py --project gesica >> /var/log/literev-living-review.log 2>&1
@@ -2233,5 +2226,6 @@ written where `/living-review/status` reads it.
 
 **Running one by hand.** `POST /living-review/run?scenario_id=<id>` (detached), or on the server
 `cd /opt/literev-api && .venv/bin/python living_review_scheduler.py --scenario <id>` (recorded as
-`manual`). The CLI with `--all-scenarios` and no `--trigger` counts as the crontab's run and
-skips what the day has already done; `--trigger manual` runs regardless.
+`manual`). The CLI with `--user-scenarios` (or its old name `--all-scenarios`) and no
+`--trigger` counts as the crontab's run and skips what the day has already done;
+`--trigger manual` runs regardless.

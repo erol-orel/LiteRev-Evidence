@@ -78,10 +78,10 @@ def test_no_module_writes_its_own_relevance_order():
     On cherche la signature de l'ancien tri : un ORDER BY qui classe par
     `similarity_score DESC` sans passer par la fonction. Les tris qui répondent à une
     AUTRE question (par année, par titre, par date de création) ne sont pas concernés."""
-    #: Le seul tri par score qui ne classe PAS un corpus : « dans quels scénarios cet
-    #: article se trouve-t-il ? », ordonné par son score dans chacun. Ce ne sont pas des
-    #: articles qui sont classés, ce sont des scénarios.
-    allowed = {("gesica.py", "ars.scenario_id, ars.similarity_score, ars.assigned_at")}
+    #: Les tris par score qui ne classent PAS un corpus (« dans quels scénarios cet article
+    #: se trouve-t-il ? »). Le seul qu'il y eut vivait dans api/gesica.py, retiré avec les
+    #: scénarios intégrés (7 novembre 2026).
+    allowed: set[tuple[str, str]] = set()
     offenders = []
     for path in sorted(API.glob("*.py")):
         if path.name == "scenario_store.py":

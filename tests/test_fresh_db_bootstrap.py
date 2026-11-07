@@ -8,8 +8,8 @@ which only ADD columns and skip themselves when the table is missing - and not t
 DDL, which altered it directly). Postgres then aborted the whole transaction and rolled
 back the `user_scenarios` tables created moments earlier in the same block.
 
-The result was an app that answered `/health` with 200 while `/user-scenarios`,
-`/gesica/scenarios` and `/corpus/fulltext-stats` all returned 500 - and the last of those
+The result was an app that answered `/health` with 200 while `/user-scenarios`, the list of
+the built-in scenarios (since removed) and `/corpus/fulltext-stats` all returned 500 - and the last of those
 is the endpoint the production deploy smoke-tests, so a deploy onto a fresh database would
 have failed its own smoke test while `/health` looked fine.
 
@@ -31,7 +31,6 @@ pytest.importorskip("sqlalchemy")
 REQUIRED_OK = [
     "/health",
     "/user-scenarios",
-    "/gesica/scenarios",
     "/corpus/stats",
     "/corpus/fulltext-stats",
     # The Stats tab's year series and matrices: one pass over the links, the chunks and

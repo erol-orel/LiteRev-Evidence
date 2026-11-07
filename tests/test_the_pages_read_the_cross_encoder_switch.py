@@ -9,7 +9,7 @@ from a field of `/rerank/status`, a second read that arrived after the rest of t
 
 One source of truth now: the server's switch (`scenario_store.cross_encoder_enabled`, read
 at the time of the request), served as `cross_encoder_enabled` in the scenario's detail
-(both kinds of scenario) and in `/search/limits`, which the search page loads when it opens.
+and in `/search/limits`, which the search page loads when it opens.
 No new request. Off, the interface shows nothing of a rerank (frontend/src/lib/crossEncoder.ts,
 and the vitest files RelevanceSection.test.tsx and SearchRerank.test.tsx); the scores and the
 threshold stored stay in the database, untouched.
@@ -21,7 +21,6 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
-from api import gesica as G
 from api import relevance as R
 from api import sources as SRC
 from conftest import patch_app
@@ -59,39 +58,6 @@ def test_a_user_scenario_detail_carries_it_read_at_the_request(monkeypatch):
     # Read at the request, not frozen at import: switching it on is seen on the next read.
     monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
     assert main.get_user_scenario_detail(SID)["cross_encoder_enabled"] is True
-
-
-class _Rows:
-    def mappings(self):
-        return self
-
-    def first(self):
-        return {"total": 0, "with_fulltext": 0, "years_covered": 0, "journals_count": 0,
-                "year_min": None, "year_max": None}
-
-
-class _Conn:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def execute(self, *a, **k):
-        return _Rows()
-
-
-class _Engine:
-    def connect(self):
-        return _Conn()
-
-
-def test_a_catalogue_scenario_detail_carries_it_too(monkeypatch):
-    monkeypatch.setattr(G, "engine", _Engine())
-    monkeypatch.setattr(G, "_get_db_gesica_scenario_or_404", lambda sid, conn: {"title": "Catalogue"})
-    assert G.get_scenario_detail("gesica-1")["cross_encoder_enabled"] is False
-    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
-    assert G.get_scenario_detail("gesica-1")["cross_encoder_enabled"] is True
 
 
 def test_the_scenario_page_takes_it_from_the_detail_and_nowhere_else():

@@ -249,13 +249,13 @@ def test_no_reader_of_the_text_held_probes_the_chunks():
     # The counters and filters the sweep had missed (second review of Cost PR C): the
     # variable register's full-text coverage and modality read the Unpaywall LINK flag, and
     # the assistant's counter, the corpus tab's filter and column, the PRISMA card, the GESICA
-    # counters and the library's coverage probed the chunks, `fulltext_section` only, so an
+    # counters (removed with the built-in scenarios) and the library's coverage probed the chunks, `fulltext_section` only, so an
     # article holding legacy `full_text` chunks was abstract-only there and a full text for
     # the extraction. Each now reads the flag.
     import inspect
-    from api import assistant, corpus, gesica, review, scenarios, variables_of_interest as V
+    from api import assistant, corpus, review, scenarios, variables_of_interest as V
     for fn in (assistant.ask_stream_filtered, scenarios.get_user_scenario_corpus, review.get_user_scenario_prisma,
-               gesica.get_scenario_detail, V._head_counts):
+               V._head_counts):
         src = inspect.getsource(fn)
         assert "chunk_type = 'fulltext_section'" not in src, fn.__name__
         assert "has_fulltext_chunk_sql(" in src, fn.__name__

@@ -33,9 +33,11 @@ preprints) plus its own database, scores each paper for relevance, and lets you
 run a full systematic-review workflow on top of that corpus: screen papers in/out
 (PRISMA), extract PICO summaries, ask an AI assistant grounded in the corpus
 (RAG), generate an evidence brief, cluster the literature, build a knowledge
-graph, and even derive candidate variables for a predictive model. GESICA (an
-emergency-medical-services use case) rides on the exact same engine - its
-`/gesica/*` endpoints just forward to the generic scenario code.
+graph, and even derive candidate variables for a predictive model. Every scenario
+is a user scenario: the built-in scenarios of the GESICA catalogue (an
+emergency-medical-services use case), their `/gesica/*` routes and the living
+review's presets were removed from the code on 7 November 2026 (production held
+none of them any more).
 
 ---
 
@@ -64,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  68,000 lines of Python in the `api` package, 62 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 290 routes (one per method and path of `main.app.routes`),
+  68,000 lines of Python in the `api` package, 60 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 259 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -176,7 +178,7 @@ erDiagram
   `schema_boot._ensure_fulltext_chunk_flag`) and reconciled in batches at startup;
   every predicate and counter reads it through `has_fulltext_chunk_sql` (a per-row
   EXISTS killed the parallel plans of the worker and the panels), the variable
-  register, the assistant, the corpus tab, PRISMA and GESICA included. A downloaded
+  register, the assistant, the corpus tab and PRISMA included. A downloaded
   text that is not the paper (a landing page, a login wall, the abstract alone) is
   never stored (`api/fulltext_check.py`); one that reads as a paper (sections,
   references, a paper's length) is kept even when neither its title nor its abstract
@@ -209,9 +211,11 @@ erDiagram
   (`scenario_id = user_scenarios.id`), not a hard DB foreign key.
 - **`user_scenarios`** - one row per scenario: its `query`, search `mode`,
   `filters` (JSONB), and pipeline bookkeeping (`populate_status`,
-  `pipeline_status`, `article_count`…). GESICA's built-in scenarios live here too
-  (`is_system = TRUE`), which is why the GESICA and user paths can share one
-  implementation.
+  `pipeline_status`, `article_count`…). Every scenario is a row here. The built-in
+  scenarios of the GESICA catalogue lived here too, marked `is_system`, with `hidden`
+  and `title`: removed on 7 November 2026, those three columns are no longer created
+  nor read, and a database made before keeps them, unused (a copy leaves them to
+  their default, `SCENARIO_ROW_COPY`).
 - **`user_scenario_folders`** - optional folders to group scenarios (1:N).
 - **`scenario_settings`** - per-scenario config and cached artifacts: the
   `similarity_threshold` (default **0.45**) and cached JSON for the evidence
@@ -373,9 +377,7 @@ erDiagram
   (`GET /user-scenarios/{id}/concepts/cooccurring`). A reviewer can merge synonyms of one
   type for one scenario (`scenario_concept_synonyms`, `.../concept-synonyms`, undoable);
   every read of that scenario's concepts applies them, the concept map included.
-  The built-in (GESICA) catalogue is stored in French; `gesica_i18n.py` carries
-  its English titles, descriptions, recommended actions, clinical rationales and
-  keywords, applied by the list and detail endpoints when `lang=en`. Status labels
+  Status labels
   and messages that the interface shows raw (model monitor, generators, living
   review) follow `lang` too, and every refusal follows the `X-LiteRev-Lang` header
   (`say(en, fr)`, `api/messages.py`; tests/test_messages_come_in_the_interface_language.py
@@ -586,7 +588,7 @@ for the scripts, tools and tests.
 | `pico_map` | the per-article map of the house rule: what each article is asked for its PICO and main finding, what is kept, which text the model reads |
 | `param_terms` | the terms that measure an epidemiological parameter, and the per-article flag (`document_param_terms`) the threshold curve and the candidate scan join |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
-| `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_threshold`, and the predicates written once that every domain reads (below, "Written once") |
+| `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_name`, `_get_scenario_threshold`, and the predicates written once that every domain reads (below, "Written once") |
 | `schema_boot` | the startup DDL (`STARTUP_SCHEMA`, every table and column a request reads), the performance indexes, `startup_event` (run by the app's lifespan) and the background enrichment worker |
 | `system` | `/health`, `/llm-usage`, `/llm-selftest` |
 | `search` | Boolean parsing and SQL, lexical matching, multi-facet corpus membership, PRISMA identification figures, duplicate SQL, search strategy, scoring question and facet preview, `FEDERATION_SOURCES` |
@@ -594,9 +596,8 @@ for the scripts, tools and tests.
 | `corpus` | corpus and full-text statistics, the year bounds of the library (`/corpus/year-bounds`), maintenance, embed-pending, deduplication status |
 | `fulltext_check` | is a downloaded text the paper: the checks run before any text is stored, and the relabelling of the landing pages stored before (`/admin/fulltext/flag-refused`) |
 | `enrichment` | batch PICO / metadata / full-text enrichment, the main-finding pass, and their status |
-| `gesica` | catalogue metadata, listing, detail and corpus of built-in scenarios, `_get_scenario_name` |
 | `terrain` | `/terrain/*` field data |
-| `living_review` | living review status, run and trigger |
+| `living_review` | living review status, run and trigger (`POST /living-review/trigger`), over the scenarios the watch reads |
 | `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `concept_table` | the concepts of every article as a table, one row per (article, concept) (`document_concepts`), with the key of the map and its export; kept by triggers on `literature_document` that mark an article stale whoever writes it (`document_concepts_state`), read again by the background worker and, for a scenario's relevant articles, by every read before it counts; the one-time walk of the library per version of the reading; `GET /user-scenarios/{id}/concepts` (the concepts of the relevant papers with their counts) and the concept filter of the corpus list and of the bulk exclusion |
@@ -629,7 +630,6 @@ for the scripts, tools and tests.
 | `situation_reports` | ReliefWeb tables, budget, ingestion and listing |
 | `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring (the stored monitor of a model, `model_monitor_runs`: computed once a day by the worker and by `POST /scenarios/{id}/model/monitor/run`, served with its date and its history) |
 | `scheduled_jobs` | the jobs the API runs once a day by itself, at an hour of Geneva (`*_SCHEDULE_AT`): the living review, the model monitor, the alert digests. The background worker looks every minute (`run_due_jobs`, from `_enrichment_cycle`) and runs what is due in a thread of its own; each run is a row of `scheduled_job_run` (start, end, new papers, links, error, who ran it), and a run of the schedule takes the day's lock, one row per (job, scenario, day) under a unique partial index, so that two processes, a restart or the old crontab never run a day twice; the status of one scenario's watch (`/user-scenarios/{id}/living-review/status`) and the server's (`/admin/monitor`, `scheduled`) |
-| `gesica_routes` | the `/gesica/*` forwarders and the URL aliases |
 | `diseases` | one key per disease, decided when the extraction is read, so one infection worded six ways pools once |
 | `codebook` | the label codebook of the extraction (up to three levels per sheet), applied at read time, never rewritten into the stored extraction |
 | `extraction_review` | accept, edit or reject each extracted observation, per reviewer, stored apart from the extraction |
@@ -664,7 +664,7 @@ graph LR
     end
     subgraph RAG[RAG assistant]
         R1[/ask/stream/filtered/]
-        R2[/user-scenarios/id/rag + gesica forwarder/]
+        R2[/user-scenarios/id/rag/]
     end
     subgraph Review[Systematic review]
         V1[/prisma 4-stage funnel/]
@@ -682,7 +682,6 @@ graph LR
     subgraph Live[Situational data]
         T1[/terrain/meteo, geo, epidemic, demographics, .../]
     end
-    GES[/gesica/* forwarders/] -.delegates to.-> S2 & R2 & V1 & A1
 ```
 
 **Startup (`api.schema_boot.startup_event`, run by the app's `lifespan` in
@@ -703,20 +702,18 @@ created and extended by idempotent DDL run at import time, before the server ser
 in `/health` `schema.ok`), then the few modules that still create their own tables at
 import (e.g. `_ensure_user_scenarios_table`). No route creates a table or a column.
 
-**The GESICA forwarders.** Every `/gesica/scenarios/{id}/*` endpoint is a thin
-delegator: e.g. `POST /gesica/.../rag` is literally
-`return user_scenario_rag_assistant(...)`, and `/gesica/.../prisma` →
-`get_user_scenario_prisma(...)`. GESICA scenarios are just `user_scenarios` rows
-with `is_system = TRUE`, so there is **one** pipeline behind both URL families.
-(Not every `/gesica/*` route is a forwarder: the catalogue's list, detail and corpus
-live in `api/gesica.py`, its exports in `api/exports.py`, and the living review trigger
-in `api/living_review.py`.) The interface no longer calls the family: it reaches a
-built-in scenario through `/user-scenarios/{id}/*` like any other (the old family held
-about twenty of the seventy-odd paths the client builds, audit A7-10), and
-`/user-scenarios/{id}/detail` serves a built-in its catalogue detail, with `kind` and
-`capabilities`. The forwarders keep answering, and any other
-`GET /gesica/scenarios/{id}/{path}` answers 307 to `../user-scenarios/{id}/{path}`
-(relative, for nginx's `/api/` prefix), so that a saved link still opens.
+**One family of routes.** Every scenario's routes live under `/user-scenarios/{id}/*`
+(and `/scenarios/{id}/*` for the older settings, model and SEIR routes). The built-in
+scenarios of the GESICA catalogue had a second family, `/gesica/...`: thin forwarders to
+the same handlers, the catalogue's list, detail and corpus (`api/gesica.py`), their
+English rendering (`gesica_i18n.py`), and a 307 from any other old path
+(`api/gesica_routes.py`). All of it was removed on 7 November 2026, with the access rule
+that let every key read a built-in and only the master key change it: a scenario is its
+owner's, and a user key reaches no other (`api/core.py`, `scenario_refusal`). The living
+review's trigger kept its role under a name of its own, `POST /living-review/trigger`.
+The three aliases of WP-16 that remain (`/pico`, `/screening`, `/clustering/status`,
+each a 307 to the route that remains, relative for nginx's `/api/` prefix) live in
+`api/scenarios.py` (`REDIRECTED_ALIASES`).
 
 **The background-job pattern.** Expensive work runs in daemon threads tracked by
 in-memory dicts keyed by `scenario_id`: `_RERANK_JOBS`, `_BRIEF_GENERATION_JOBS`,
@@ -867,8 +864,8 @@ graph TD
   `import.meta.env.VITE_API_BASE_URL ?? "/api"` - **relative `/api`** by default,
   so it just works behind nginx. A `safeFetch` wrapper retries transient errors
   (429/502/503/504). The write key is attached as the **`X-API-Key`** header via
-  `authHeaders()`. A `scenarioBase(id)` helper gives every scenario, a built-in
-  (GESICA) one included, the `/user-scenarios` prefix. Functions cover every area:
+  `authHeaders()`. A `scenarioBase(id)` helper gives every scenario the
+  `/user-scenarios` prefix. Functions cover every area:
   `createUserScenario`, `populateUserScenario`, `fetchScenarioCorpus`,
   `screenArticle`, `fetchScenarioPrisma`, `extractPicoBatch`,
   `generateEvidenceBrief`, `askScenarioRagStreamFiltered` (SSE),
