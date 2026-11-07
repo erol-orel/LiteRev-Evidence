@@ -267,6 +267,34 @@ def test_a_cached_core_answer_to_the_query_of_before_is_not_replayed(federation)
     assert crossref == [], "the other sources keep their cache"
 
 
+def test_a_cached_openalex_answer_to_the_query_of_before_is_not_replayed(federation):
+    """OpenAlex read the shortened strategy in full text until 7 November 2026 (62,627
+    records for a strategy PubMed answers with 2,026). Its cache entry carries the form of
+    the query, and an entry of another form is not replayed."""
+    from api import pipeline as P
+    run, fake = federation
+    run()
+    assert any("openalex.org" in u for u, _p in fake.gets)
+    with main.engine.connect() as c:
+        meta = c.execute(text("SELECT meta FROM source_query_cache WHERE fetcher = '_fetch_openalex'")).scalar()
+    assert (meta or {}).get("oa_form") == P.OPENALEX_QUERY_FORM, meta
+
+    def again():
+        fake.gets.clear()
+        fake.posts.clear()
+        P._run_user_scenario_populate(SID, "avian influenza in poultry workers", {}, max_results=50,
+                                      include_live=True, auto_pipeline=False, force_live=False)
+        return [u for u, _p in fake.gets if "openalex.org" in u], [u for u, _p in fake.gets if "crossref" in u]
+
+    openalex, crossref = again()
+    assert openalex == [] and crossref == [], "a fresh entry of the current form is replayed"
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE source_query_cache SET meta = '{}'::jsonb WHERE fetcher = '_fetch_openalex'"))
+    openalex, crossref = again()
+    assert openalex, "an entry of the form of before is not replayed: OpenAlex is asked again"
+    assert crossref == [], "the other sources keep their cache"
+
+
 def test_pubmed_always_gets_the_union_and_a_long_one_goes_out_as_post(federation):
     run, fake = federation
     run()

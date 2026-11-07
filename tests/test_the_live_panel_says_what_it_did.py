@@ -731,9 +731,9 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
     assert row["how"] == how == live["OpenAlex"]["how"]
     scoped = {q.split("title_and_abstract.search:", 1)[1] for q in wire.sent("openalex", "filter")}
     searched = set(wire.sent("openalex", "search"))
-    # The boolean, whole or in parts, goes through the title-and-abstract filter; a reduced
-    # form or the keywords through the default search.
-    param = "title_and_abstract" if how in ("whole", "parts") else "search"
+    # The boolean, whole, in parts or reduced, goes through the title-and-abstract filter;
+    # the keywords through the default search.
+    param = "title_and_abstract" if how in ("whole", "parts", "reduced") else "search"
     if param == "title_and_abstract":
         assert scoped == {q.replace(",", " ") for q in row["sent"]}, (scoped, row["sent"])
         assert searched <= set(row["sent"])
