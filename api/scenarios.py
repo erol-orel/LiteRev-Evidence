@@ -10,8 +10,10 @@ import os
 import re
 import threading
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import Body, Depends, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
@@ -67,7 +69,6 @@ from .search import (
     source_counters,
 )
 from .alerts import _clean_email, _ensure_alert_subscription
-from .gesica import GESICA_FOLDER_ID, get_scenario_detail
 from .concept_table import (check_concept_mode, concept_filter_sql, ensure_scenario_concepts,
                             parse_concept_param, scenario_synonyms)
 
@@ -249,14 +250,9 @@ def _ensure_user_scenarios_table() -> None:
             # searches, the upsert of a search run again, the list's grouping).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS duplicated_from VARCHAR(40)",
             "CREATE INDEX IF NOT EXISTS ix_user_scenarios_owner ON user_scenarios (owner_email)",
-            # Scénarios GESICA : _list_db_gesica_scenarios (main.py:3720-3727) filtre sur
-            # is_system / hidden et trie sur title, SANS qualificatif de table. Ces
-            # colonnes n'étaient créées nulle part : sur une base neuve
-            # GET /gesica/scenarios renvoyait 500 et l'interface affichait
-            # « Failed to load scenarios ».
-            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS is_system BOOLEAN DEFAULT FALSE",
-            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS hidden BOOLEAN DEFAULT FALSE",
-            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS title TEXT",
+            # Les trois colonnes du catalogue des scénarios intégrés (`is_system`, `hidden`,
+            # `title`) ne sont plus créées : le catalogue a été retiré le 7 novembre 2026, et
+            # rien ne les lit. Une base qui les a les garde (aucun DROP), sans effet.
             # Les clés par utilisateur (api/core.py, `access_refusal`) : le propriétaire d'un
             # scénario et d'un dossier. NULL : la clé maîtresse seule les voit, ce que sont
             # tous les scénarios d'avant les clés, jusqu'à ce que le panneau d'administration
@@ -627,7 +623,7 @@ def _scenario_card_extras(conn, ids: list[str] | None = None) -> tuple[dict[str,
     return decided, models
 
 
-def _user_scenario_to_gesica_format(
+def _user_scenario_card(
     row: dict[str, Any], decided: dict[str, Any] | None = None,
     models: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -877,7 +873,7 @@ def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
 @app.get("/user-scenarios")
 def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
     """Liste tous les scénarios utilisateur (recherches sauvegardées), au format de leur
-    carte (`_user_scenario_to_gesica_format`).
+    carte (`_user_scenario_card`).
 
     LECTURE PURE, sous `engine.connect()`. Elle dédupliquait au passage, c'est-à-dire
     qu'elle supprimait des lignes : voir `_purge_duplicate_searches`, qui s'exécute
@@ -908,7 +904,7 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
         """), {"new_hours": relaunch_new_scenario_hours(), **vparams}).mappings().all()
         decided, models = _scenario_card_extras(
             conn, None if visible == "TRUE" else [str(r["id"]) for r in rows])
-    return [_user_scenario_to_gesica_format(dict(r), decided, models) for r in rows]
+    return [_user_scenario_card(dict(r), decided, models) for r in rows]
 
 
 @app.post("/user-scenarios", status_code=201)
@@ -963,7 +959,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                 ORDER BY created_at DESC LIMIT 1
             """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if pinned_existing:
-                return _user_scenario_to_gesica_format(_get_user_scenario_or_404(pinned_existing))
+                return _user_scenario_card(_get_user_scenario_or_404(pinned_existing))
             # Overwritten below (name, filters, strategy, date): never a search that carries
             # someone's work (`human_work_sql`); the search run again gets a row of its own.
             existing = conn.execute(text(f"""
@@ -988,7 +984,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     "strategy": json.dumps(payload.search_strategy) if payload.search_strategy else None,
                 })
                 row = _get_user_scenario_or_404(existing)
-                return _user_scenario_to_gesica_format(row)
+                return _user_scenario_card(row)
     # « Enregistrer comme scénario » (épinglage) : ne PAS créer un doublon vide qui
     # relancerait tout le populate (→ un scénario épinglé « 0 article, ingestion… »
     # EN PLUS de la recherche récente déjà peuplée). On PROMEUT plutôt la recherche
@@ -1031,7 +1027,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     _launch_full_pipeline(existing, lang=lang, only_if_changed=True)
                 except Exception as _e:
                     logger.warning(f"auto full-pipeline on pin {existing}: {_e}")
-                return _user_scenario_to_gesica_format(row)
+                return _user_scenario_card(row)
     new_id = "usr-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
@@ -1118,7 +1114,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
         except Exception as _e:
             logger.warning(f"auto full-pipeline on new pin {new_id}: {_e}")
     row = _get_user_scenario_or_404(new_id)
-    return _user_scenario_to_gesica_format(row)
+    return _user_scenario_card(row)
 
 
 class ScenarioOwnerIn(BaseModel):
@@ -1170,11 +1166,9 @@ def list_user_scenarios_by_owner(email: str, request: Request = None,
 
 @app.delete("/user-scenarios/{scenario_id}", status_code=200)
 def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Supprime un scénario (utilisateur OU GESICA), toutes ses lignes et ses fichiers, et
-    arrête ce qui tourne pour lui.
+    """Supprime un scénario, toutes ses lignes et ses fichiers, et arrête ce qui tourne pour lui.
 
-    Les scénarios GESICA (is_system) sont des scénarios ordinaires : supprimables comme les
-    autres. La route ne nettoyait que quatre tables, laissait les jeux de données et les
+    La route ne nettoyait que quatre tables, laissait les jeux de données et les
     modèles sur le disque, et un pipeline en cours continuait d'écrire liens, réglages et
     scores pour un scénario qui n'existait plus (audit A4-19). Les tables sont celles de
     `SCENARIO_CHILD_TABLES` ; la recherche et le pipeline en cours sont marqués annulés,
@@ -1247,7 +1241,7 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
         params["folder_id"] = payload.folder_id if payload.folder_id != "" else None
     if not updates:
         row = _get_user_scenario_or_404(scenario_id)
-        return _user_scenario_to_gesica_format(row)
+        return _user_scenario_card(row)
     updates.append("updated_at = NOW()")
     with engine.begin() as conn:
         # Un dossier inconnu est un 422 qui le nomme, et non le 500 de la clé étrangère.
@@ -1267,7 +1261,7 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
     if payload.kind == KIND_PREDICTIVE and normalise_kind((before or {}).get("kind")) == KIND_REVIEW:
         predictive = start_predictive_steps(scenario_id, lang)
     row = _get_user_scenario_or_404(scenario_id)
-    out = _user_scenario_to_gesica_format(row)
+    out = _user_scenario_card(row)
     if predictive is not None:
         out["predictive_steps"] = predictive
     return out
@@ -1375,8 +1369,13 @@ SCENARIO_ROW_COPY: dict[str, str] = {
     "pipeline_budget_paused_at": "default", "pipeline_budget_paused_by": "default",
     "pipeline_budget_resumes_alone": "default", "populate_interrupted_at": "default",
     "pipeline_done_at": "default", "pipeline_done_sha": "default", "pipeline_done_read_at": "default",
-    # A person's address for the original's alerts; the built-in catalogue's flags and title.
-    "owner_email": "default", "is_system": "default", "hidden": "default", "title": "default",
+    # A person's address for the original's alerts.
+    "owner_email": "default",
+    # LEGACY: the flags and title of the built-in catalogue, removed on 7 November 2026. No
+    # code creates or reads these columns any more, but a database made before (production)
+    # still has them, and a copy leaves them to their default there. A database without them
+    # never meets these rules: the copy walks the live columns only.
+    "is_system": "default", "hidden": "default", "title": "default",
 }
 
 
@@ -1445,7 +1444,7 @@ def duplicate_user_scenario(scenario_id: str, payload: ScenarioDuplicateIn | Non
             copied = copy_scenario_children(conn, scenario_id, new_id, decisions=payload.copy_decisions)
     logger.info(f"duplicate {scenario_id} -> {new_id} (decisions: {payload.copy_decisions}): "
                 f"{ {k: v for k, v in copied.items() if v} }")
-    return _user_scenario_to_gesica_format(_get_user_scenario_or_404(new_id))
+    return _user_scenario_card(_get_user_scenario_or_404(new_id))
 
 
 # ── Dossiers (folders) ────────────────────────────────────────────────────────
@@ -1566,14 +1565,8 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
     """
     Retourne les informations enrichies d'un scénario utilisateur au format ScenarioDetail.
     Compatible avec ScenarioDetailPage (boolean_queries, nl_queries, corpus_stats, etc.)
-
-    A built-in scenario (the GESICA catalogue) is served here too, with its catalogue detail
-    (api/gesica.py, `get_scenario_detail`): the interface reaches every scenario through the
-    `/user-scenarios/{id}/...` family.
     """
     row = _get_user_scenario_or_404(scenario_id)
-    if row.get("is_system") and row.get("folder_id") == GESICA_FOLDER_ID:
-        return get_scenario_detail(scenario_id, lang=lang)
     # UN seul comptage pour toute l'application (cf. scenario_counts) : le bandeau de
     # cette page annonçait 433 articles pendant que le titre du corpus en annonçait 449,
     # chacun ayant compté de son côté à son propre instant.
@@ -3304,3 +3297,42 @@ def get_user_scenario_model_status(scenario_id: str, lang: str | None = Query(No
         "recent_articles_30d": int(recent_count or 0),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+# ─── Les doublons d'une même réponse : 307 vers la route qui reste ───────────
+# `/pico` servait `/pico-bulk` à l'octet près, `/screening` `/screening-progress`, et
+# `/clustering/status` le résultat de `/clustering` une fois le calcul fini (audit A0-13).
+# Aucun écran ni script du dépôt ne les appelle plus. Pendant UNE version, chacune répond
+# 307 vers la route qui reste, avec la même requête, le temps qu'un onglet ouvert sur
+# l'ancienne interface se recharge ; la version suivante les supprime. (Elles vivaient dans
+# api/gesica_routes.py, retiré avec les scénarios intégrés le 7 novembre 2026.)
+#: Each path that answers 307: the reference it sends the client to, and the parameters it
+#: adds. RELATIVE to the request's own path, never absolute: nginx serves the API under
+#: `/api/`, which uvicorn never sees, so `Location: /user-scenarios/...` would land on the
+#: single-page app instead of the API.
+REDIRECTED_ALIASES: dict[str, tuple[str, dict[str, str]]] = {
+    "/user-scenarios/{scenario_id}/pico": ("pico-bulk", {}),
+    "/user-scenarios/{scenario_id}/screening": ("screening-progress", {}),
+    "/user-scenarios/{scenario_id}/clustering/status": ("../clustering", {"poll": "true"}),
+}
+
+
+def _redirect_307(request: Request, target: str, extra: dict[str, str]) -> RedirectResponse:
+    """307 to `target`, relative to the request's own path, with the request's query
+    string (and `extra`, which replaces a parameter of the same name)."""
+    params = [(k, v) for k, v in parse_qsl(request.url.query, keep_blank_values=True) if k not in extra]
+    params += list(extra.items())
+    return RedirectResponse(f"{target}?{urlencode(params)}" if params else target, status_code=307)
+
+
+def _alias_redirect(target: str, extra: dict[str, str]):
+    def redirect_alias(scenario_id: str, request: Request) -> RedirectResponse:
+        """307 vers la route qui reste (une version, puis supprimée)."""
+        return _redirect_307(request, target, extra)
+    return redirect_alias
+
+
+for _alias_path, (_alias_target, _alias_extra) in REDIRECTED_ALIASES.items():
+    app.add_api_route(_alias_path, _alias_redirect(_alias_target, _alias_extra), methods=["GET"],
+                      response_class=RedirectResponse, include_in_schema=False)
+del _alias_path, _alias_target, _alias_extra

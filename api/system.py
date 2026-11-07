@@ -80,7 +80,7 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
     """Santé du service - connexion À LA BASE *et* intégrité du schéma.
 
     `SELECT 1` seul mentait : sur une base incomplète, /health répondait « ok » pendant
-    que /user-scenarios, /gesica/scenarios et /corpus/fulltext-stats renvoyaient 500 (le
+    que /user-scenarios et /corpus/fulltext-stats renvoyaient 500 (le
     DDL de démarrage échoue ouvert par conception). On expose donc aussi l'état du
     schéma : `schema.ok` à false nomme les tables manquantes et le nombre d'instructions
     DDL écartées au démarrage.

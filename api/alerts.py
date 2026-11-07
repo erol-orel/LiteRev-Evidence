@@ -21,8 +21,8 @@ from sqlalchemy import text
 from .core import (InMemoryRateLimiter, _FailedAttempts, _msg, app, client_ip, engine, logger,
                    public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql, TwoLanguageError,
                    say)
-from .gesica import _get_scenario_name
-from .scenario_store import _get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, relevance_order_sql,
+                             relevant_gate_tail_sql)
 
 # ─── ALERTES EMAIL ────────────────────────────────────────────────────────────
 
@@ -35,32 +35,6 @@ def _clean_email(v) -> str | None:
         return None
     v = v.strip().lower()
     return v if (v and _EMAIL_RE.match(v)) else None
-
-
-# ── Un scénario nommé par l'ancienne clé de son préréglage ────────────────────
-# Trois préréglages de la living review ont pris l'identifiant de leur scénario du catalogue
-# (living_review_scheduler.PRESET_RENAMES, audit A7-26). Un abonnement enregistré sous une
-# ancienne clé n'est ni réécrit ni perdu : il est lu comme celui du scénario d'aujourd'hui,
-# avec sa ligne, son curseur (`last_notified_at`) et son lien de désabonnement.
-def _preset_renames() -> dict[str, str]:
-    try:
-        import living_review_scheduler as _lrs   # lazy: the presets live with the scheduler
-        return dict(_lrs.PRESET_RENAMES)
-    except Exception as _e:                                   # noqa: BLE001 - never blocking
-        logger.warning(f"alerts, preset renames: {_e}")
-        return {}
-
-
-def canonical_scenario_id(scenario_id):
-    """L'identifiant d'aujourd'hui d'un scénario nommé par l'ancienne clé de son préréglage ;
-    tout autre identifiant tel quel."""
-    return _preset_renames().get(scenario_id, scenario_id) if isinstance(scenario_id, str) else scenario_id
-
-
-def scenario_id_aliases(scenario_id) -> list[str]:
-    """Cet identifiant d'aujourd'hui, puis les anciennes clés qui le nomment encore."""
-    canon = canonical_scenario_id(scenario_id)
-    return [canon, *sorted(old for old, new in _preset_renames().items() if new == canon)]
 
 
 def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: str = "weekly") -> None:
@@ -121,24 +95,19 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
     réponse porte donc `delivery`, qui dit lequel des prérequis manque, plutôt que de
     promettre un envoi.
     """
-    # Une ancienne clé de préréglage s'enregistre sous l'identifiant d'aujourd'hui : aucune
-    # ligne nouvelle ne nomme un scénario par un nom qu'il ne porte plus.
-    scenario_id = canonical_scenario_id(payload.scenario_id)
-    # Une clé d'utilisateur : ses scénarios ; un scénario intégré, à la clé maîtresse (sa liste
-    # d'abonnés est partagée).
-    require_scenario_access(request, scenario_id, writes=True)
+    scenario_id = payload.scenario_id
+    # Une clé d'utilisateur : ses scénarios seulement (un autre n'existe pas pour elle, 404).
+    require_scenario_access(request, scenario_id)
     email = _clean_email(payload.email) or payload.email
     with engine.begin() as conn:
         _ensure_alert_subscription(conn, email, scenario_id, payload.frequency)
-        # S'abonner à SON scénario utilisateur = en devenir propriétaire (si aucun),
-        # pour que la living review le crawle (run_user_scenarios filtre sur owner_email).
-        owner_set = False
-        if scenario_id.startswith("usr-"):
-            res = conn.execute(text(
-                "UPDATE user_scenarios SET owner_email = :e, updated_at = NOW() "
-                "WHERE id = :id AND (owner_email IS NULL OR owner_email = '')"
-            ), {"e": email, "id": scenario_id})
-            owner_set = (res.rowcount or 0) > 0
+        # S'abonner à SON scénario = en devenir propriétaire (si aucun), pour que la living
+        # review le crawle (run_user_scenarios filtre sur owner_email).
+        res = conn.execute(text(
+            "UPDATE user_scenarios SET owner_email = :e, updated_at = NOW() "
+            "WHERE id = :id AND (owner_email IS NULL OR owner_email = '')"
+        ), {"e": email, "id": scenario_id})
+        owner_set = (res.rowcount or 0) > 0
 
     smtp_ok = bool(os.getenv("SMTP_HOST", ""))
     from .scheduled_jobs import JOB_ALERT_DIGESTS, job_schedule
@@ -187,12 +156,11 @@ def unsubscribe_alerts(email: str, scenario_id: str, lang: str | None = None,
     # → l'utilisateur continuait de recevoir les digests.
     email = _clean_email(email)
     with engine.begin() as conn:
-        # Le scénario d'aujourd'hui ET les anciennes clés qui le nomment (PRESET_RENAMES).
         res = conn.execute(text("""
             UPDATE alert_subscriptions
             SET is_active = FALSE
-            WHERE email = :email AND scenario_id = ANY(:sids)
-        """), {"email": email, "sids": scenario_id_aliases(scenario_id)})
+            WHERE email = :email AND scenario_id = :scenario_id
+        """), {"email": email, "scenario_id": scenario_id})
         if res.rowcount == 0:
             raise HTTPException(status_code=404, detail=_msg(lang, "Abonnement non trouvé",
                                                              "No subscription found"))
@@ -681,11 +649,11 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
             q = "SELECT id, email, scenario_id, frequency, last_notified_at FROM alert_subscriptions WHERE is_active = TRUE"
             params: dict[str, Any] = {}
             if scenario_id:
-                # Le scénario d'aujourd'hui ET les anciennes clés qui le nomment.
-                q += " AND scenario_id = ANY(:sids)"
-                params["sids"] = scenario_id_aliases(scenario_id)
+                q += " AND scenario_id = :sid"
+                params["sid"] = scenario_id
             # Dans l'ordre des lignes : sur deux abonnements d'une même adresse au même
-            # scénario (l'un sous une ancienne clé), c'est toujours le même qui part.
+            # scénario (l'adresse écrite avec d'autres majuscules), c'est toujours le même
+            # qui part.
             q += " ORDER BY id"
             subs = [dict(r) for r in conn.execute(text(q), params).mappings().all()]
     except Exception as e:
@@ -694,10 +662,6 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
     results, sent = [], 0
     seen: set[tuple[str, str]] = set()
     for sub in subs:
-        # Une ancienne clé de préréglage (PRESET_RENAMES) se lit comme le scénario
-        # d'aujourd'hui : ses articles, son seuil, son nom et son lien. La ligne garde son
-        # identifiant d'origine, rien n'est réécrit.
-        sub = {**sub, "scenario_id": canonical_scenario_id(sub["scenario_id"])}
         _pair = (str(sub["email"] or "").strip().lower(), sub["scenario_id"])
         if _pair in seen:
             results.append({"email": sub["email"], "scenario_id": sub["scenario_id"],
@@ -1069,7 +1033,7 @@ def _unsubscribe_by_token(request: Request, token: str | None, lang: str | None,
         unsubscribe_failures.record(ip)
         logger.info("alerts: an unsubscribe link that does not verify was refused")
         return _unsubscribe_answer(request, lang, "invalid", status=400)
-    sid = canonical_scenario_id(sub["scenario_id"])
+    sid = sub["scenario_id"]
     try:
         scenario = _get_scenario_name(sid) or sid
     except Exception:                                         # noqa: BLE001 - a name, not a refusal

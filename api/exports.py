@@ -969,17 +969,6 @@ def export_user_scenario_relevant(
     return relevant_articles_export(scenario_id, format, threshold, include_abstract)
 
 
-@app.get("/gesica/scenarios/{scenario_id}/relevant/export")
-def export_gesica_scenario_relevant(
-    scenario_id: str,
-    format: str = Query("csv"),
-    threshold: float | None = None,
-    include_abstract: bool = True,
-) -> Response:
-    """Same export for the built-in scenarios."""
-    return relevant_articles_export(scenario_id, format, threshold, include_abstract)
-
-
 # ── Le corpus ENTIER d'une recherche ─────────────────────────────────────────
 # La page de recherche exportait les 200 lignes de son aperçu, avec des colonnes
 # héritées que le corpus construit en direct ne porte pas (toutes vides). Elle passe
@@ -1009,13 +998,6 @@ def export_user_scenario_corpus(scenario_id: str, format: str = Query("csv"),
                                 include_abstract: bool = True) -> Response:
     """Every article a search found, relevant or not, in the six formats, in the
     relevance order of the app. The relevant subset is `/relevant/export`."""
-    return corpus_articles_export(scenario_id, format, include_abstract)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/corpus/export")
-def export_gesica_scenario_corpus(scenario_id: str, format: str = Query("csv"),
-                                  include_abstract: bool = True) -> Response:
-    """Same export for the built-in scenarios."""
     return corpus_articles_export(scenario_id, format, include_abstract)
 
 
@@ -1264,42 +1246,3 @@ def _article_ids_export(scenario_id: str, wanted: list[int], format: str, label:
     if _missing:
         resp.headers["X-Missing-Ids"] = str(len(_missing))
     return resp
-
-
-# Les scénarios PRÉRÉGLÉS passent par /gesica/scenarios (cf. `scenarioBase` côté front) :
-# sans ces trois alias, leurs boutons d'export pointaient sur des routes inexistantes,
-# comme l'export des pertinents l'avait déjà prévu de son côté.
-@app.get("/gesica/scenarios/{scenario_id}/clusters/{cluster_id}/export")
-def export_gesica_cluster(scenario_id: str, cluster_id: int, format: str = Query("csv"),
-                          lang: str | None = Query(None),
-                          include_abstract: bool = True) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_cluster(scenario_id, cluster_id, format, lang, include_abstract)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/concepts/export")
-def export_gesica_concept_subset(scenario_id: str, concepts: str | None = Query(None),
-                                 mode: str = Query("any", pattern="^(any|all)$"),
-                                 format: str = Query("csv"),
-                                 include_abstract: bool = True,
-                                 composed: bool = Query(False),
-                                 exclude_types: str | None = Query(None),
-                                 min_count: int = Query(1, ge=1),
-                                 exclude: str | None = Query(None)) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_concept_subset(scenario_id, concepts, mode, format, include_abstract,
-                                          composed, exclude_types, min_count, exclude)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/articles/export")
-def export_gesica_article_ids(scenario_id: str, ids: str = Query(...),
-                              format: str = Query("csv"), label: str = Query("selection"),
-                              include_abstract: bool = True) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_article_ids(scenario_id, ids, format, label, include_abstract)
-
-
-@app.post("/gesica/scenarios/{scenario_id}/articles/export")
-def export_gesica_article_ids_post(scenario_id: str, payload: dict[str, Any]) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_article_ids_post(scenario_id, payload)

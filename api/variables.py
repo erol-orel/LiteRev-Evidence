@@ -16,8 +16,8 @@ from sqlalchemy import text
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
                    engine, logger, may_spend, require_api_key, register_job_registry, asked_lang, TwoLanguageError)
 from .documents import _llm_lang_directive
-from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
-from .gesica import _get_scenario_name
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, relevant_gate_sql,
+                             relevant_gate_tail_sql)
 from .param_terms import (_PARAM_PHRASES, _PARAM_TOKENS, PARAM_RX, _param_regex,  # noqa: F401 - re-exported
                           param_terms_join_sql, reports_param_ta_sql)
 from .pico_map import CutAnswer, json_completion

@@ -13,7 +13,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry, _msg
 from .documents import _llm_lang_directive
-from .gesica import _get_scenario_name
+from .scenario_store import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
 from .pico_map import json_completion
 from llm_usage import model_for as _model
@@ -98,8 +98,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
                                   force: bool = False) -> list[str]:
     """
     Génère 4-5 actions opérationnelles/cliniques concrètes à partir de l'évidence
-    du scénario (PICO des articles au-dessus du seuil), façon « Actions
-    recommandées » des cartes GESICA. Cache dans scenario_settings.
+    du scénario (PICO des articles au-dessus du seuil). Cache dans scenario_settings.
 
     Les actions en cache sont rendues SANS appel quand l'empreinte de leur contexte
     (articles pertinents, ceux qui portent un PICO, seuil, langue) n'a pas changé (audit

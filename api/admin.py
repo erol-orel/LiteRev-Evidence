@@ -459,7 +459,7 @@ def relaunchable_count() -> int | None:
         with engine.connect() as c:
             return int(c.execute(text(f"""
                 SELECT COUNT(*) FROM user_scenarios
-                WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
+                WHERE pipeline_budget_paused_at IS NOT NULL
                   AND {_relaunchable_sql()}
             """), {"new_hours": relaunch_new_scenario_hours()}).scalar() or 0)
     except Exception as e:                                   # noqa: BLE001 - the confirmation says less
@@ -497,7 +497,7 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, tuple[str, str | None]], l
                        COALESCE(pipeline_budget_paused_by, 'ceiling'),
                        COUNT(*) FILTER (WHERE {_relaunchable_sql()}) OVER (), created_ip
                 FROM user_scenarios
-                WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
+                WHERE pipeline_budget_paused_at IS NOT NULL
                 ORDER BY pipeline_budget_paused_at DESC LIMIT 30
             """), {"new_hours": relaunch_new_scenario_hours()}).all()
             waiting = [{"scenario_id": r[0], "scenario_name": r[1], "created_ip": r[6],
@@ -511,7 +511,6 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, tuple[str, str | None]], l
                 WHERE (pipeline_step = :step OR populate_interrupted_at IS NOT NULL)
                   AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
                   AND COALESCE(populate_status, '') <> 'running'
-                  AND COALESCE(is_system, FALSE) = FALSE
                 ORDER BY COALESCE(populate_interrupted_at, updated_at) DESC NULLS LAST LIMIT 30
             """), {"step": INTERRUPTED_STEP}).all()]
     except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a list
@@ -1040,13 +1039,11 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
 
 @app.get("/admin/scenario-owners", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def list_scenario_owners() -> dict[str, Any]:
-    """Every user scenario with its owner (None: the master key's alone), for the panel's
-    hand-over list. System scenarios (GESICA) are not listed: every key reads them and only the
-    master key changes them, so there is nothing to hand over."""
+    """Every scenario with its owner (None: the master key's alone), for the panel's hand-over
+    list."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT id, name, owner_user_id, created_at FROM user_scenarios
-            WHERE COALESCE(is_system, FALSE) = FALSE
             ORDER BY created_at DESC
         """)).mappings().all()
     return {"scenarios": [{"id": r["id"], "name": r["name"], "owner_user_id": r["owner_user_id"],
@@ -1057,8 +1054,7 @@ def list_scenario_owners() -> dict[str, Any]:
 @app.put("/admin/scenario-owners/{scenario_id}", dependencies=[Depends(require_admin_key)],
          include_in_schema=False)
 async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, Any]:
-    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone.
-    A built-in scenario only goes back (null); handing one to a user answers 409."""
+    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone."""
     try:
         body = await request.json()
     except Exception:                                        # noqa: BLE001
@@ -1071,30 +1067,12 @@ async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, An
             if user_id and not conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"),
                                             {"id": user_id}).first():
                 return "no_user"
-            # A built-in scenario is never handed to a user: it belongs to no user, every key
-            # reads it and only the master key changes it (api/core.py, `scenario_refusal`).
-            # Handing one back to the master key alone (null) stays open, so that a hand-over
-            # made before built-ins were refused can still be cleared. The condition is chosen
-            # here rather than written `:u IS NULL OR ...`, whose NULL parameter Postgres
-            # cannot type.
-            only_a_user_scenario = " AND COALESCE(is_system, FALSE) = FALSE" if user_id else ""
-            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"
-                                  + only_a_user_scenario),
+            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"),
                              {"u": user_id, "id": scenario_id}).rowcount
-            if n:
-                return "ok"
-            exists = conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"),
-                                  {"id": scenario_id}).first()
-            return "built_in" if exists else "no_scenario"
+            return "ok" if n else "no_scenario"
     outcome = await run_in_threadpool(_set)
     if outcome == "no_user":
         raise HTTPException(status_code=422, detail=say("Unknown user", "Utilisateur inconnu"))
-    if outcome == "built_in":
-        raise HTTPException(status_code=409, detail=say(
-            "A built-in scenario belongs to no user: every key reads it and only the master "
-            "key changes it. It can only be handed back to the master key alone (null).",
-            "Un scénario intégré n'appartient à aucun utilisateur : toute clé le lit et seule la "
-            "clé maîtresse le modifie. Il ne peut être rendu qu'à la clé maîtresse seule (null)."))
     if outcome == "no_scenario":
         raise HTTPException(status_code=404, detail=say("Unknown scenario", "Scénario inconnu"))
     forget_access_cache()
