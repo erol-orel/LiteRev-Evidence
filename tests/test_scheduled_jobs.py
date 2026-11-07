@@ -45,7 +45,9 @@ from conftest import WRITE_HEADERS as KEY
 from conftest import app_client as _client
 from conftest import patch_app
 
-PRESET = "sj-test-preset"
+#: Two scenarios with an owner, both read by the watch ("al" sorts before "ow"), and one
+#: without (the built-in presets this file used were removed on 7 November 2026).
+SECOND = "usr-sj-also-owned"
 OWNED = "usr-sj-owned"
 UNOWNED = "usr-sj-unowned"
 #: A process id no host gives out (above any pid_max): a run "of" it is a run whose process died.
@@ -77,7 +79,7 @@ def _review_result(sid: str, window) -> dict:
 
 @pytest.fixture
 def watch(monkeypatch, tmp_path, engine):
-    """One preset and two user scenarios (one with an owner, one without), the schedule on,
+    """Three user scenarios (two with an owner, one without), the schedule on,
     every search answered from memory: `watch.calls` lists the scenarios reviewed, with their
     window."""
     monkeypatch.setenv("SCHEDULED_JOBS_ENABLED", "1")
@@ -85,9 +87,6 @@ def watch(monkeypatch, tmp_path, engine):
     monkeypatch.setenv("LIVING_REVIEW_SCHEDULE_AT", "00:00")
     monkeypatch.setenv("ALERT_DIGESTS_SCHEDULE_AT", "off")
     monkeypatch.setenv("MODEL_MONITOR_SCHEDULE_AT", "off")
-    monkeypatch.setattr(L, "SCENARIO_QUERIES", {PRESET: {
-        "label": "Scheduled test", "days_lookback": 30, "pubmed_queries": ["(stroke)"]}})
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: {"id": sid, "filters": {}})
     monkeypatch.setattr(L, "time", types.SimpleNamespace(sleep=lambda s: None))
     monkeypatch.setattr(SJ, "_done", {})
     monkeypatch.setattr(SJ, "_look", {"at": 0.0})
@@ -100,8 +99,9 @@ def watch(monkeypatch, tmp_path, engine):
     monkeypatch.setattr(L, "_review", fake_review)
     with engine.begin() as c:
         c.execute(text("INSERT INTO user_scenarios (id, name, query, owner_email) VALUES "
+                       "(:s, 'Also owned', 'stroke', 'second@example.org'), "
                        "(:o, 'Owned', 'stroke triage', 'owner@example.org'), "
-                       "(:u, 'Unowned', 'stroke triage', NULL)"), {"o": OWNED, "u": UNOWNED})
+                       "(:u, 'Unowned', 'stroke triage', NULL)"), {"s": SECOND, "o": OWNED, "u": UNOWNED})
     ns = types.SimpleNamespace(calls=calls, report_dir=tmp_path, monkeypatch=monkeypatch)
     yield ns
     _join_scheduled_thread()
@@ -169,11 +169,11 @@ def test_the_tests_leave_the_schedule_off(monkeypatch):
 def test_the_worker_runs_the_living_review_once_a_day_and_never_twice(watch, monkeypatch):
     day = SJ.run_day()
     assert SJ.living_review_day(day) is True
-    # The preset and the user scenario with an owner (not the one without), through the
-    # scheduled window: a week, as the crontab line read it.
-    assert sorted(watch.calls) == [(PRESET, 7), (OWNED, 7)]
+    # The two scenarios with an owner (not the one without), through the scheduled window: a
+    # week, as the crontab line read it.
+    assert sorted(watch.calls) == [(SECOND, 7), (OWNED, 7)]
     runs = _runs("living_review")
-    assert sorted(r["scenario_id"] for r in runs) == [PRESET, OWNED]
+    assert sorted(r["scenario_id"] for r in runs) == [SECOND, OWNED]
     for r in runs:
         assert (r["triggered_by"], r["state"], r["scheduled"], r["run_day"]) == ("worker", "done", True, day)
         assert (r["new_papers"], r["linked"], r["error"]) == (2, 2, None)
@@ -209,11 +209,12 @@ def test_the_worker_runs_the_living_review_once_a_day_and_never_twice(watch, mon
 
 
 def test_a_crontab_run_of_the_day_leaves_the_worker_nothing(watch, monkeypatch):
-    """The old crontab line, as it stands on the server until the owner removes it."""
+    """The old crontab line, as it stands on the server until the owner removes it: its
+    `--all-scenarios`, the old name of `--user-scenarios`, runs the same watch."""
     monkeypatch.setattr(sys, "argv", ["living_review_scheduler.py", "--all-scenarios",
                                       "--user-scenarios", "--days", "7"])
     assert L.main() == 0
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED]
     assert {c[1] for c in watch.calls} == {7}
     assert {r["triggered_by"] for r in _runs("living_review")} == {"cron"}
     assert L.read_run_state()["triggered_by"] == "cron"
@@ -236,7 +237,7 @@ def test_a_run_by_hand_is_recorded_and_takes_no_lock(watch):
     assert [(r["triggered_by"], r["scheduled"], r["state"]) for r in runs] == [("manual", False, "done")] * 2
     # The schedule still runs the day's review: a run by hand is not the day's.
     SJ.living_review_day(SJ.run_day())
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED, OWNED, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED, OWNED, OWNED]
     # A dry run is never recorded.
     assert L.run_once(scenario=OWNED, triggered_by="manual", dry_run=True) == 0
     assert len(_runs("living_review")) == 4
@@ -279,7 +280,7 @@ def test_the_api_passes_the_trigger_of_a_run_by_hand(monkeypatch, tmp_path):
 def test_a_failure_is_recorded_and_the_next_scenario_runs(watch, monkeypatch):
     def review(sid, **kw):
         watch.calls.append((sid, kw.get("window")))
-        if sid == PRESET:
+        if sid == SECOND:
             raise RuntimeError("PubMed answered 500")
         out = _review_result(sid, kw.get("window"))
         out["searches"].append({"source": "pubmed", "total": None, "fetched": 0, "truncated": True,
@@ -289,8 +290,8 @@ def test_a_failure_is_recorded_and_the_next_scenario_runs(watch, monkeypatch):
     monkeypatch.setattr(L, "_review", review)
     assert SJ.living_review_day(SJ.run_day()) is True
     runs = {r["scenario_id"]: r for r in _runs("living_review")}
-    assert runs[PRESET]["state"] == "error" and "PubMed answered 500" in runs[PRESET]["error"]
-    assert runs[PRESET]["finished_at"] is not None
+    assert runs[SECOND]["state"] == "error" and "PubMed answered 500" in runs[SECOND]["error"]
+    assert runs[SECOND]["finished_at"] is not None
     # One of its two searches failed: the run ended, with its error said.
     assert runs[OWNED]["state"] == "partial" and runs[OWNED]["error"] == "esearch: HTTPError: 429"
     assert runs[OWNED]["new_papers"] == 2
@@ -312,15 +313,15 @@ def test_a_run_cut_by_a_restart_is_taken_again_the_same_day(watch, engine):
     with engine.begin() as c:
         c.execute(text("INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, "
                        "state, host, pid) VALUES ('living_review', :s, :d, TRUE, 'worker', 'running', :h, :p)"),
-                  {"s": PRESET, "d": day, "h": SJ._host(), "p": DEAD_PID})
+                  {"s": SECOND, "d": day, "h": SJ._host(), "p": DEAD_PID})
     assert SJ.living_review_day(day) is True
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED]
     runs = {r["scenario_id"]: r for r in _runs("living_review")}
-    assert runs[PRESET]["state"] == "done" and runs[PRESET]["attempts"] == 2
+    assert runs[SECOND]["state"] == "done" and runs[SECOND]["attempts"] == 2
     # Taken again up to SCHEDULED_MAX_ATTEMPTS times, then the day is left as it is.
     with engine.begin() as c:
         c.execute(text("UPDATE scheduled_job_run SET state = 'interrupted', attempts = :m WHERE scenario_id = :s"),
-                  {"s": PRESET, "m": SJ.SCHEDULED_MAX_ATTEMPTS})
+                  {"s": SECOND, "m": SJ.SCHEDULED_MAX_ATTEMPTS})
     assert SJ.living_review_day(day) is True
     assert len(watch.calls) == 2
 
@@ -366,7 +367,7 @@ def test_the_day_s_lock_admits_one_run_whoever_races_for_it(engine):
 
     def claim(i):
         barrier.wait()
-        got.append(SJ.claim_day("living_review", PRESET, triggered_by="worker" if i % 2 else "cron", day=day))
+        got.append(SJ.claim_day("living_review", SECOND, triggered_by="worker" if i % 2 else "cron", day=day))
 
     threads = [threading.Thread(target=claim, args=(i,)) for i in range(8)]
     for t in threads:
@@ -434,7 +435,7 @@ def test_a_state_of_this_process_left_by_a_run_that_ended_is_not_waited_for(watc
     th.start()
     th.join(30)
     assert out == ["interrupted", True], "the scheduled thread waited for a run of its own that had ended"
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED]
 
 
 def test_a_pid_given_again_to_another_process_is_not_the_run(watch, monkeypatch, other_process):
@@ -517,16 +518,16 @@ def test_the_first_look_records_the_crontab_s_night_instead_of_running_it_again(
     """The deploy restarts the API in the day; the old crontab reviewed the night at midnight
     and recorded nothing. Finding no lock, the worker reviewed every scenario again."""
     day = SJ.run_day()
-    _crontab_report(watch.report_dir, datetime.now(timezone.utc), PRESET, OWNED)
+    _crontab_report(watch.report_dir, datetime.now(timezone.utc), SECOND, OWNED)
     assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], day) == {SJ.JOB_LIVING_REVIEW: True}
     assert watch.calls == [], "the worker reviewed again a night the crontab had reviewed"
     assert SJ._done[SJ.JOB_LIVING_REVIEW] == day
     runs = {r["scenario_id"]: r for r in _runs("living_review")}
-    assert set(runs) == {PRESET, OWNED}
+    assert set(runs) == {SECOND, OWNED}
     for r in runs.values():
         assert (r["triggered_by"], r["scheduled"], r["run_day"], r["new_papers"]) == ("cron", True, day, 2)
         assert r["detail"]["seeded_from"] == "living_review_last_run.json"
-    assert runs[PRESET]["state"] == "done" and runs[OWNED]["state"] == "partial"
+    assert runs[SECOND]["state"] == "done" and runs[OWNED]["state"] == "partial"
     assert SECRET not in json.dumps(runs[OWNED], default=str)
     # A restart later the same day: the day has its runs, nothing runs again.
     SJ._done.clear()
@@ -536,9 +537,9 @@ def test_the_first_look_records_the_crontab_s_night_instead_of_running_it_again(
 
 def test_the_first_look_runs_a_night_the_crontab_did_not_review(watch):
     """The report is of yesterday (the crontab failed, as it did for days): the day is run."""
-    _crontab_report(watch.report_dir, datetime.now(timezone.utc) - timedelta(days=1, minutes=5), PRESET, OWNED)
+    _crontab_report(watch.report_dir, datetime.now(timezone.utc) - timedelta(days=1, minutes=5), SECOND, OWNED)
     assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], SJ.run_day()) == {SJ.JOB_LIVING_REVIEW: True}
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED]
     assert {r["triggered_by"] for r in _runs("living_review")} == {"worker"}
 
 
@@ -549,10 +550,10 @@ def test_a_later_restart_keeps_the_catch_up(watch, engine):
     with engine.begin() as c:
         c.execute(text("INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, state) "
                        "VALUES ('living_review', :s, :d, TRUE, 'worker', 'done')"),
-                  {"s": PRESET, "d": day - timedelta(days=1)})
-    _crontab_report(watch.report_dir, datetime.now(timezone.utc), PRESET, OWNED)
+                  {"s": SECOND, "d": day - timedelta(days=1)})
+    _crontab_report(watch.report_dir, datetime.now(timezone.utc), SECOND, OWNED)
     assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], day) == {SJ.JOB_LIVING_REVIEW: True}
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED]
 
 
 def test_the_first_look_at_the_monitor_and_the_digests_waits_for_their_next_hour(engine, monkeypatch):
@@ -607,7 +608,7 @@ def test_a_lock_that_cannot_be_read_leaves_the_day_to_the_next_look(watch, monke
     assert SJ.model_monitor_day(day) is False
     assert (watch.calls, sent, monitored) == ([], [], [])
     # The crontab's run says so by its exit code; the worker's look leaves the three to the next.
-    assert L.run_once(all_scenarios=True, user_scenarios=True, triggered_by="cron") == L.RC_RETRY
+    assert L.run_once(user_scenarios=True, triggered_by="cron") == L.RC_RETRY
     jobs = [SJ.JOB_LIVING_REVIEW, SJ.JOB_MODEL_MONITOR, SJ.JOB_ALERT_DIGESTS]
     assert SJ.run_jobs(jobs, day) == {j: False for j in jobs}
     assert SJ._done == {}
@@ -619,7 +620,7 @@ def test_a_lock_that_cannot_be_read_leaves_the_day_to_the_next_look(watch, monke
     # The database back, the next look does the day.
     monkeypatch.setattr(SJ, "claim_day", real_claim)
     assert SJ.living_review_day(day) is True
-    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert sorted(c[0] for c in watch.calls) == [SECOND, OWNED]
 
 
 # ── The status the Alerts tab reads ──────────────────────────────────────────
@@ -645,8 +646,8 @@ def test_the_status_route_says_the_last_run_the_next_and_why_not(watch, monkeypa
     assert [r["id"] for r in body["runs"]] == [last["id"]]
     assert "alerts" in body and body["alerts"]["schedule"]["job"] == "alert_digests"
 
-    preset = c.get(f"/user-scenarios/{PRESET}/living-review/status").json()
-    assert preset["covered"] is True and preset["last_run"]["scenario_id"] == PRESET
+    second = c.get(f"/user-scenarios/{SECOND}/living-review/status").json()
+    assert second["covered"] is True and second["last_run"]["scenario_id"] == SECOND
 
     unowned = c.get(f"/user-scenarios/{UNOWNED}/living-review/status?lang=en").json()
     assert unowned["covered"] is False and unowned["reason"] == "no_owner"

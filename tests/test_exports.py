@@ -165,7 +165,7 @@ def test_the_endpoint_serves_a_named_file(monkeypatch):
     assert r.headers["content-disposition"] == 'attachment; filename="chikungunya-europe_relevant-articles_2.ris"'
     assert r.headers["x-article-count"] == "2" and "TY  - JOUR" in r.text
 
-    r = client.get("/gesica/scenarios/influenza-surveillance/relevant/export?format=xlsx&include_abstract=false")
+    r = client.get("/user-scenarios/usr-flu/relevant/export?format=xlsx&include_abstract=false")
     assert r.status_code == 200 and r.content[:2] == b"PK"
     assert client.get("/user-scenarios/usr-x/relevant/export?format=docx").status_code == 400
 
@@ -478,19 +478,18 @@ def test_the_whole_corpus_export_has_every_article_and_says_which_are_relevant(d
     # The relevant export of the same scenario holds those two only.
     rel = client.get(f"/user-scenarios/{SID_CORPUS}/relevant/export?format=json")
     assert sorted(a["id"] for a in json.loads(rel.text)["articles"]) == [9210, 9213]
-    assert client.get(f"/gesica/scenarios/{SID_CORPUS}/corpus/export?format=csv").status_code == 200
+    assert client.get(f"/user-scenarios/{SID_CORPUS}/corpus/export?format=csv").status_code == 200
     assert client.get(f"/user-scenarios/{SID_CORPUS}/corpus/export?format=doc").status_code == 400
 
 
-def test_every_export_route_exists_for_built_in_scenarios_too():
-    """`scenarioBase` sends built-in scenarios to /gesica/scenarios. The relevant export
-    had both routes; the three new ones had only the user-scenario one, so their buttons
-    pointed at routes that did not exist."""
+def test_every_export_route_exists_once():
+    """Every export of a scenario lives under `/user-scenarios/{id}`: its twins under
+    `/gesica/scenarios/{id}`, for the built-in scenarios, went with them (7 November 2026)."""
     paths = {r.path for r in main.app.routes if hasattr(r, "path")}
     for suffix in ("/clusters/{cluster_id}/export", "/concepts/export", "/articles/export",
                    "/relevant/export", "/corpus/export"):
         assert "/user-scenarios/{scenario_id}" + suffix in paths, suffix
-        assert "/gesica/scenarios/{scenario_id}" + suffix in paths, f"gesica {suffix}"
+        assert "/gesica/scenarios/{scenario_id}" + suffix not in paths, f"gesica {suffix}"
 
 
 def test_a_doi_already_stored_as_a_url_does_not_become_a_double_link():
@@ -566,7 +565,7 @@ def test_a_long_id_list_goes_in_the_body(monkeypatch):
     assert client.post("/user-scenarios/usr-x/articles/export", json={"ids": ["x"]}).status_code == 400
     assert client.post("/user-scenarios/usr-x/articles/export",
                        json={"ids": list(range(20001))}).status_code == 400
-    assert client.post("/gesica/scenarios/influenza-surveillance/articles/export",
+    assert client.post("/user-scenarios/usr-flu/articles/export",
                        json={"ids": [7]}).status_code == 200
 
 

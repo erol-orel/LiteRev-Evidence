@@ -196,8 +196,7 @@ def _is_expensive(path: str) -> bool:
 
 
 def test_the_exports_are_expensive_and_the_concept_graph_read_is_not():
-    for path in ("/user-scenarios/usr-1/articles/export", "/gesica/scenarios/usr-1/articles/export",
-                 "/user-scenarios/usr-1/subset/export"):
+    for path in ("/user-scenarios/usr-1/articles/export", "/user-scenarios/usr-1/subset/export"):
         assert _is_expensive(path), path
     assert not _is_expensive("/user-scenarios/usr-1/concept-graph"), "a cache read on the paid limit"
     assert "/user-scenarios/{scenario_id}/concept-graph" not in EXPENSIVE_PATHS

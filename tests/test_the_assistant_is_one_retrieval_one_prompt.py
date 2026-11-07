@@ -36,24 +36,17 @@ def _client():
 
 
 # ── The route table ──────────────────────────────────────────────────────────
-def test_the_assistant_routes_are_the_stream_and_the_two_rag():
+def test_the_assistant_routes_are_the_stream_and_the_rag():
     from fastapi.routing import APIRoute
     routes = [r for r in main.app.routes if isinstance(r, APIRoute)]
     asked = {r.path for r in routes if r.path.startswith("/ask") or r.path.endswith("/rag")}
-    assert asked == {"/ask/stream/filtered", "/user-scenarios/{scenario_id}/rag",
-                     "/gesica/scenarios/{scenario_id}/rag"}
+    # The GESICA forwarder of the rag went with the built-in scenarios (7 November 2026).
+    assert asked == {"/ask/stream/filtered", "/user-scenarios/{scenario_id}/rag"}
     # Nothing else is served from the assistant's module.
     own = {r.path for r in routes if r.endpoint.__module__ == assistant.__name__}
     assert own == {"/ask/stream/filtered", "/user-scenarios/{scenario_id}/rag"}
     for gone in ("/ask", "/ask/stream"):
         assert _client().post(gone, json={"question": "avian influenza in cats"}).status_code in (404, 405)
-
-
-def test_the_gesica_rag_is_the_user_scenario_rag():
-    import inspect
-
-    from api import gesica_routes
-    assert "user_scenario_rag_assistant(" in inspect.getsource(gesica_routes.scenario_rag_assistant)
 
 
 # ── The content of the articles is data ──────────────────────────────────────

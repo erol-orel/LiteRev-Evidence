@@ -13,7 +13,6 @@ import {
   startEnrichmentBatch,
   fetchConceptGraph,
   fetchExtractionStatus,
-  fetchGesicaScenarios,
   fetchScenarioCorpus,
   fetchScenarioDetail,
   fetchScenarioOutputs,
@@ -26,15 +25,14 @@ import {
   getApiKey,
   hasApiKey,
   httpMessage,
-  isUserScenarioCard,
   patchScenarioSettings,
   patchUserScenario,
   populateUserScenario,
   safeFetch,
   setApiKey,
   startUserScenarioPipeline,
+  triggerLivingReview,
   extractEpidemicParameters,
-  type GesicaScenario,
   type ScenarioCorpus,
 } from "./api";
 import { en } from "../i18n/locales/en";
@@ -323,7 +321,7 @@ describe("scenario endpoints", () => {
     expect(await out.blob.text()).toBe("TY  - JOUR");
   });
 
-  it("reads the concept map of a built-in and of a user scenario under one prefix", async () => {
+  it("reads the concept map of a scenario under its prefix", async () => {
     const fetchMock = stubFetch(reply(200, { kind: "concepts", nodes: [] }), reply(200, { kind: "concepts", nodes: [] }));
     await fetchConceptGraph("usr-abc");
     await fetchConceptGraph("influenza-surveillance", true);
@@ -331,9 +329,9 @@ describe("scenario endpoints", () => {
     expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/concept-graph?refresh=true");
   });
 
-  it("routes built-in and user scenarios to the same base path, with the language", async () => {
-    // A built-in scenario went to /gesica/scenarios, where most of its panels answered 404
-    // (audit A7-10): every scenario now has the /user-scenarios family.
+  it("routes every scenario to the same base path, whatever its id, with the language", async () => {
+    // The built-in scenarios had a /gesica prefix of their own; they were removed on
+    // 7 November 2026, and an id without `usr-` is a scenario like any other.
     localStorage.setItem("literev-lang", "en");
     const fetchMock = stubFetch(reply(200, {}), reply(200, {}), reply(200, {}), reply(200, {}));
     await fetchScenarioDetail("usr-abc");
@@ -345,21 +343,6 @@ describe("scenario endpoints", () => {
     expect(fetchMock.mock.calls[2][0]).toBe("/api/user-scenarios/influenza-surveillance/extraction/status");
     expect(fetchMock.mock.calls[3][0]).toBe("/api/user-scenarios/influenza-surveillance/outputs?lang=en");
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/gesica/"))).toBe(false);
-  });
-
-  it("asks for the catalogue in the interface language and maps the rows", async () => {
-    localStorage.setItem("literev-lang", "fr");
-    const row = {
-      id: "s1", title: "Titre", label_short: "T", description: "d", cluster: "c", article_count: 3,
-      living_evidence_note: "note", recommended_actions: ["a"], relevant_articles: [],
-    };
-    const fetchMock = stubFetch(reply(200, [row]));
-    const out = await fetchGesicaScenarios();
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/gesica/scenarios?lang=fr");
-    expect(out).toEqual([{
-      id: "s1", title: "Titre", labelShort: "T", description: "d", cluster: "c", articleCount: 3,
-      livingEvidenceNote: "note", recommendedActions: ["a"], relevantArticles: [],
-    }]);
   });
 
   it("sends the admin key with a mutation and turns a 401 into a readable error", async () => {
@@ -574,7 +557,7 @@ describe("the calls of a page open", () => {
     expect(card.cluster).toBe("user");
     expect(card.description).toBe("(dengue) AND (vaccine efficacy)");
     expect(card.articleCount).toBe(12);
-    expect(card.recommendedActions).toEqual([]);                 // read from their own route
+    expect("recommendedActions" in card).toBe(false);            // read from their own route
     expect(card.kind).toBe("review");
     expect(card.is_user_scenario).toBe(true);
   });
@@ -735,23 +718,23 @@ describe("a caught error reads as a sentence (WP-29)", () => {
   });
 });
 
-describe("a dashboard card knows a user scenario from a built-in one (WP-29)", () => {
-  const card = (extra: Record<string, unknown>): GesicaScenario => ({
-    id: "x", title: "t", description: "d", cluster: "c", articleCount: 0,
-    livingEvidenceNote: "", recommendedActions: [], relevantArticles: [], ...extra,
-  } as GesicaScenario);
-
-  it("reads the flag the list sets, or the cluster of a user scenario", () => {
-    expect(isUserScenarioCard(card({ is_user_scenario: true }))).toBe(true);
-    expect(isUserScenarioCard(card({ cluster: "user" }))).toBe(true);
-    expect(isUserScenarioCard(card({}))).toBe(false);
+describe("a dashboard card is what fetchUserScenarios answers (WP-29)", () => {
+  it("carries the flag the list sets and the folder a card is filed in", async () => {
+    stubFetch(reply(200, [{ id: "usr-abc", name: "n", query: "q", mode: "boolean", filters: {},
+                             result_count: 0, pinned: true, created_at: null, folder_id: "f-1",
+                             is_user_scenario: true }]));
+    const [u] = await fetchUserScenarios();
+    expect(u.is_user_scenario).toBe(true);
+    expect(u.cluster).toBe("user");
+    expect(u.folder_id).toBe("f-1");
   });
 
-  it("is what fetchUserScenarios answers, with the folder a card is filed in", async () => {
-    stubFetch(reply(200, [{ id: "usr-abc", name: "n", query: "q", mode: "boolean", filters: {},
-                             result_count: 0, pinned: true, created_at: null, folder_id: "f-1" }]));
-    const [u] = await fetchUserScenarios();
-    expect(isUserScenarioCard(u)).toBe(true);
-    expect(u.folder_id).toBe("f-1");
+  it("starts the living review under its own name, without the /gesica prefix", async () => {
+    const fetchMock = stubFetch(reply(200, { status: "dry_run", message: "", scenarios: [] }));
+    await triggerLivingReview("usr-abc", true);
+    const url = String(fetchMock.mock.calls[0][0]);
+    expect(url.startsWith("/api/living-review/trigger?")).toBe(true);
+    expect(url).toContain("scenario_id=usr-abc");
+    expect(url).toContain("dry_run=true");
   });
 });

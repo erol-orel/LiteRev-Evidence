@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { fetchKeyAccess, type KeyAccess } from "./api";
 
 // What the key in hand may do, asked once per page load (GET /access/me) and read by every
@@ -136,15 +136,12 @@ export function useKeyAccess(): KeyAccessState {
   return s;
 }
 
-/** Who may change the scenario a page shows: "any" key that writes (a user scenario, which a
- *  user key reaches only when it owns it), or the "master" key alone (a built-in scenario,
- *  which every key reads and only the master changes). Outside a scenario's page: "any". */
-export type ScenarioWriters = "any" | "master";
-export const ScenarioWritersContext = createContext<ScenarioWriters>("any");
-
+/** May this key change what it is shown: any key that writes. A scenario's page shows a
+ *  scenario the key owns (a user key reaches no other), so the same answer holds there; the
+ *  built-in scenarios, which every key read and only the master changed, were removed on
+ *  7 November 2026, and the context that told a page so went with them. */
 export function useCanWrite(): boolean {
-  const s = useKeyAccess();
-  return useContext(ScenarioWritersContext) === "master" ? isMasterIn(s) : canWriteIn(s);
+  return canWriteIn(useKeyAccess());
 }
 
 export function useIsMaster(): boolean {

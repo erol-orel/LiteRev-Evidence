@@ -127,17 +127,17 @@ def test_a_scenario_in_a_query_string_or_a_body_is_checked_too(gate):
 
 def test_a_user_cannot_act_on_the_whole_server(gate):
     h = {"X-API-Key": A_KEY}
-    # The preset list (/gesica/scenarios) is read by the home page: a user key gets it
-    # (tests/test_a_user_counts_only_its_own_scenarios.py). A preset's own routes are no longer
-    # 403: changed on purpose, every key now reads a built-in scenario and only the master key
-    # changes one (tests/test_a_built_in_scenario_opens_every_panel.py). Under the old prefix,
-    # as under /user-scenarios, a scenario that does not exist answers the gate's 404.
-    r = gate.get("/gesica/scenarios/x/detail", headers=h)
+    # A scenario that does not exist answers the gate's 404. The old prefix of the built-in
+    # scenarios, removed on 7 November 2026, is a scenario's route no more: like any path that
+    # is not one, it stays the master key's (for which it is a 404).
+    r = gate.get("/user-scenarios/x/detail", headers=h)
     assert r.status_code == 404 and r.json()["detail"] == "Scenario not found"
+    assert gate.get("/gesica/scenarios/x/detail", headers=h).status_code == 403
+    assert gate.get("/gesica/scenarios", headers=h).status_code == 403
     for method, path in (("GET", "/llm-usage"), ("GET", "/enrichment/jobs"),
                          ("GET", "/alerts/subscriptions"), ("GET", "/corpus/fulltext-stats"),
                          ("POST", "/admin/corpus-maintenance"), ("POST", "/living-review/run"),
-                         ("GET", "/openapi.json")):
+                         ("POST", "/living-review/trigger"), ("GET", "/openapi.json")):
         r = gate.request(method, path, headers=h)
         assert r.status_code == 403, (method, path, r.status_code)
     assert gate.get("/corpus/stats", headers=h).status_code not in (401, 403), "the shared library is read"

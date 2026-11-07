@@ -24,7 +24,6 @@ MODULES = (
     # comme textes intégraux (Cost PR C) ; lu par le pipeline et par additions à l'appel.
     "fulltext_check",
     "enrichment",
-    "gesica",
     "terrain",
     "living_review",
     "clustering",
@@ -71,7 +70,6 @@ MODULES = (
     # The jobs the API runs once a day by itself (the living review, the alert digests, the
     # monitor of each model), each run locked and recorded; it reads the three lazily.
     "scheduled_jobs",
-    "gesica_routes",
     "diseases",
     "codebook",
     "extraction_review",

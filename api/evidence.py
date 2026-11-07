@@ -13,10 +13,9 @@ from sqlalchemy import text
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
                    require_api_key, require_api_key_if_refresh, register_job_registry, say)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, _get_user_scenario_or_404,
                              has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
                              relevant_gate_tail_sql, screening_status_sql)
-from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from .pico_map import json_completion
 from llm_usage import model_for as _model
@@ -465,10 +464,9 @@ def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False,
 
 
 def _build_evidence_brief(scenario_id: str) -> dict[str, Any]:
-    """Construit l'Evidence Brief d'un scénario, indépendamment de son type (user
-    ou GESICA) : un seul helper générique. Toutes les statistiques (designs,
-    sources, niveaux de preuve, couverture, citations) sont calculées sur le
-    SOUS-ENSEMBLE PERTINENT (au-dessus du seuil sémantique)."""
+    """Construit l'Evidence Brief d'un scénario : un seul helper générique. Toutes les
+    statistiques (designs, sources, niveaux de preuve, couverture, citations) sont calculées
+    sur le SOUS-ENSEMBLE PERTINENT (au-dessus du seuil sémantique)."""
     eff_thr = _get_scenario_threshold(scenario_id)
     with engine.connect() as conn:
         # `relevant*` = sous-ensemble PERTINENT (au-dessus du seuil sémantique) sur
@@ -1261,7 +1259,6 @@ Retourne UNIQUEMENT le JSON valide."""
 def generate_evidence_brief(scenario_id: str, force: bool = False, lang: str | None = Query(None), _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Déclenche la génération asynchrone de l'Evidence Brief LLM.
-    Fonctionne pour GESICA et user_scenarios.
     """
     import threading
     import time

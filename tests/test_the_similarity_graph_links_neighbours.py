@@ -287,8 +287,8 @@ def test_a_graph_cached_before_the_neighbours_is_computed_again(corpus):
     assert KG._kg_cache_usable(main._load_viz_cache(SID, "kg"))
 
 
-def test_the_alias_passes_k():
+def test_the_route_takes_k():
     from fastapi.routing import APIRoute
     route = next(r for r in main.app.routes if isinstance(r, APIRoute)
-                 and r.path == "/gesica/scenarios/{scenario_id}/knowledge-graph")
+                 and r.path == "/user-scenarios/{scenario_id}/knowledge-graph")
     assert "k" in {p.name for p in route.dependant.query_params}

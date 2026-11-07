@@ -28,10 +28,7 @@ from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
 # la réponse porte `total`, `returned`, `truncated` et `next_offset`).
 PICO_BULK_MAX_PAGE = int(os.getenv("PICO_BULK_MAX_PAGE", "5000") or 5000)
 
-# ── Proxy endpoints : rediriger les appels /gesica/scenarios/{usr-*}/... ──────
-# Les endpoints existants (screening, pico, evidence-brief, clustering, rag, etc.)
-# valident maintenant l'ID via la DB (user_scenarios is_system=TRUE).
-# Pour les scénarios utilisateur (usr-*), on intercepte avant ce check.
+# ── Le screening, le PICO et le PRISMA d'un scénario ──────────────────────────
 
 @app.get("/user-scenarios/{scenario_id}/screening-progress")
 def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
@@ -1399,7 +1396,6 @@ def screen_user_scenario_article(
 def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Extraction PICO à la demande pour UN article d'un scénario utilisateur.
 
-    Implémentation réelle (les endpoints GESICA `.../pico/extract` délèguent ici).
     Le prompt, le texte lu et la normalisation sont ceux de tous les rédacteurs PICO
     (api/pico_map) : le résumé, plus les méthodes et les résultats du texte intégral quand
     il existe, et le résultat principal de l'article (`key_finding`, `finding_direction`).
@@ -1455,9 +1451,7 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
 
 @app.get("/user-scenarios/{scenario_id}/articles/{article_id}/pico")
 def get_user_scenario_article_pico(scenario_id: str, article_id: int) -> dict[str, Any]:
-    """PICO d'un article dans un scénario utilisateur (lecture).
-
-    Implémentation réelle (les endpoints GESICA `.../pico` délèguent ici)."""
+    """PICO d'un article dans un scénario utilisateur (lecture)."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         row = conn.execute(text("""

@@ -333,7 +333,7 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
             </div>
           ))}
         </div>
-        {/* POST /gesica/living-review/trigger acts on the server's watch: the master key's,
+        {/* POST /living-review/trigger acts on the server's watch: the master key's,
             even for a dry run of this scenario. */}
         {master ? (
           <button onClick={handleDryRun} disabled={lrLoading}

@@ -144,27 +144,29 @@ describe("a decision on an article and the notes about a missing button", () => 
   });
 });
 
-describe("a built-in scenario's page", () => {
+describe("a scenario's page", () => {
   const article = {
-    id: 8, title: "A built-in's article", year: 2024, journal: null, doi: null, pmid: null, url: null,
+    id: 8, title: "An article", year: 2024, journal: null, doi: null, pmid: null, url: null,
     status: "pending", reason: null, similarity_score: 0.5,
   } as import("../lib/api").NeighbourArticle;
   const N = en.scenarioDetail.neighbours;
 
-  it("shows a write to the master key only: every key reads a built-in, the master changes it", async () => {
+  it("shows a write to every key that writes: a user key owns the scenarios it opens", async () => {
+    // A built-in scenario's page asked for the master key; the built-in scenarios were
+    // removed on 7 November 2026, and every page now follows the key alone.
     const { ScreeningButtons } = await import("./scenario/NeighbourList");
-    const { ScenarioWritersContext } = await import("../lib/access");
-    const inBuiltIn = () => (
-      <ScenarioWritersContext.Provider value="master">
-        <ScreeningButtons scenarioId="HPAI_last" article={article} onScreened={() => undefined} />
-      </ScenarioWritersContext.Provider>
+    const buttons = () => (
+      <ScreeningButtons scenarioId="usr-hpai" article={article} onScreened={() => undefined} />
     );
-    primeKeyAccess("user");
-    const first = wrap(inBuiltIn());
+    primeKeyAccess("read_only");
+    const first = wrap(buttons());
     expect(screen.queryByRole("button", { name: N.include })).toBeNull();
     first.unmount();
-    primeKeyAccess("master");
-    wrap(inBuiltIn());
-    expect(screen.getByRole("button", { name: N.include })).toBeInTheDocument();
+    for (const role of ["user", "master"] as const) {
+      primeKeyAccess(role);
+      const shown = wrap(buttons());
+      expect(screen.getByRole("button", { name: N.include })).toBeInTheDocument();
+      shown.unmount();
+    }
   });
 });

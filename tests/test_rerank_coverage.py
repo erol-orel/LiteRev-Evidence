@@ -496,8 +496,8 @@ def test_a_sweep_stopped_by_a_refusal_ends_as_an_error_not_as_done():
 
 def test_a_click_during_a_sweep_gets_its_progress(seeded, monkeypatch):
     monkeypatch.setattr(R, "_RERANK_JOBS", {})
-    # SID ne commence pas par « usr- » : la route le lit comme un scénario GESICA.
-    monkeypatch.setattr(R, "_get_db_gesica_scenario_or_404", lambda sid: {"nl_queries": ["hpai"]})
+    # Tout identifiant se lit comme un scénario utilisateur (le préfixe « usr- » ne dit plus
+    # rien depuis le retrait des scénarios intégrés) : la ligne de `seeded`.
     job = R._claim_rerank_job(SID)
     R._rerank_job_update(SID, job, phase="rerank", reranked=300, rerank_candidates=15560)
     got = R.trigger_rerank(SID, missing_only=True)

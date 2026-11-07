@@ -1,17 +1,14 @@
-"""GET /gesica/scenarios must stay cheap no matter how large the corpora grow.
+"""GET /user-scenarios, the list behind every scenario page, must stay cheap no matter how
+large the corpora grow.
 
-Production, 2026-09-10: nginx answered 502 on /api/gesica/scenarios ("Failed to load
-scenarios") and, when it did answer, the list took minutes. The route loaded EVERY
-article of EVERY scenario - user scenarios included, which it does not even list - with
-their abstracts, in ONE query, then serialised all of it. A single user scenario whose
-lexical search had matched 238 000 documents was enough. The frontend never displays
-that list (App.tsx: `false && scenario.relevantArticles…`); a scenario's articles are
-read, paginated, from /gesica/scenarios/{id}/corpus.
+Production, 2026-09-10: nginx answered 502 on the list of built-in scenarios ("Failed to load
+scenarios") and, when it did answer, the list took minutes: it loaded EVERY article of EVERY
+scenario, with their abstracts, in ONE query. That list went with the built-in scenarios
+(7 November 2026); the user list below keeps the same rule: counts, never an article payload.
 
-This seeds one system scenario with a few articles and one user scenario with many more,
-and checks that the list answers with the right counts and NO article payload. It owns
-the three corpus tables the way the other integration tests do, and skips cleanly when
-no Postgres is reachable.
+This seeds one user scenario with many articles, and checks that the list answers with the
+right counts and NO article payload. It owns the three corpus tables the way the other
+integration tests do, and skips cleanly when no Postgres is reachable.
 """
 import pytest
 
@@ -20,7 +17,6 @@ pytest.importorskip("httpx")
 
 import main
 
-SYS_ID = "sys-list-payload"
 USR_ID = "usr-list-payload"
 USER_DOCS = 300          # enough that leaking them would show in the response size
 MARKER = "USRDOC-ABSTRACT-MUST-NOT-BE-IN-THE-LIST"
@@ -29,28 +25,11 @@ MARKER = "USRDOC-ABSTRACT-MUST-NOT-BE-IN-THE-LIST"
 @pytest.fixture()
 def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("INSERT INTO user_scenario_folders (id, name) VALUES (%s, %s) "
-                    "ON CONFLICT (id) DO NOTHING", (main.GESICA_FOLDER_ID, "GESICA"))
-        cur.execute("DELETE FROM user_scenarios WHERE id IN (%s, %s)", (SYS_ID, USR_ID))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (USR_ID,))
         cur.execute(
-            "INSERT INTO user_scenarios (id, name, query, mode, filters, is_system, folder_id, hidden) "
-            "VALUES (%s, %s, %s, 'boolean', '{}', TRUE, %s, FALSE)",
-            (SYS_ID, "System scenario", "influenza AND forecasting", main.GESICA_FOLDER_ID))
-        cur.execute(
-            "INSERT INTO user_scenarios (id, name, query, mode, filters, is_system, folder_id) "
-            "VALUES (%s, %s, %s, 'boolean', '{}', FALSE, NULL)",
+            "INSERT INTO user_scenarios (id, name, query, mode, filters, folder_id) "
+            "VALUES (%s, %s, %s, 'boolean', '{}', NULL)",
             (USR_ID, "User scenario", "AI OR ML AND infection"))
-        # system scenario: 3 articles, one of them a duplicate → counts 2
-        cur.execute(
-            "INSERT INTO literature_document (id, title, source, abstract, year, is_duplicate, screening_status, project_context) VALUES "
-            "(1, 'Sys doc one', 'pubmed', 'abstract one', 2021, false, 'included', 'literev'),"
-            "(2, 'Sys doc two', 'pubmed', 'abstract two', 2022, false, NULL, 'literev'),"
-            "(3, 'Sys doc dup', 'pubmed', 'abstract dup', 2022, true, NULL, 'literev')")
-        # La décision de screening vit SUR LE LIEN, pas sur la ligne du document : une
-        # exclusion prise dans une revue ne doit pas déplacer le corpus d'une autre.
-        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, screening_status)"
-                    " VALUES (%s, 1, 'included'), (%s, 2, NULL), (%s, 3, NULL)",
-                    (SYS_ID, SYS_ID, SYS_ID))
         # user scenario: many articles with long abstracts - the payload that used to leak
         cur.executemany(
             "INSERT INTO literature_document (id, title, source, abstract, year, project_context) VALUES (%s, %s, 'pubmed', %s, 2020, 'literev')",
@@ -59,22 +38,15 @@ def seeded(db_conn, engine):
                         [(USR_ID, 100 + i) for i in range(USER_DOCS)])
     yield db_conn
     with db_conn.cursor() as cur:
-        cur.execute("DELETE FROM user_scenarios WHERE id IN (%s, %s)", (SYS_ID, USR_ID))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (USR_ID,))
 
 
 def test_the_list_carries_counts_but_no_articles(seeded):
     from fastapi.testclient import TestClient
-    r = TestClient(main.app).get("/gesica/scenarios")
+    r = TestClient(main.app).get("/user-scenarios")
     assert r.status_code == 200, r.text
-    rows = {s["id"]: s for s in r.json()}
-    assert SYS_ID in rows
-    assert USR_ID not in rows                      # user scenarios are not listed here…
-    assert MARKER not in r.text                    # …and their articles must not travel either
-    sys_row = rows[SYS_ID]
-    assert sys_row["article_count"] == 2           # the duplicate is not counted
-    assert sys_row["included_count"] == 1
-    assert sys_row["excluded_count"] == 0
-    assert sys_row["relevant_articles"] == []      # the field stays, empty, for the client type
+    assert USR_ID in {s["id"] for s in r.json()}
+    assert MARKER not in r.text                    # the scenario's articles never travel
     # the response must not scale with the corpora: 300 abstracts would be ~120 kB alone
     assert len(r.content) < 20_000, len(r.content)
 
@@ -243,6 +215,6 @@ def test_one_card_reads_its_own_extras_the_same_way(listed):
     and not the per-row aggregate joined to the documents."""
     row = main._get_user_scenario_or_404(USR_ID)
     with _statements() as seen:
-        card = main._user_scenario_to_gesica_format(row)
+        card = main._user_scenario_card(row)
     assert (card["included_count"], card["excluded_count"]) == (2, 1)
     assert len(seen) == 2 and all("ANY(" in s for s in seen), seen

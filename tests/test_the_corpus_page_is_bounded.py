@@ -6,10 +6,10 @@ corpus: without `limit`, the route built a 109 MB answer for a 41,000-article sc
 on 28 October 2026 two such reads (the second through the GESICA twin of the route) took
 the API over the memory of the 3 GB machine; the process was killed and restarted.
 
-The page is now bounded by `Query(CORPUS_PAGE_DEFAULT, ge=1, le=CORPUS_PAGE_MAX)` on both
-routes: above the cap the route answers 422, it does not clamp in silence. A direct Python
-caller (the GESICA twin, a test) that omits the parameters gets the same defaults and the
-same cap. The list also says, per article, whether its abstract was cut by
+The page is now bounded by `Query(CORPUS_PAGE_DEFAULT, ge=1, le=CORPUS_PAGE_MAX)`: above
+the cap the route answers 422, it does not clamp in silence (the GESICA twin went with the
+built-in scenarios on 7 November 2026). A direct Python caller (a test) that omits the
+parameters gets the same defaults and the same cap. The list also says, per article, whether its abstract was cut by
 `abstract_chars`, so the screen can read the full text on demand only when needed.
 """
 import pytest
@@ -49,7 +49,7 @@ def seeded(db_conn):
         cur.execute("DELETE FROM literature_document WHERE id IN (%s, %s)", (LONG, SHORT))
 
 
-ROUTES = (f"/user-scenarios/{SID}/corpus", f"/gesica/scenarios/{SID}/corpus")
+ROUTES = (f"/user-scenarios/{SID}/corpus",)
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -97,8 +97,8 @@ def test_each_article_says_whether_its_abstract_was_cut(seeded):
 
 
 def test_a_direct_caller_that_omits_the_parameters_gets_the_defaults(seeded):
-    """The GESICA twin and the tests call the function without FastAPI: the `Query`
-    objects must read as the defaults, and the cap must hold for them too."""
+    """The tests call the function without FastAPI: the `Query` objects must read as the
+    defaults, and the cap must hold for them too."""
     out = main.get_user_scenario_corpus(SID)
     assert out["limit"] == CORPUS_PAGE_DEFAULT
     assert out["offset"] == 0

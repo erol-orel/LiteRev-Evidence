@@ -21,9 +21,8 @@ from sqlalchemy import text
 from .core import (_msg, _norm_lang, app, engine, logger, may_spend, require_api_key_if_forced,
                    register_job_registry)
 from .documents import _llm_lang_directive
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql)
-from .gesica import _gesica_title, _get_db_gesica_scenario_or_404, _get_scenario_name
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -778,15 +777,6 @@ def _run_clustering_background(scenario_id: str, lang: str | None = None) -> Non
     want = _norm_lang(lang) or "fr"
 
     try:
-        meta_for_cluster = {}
-        try:
-            meta_for_cluster = _get_db_gesica_scenario_or_404(scenario_id)
-        except Exception:
-            pass  # Scénario utilisateur ou non trouvé - on continue sans métadonnées
-    except Exception:
-        meta_for_cluster = {}
-    try:
-
         # Clustering sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique OU inclus
         # manuellement ; jamais les exclus) - comme le knowledge graph et l'Assistant
         # RAG. Sinon les topics étaient dilués par les centaines d'articles hors-sujet
@@ -825,7 +815,6 @@ def _run_clustering_background(scenario_id: str, lang: str | None = None) -> Non
         # Construction du payload (helper PARTAGÉ avec le pipeline - plus de copie).
         result = _build_clusters_payload(
             scenario_id, docs, _cc, with_summaries=True, openai_key=openai_key,
-            title=(_gesica_title(meta_for_cluster) if meta_for_cluster else None),
             lang=want, n_docs_total=_n_total, n_docs_no_abstract=_counts.get("no_abstract"),
         )
         # Cache DB (durable) + mémoire. La copie en mémoire sait qu'elle est en base :

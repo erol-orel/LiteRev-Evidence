@@ -161,6 +161,55 @@ def test_every_column_of_the_copied_rows_has_a_rule(db_conn):
         assert live - set(plan) == set(), f"{table}: columns no copy rule names: {sorted(live - set(plan))}"
 
 
+#: The flags and title of the built-in catalogue, removed on 7 November 2026: no code creates
+#: or reads them, but production still has the columns (no DROP).
+LEGACY_COLUMNS = ("is_system", "hidden", "title")
+
+
+def test_the_legacy_catalogue_columns_are_not_created_and_left_to_their_default():
+    assert all(SC.SCENARIO_ROW_COPY[c] == "default" for c in LEGACY_COLUMNS)
+    import inspect
+    ddl = inspect.getsource(SC._ensure_user_scenarios_table)
+    for c in LEGACY_COLUMNS:
+        assert f"ADD COLUMN IF NOT EXISTS {c} " not in ddl, c
+
+
+def test_a_copy_works_on_a_database_that_still_has_the_legacy_columns(seeded, scratch_schema):
+    """Production keeps `is_system`, `hidden` and `title` on `user_scenarios` (no DROP): the
+    copy leaves them to their default, says nothing about a column without a rule, and copies
+    the rest as on a fresh database (the session's, which never had them)."""
+    import logging
+
+    with seeded.cursor() as cur:
+        cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+                    "AND table_name = 'user_scenarios' AND column_name = ANY(%s)", (list(LEGACY_COLUMNS),))
+        assert cur.fetchall() == [], "the fresh database has none of them"
+        children = [t for t in SS.SCENARIO_CHILD_TABLES
+                    if _rows(cur, "SELECT to_regclass(%s) IS NOT NULL", t)[0][0]]
+    conn = scratch_schema("user_scenarios", *children)
+    conn.execute("ALTER TABLE user_scenarios ADD COLUMN is_system BOOLEAN DEFAULT FALSE, "
+                 "ADD COLUMN hidden BOOLEAN DEFAULT FALSE, ADD COLUMN title TEXT")
+    conn.execute("UPDATE user_scenarios SET hidden = TRUE, title = 'An old title' WHERE id = %s", (SRC,))
+    seen: list[str] = []
+
+    class _Catch(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    handler = _Catch(level=logging.WARNING)
+    SC.logger.addHandler(handler)
+    try:
+        card = SC.duplicate_user_scenario(SRC, None, request=None, lang="en")
+    finally:
+        SC.logger.removeHandler(handler)
+    assert not [m for m in seen if "in no copy plan" in m], seen
+    new = card["id"]
+    assert card["article_count"] == 4 and card["duplicated_from"] == SRC
+    row = conn.execute("SELECT is_system, hidden, title, name FROM user_scenarios WHERE id = %s", (new,)).fetchone()
+    assert row == (False, False, None, "HPAI in poultry workers (copy)")
+    assert conn.execute("SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = %s", (new,)).fetchone()[0] == 4
+
+
 # ── The copy, without and with the decisions ─────────────────────────────────
 
 def test_a_copy_has_the_articles_and_scores_but_not_the_decisions(seeded, client):

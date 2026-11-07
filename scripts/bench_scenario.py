@@ -34,7 +34,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENDPOINTS: list[tuple[str, str, bool]] = [
     ("health", "/health", False),
     ("scenario list (user)", "/user-scenarios", False),
-    ("scenario list (dashboard)", "/gesica/scenarios", False),
     ("activity bar", "/activity", False),
     ("detail (header)", "/user-scenarios/{sid}/detail", False),
     ("counts (banner poll)", "/user-scenarios/{sid}/counts", False),

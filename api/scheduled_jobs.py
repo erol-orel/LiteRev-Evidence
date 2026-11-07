@@ -422,7 +422,6 @@ def review_outcome(result: dict) -> dict:
               "already_in_library": result.get("already_in_library"),
               "not_ingested": not_ingested,
               "truncated": bool(result.get("truncated")),
-              "scenario_missing": bool(result.get("scenario_missing")),
               "searches": [{k: s.get(k) for k in ("source", "total", "fetched", "truncated", "error")}
                            for s in searches],
               "new_titles": list(result.get("new_titles") or [])[:5]}
@@ -602,7 +601,7 @@ def seed_living_review_from_report(day: date) -> int | None:
     error read as a run's, its detail naming the report). Returns how many, or None when there
     is no report of `day` with a scenario reviewed (a dry run is not one): then nothing ran
     today, and the worker runs it. Raises on a database error."""
-    from .living_review import _read_report, _scheduler
+    from .living_review import _read_report
     report = _read_report()
     if not isinstance(report, dict) or _report_day(report) != day:
         return None
@@ -610,7 +609,6 @@ def seed_living_review_from_report(day: date) -> int | None:
                 if isinstance(r, dict) and r.get("scenario_id") and not r.get("dry_run") and not r.get("skipped")]
     if not reviewed:
         return None
-    canonical = _scheduler().canonical_preset_id
     at = report.get("generated_at")
     host = _host()
     with engine.begin() as c:
@@ -619,7 +617,7 @@ def seed_living_review_from_report(day: date) -> int | None:
             detail = {**rec["detail"], "seeded_from": SEEDED_FROM, "report_generated_at": at,
                       "note": "recorded from the report of the crontab's run, which recorded nothing"}
             c.execute(text(_SEED_SQL), {
-                "job": JOB_LIVING_REVIEW, "sid": str(canonical(r["scenario_id"]))[:80], "day": day,
+                "job": JOB_LIVING_REVIEW, "sid": str(r["scenario_id"])[:80], "day": day,
                 "state": rec["state"], "at": _iso_or_none(r.get("run_at") or at), "new": rec["new_papers"],
                 "linked": rec["linked"], "error": redact_keys(rec["error"])[:ERROR_CHARS] if rec["error"] else None,
                 "detail": _stored_detail(detail), "host": host})
@@ -627,8 +625,8 @@ def seed_living_review_from_report(day: date) -> int | None:
 
 
 def living_review_day(day: date) -> bool:
-    """The day's living review: every preset and every user scenario the scheduler serves,
-    each under its own lock, through the scheduler's `run_once` (its state and report are
+    """The day's living review: every scenario the scheduler reads (a query and an owner's
+    address), each under its own lock, through the scheduler's `run_once` (its state and report are
     written as for a run launched by hand). False when a run launched by hand, or by the
     crontab, is in progress, or when the run could not start (the database did not answer):
     the next look tries again, and takes only the scenarios the day has not done.
@@ -642,8 +640,7 @@ def living_review_day(day: date) -> bool:
         return False
     # Not 0 when the run failed, or when the lock of a scenario could not be read (RC_RETRY):
     # that scenario was not reviewed, and the next look takes it.
-    rc = _scheduler().run_once(all_scenarios=True, user_scenarios=True, days=living_review_days(),
-                               triggered_by="worker")
+    rc = _scheduler().run_once(user_scenarios=True, days=living_review_days(), triggered_by="worker")
     return rc == 0
 
 
@@ -734,12 +731,9 @@ def _ran_today(runs: list[dict[str, Any]], day: date) -> bool:
 
 
 def living_review_coverage(scenario_id: str) -> tuple[bool, str | None]:
-    """Does the daily living review cover this scenario, and if not, why: `not_found`, or for
-    a user scenario `no_query`, or `no_owner` (the scheduler reads the user scenarios with an
-    owner's address, which subscribing to its alerts sets). Every preset is covered."""
-    from .living_review import _scheduler
-    if scenario_id in _scheduler().SCENARIO_QUERIES:
-        return True, None
+    """Does the daily living review cover this scenario, and if not, why: `not_found`,
+    `no_query`, or `no_owner` (the scheduler reads the scenarios with an owner's address, which
+    subscribing to its alerts sets)."""
     with engine.connect() as c:
         row = c.execute(text("SELECT query, owner_email FROM user_scenarios WHERE id = :id"),
                         {"id": scenario_id}).first()
@@ -758,8 +752,7 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
     schedule covers it, its hour, its last run (start, end, new papers, links, error), the
     next one and the runs before; and the last run of the alert digests, which carry what it
     found to the subscribers."""
-    from .living_review import _scheduler
-    sid = _scheduler().canonical_preset_id(scenario_id)
+    sid = scenario_id
     covered, why = living_review_coverage(sid)
     if why == "not_found":
         raise HTTPException(status_code=404, detail="Scenario not found")

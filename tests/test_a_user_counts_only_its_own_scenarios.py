@@ -4,8 +4,10 @@ PR #443 gave each user its own key and filtered the list of scenarios, /activity
 folders. The other routes a user key may call that count or list over SEVERAL scenarios at
 once still read every scenario of the server, or answered 403 to a page every user opens:
 
-- the home page reads `/gesica/scenarios` with the user's list, in one `Promise.all`: refused,
-  the whole list of scenarios failed for every user key;
+- the home page read the list of built-in scenarios with the user's list, in one
+  `Promise.all`: refused, the whole list of scenarios failed for every user key (the built-in
+  scenarios and their list were removed on 7 November 2026: the home page reads the user's
+  list alone);
 - the Stats tab's matrices (`/corpus/stats/by-year/named`) name every scenario of the server
   with its counts per source and per year;
 - a folder of a user counted every scenario filed in it, the master key's included;
@@ -33,14 +35,12 @@ from fastapi.testclient import TestClient
 import main
 from api import core as C
 from api import corpus as CO
-from api import gesica as G
 from api import scenarios as SC
 
 MASTER = "test-write-key"
 A_KEY, B_KEY = "lrk_" + "C" * 43, "lrk_" + "D" * 43
 A, B = "usk-test-own-a", "usk-test-own-b"
 SA, SB_, SM = "usr-owntest-a", "usr-owntest-b", "usr-owntest-m"
-PRESET = "owntest-preset"
 FA, FB = "fld-owntest-a", "fld-owntest-b"
 DOCS = {SA: (9_310_001, 9_310_002), SB_: (9_310_003,), SM: (9_310_004,)}
 HA, HB, HM = {"X-API-Key": A_KEY}, {"X-API-Key": B_KEY}, {"X-API-Key": MASTER}
@@ -48,8 +48,8 @@ HA, HB, HM = {"X-API-Key": A_KEY}, {"X-API-Key": B_KEY}, {"X-API-Key": MASTER}
 
 def _purge(cur) -> None:
     cur.execute("DELETE FROM article_scenarios WHERE scenario_id LIKE 'usr-owntest-%%'")
-    cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-owntest-%%' OR id = %s "
-                "OR owner_user_id LIKE 'usk-test-own-%%'", (PRESET,))
+    cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-owntest-%' "
+                "OR owner_user_id LIKE 'usk-test-own-%'")
     cur.execute("DELETE FROM user_scenario_folders WHERE id LIKE 'fld-owntest-%' "
                 "OR owner_user_id LIKE 'usk-test-own-%'")
     cur.execute("DELETE FROM api_users WHERE id LIKE 'usk-test-own-%'")
@@ -59,8 +59,8 @@ def _purge(cur) -> None:
 
 @pytest.fixture
 def two_users(db_conn, monkeypatch):
-    """Alice owns SA and folder FA, Bob owns SB and folder FB, the master key owns SM and a
-    preset scenario; every scenario is running and has articles."""
+    """Alice owns SA and folder FA, Bob owns SB and folder FB, the master key owns SM; every
+    scenario is running and has articles."""
     main._ensure_user_scenarios_table()
     monkeypatch.setenv("ACCESS_GATE", "1")
     monkeypatch.setattr(C, "WRITE_API_KEY", MASTER)
@@ -72,8 +72,6 @@ def two_users(db_conn, monkeypatch):
         for uid, name, key in ((A, "Alice", A_KEY), (B, "Bob", B_KEY)):
             cur.execute("INSERT INTO api_users (id, name, key_hash, key_prefix) VALUES (%s, %s, %s, %s)",
                         (uid, name, hashlib.sha256(key.encode()).hexdigest(), key[:10]))
-        cur.execute("INSERT INTO user_scenario_folders (id, name) VALUES (%s, 'GESICA') "
-                    "ON CONFLICT (id) DO NOTHING", (G.GESICA_FOLDER_ID,))
         for fid, owner in ((FA, A), (FB, B)):
             cur.execute("INSERT INTO user_scenario_folders (id, name, owner_user_id) VALUES (%s, %s, %s)",
                         (fid, f"folder {fid}", owner))
@@ -82,8 +80,6 @@ def two_users(db_conn, monkeypatch):
             cur.execute("INSERT INTO user_scenarios (id, name, query, owner_user_id, folder_id, "
                         "pipeline_status) VALUES (%s, %s, 'measles', %s, %s, 'running')",
                         (sid, f"name of {sid}", owner, folder))
-        cur.execute("INSERT INTO user_scenarios (id, name, query, is_system, folder_id) "
-                    "VALUES (%s, 'A preset', 'preset', TRUE, %s)", (PRESET, G.GESICA_FOLDER_ID))
         for sid, docs in DOCS.items():
             for d in docs:
                 cur.execute("INSERT INTO literature_document (id, title, year, source, project_context) "
@@ -108,13 +104,8 @@ def test_the_lists_of_the_home_page(two_users):
         assert r.status_code == 200 and _ours(s["id"] for s in r.json()) == mine
         running = {i["scenario_id"] for i in c.get("/activity", headers=h).json()["running"]}
         assert _ours(running) == mine
-    # The presets: never a 403 that failed the home page's whole list. Changed on purpose: a
-    # user key reads them too, as shared showcases that only the master key changes
-    # (api/core.py, `scenario_refusal`; tests/test_a_built_in_scenario_opens_every_panel.py).
-    # It read an empty list before.
-    for h in (HA, HM):
-        r = c.get("/gesica/scenarios", headers=h)
-        assert r.status_code == 200 and PRESET in {s["id"] for s in r.json()}
+    # The list of built-in scenarios the home page read beside it is gone with them.
+    assert c.get("/gesica/scenarios", headers=HM).status_code == 404
 
 
 def test_a_folder_counts_only_what_its_owner_sees(two_users):
@@ -191,8 +182,7 @@ def test_the_condition_for_each_caller():
 
 def test_every_list_over_several_scenarios_goes_through_the_helper():
     for fn in (SC.list_user_scenarios, SC.list_user_scenarios_by_owner, SC.list_folders,
-               SC.patch_folder, SC.get_activity, G._list_db_gesica_scenarios,
-               CO.get_corpus_stats_by_year_named):
+               SC.patch_folder, SC.get_activity, CO.get_corpus_stats_by_year_named):
         src = inspect.getsource(fn)
         assert "visible_scenarios_sql(" in src, fn.__name__
         assert "caller.kind == 'user'" not in src and 'caller.kind == "user"' not in src, fn.__name__

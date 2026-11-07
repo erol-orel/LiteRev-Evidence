@@ -140,7 +140,7 @@ describe("ScenariosView: rename and copy on the card", () => {
     const copy = card({ id: "usr-copy", title: "T4.5", duplicated_from: "usr-hpai" });
     const onRenameScenario = vi.fn().mockResolvedValue(card({ title: "T2.4" }));
     const onDuplicateScenario = vi.fn().mockResolvedValue(copy);
-    wrap(<ScenariosView scenarios={[]} userScenarios={[card()]}
+    wrap(<ScenariosView userScenarios={[card()]}
       onRenameScenario={onRenameScenario} onDuplicateScenario={onDuplicateScenario} />);
     fireEvent.click(await screen.findByRole("button", { name: S.renameScenario }));
     const field = screen.getByRole("textbox", { name: S.renameLabel });
@@ -158,7 +158,7 @@ describe("ScenariosView: rename and copy on the card", () => {
 
   it("shows a read-only key neither the rename nor the copy", async () => {
     const fetchMock = stubAccess(true);
-    wrap(<ScenariosView scenarios={[]} userScenarios={[card()]}
+    wrap(<ScenariosView userScenarios={[card()]}
       onRenameScenario={vi.fn()} onDuplicateScenario={vi.fn()} />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     // The page's own wait on the answer runs first: once this one resolves, it has shown or not.
@@ -170,7 +170,7 @@ describe("ScenariosView: rename and copy on the card", () => {
 
   it("does not hide a copy, nor its unpinned original, behind each other as one repeated search", async () => {
     stubAccess(false);
-    wrap(<ScenariosView scenarios={[]} userScenarios={[
+    wrap(<ScenariosView userScenarios={[
       card({ id: "usr-orig", title: "Original", pinned: false }),
       card({ id: "usr-copy", title: "Original (copy)", pinned: true, duplicated_from: "usr-orig" }),
     ]} />);
@@ -180,7 +180,7 @@ describe("ScenariosView: rename and copy on the card", () => {
 
   it("does not hide a recent search with decisions behind its saved twin, only a plain one", async () => {
     stubAccess(false);
-    wrap(<ScenariosView scenarios={[]} userScenarios={[
+    wrap(<ScenariosView userScenarios={[
       card({ id: "usr-saved", title: "Saved", pinned: true }),
       card({ id: "usr-worked", title: "Screened", pinned: false, included_count: 2 }),
       card({ id: "usr-plain", title: "Plain repeat", pinned: false }),

@@ -375,7 +375,6 @@ def _audit_pool_sql() -> str:
     """
 
 
-@app.post("/gesica/scenarios/{scenario_id}/double-blind/decision")
 def submit_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
@@ -486,7 +485,6 @@ def submit_double_blind_decision(
     }
 
 
-@app.post("/gesica/scenarios/{scenario_id}/double-blind/resolve")
 def resolve_conflict(
     scenario_id: str,
     article_id: int,
@@ -691,18 +689,17 @@ def get_user_scenario_double_blind_queue(
     tous les dix, pour mille pertinents et cent d'audit), pour que les deux kappas se
     remplissent ensemble au lieu que l'audit attende la fin du sous-ensemble pertinent.
 
-    Only a caller that may change the scenario records what the queue served (below): for a
-    user key on a built-in scenario, or the read-only key, this GET writes nothing."""
+    Only a caller that may change the scenario records what the queue served (below): for the
+    read-only key, this GET writes nothing."""
     _get_user_scenario_or_404(scenario_id)
     code = _normalise_reviewer_code(reviewer_code)
-    # Served, not recorded, to a caller that may not change the scenario: a user key on a
-    # built-in (`caller_owns` is the master's there) or the read-only key. The recording below
-    # only freezes the stratum each served article was seen under, so that the vote cast on it
-    # is ranked there in the kappa; such a caller cannot vote here (its POSTs are refused, 403),
-    # so there is nothing to freeze, and its read must not write into a scenario it may not
-    # change. Serving rather than refusing keeps the double-blind panel readable, as every
-    # other panel of a built-in is to every key. The page is the same either way: the pool is
-    # read before anything is recorded.
+    # Served, not recorded, to a caller that may not change the scenario: the read-only key
+    # (`caller_owns` stays in the rule, for a caller the gate would have let through without
+    # owning the scenario). The recording below only freezes the stratum each served article
+    # was seen under, so that the vote cast on it is ranked there in the kappa; such a caller
+    # cannot vote here (its POSTs are refused, 403), so there is nothing to freeze, and its read
+    # must not write into a scenario it may not change. The page is the same either way: the
+    # pool is read before anything is recorded.
     caller = caller_of(request)
     records_what_it_serves = caller_owns(caller, scenario_id) and not caller.read_only
     thr = _get_scenario_threshold(scenario_id)
@@ -1007,8 +1004,8 @@ def resolve_user_scenario_conflict(
 ) -> dict[str, Any]:
     """Arbitrage d'un désaccord, pour un scénario utilisateur.
 
-    La route n'existait que sous `/gesica/scenarios/...`, donc inatteignable pour tout
-    scénario réel. Les boutons d'arbitrage du panneau appelaient faute de mieux
+    La route n'existait que sous l'ancien préfixe des scénarios intégrés, donc inatteignable
+    pour tout scénario réel. Les boutons d'arbitrage du panneau appelaient faute de mieux
     l'endpoint de DÉCISION, qui réécrivait le vote d'un relecteur : `r1 == r2` devenait
     alors vrai, `kappa_resolved` passait à vrai, et le kappa comptait une concordance
     que personne n'avait exprimée."""

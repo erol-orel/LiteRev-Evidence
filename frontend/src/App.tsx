@@ -9,9 +9,9 @@ import {
   Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, PlayCircle, X,
 } from "lucide-react";
 import {
-  fetchDocumentDetail, fetchGesicaScenarios, fetchCorpusStats, getYearBounds, getReadableExcerpt,
+  fetchDocumentDetail, fetchCorpusStats, getYearBounds, getReadableExcerpt,
   fetchFulltextStats, fetchCorpusStatsByYearNamed, type CorpusStats, type CorpusStatsByYear,
-  type DocumentDetailResponse, type FilterOptions, type GesicaScenario, type FulltextStats,
+  type DocumentDetailResponse, type FilterOptions, type FulltextStats,
   fetchSearchStrategy, type SearchStrategy, fetchSourceQueryPlanFor, type SourceQueryPlan,
   populateUserScenario, fetchSearchLimits, type SearchLimits, fetchUserScenarioPopulateStatus,
   fetchScenarioCorpus, type CorpusArticle, fetchUserScenarios, createUserScenario,
@@ -230,7 +230,6 @@ export default function App() {
   // When the Stats tab last asked for its five payloads, and in which language: shown
   // again within the minute, they are not asked again (lib/keptFor.ts).
   const statsKeptRef = useRef<Kept | null>(null);
-  const [gesicaScenarios, setGesicaScenarios] = useState<GesicaScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   // Whether the list has been read once: after that, it stays on screen while it is read again.
   const [scenariosLoaded, setScenariosLoaded] = useState(false);
@@ -514,28 +513,25 @@ export default function App() {
       fetchCorpusStatsByYearNamed().then(setCorpusStatsByYear).catch(failed);
       // Scénarios nécessaires au compteur "Scénarios" + "Par scénario" du tableau
       // de bord (sinon ils ne sont chargés que sur l'onglet Scénarios → 0).
-      fetchGesicaScenarios().then(setGesicaScenarios).catch(failed);
       fetchUserScenarios().then(setUserScenarios).catch(failed);
     }
     if (activeTab === "scenarios") {
       const mine = ++scenariosSeq.current;
       setLoadingScenarios(true);
-      // Three reads; the one that failed is named, with its route. The error said
-      // "Error: ..." and pointed at /api/gesica/scenarios whichever one it was.
+      // Two reads; the one that failed is named, with its route. The error said
+      // "Error: ..." and pointed at one route whichever one it was.
       const named = <T,>(read: Promise<T>, what: string, path: string): Promise<T> =>
         read.catch((e: unknown) => {
           throw { what, path, message: errorText(e) } satisfies ScenarioListError;
         });
       Promise.all([
-        named(fetchGesicaScenarios(), t("scenarios.loadWhatBuiltIn"), "/api/gesica/scenarios"),
         named(fetchUserScenarios(), t("scenarios.loadWhatUser"), "/api/user-scenarios"),
         named(fetchFolders(), t("scenarios.loadWhatFolders"), "/api/user-scenario-folders"),
       ])
-        .then(([gesica, user, foldersData]) => {
+        .then(([user, foldersData]) => {
           if (scenariosSeq.current !== mine) return;
           setScenariosError(null);
           setScenariosLoaded(true);
-          setGesicaScenarios(gesica);
           setUserScenarios(user);
           setFolders(foldersData);
           // Pipelines déjà en cours (lancés avant un rechargement de page, ou depuis
@@ -565,7 +561,7 @@ export default function App() {
           setLoadingScenarios(false);
         });
     }
-    // `lang` : le catalogue intégré est rendu par le serveur dans la langue de l'interface.
+    // `lang` : les chiffres de l'onglet Stats sont gardés par langue (lib/keptFor.ts).
   }, [activeTab, lang, t]);
 
   // Deduplicate to ONE entry per document (keep the highest-scoring chunk per doc).
@@ -1113,8 +1109,6 @@ export default function App() {
     await deleteUserScenario(id);
     setUserScenarios(prev => prev.filter(s => s.id !== id));
     setSavedSearches(prev => prev.filter(s => s.id !== id));
-    // A built-in scenario is deleted the same way, and leaves its own list too.
-    setGesicaScenarios(prev => prev.filter(s => s.id !== id));
   }
 
   async function handleTogglePin(id: string) {
@@ -1392,7 +1386,7 @@ export default function App() {
         {activeTab === "stats" && (
           <ErrorBoundary resetKey="stats" label="nav.stats">
             <Suspense fallback={<div className="text-sm text-forest-400">{t("stats.loading")}</div>}>
-            <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={[...gesicaScenarios, ...userScenarios]} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
+            <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={userScenarios} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
             </Suspense>
           </ErrorBoundary>
         )}
@@ -1414,7 +1408,6 @@ export default function App() {
         {activeTab === "scenarios" && (
           <ErrorBoundary resetKey="scenarios" label="nav.scenarios">
           <ScenariosView
-            scenarios={gesicaScenarios}
             // The spinner is for the first read only: an activation of the tab, or a change of
             // language, reads the list again behind the list on screen (audit A9-20).
             loading={loadingScenarios && !scenariosLoaded}

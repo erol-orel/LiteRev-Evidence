@@ -1,18 +1,19 @@
 """The living review: every record of its window, through the library's own ingest, linked
-to the scenario its preset belongs to, and run detached with a status anyone can read.
+to the scenario it reviews, and run detached with a status anyone can read.
 
 What it did before (audit items 67, 68, 86 to 90 and 96):
-  - the PubMed queries ended their year ranges in 2026, so from 1 January 2027 they
-    would have found nothing new;
   - each query kept the 200 newest records of its window, with no paging and no total;
   - titles and abstracts stopped at their first inline tag (`findtext`, `.text`), and the
     year came from PubDate/Year alone;
-  - preprints came from the first page of the bioRxiv API, matched as substrings, dated
-    2024 when undated and cut at 20;
   - rows were written as 'gesica' or 'user' and linked to no scenario, so enrichment and
     extraction skipped them, and a later search ingested the same paper a second time;
   - `?days=` was overridden by each preset's own window, and the API killed a run after
     600 seconds without a report.
+
+The ten presets of the built-in catalogue, and the preprint search only they used, were removed
+on 7 November 2026: the watch reads the scenarios that have a query and an owner's address, or
+the one scenario asked for. `--all-scenarios` stays accepted as the old name of
+`--user-scenarios`.
 
 HTTP is stubbed everywhere: nothing here leaves the machine.
 """
@@ -20,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
@@ -91,45 +91,12 @@ class _FakePubMed:
         return [int(p["retstart"]) for e, p in self.calls if e == "esearch.fcgi"]
 
 
-class _FakeEPMC:
-    """The Europe PMC preprint facet answered from memory, `n` records, cursor paging."""
-
-    def __init__(self, n: int):
-        self.n = n
-        self.calls: list[dict] = []
-
-    def __call__(self, params, timeout=30):
-        self.calls.append(dict(params))
-        start = 0 if params["cursorMark"] == "*" else int(params["cursorMark"])
-        size = int(params["pageSize"])
-        items = [{"id": f"PPR{i}", "source": "PPR", "doi": f"10.1101/2026.10.01.{i:06d}",
-                  "title": f"Preprint {i} on prehospital triage",
-                  "abstractText": "<p>An abstract, <i>long</i> enough to keep.</p>",
-                  "pubYear": "2026", "authorString": "Doe J, Roe R"}
-                 for i in range(start, min(start + size, self.n))]
-        nxt = str(start + size) if start + size < self.n else params["cursorMark"]
-        return {"hitCount": self.n, "resultList": {"result": items}, "nextCursorMark": nxt}
-
-
 def _empty_search(*_a, **_k):
     return {"query": "q", "ids": [], "records": [], "total": 0, "fetched": 0,
             "truncated": False, "error": None}
 
 
-# ── 1. the queries no longer expire on 1 January 2027 ────────────────────────
-
-def test_no_preset_query_closes_its_year_range():
-    """`2026[dp]` as an upper bound found nothing new from 1 January 2027, and already
-    excluded in-press 2027 issues. The entry-date window bounds recency."""
-    for sid, cfg in L.SCENARIO_QUERIES.items():
-        assert "biorxiv_terms" not in cfg, f"{sid}: the substring sweep is gone"
-        for q in cfg["pubmed_queries"]:
-            for _lo, hi in re.findall(r"(\d{4}):(\d{4})\[dp\]", q):
-                assert hi == "3000", f"{sid}: {q}"
-            assert "2026[dp]" not in q
-
-
-# ── 2. every record of the window, and the total ─────────────────────────────
+# ── 1. every record of the window, and the total ─────────────────────────────
 
 def test_pubmed_pages_through_every_hit_of_the_window(monkeypatch):
     fake = _FakePubMed([str(30_000_000 + i) for i in range(1234)])
@@ -167,7 +134,7 @@ def test_a_failed_page_is_reported_not_swallowed(monkeypatch):
     assert s["ids"] == [] and s["truncated"] is True and "500" in s["error"]
 
 
-# ── 3. the whole title and abstract, and the year of a MedlineDate ───────────
+# ── 2. the whole title and abstract, and the year of a MedlineDate ───────────
 
 def test_titles_and_abstracts_are_read_whole():
     xml = "<PubmedArticleSet>" + _article_xml("123", doi="10.1/abc") + "</PubmedArticleSet>"
@@ -195,45 +162,19 @@ def test_the_year_comes_from_medline_dates_too(year_xml, expected):
     assert rec["year"] == expected
 
 
-# ── 4. preprints: the Europe PMC search the populate uses ────────────────────
+# ── 3. the library's own ingest, and a link to the scenario ──────────────────
 
-def test_preprints_come_from_the_europe_pmc_facet_with_the_same_query(monkeypatch):
-    fake = _FakeEPMC(250)
-    monkeypatch.setattr(L, "_epmc_search", fake)
-    p = L.search_preprints('("cardiac arrest" OR OHCA) AND (EMS) AND (2020:3000[dp])', days=30)
-    q = fake.calls[0]["query"]
-    assert q.startswith('(("cardiac arrest" OR OHCA) AND (EMS)) AND (SRC:PPR)')
-    assert re.search(r"FIRST_PDATE:\[\d{4}-\d{2}-\d{2} TO \d{4}-\d{2}-\d{2}\]", q)
-    assert "[dp]" not in q and "3000" not in q
-    assert all(c["resultType"] == "core" and "sort" not in c for c in fake.calls)
-    # Every page, not the first one: 250 records over three pages of 100.
-    assert [c["cursorMark"] for c in fake.calls] == ["*", "100", "200"]
-    assert p["total"] == 250 and p["fetched"] == 250 and len(p["records"]) == 250
-    assert p["truncated"] is False
-    rec = p["records"][0]
-    assert rec["external_id"] == "PPR0" and rec["year"] == 2026
-    assert rec["abstract"] == "An abstract, long enough to keep."
-    assert rec["url"] == "https://europepmc.org/article/PPR/PPR0"
+SID = "usr-lrtest000001"
+ROW = {"id": SID, "name": "Living review test", "query": '("stroke") AND (2020:3000[dp])', "filters": {}}
 
 
-def test_the_preprint_guard_is_said(monkeypatch):
-    monkeypatch.setattr(L, "_epmc_search", _FakeEPMC(250))
-    p = L.search_preprints("triage", days=30, max_results=150)
-    assert p["fetched"] == 150 and p["total"] == 250 and p["truncated"] is True
-
-
-# ── 5. the library's own ingest, and a link to the scenario ──────────────────
-
-PRESET = "lr-test-preset"
-
-
-@pytest.fixture
-def preset(monkeypatch):
-    monkeypatch.setitem(L.SCENARIO_QUERIES, PRESET, {
-        "label": "Living review test", "days_lookback": 45,
-        "pubmed_queries": ['("stroke") AND (2020:3000[dp])'],
-    })
-    return PRESET
+def _review(monkeypatch, row=None, **kw) -> dict:
+    """The living review of one scenario, its row given (no database), as `--scenario` runs it."""
+    row = dict(row or ROW)
+    monkeypatch.setattr(L, "_user_scenario_rows", lambda only=None: [row] if only in (None, row["id"]) else [])
+    monkeypatch.setattr(L.time, "sleep", lambda s: None)
+    [out] = L.run_user_scenarios(only=row["id"], **kw)
+    return out
 
 
 def _pubmed_record(pmid: str) -> dict:
@@ -243,14 +184,7 @@ def _pubmed_record(pmid: str) -> dict:
             "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"}
 
 
-def _preprint_record(i: int) -> dict:
-    return {"external_id": f"PPR{i}", "title": f"Preprint {i} on stroke triage",
-            "abstract": "An abstract long enough to be kept.", "year": 2026,
-            "doi": f"10.1101/2026.10.{i}", "url": f"https://europepmc.org/article/PPR/PPR{i}",
-            "authors": None, "journal": None}
-
-
-def test_records_go_through_the_library_ingest_and_are_linked(monkeypatch, preset):
+def test_records_go_through_the_library_ingest_and_are_linked(monkeypatch):
     ingested, links, changed = [], [], []
 
     def fake_ingest(**kw):
@@ -258,194 +192,124 @@ def test_records_go_through_the_library_ingest_and_are_linked(monkeypatch, prese
         return (900 + len(ingested), True)
 
     monkeypatch.setattr(S, "_ingest_doc_direct", fake_ingest)
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: {"id": sid, "filters": {}})
     monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: {
         "ids": ["1", "2"], "total": 2, "fetched": 2, "truncated": False, "error": None})
     monkeypatch.setattr(L, "_known_pmids", lambda ids: {"2": 77})       # already held
     monkeypatch.setattr(L, "fetch_pubmed_records", lambda ids: ([_pubmed_record(i) for i in ids], None))
-    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: {
-        "query": "pp", "records": [_preprint_record(5)], "total": 1, "fetched": 1,
-        "truncated": False, "error": None})
     monkeypatch.setattr(L, "_link_documents", lambda sid, ids: links.append((sid, sorted(ids))) or len(ids))
     monkeypatch.setattr(L, "_corpus_changed", lambda sid: changed.append(sid))
 
-    out = L.run_living_review_for_scenario(preset)
+    out = _review(monkeypatch)
 
-    assert [k["project_context"] for k in ingested] == ["literev", "literev"]
-    pm, pp = ingested
+    [pm] = ingested
+    assert pm["project_context"] == "literev"
     assert (pm["source"], pm["source_type"], pm["external_id"]) == ("pubmed", "article", "pmid:1")
-    assert (pp["source"], pp["source_type"], pp["external_id"]) == ("preprint", "preprint", "PPR5")
     # The held record is linked without being downloaded again.
-    assert links == [(preset, [77, 901, 902])]
-    assert changed == [preset]
-    assert out["new_documents"] == 2 and out["already_in_library"] == 1
-    assert out["linked_to_scenario"] == 3 and out["linked_scenario_id"] == preset
-    assert out["scenario_missing"] is False
-    assert [s["source"] for s in out["searches"]] == ["pubmed", "preprints"]
+    assert links == [(SID, [77, 901])]
+    assert changed == [SID]
+    assert out["new_documents"] == 1 and out["already_in_library"] == 1
+    assert out["linked_to_scenario"] == 2 and out["linked_scenario_id"] == SID
+    assert [s["source"] for s in out["searches"]] == ["pubmed"], "no preprint search: it was the presets'"
+    assert "scenario_missing" not in out
 
 
 def test_a_record_two_queries_return_is_handled_once(monkeypatch):
     """Downloaded once, counted once: the second query would have found it "already in
     the library", since the first had just put it there."""
-    monkeypatch.setitem(L.SCENARIO_QUERIES, "lr-two-queries", {
-        "label": "Two queries", "days_lookback": 30,
-        "pubmed_queries": ["(stroke)", "(thrombolysis)"]})
     hits = {"(stroke)": ["1", "2"], "(thrombolysis)": ["2", "3"]}
     fetched, ingested = [], []
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: None)
     monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: {
         "ids": hits[q], "total": 2, "fetched": 2, "truncated": False, "error": None})
     monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
     monkeypatch.setattr(L, "fetch_pubmed_records",
                         lambda ids: fetched.extend(ids) or ([_pubmed_record(i) for i in ids], None))
-    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: {
-        "query": q, "records": [_preprint_record(7)], "total": 1, "fetched": 1,
-        "truncated": False, "error": None})
     monkeypatch.setattr(S, "_ingest_doc_direct",
                         lambda **kw: ingested.append(kw["external_id"]) or (len(ingested), True))
-    out = L.run_living_review_for_scenario("lr-two-queries")
+    monkeypatch.setattr(L, "_link_documents", lambda sid, ids: len(ids))
+    monkeypatch.setattr(L, "_corpus_changed", lambda sid: None)
+    out = L._review(SID, label="Two queries", queries=["(stroke)", "(thrombolysis)"], window=30,
+                    target={"id": SID, "filters": {}}, dry_run=False)
     assert fetched == ["1", "2", "3"]
-    assert ingested == ["pmid:1", "pmid:2", "pmid:3", "PPR7"]
-    assert out["new_documents"] == 4 and out["already_in_library"] == 0
+    assert ingested == ["pmid:1", "pmid:2", "pmid:3"]
+    assert out["new_documents"] == 3 and out["already_in_library"] == 0
 
 
-def test_a_preset_without_a_scenario_is_ingested_reported_and_linked_to_nothing(monkeypatch, preset, tmp_path):
-    monkeypatch.setattr(S, "_ingest_doc_direct", lambda **kw: (950, True))
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: None)
-    monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: {
-        "ids": ["1"], "total": 1, "fetched": 1, "truncated": False, "error": None})
-    monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
-    monkeypatch.setattr(L, "fetch_pubmed_records", lambda ids: ([_pubmed_record(i) for i in ids], None))
-    monkeypatch.setattr(L, "search_preprints", _empty_search)
-
-    def no_link(*a, **k):
-        raise AssertionError("nothing to link to")
-
-    monkeypatch.setattr(L, "_link_documents", no_link)
-    out = L.run_living_review_for_scenario(preset)
-    assert out["scenario_missing"] is True and out["linked_to_scenario"] == 0
-    assert out["new_documents"] == 1
-    report = L.save_run_report([out], output_dir=str(tmp_path))
-    assert report["presets_without_scenario"] == [preset]
-    assert json.loads((tmp_path / L.REPORT_FILE).read_text())["presets_without_scenario"] == [preset]
-
-
-def test_every_preset_is_a_scenario_of_the_catalogue():
-    """undertriage-risk, trauma-care and mass-casualty matched no scenario of the catalogue:
-    every run ingested their articles linked to nothing, and paid the embedding of their chunks
-    (audit A7-26). They carry the catalogue's ids now, and the set of presets outside the
-    catalogue is empty. Pinned so that a renamed scenario does not silently stop being linked."""
-    from gesica_i18n import GESICA_EN as GESICA_ENRICHED   # one entry per catalogue scenario
-    assert set(L.SCENARIO_QUERIES) - set(GESICA_ENRICHED) == set()
-
-
-def test_a_dry_run_reports_no_preset_without_a_scenario(monkeypatch, tmp_path):
-    """The dry run's `presets_without_scenario`, on a database that holds the catalogue (as
-    production does, one `user_scenarios` row per catalogue id): empty. It listed three."""
-    from gesica_i18n import GESICA_EN as GESICA_ENRICHED   # one entry per catalogue scenario
+def test_a_dry_run_of_the_watch_reads_every_watched_scenario(monkeypatch, tmp_path):
+    """`run_once(user_scenarios=True)` reads each scenario the watch covers, and the report
+    no longer carries the presets' `presets_without_scenario`."""
+    rows = [dict(ROW), {**ROW, "id": "usr-lrtest000002", "name": "Second"}]
     monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
     monkeypatch.setattr(L, "_db_ready", lambda: None)
     monkeypatch.setattr(L.time, "sleep", lambda s: None)
-    monkeypatch.setattr(L, "_existing_scenario",
-                        lambda sid: {"id": sid, "filters": {}} if sid in GESICA_ENRICHED else None)
+    monkeypatch.setattr(L, "_user_scenario_rows",
+                        lambda only=None: [r for r in rows if only in (None, r["id"])])
     monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: _empty_search())
-    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: _empty_search())
     monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
-    assert L.run_once(all_scenarios=True, dry_run=True) == 0
+    assert L.run_once(user_scenarios=True, dry_run=True) == 0
     report = json.loads((tmp_path / L.REPORT_FILE).read_text())
-    assert len(report["scenarios"]) == len(L.SCENARIO_QUERIES)
-    assert report["presets_without_scenario"] == []
-    assert L.read_run_state()["presets_without_scenario"] == []
+    assert [r["scenario_id"] for r in report["scenarios"]] == [r["id"] for r in rows]
+    assert "presets_without_scenario" not in report
+    assert "presets_without_scenario" not in L.read_run_state()
 
 
-def test_an_old_preset_key_still_names_its_preset(monkeypatch, tmp_path):
-    """A command line, a scheduled call or a stored subscription that names a preset by its
-    old key keeps reaching the same preset, now linked to its scenario."""
-    assert set(L.PRESET_RENAMES.values()) <= set(L.SCENARIO_QUERIES)
-    assert not set(L.PRESET_RENAMES) & set(L.SCENARIO_QUERIES)
-    assert L.canonical_preset_id("stroke-detection") == "stroke-detection"
-    assert L.canonical_preset_id("usr-0123456789ab") == "usr-0123456789ab"
-    targets = []
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: targets.append(sid) or None)
-    monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: _empty_search())
-    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: _empty_search())
-    monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
-    for old, new in L.PRESET_RENAMES.items():
-        out = L.run_living_review_for_scenario(old, dry_run=True)
-        assert out["scenario_id"] == new and out["requested_as"] == old and "error" not in out
-    assert targets == list(L.PRESET_RENAMES.values())
-    # `--scenario <old key>` runs the preset, not the user scenarios.
-    monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
-    monkeypatch.setattr(L, "_db_ready", lambda: None)
-
-    def no_user_scenarios(**kw):
-        raise AssertionError("an old preset key is not a user scenario")
-
-    monkeypatch.setattr(L, "run_user_scenarios", no_user_scenarios)
-    assert L.run_once(scenario="mass-casualty", dry_run=True) == 0
-    report = json.loads((tmp_path / L.REPORT_FILE).read_text())
-    assert [r["scenario_id"] for r in report["scenarios"]] == ["mass-casualty-triage"]
+def test_the_presets_are_gone():
+    for name in ("SCENARIO_QUERIES", "PRESET_RENAMES", "canonical_preset_id", "run_all_scenarios",
+                 "run_living_review_for_scenario", "search_preprints", "_existing_scenario"):
+        assert not hasattr(L, name), name
 
 
-def test_a_scenario_that_leaves_preprints_out_gets_none(monkeypatch, preset):
+def test_a_scenario_that_leaves_preprints_out_gets_none(monkeypatch):
     seen = []
-    monkeypatch.setattr(L, "_existing_scenario",
-                        lambda sid: {"id": sid, "filters": {"exclude_preprints": True}})
     monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: seen.append(q) or _empty_search())
     monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
-
-    def no_preprints(*a, **k):
-        raise AssertionError("the preprint facet must not be searched")
-
-    monkeypatch.setattr(L, "search_preprints", no_preprints)
-    out = L.run_living_review_for_scenario(preset)
+    out = _review(monkeypatch, {**ROW, "filters": json.dumps({"exclude_preprints": True})})
     assert seen and all(q.endswith("NOT preprint[pt]") for q in seen)
     assert out["preprints_excluded"] is True
 
 
-def test_a_dry_run_writes_nothing(monkeypatch, preset):
+def test_a_dry_run_writes_nothing(monkeypatch):
     def no_write(**kw):
         raise AssertionError("a dry run must not ingest")
 
     monkeypatch.setattr(S, "_ingest_doc_direct", no_write)
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: {"id": sid, "filters": {}})
     monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: {
         "ids": ["1", "2"], "total": 2, "fetched": 2, "truncated": False, "error": None})
     monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
     monkeypatch.setattr(L, "fetch_pubmed_records", lambda ids: ([_pubmed_record(i) for i in ids], None))
-    monkeypatch.setattr(L, "search_preprints", _empty_search)
     monkeypatch.setattr(L, "_in_library", lambda rec: rec["external_id"] == "pmid:2")
     monkeypatch.setattr(L, "_link_documents", no_write)
-    out = L.run_living_review_for_scenario(preset, dry_run=True)
+    out = _review(monkeypatch, dry_run=True)
     assert out["new_documents"] == 1 and out["already_in_library"] == 1
     assert out["linked_to_scenario"] == 0 and out["dry_run"] is True
 
 
-# ── 6. the caller's window is the one used ───────────────────────────────────
+# ── 4. the caller's window is the one used ───────────────────────────────────
 
-def test_the_callers_window_wins_over_the_presets(monkeypatch, preset):
+def test_the_callers_window_is_the_one_used(monkeypatch):
     seen = []
-    monkeypatch.setattr(L, "_existing_scenario", lambda sid: None)
     monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
     monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: seen.append(days) or _empty_search())
-    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: seen.append(days) or _empty_search())
-    assert L.run_living_review_for_scenario(preset)["window_days"] == 45
-    assert set(seen) == {45}
+    assert _review(monkeypatch)["window_days"] == L.DEFAULT_LOOKBACK_DAYS == 30
+    assert set(seen) == {30}
     seen.clear()
-    assert L.run_living_review_for_scenario(preset, days=120)["window_days"] == 120
+    assert _review(monkeypatch, days=120)["window_days"] == 120
     assert set(seen) == {120}
-    assert L._window_days(None) == L.DEFAULT_LOOKBACK_DAYS == 30
-    assert L._window_days(0, 60) == 1
+    assert L._window_days(None) == 30
+    assert L._window_days(0) == 1
 
 
-@pytest.mark.parametrize("argv,days", [(["--all-scenarios"], None),
+@pytest.mark.parametrize("argv,days", [(["--user-scenarios"], None),
+                                       (["--user-scenarios", "--days", "90"], 90),
+                                       # The old name of the crontab's line, kept as an alias.
+                                       (["--all-scenarios"], None),
                                        (["--all-scenarios", "--days", "90"], 90)])
 def test_the_command_line_passes_days_only_when_given(monkeypatch, argv, days):
     got = {}
     monkeypatch.setattr(sys, "argv", ["living_review_scheduler.py", *argv])
     monkeypatch.setattr(L, "run_once", lambda **kw: got.update(kw) or 0)
     assert L.main() == 0
-    assert got["days"] == days and got["all_scenarios"] is True
+    assert got["days"] == days and got["user_scenarios"] is True
+    assert "all_scenarios" not in got and got["triggered_by"] == "cron"
 
 
 def test_a_user_scenario_runs_alone_through_scenario(monkeypatch, tmp_path):
@@ -458,7 +322,16 @@ def test_a_user_scenario_runs_alone_through_scenario(monkeypatch, tmp_path):
     assert got["only"] == "usr-0123456789ab"
 
 
-# ── 7. the run's state, written by the run ───────────────────────────────────
+def test_an_unknown_scenario_is_an_error_in_the_report(monkeypatch, tmp_path):
+    monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(L, "_db_ready", lambda: None)
+    monkeypatch.setattr(L, "_user_scenario_rows", lambda only=None: [])
+    assert L.run_once(scenario="usr-nowhere00000") == 0
+    [r] = json.loads((tmp_path / L.REPORT_FILE).read_text())["scenarios"]
+    assert r["scenario_id"] == "usr-nowhere00000" and "usr-nowhere00000" in r["error"]
+
+
+# ── 5. the run's state, written by the run ───────────────────────────────────
 
 def test_a_database_that_does_not_answer_is_an_error_not_a_silent_success(monkeypatch, tmp_path):
     monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
@@ -467,7 +340,7 @@ def test_a_database_that_does_not_answer_is_an_error_not_a_silent_success(monkey
         raise RuntimeError("connection refused")
 
     monkeypatch.setattr(L, "_db_ready", down)
-    assert L.run_once(all_scenarios=True) == 1
+    assert L.run_once(user_scenarios=True) == 1
     state = L.read_run_state()
     assert state["state"] == "error" and "connection refused" in state["error"]
     assert state["pid"] == os.getpid() and state["finished_at"]
@@ -480,19 +353,19 @@ def test_a_run_writes_running_then_done(monkeypatch, tmp_path):
 
     def fake_all(**kw):
         during.update(L.read_run_state())
-        return [{"scenario_id": "mass-casualty", "new_documents": 3, "linked_to_scenario": 0,
-                 "scenario_missing": True, "truncated": False}]
+        return [{"scenario_id": SID, "new_documents": 3, "linked_to_scenario": 3, "truncated": True}]
 
-    monkeypatch.setattr(L, "run_all_scenarios", fake_all)
-    assert L.run_once(all_scenarios=True, days=14) == 0
-    assert during["state"] == "running" and during["days"] == 14
+    monkeypatch.setattr(L, "run_user_scenarios", fake_all)
+    assert L.run_once(user_scenarios=True, days=14) == 0
+    assert during["state"] == "running" and during["days"] == 14 and during["scenario"] == "all"
     state = L.read_run_state()
     assert state["state"] == "done" and state["total_new_documents"] == 3
-    assert state["presets_without_scenario"] == ["mass-casualty"]
+    assert state["total_linked_to_scenarios"] == 3 and state["truncated_scenarios"] == [SID]
+    assert "presets_without_scenario" not in state
     assert json.loads((tmp_path / L.REPORT_FILE).read_text())["total_new_documents"] == 3
 
 
-# ── 8. the API: detached, honoured `days`, one run at a time, a status ───────
+# ── 6. the API: detached, honoured `days`, one run at a time, a status ───────
 
 class _FakeProc:
     """A scheduler process that runs until released."""
@@ -543,14 +416,15 @@ def test_days_reaches_the_scheduler_only_when_given(api):
     out = LR.living_review_run(scenario_id="all", days=None, dry_run=True, lang="en", _=None)
     assert out["status"] == "started"
     cmd = _FakeProc.launched[-1].cmd
-    assert "--days" not in cmd and "--all-scenarios" in cmd and "--dry-run" in cmd
+    assert "--days" not in cmd and "--user-scenarios" in cmd and "--dry-run" in cmd
+    assert "--all-scenarios" not in cmd
     assert _FakeProc.launched[-1].kw.get("start_new_session") is True
     _FakeProc.launched[-1].finish()
     LR._LAUNCHED.clear()
-    LR.living_review_run(scenario_id="stroke-detection", days=90, dry_run=False, lang="en", _=None)
+    LR.living_review_run(scenario_id=SID, days=90, dry_run=False, lang="en", _=None)
     cmd = _FakeProc.launched[-1].cmd
     assert cmd[cmd.index("--days") + 1] == "90"
-    assert cmd[cmd.index("--scenario") + 1] == "stroke-detection"
+    assert cmd[cmd.index("--scenario") + 1] == SID
 
 
 def test_a_second_run_waits_for_the_first(api):
@@ -607,35 +481,52 @@ def test_the_watcher_records_a_scheduler_that_died_without_a_word(api):
 
 
 def test_the_trigger_runs_the_user_scenario_it_was_asked_for(api, monkeypatch):
-    from fastapi import HTTPException
-
-    class _Conn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    class _Engine:
-        def connect(self):
-            return _Conn()
-
-    def not_gesica(sid, conn=None):
-        raise HTTPException(status_code=404)
-
-    monkeypatch.setattr(LR, "engine", _Engine())
-    monkeypatch.setattr(LR, "_get_db_gesica_scenario_or_404", not_gesica)
     monkeypatch.setattr(LR, "_get_user_scenario_or_404",
                         lambda sid: {"id": sid, "name": "Mine", "query": "stroke"})
     out = LR.trigger_living_review(scenario_id="usr-0123456789ab", dry_run=False, days=None,
                                    lang="en", _=None)
     assert out["status"] == "triggered" and out["run"]["pid"]
+    assert out["scenarios"] == [{"scenario_id": "usr-0123456789ab", "title": "Mine", "query": "stroke",
+                                 "action": "fetching"}]
     cmd = _FakeProc.launched[-1].cmd
     assert cmd[cmd.index("--scenario") + 1] == "usr-0123456789ab"
     assert "--user-scenarios" not in cmd
 
 
-# ── 9. against the database: the link and its date ───────────────────────────
+def test_the_trigger_without_a_scenario_runs_the_watch(api, monkeypatch):
+    """Without a scenario, the trigger lists (dry run) and runs the scenarios the watch reads:
+    it listed the built-in catalogue, removed on 7 November 2026, under the old name of the
+    route (`/gesica/living-review/trigger`)."""
+    rows = [dict(ROW), {**ROW, "id": "usr-lrtest000002", "name": "Second", "query": "measles"}]
+    monkeypatch.setattr(L, "_user_scenario_rows", lambda only=None: rows)
+    dry = LR.trigger_living_review(scenario_id=None, dry_run=True, days=None, lang="en", _=None)
+    assert dry["status"] == "dry_run" and _FakeProc.launched == []
+    assert [(r["scenario_id"], r["title"], r["action"]) for r in dry["scenarios"]] == [
+        (SID, "Living review test", "would_fetch"), ("usr-lrtest000002", "Second", "would_fetch")]
+    out = LR.trigger_living_review(scenario_id=None, dry_run=False, days=None, lang="en", _=None)
+    assert out["status"] == "triggered"
+    cmd = _FakeProc.launched[-1].cmd
+    assert "--user-scenarios" in cmd and "--scenario" not in cmd and "--all-scenarios" not in cmd
+    paths = {(m, r.path) for r in main.app.routes for m in getattr(r, "methods", ())}
+    assert ("POST", "/living-review/trigger") in paths
+    assert ("POST", "/gesica/living-review/trigger") not in paths
+
+
+def test_the_status_lists_the_scenarios_the_watch_reads(api, monkeypatch):
+    monkeypatch.setattr(L, "_user_scenario_rows", lambda only=None: [{"id": "usr-b"}, {"id": "usr-a"}])
+    status = LR.living_review_status(lang="en")
+    assert status["status"] == "no_run_yet"
+    assert status["scenarios_available"] == ["usr-a", "usr-b"]
+    assert status["command"].endswith("--user-scenarios")
+
+    def down(only=None):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(L, "_user_scenario_rows", down)
+    assert LR.living_review_status(lang="en")["scenarios_available"] == []
+
+
+# ── 7. against the database: the link and its date ───────────────────────────
 
 def _db_or_skip():
     try:
@@ -646,23 +537,30 @@ def _db_or_skip():
 
 
 @pytest.fixture
-def scenario_row(preset):
+def scenario_row(monkeypatch):
     _db_or_skip()
+    monkeypatch.setattr(L.time, "sleep", lambda s: None)
 
     def _clean():
         with main.engine.begin() as c:
-            c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": PRESET})
-            c.execute(text("DELETE FROM scenario_settings WHERE scenario_id = :s"), {"s": PRESET})
-            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": PRESET})
+            c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": SID})
+            c.execute(text("DELETE FROM scenario_settings WHERE scenario_id = :s"), {"s": SID})
+            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
 
     _clean()
     with main.engine.begin() as c:
         c.execute(text("INSERT INTO user_scenarios (id, name, query) VALUES (:s, 'LR test', 'stroke')"),
-                  {"s": PRESET})
+                  {"s": SID})
         c.execute(text("INSERT INTO scenario_settings (scenario_id, clustering_json) "
-                       "VALUES (:s, CAST('{}' AS jsonb))"), {"s": PRESET})
-    yield PRESET
+                       "VALUES (:s, CAST('{}' AS jsonb))"), {"s": SID})
+    yield SID
     _clean()
+
+
+def _run(sid: str) -> dict:
+    """`--scenario <sid>`: the scenario's row read from the database."""
+    [out] = L.run_user_scenarios(only=sid)
+    return out
 
 
 def test_the_links_are_written_with_their_date_and_only_once(monkeypatch, scenario_row):
@@ -672,9 +570,8 @@ def test_the_links_are_written_with_their_date_and_only_once(monkeypatch, scenar
         "ids": ["1"], "total": 1, "fetched": 1, "truncated": False, "error": None})
     monkeypatch.setattr(L, "_known_pmids", lambda ids_: {})
     monkeypatch.setattr(L, "fetch_pubmed_records", lambda p: ([_pubmed_record(i) for i in p], None))
-    monkeypatch.setattr(L, "search_preprints", _empty_search)
 
-    out = L.run_living_review_for_scenario(scenario_row)
+    out = _run(scenario_row)
     assert out["linked_to_scenario"] == 1
     with main.engine.connect() as c:
         rows = c.execute(text("SELECT document_id, similarity_score, assigned_at FROM article_scenarios "
@@ -694,17 +591,16 @@ def test_the_links_are_written_with_their_date_and_only_once(monkeypatch, scenar
 
     # The same paper again: the ingest finds it, the link exists, nothing changes.
     monkeypatch.setattr(S, "_ingest_doc_direct", lambda **kw: (990_001, False))
-    again = L.run_living_review_for_scenario(scenario_row)
+    again = _run(scenario_row)
     assert again["linked_to_scenario"] == 0 and again["already_in_library"] == 1
 
 
 def test_a_real_run_writes_one_literev_row_and_links_it(monkeypatch, scenario_row, engine):
     pmid = str(int(time.time() * 1000))[-9:]
     monkeypatch.setattr(L, "_eutils", _FakePubMed([pmid]))
-    monkeypatch.setattr(L, "search_preprints", _empty_search)
     try:
-        first = L.run_living_review_for_scenario(scenario_row)
-        second = L.run_living_review_for_scenario(scenario_row)
+        first = _run(scenario_row)
+        second = _run(scenario_row)
         with main.engine.connect() as c:
             rows = c.execute(text("SELECT id, project_context, title FROM literature_document "
                                   "WHERE external_id = :e"), {"e": f"pmid:{pmid}"}).all()

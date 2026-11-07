@@ -64,7 +64,6 @@ from .search import (
     _set_scenario_corpus,
     _store_prisma_identification,
 )
-from .gesica import _gesica_title, _get_db_gesica_scenario_or_404
 from .study_design import raw_design_sql as _raw_design
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
@@ -1841,15 +1840,10 @@ def _evidence_fingerprint(doc_ids: list, threshold: float | None, lang: str | No
 
 
 def _scenario_and_query(scenario_id: str) -> tuple[dict[str, Any], str]:
-    """(the scenario's row, the query its articles are scored against): a user scenario's
-    query, a GESICA scenario's first question in natural language, else its title. 404 when
-    the scenario does not exist. The two score threads each looked it up (audit A3-30)."""
-    if scenario_id.startswith("usr-"):
-        row = _get_user_scenario_or_404(scenario_id)
-        return row, row["query"]
-    meta = _get_db_gesica_scenario_or_404(scenario_id)
-    nl_queries = meta.get("nl_queries") or []
-    return meta, (nl_queries[0] if nl_queries else _gesica_title(meta))
+    """(the scenario's row, the query its articles are scored against). 404 when the scenario
+    does not exist. The two score threads each looked it up (audit A3-30)."""
+    row = _get_user_scenario_or_404(scenario_id)
+    return row, row["query"]
 
 
 def _score_scenario(scenario_id: str, job_id: str, query: str,
@@ -1885,7 +1879,6 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                    _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Déclenche le scoring sémantique post-ingestion pour un scénario.
-    Fonctionne pour GESICA et user_scenarios.
     """
     import threading
 
@@ -2196,8 +2189,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
     La docstring annonçait « ~1 embedding de requête », et la stratégie était générée
     dans la requête HTTP, avant même de savoir si une reconstruction tournait déjà :
     un second clic payait l'appel pour répondre `already_running` (audit A3-12).
-    GESICA et user_scenarios partagent la table user_scenarios, donc le traitement est
-    identique. Suivi via /scenarios/{id}/rerank/status."""
+    Suivi via /scenarios/{id}/rerank/status."""
     import threading
     with engine.connect() as _conn:
         row = _conn.execute(
@@ -2209,24 +2201,16 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
     row = dict(row)
 
     # Requête en langage naturel (sert à l'embedding de scoring).
-    _nl = row.get("nl_queries")
-    query = (row.get("query")
-             or (_nl[0] if isinstance(_nl, list) and _nl else None)
-             or row.get("title") or row.get("name") or "")
+    query = row.get("query") or row.get("name") or ""
     filters = row.get("filters") or {}
 
     # Requête BOOLÉENNE (définit l'appartenance, sur la base locale). Priorité :
-    # stratégie stockée → boolean_queries (GESICA) → génération depuis la requête, qui
-    # appelle le modèle et se fait donc DANS la tâche, une fois le job réservé.
+    # stratégie stockée → génération depuis la requête, qui appelle le modèle et se fait
+    # donc DANS la tâche, une fois le job réservé.
     _strat = row.get("search_strategy")
-    _bq = row.get("boolean_queries")
     boolean: str | None = None
     if isinstance(_strat, dict) and _strat.get("general"):
         boolean = _strat["general"]
-    elif isinstance(_bq, list) and _bq:
-        boolean = _bq[0]
-    elif isinstance(_bq, str) and _bq.strip():
-        boolean = _bq
     elif not query:
         raise HTTPException(status_code=422,
                             detail=say("This scenario has no usable query: it cannot be rebuilt.",
@@ -2763,7 +2747,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     # jamais déclencher. Le test de la règle est donc l'ingestion, pas le nom du
     # scénario.
     rebuild = None
-    if moved and str(scenario_id).startswith("usr-"):
+    if moved:
         try:
             if _corpus_already_ingested(scenario_id):
                 from .scenarios import _launch_full_pipeline  # lazy: ordre de chargement

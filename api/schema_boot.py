@@ -1686,15 +1686,13 @@ def _relaunch_orphans(only: str | None = None) -> None:
             SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts,
                    {new_scenario_sql()} AS is_new
             FROM user_scenarios
-            WHERE pipeline_status IN ('running', 'starting')
-              AND COALESCE(is_system, FALSE) = FALSE{_only_sql}
+            WHERE pipeline_status IN ('running', 'starting'){_only_sql}
         """), _params).mappings().fetchall()
         _pop_orphan_rows = _startup_conn.execute(text(f"""
             SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts,
                    {new_scenario_sql()} AS is_new
             FROM user_scenarios
-            WHERE populate_status = 'running'
-              AND COALESCE(is_system, FALSE) = FALSE{_only_sql}
+            WHERE populate_status = 'running'{_only_sql}
         """), _params).mappings().fetchall()
 
     # Recherches orphelines (populate 'running' au moment du redémarrage). Celles d'un
@@ -1730,8 +1728,7 @@ def _relaunch_orphans(only: str | None = None) -> None:
                 _c.execute(text(f"""
                     UPDATE user_scenarios
                     SET populate_status = 'error', updated_at = NOW()
-                    WHERE populate_status = 'running'
-                      AND COALESCE(is_system, FALSE) = FALSE{_only_sql}
+                    WHERE populate_status = 'running'{_only_sql}
                 """), _params)
             logger.warning(f"Startup: {len(_pop_orphan_rows)} populate(s) orphelin(s) reinitialisé(s) à 'error'.")
 
@@ -1848,7 +1845,6 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
                    OR COALESCE(pipeline_budget_paused_by, 'ceiling') = 'brake')
               AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
               AND COALESCE(populate_status, '') <> 'running'
-              AND COALESCE(is_system, FALSE) = FALSE
               AND {budget_resume_sql()}{_only_sql}
             ORDER BY pipeline_budget_paused_at
         """), _params).mappings().fetchall()
@@ -1921,7 +1917,6 @@ def relaunch_unranked_pipelines(now: float | None = None) -> list[str]:
             WHERE us.populate_status = 'unranked'
               AND us.pipeline_done_at IS NOT NULL
               AND COALESCE(us.pipeline_status, '') NOT IN ('running', 'starting')
-              AND COALESCE(us.is_system, FALSE) = FALSE
               AND us.created_at >= LOCALTIMESTAMP - make_interval(hours => :new_hours)
               AND NOT {_scored}
             ORDER BY us.created_at

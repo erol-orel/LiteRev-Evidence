@@ -43,7 +43,6 @@ function stubApi(route: Route = () => undefined, scenarios = [SCENARIO], folders
     if (url.includes("/activity")) return answer({ running: [], count: 0, checked_at: "" });
     if (url.includes("/search/limits")) return answer({ per_source: 20000, ranked_per_source: 2000, budget_s: 2700 });
     if (url.includes("/corpus/year-bounds")) return answer({ year_min: 2000, year_max: 2026 });
-    if (url.includes("/gesica/scenarios")) return answer([]);
     if (url.includes("/user-scenario-folders")) return answer(folders);
     if (url.endsWith("/user-scenarios")) return answer(scenarios);
     return answer({}, 404);

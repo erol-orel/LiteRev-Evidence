@@ -26,7 +26,7 @@ def _get_user_scenario_or_404(scenario_id: str) -> dict[str, Any]:
         row = conn.execute(text("""
             SELECT id, name, query, mode, filters, result_count, pinned, folder_id, created_at, updated_at,
                    search_strategy, populate_status, pipeline_status, pipeline_step,
-                   pipeline_progress, pipeline_started_at, article_count, is_system,
+                   pipeline_progress, pipeline_started_at, article_count,
                    sub_queries, combinator, kind, duplicated_from
             FROM user_scenarios WHERE id = :id
         """), {"id": scenario_id}).mappings().first()
@@ -34,6 +34,17 @@ def _get_user_scenario_or_404(scenario_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=say(f"User scenario '{scenario_id}' not found",
                                                         f"Scénario utilisateur '{scenario_id}' non trouvé"))
     return dict(row)
+
+
+def _get_scenario_name(scenario_id: str) -> str:
+    """A scenario's readable name (`user_scenarios.name`), or its id when no scenario carries
+    it. Read by the alerts, the variables, the recommended actions, the evidence brief and the
+    clustering. Every scenario is a user scenario: the built-in catalogue it once read first
+    was removed on 7 November 2026."""
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT name FROM user_scenarios WHERE id = :id"),
+                           {"id": scenario_id}).mappings().first()
+    return row["name"] if row else scenario_id
 
 #: Le seuil de DÉPART, celui qu'on applique tant que personne n'en a choisi un. Rien ne
 #: l'écrit en base : il est lu ici au moment de servir, de sorte qu'un changement de

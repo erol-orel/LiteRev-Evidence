@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import {
   errorText, startEnrichmentBatch, fetchEnrichmentJobs, type EnrichmentJob, type EnrichmentKind,
-  fetchEnrichmentStatus, type EnrichmentStatus, type EnrichmentScope, isUserScenario,
+  fetchEnrichmentStatus, type EnrichmentStatus, type EnrichmentScope,
 } from "../../lib/api";
 import { pollJob, type PollHandle } from "../../lib/poll";
 import { useIsKnownNotMaster, useIsMaster } from "../../lib/access";
@@ -156,10 +156,6 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
     },
   ];
 
-  // Global (Corpus) usage passes no scenarioId; the auto-enrichment note applies
-  // corpus-wide, so show it there too (and for user scenarios, as before).
-  const showAutoNote = !scenarioId || isUserScenario(scenarioId);
-
   return (
     <div className="space-y-5">
       <SectionHeader
@@ -170,14 +166,13 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
           : "scenarioDetail.enrichment.subtitle")}
       />
 
-      {showAutoNote && (
-        <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 px-4 py-3 flex items-start gap-3">
-          <Info size={14} className="text-brand-400 shrink-0 mt-0.5" />
-          <div className="text-xs text-brand-200/80 leading-relaxed">
-            <strong className="text-brand-300">{t("scenarioDetail.enrichment.autoEnrichmentTitle")}</strong>{t("scenarioDetail.enrichment.autoEnrichmentBody")}
-          </div>
+      {/* The auto-enrichment note: corpus-wide (no scenarioId) and on every scenario. */}
+      <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 px-4 py-3 flex items-start gap-3">
+        <Info size={14} className="text-brand-400 shrink-0 mt-0.5" />
+        <div className="text-xs text-brand-200/80 leading-relaxed">
+          <strong className="text-brand-300">{t("scenarioDetail.enrichment.autoEnrichmentTitle")}</strong>{t("scenarioDetail.enrichment.autoEnrichmentBody")}
         </div>
-      )}
+      </div>
 
       {/* Portée : un enrichissement coûte un appel de modèle PAR ARTICLE, et le
           sous-ensemble pertinent est une fraction du scénario. Le choix est posé

@@ -159,7 +159,7 @@ def seeded(db_conn, engine):
 
 def _prisma(sid):
     from fastapi.testclient import TestClient
-    r = TestClient(main.app).get(f"/gesica/scenarios/{sid}/prisma")
+    r = TestClient(main.app).get(f"/user-scenarios/{sid}/prisma")
     assert r.status_code == 200, r.text
     return r.json()["identification"]
 

@@ -3,7 +3,7 @@
 One retrieval and one prompt (WP-31, audit A7-02): `retrieve` finds the passages, one per
 paper, behind the gate every count of the app uses, and `prompt_blocks` writes the prompt
 over them and over the whole-corpus digest. `/ask/stream/filtered` (the assistant tab)
-streams the answer; `/user-scenarios/{id}/rag` and its GESICA forwarder return it whole.
+streams the answer; `/user-scenarios/{id}/rag` returns it whole.
 The global `/ask` and `/ask/stream`, which no screen called and whose copies of the
 pipeline had drifted, are gone.
 

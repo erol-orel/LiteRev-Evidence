@@ -11,8 +11,8 @@ What it adds over the `grep '"status":"ok"'` it replaced
 --------------------------------------------------------
 The startup DDL fails OPEN by design: a server that refuses to boot is worse than a
 degraded one. The cost is that a database missing a table answered /health with
-`status: ok` while /user-scenarios, /gesica/scenarios and /corpus/fulltext-stats all
-returned 500. That is not hypothetical - it is the fresh-database bug fixed in e060f3a,
+`status: ok` while /user-scenarios, the list of built-in scenarios (since removed) and
+/corpus/fulltext-stats all returned 500. That is not hypothetical - it is the fresh-database bug fixed in e060f3a,
 and the last of those endpoints is what this very smoke test calls next.
 
 `status` deliberately stays "ok" in that state so that a pre-existing degradation cannot

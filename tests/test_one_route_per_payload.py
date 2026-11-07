@@ -10,7 +10,9 @@ deletes it. The status of a clustering computation is `GET /clustering?poll=true
 that never starts or restarts a computation.
 
 And the root GESICA alias, `GET /gesica/scenarios/{id}`, the detail under a second name
-that no screen called, is gone.
+that no screen called, is gone, as is the whole `/gesica/scenarios` family since the built-in
+scenarios were removed (7 November 2026): the three aliases that remain live in
+api/scenarios.py.
 """
 import time
 from urllib.parse import urljoin
@@ -21,16 +23,19 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 import main
-from api import gesica_routes as GR
+from api import scenarios as GR
 from conftest import patch_app, app_client as _client
 
 
-def test_the_root_alias_is_gone():
+def test_the_root_alias_and_the_whole_gesica_family_are_gone():
     paths = {getattr(r, "path", None) for r in main.app.routes}
-    assert "/gesica/scenarios/{scenario_id}" not in paths
-    assert "/gesica/scenarios/{scenario_id}/detail" in paths
+    assert not any(str(p).startswith("/gesica/") for p in paths), sorted(
+        p for p in paths if str(p).startswith("/gesica/"))
     assert not hasattr(main, "get_gesica_scenario_root_alias")
-    assert _client().get("/gesica/scenarios/cardiac-arrest-prediction").status_code == 404
+    c = _client()
+    for url in ("/gesica/scenarios/cardiac-arrest-prediction", "/gesica/scenarios/x/detail",
+                "/gesica/scenarios/x/outputs"):
+        assert c.get(url, follow_redirects=False).status_code == 404, url
 
 
 def test_no_client_function_calls_an_alias():
@@ -51,9 +56,7 @@ def test_no_client_function_calls_an_alias():
 def test_each_alias_is_a_307_to_the_route_that_remains():
     routes = {(r.path, m): r for r in main.app.routes if hasattr(r, "methods") for m in r.methods}
     assert set(GR.REDIRECTED_ALIASES) == {
-        "/gesica/scenarios/{scenario_id}/pico", "/user-scenarios/{scenario_id}/pico",
-        "/gesica/scenarios/{scenario_id}/screening", "/user-scenarios/{scenario_id}/screening",
-        "/gesica/scenarios/{scenario_id}/clustering/status",
+        "/user-scenarios/{scenario_id}/pico", "/user-scenarios/{scenario_id}/screening",
         "/user-scenarios/{scenario_id}/clustering/status",
     }
     c = _client()
@@ -81,7 +84,6 @@ def test_a_followed_alias_lands_on_the_route_that_remains():
     from fastapi.testclient import TestClient
     c = TestClient(main.app, raise_server_exceptions=False)
     for url, landed in (("/user-scenarios/usr-x/pico?limit=7", "/user-scenarios/usr-x/pico-bulk"),
-                        ("/gesica/scenarios/g-x/pico?limit=7", "/gesica/scenarios/g-x/pico-bulk"),
                         ("/user-scenarios/usr-x/screening", "/user-scenarios/usr-x/screening-progress"),
                         ("/user-scenarios/usr-x/clustering/status?lang=en", "/user-scenarios/usr-x/clustering")):
         r = c.get(url)
@@ -107,9 +109,7 @@ def test_the_clustering_poll_only_reads(monkeypatch):
     c = _client()
     monkeypatch.setitem(CL._clustering_jobs, sid, {"status": "error", "error": "boom"})
     for url in (f"/user-scenarios/{sid}/clustering?poll=true&lang=en",
-                f"/user-scenarios/{sid}/clustering/status?lang=en",
-                f"/gesica/scenarios/{sid}/clustering?poll=true",
-                f"/gesica/scenarios/{sid}/clustering/status"):
+                f"/user-scenarios/{sid}/clustering/status?lang=en"):
         body = c.get(url).json()
         assert body["status"] == "error" and body["error"] == "boom", (url, body)
     assert CL._clustering_jobs[sid] == {"status": "error", "error": "boom"}
