@@ -153,9 +153,19 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
 
+      # The browser's system packages come from the Ubuntu mirror. On 11 November 2026 the
+      # runners could not resolve it ("Temporary failure resolving 'azure.archive.ubuntu.com'",
+      # apt exit 100) and two runs stopped here, their tests passed. The runner image already
+      # holds the browser's libraries; what the mirror adds is fonts the smoke test does not
+      # read. So when the mirror cannot be reached, the browser is installed alone, with a
+      # warning, and the smoke test still decides.
       - name: Install the Playwright browser
         working-directory: frontend
-        run: npx playwright install --with-deps chromium
+        run: |
+          if ! timeout 480 npx playwright install --with-deps chromium; then
+            echo "::warning::The browser's system packages could not be installed (Ubuntu mirror unreachable): installing the browser alone"
+            npx playwright install chromium
+          fi
 
       - name: Browser smoke test (Playwright)
         env:
