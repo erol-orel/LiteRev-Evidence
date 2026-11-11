@@ -24,12 +24,15 @@ function watchBrowser(page: Page): () => void {
 }
 
 /** Open the app with the interface language and the access key already chosen. Every API
- *  route needs a key since 31 October 2026 (one per user): without one, the app asks for it. */
-async function openApp(page: Page, opts: { lang?: "fr" | "en"; withKey?: boolean } = {}) {
-  await page.addInitScript(({ lang, key }) => {
+ *  route needs a key since 31 October 2026 (one per user): without one, the app asks for it.
+ *  The key is the master key, which tries the seven-step review (lib/preview.ts): the tests of
+ *  the review page's tabs ask for the classic view, `steps` keeps the steps. */
+async function openApp(page: Page, opts: { lang?: "fr" | "en"; withKey?: boolean; steps?: boolean } = {}) {
+  await page.addInitScript(({ lang, key, steps }) => {
     if (lang) localStorage.setItem("literev-lang", lang);
     if (key) localStorage.setItem("api_key", key);
-  }, { lang: opts.lang, key: opts.withKey === false ? "" : API_KEY });
+    if (!steps) localStorage.setItem("literev.preview.review_steps", "classic");
+  }, { lang: opts.lang, key: opts.withKey === false ? "" : API_KEY, steps: !!opts.steps });
   await page.goto("/");
 }
 
@@ -133,6 +136,41 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
   await page.getByRole("button", { name: en.scenarioDetail.knowledgeGraph.modeArticles, exact: true }).click();
   await expect(page.getByText(en.scenarioDetail.knowledgeGraph.title)
     .or(page.getByText(en.scenarioDetail.knowledgeGraph.noArticleEmbeddings)).first()).toBeVisible({ timeout: 15_000 });
+  check();
+});
+
+// Delivery 2 (11 November 2026): the master key tries the review page as seven steps; each
+// step opens the screens the tabs had, and the classic view brings the tabs back.
+test("shows the review in seven steps to a key with the preview, and the tabs on request", async ({ page }) => {
+  const check = watchBrowser(page);
+  const S = en.scenarioDetail.steps;
+  await openApp(page, { lang: "en", steps: true });
+  await nav(page, en.nav.scenarios).click();
+  await seededCard(page).getByRole("button", { name: en.scenarios.detailPage, exact: true }).click();
+  const rail = page.getByRole("navigation", { name: S.railLabel });
+  await expect(rail).toBeVisible();
+  await expect(page.getByRole("tablist", { name: en.a11y.scenarioSections })).toHaveCount(0);
+  await expect(page.getByText(
+    S.queryInStep.replace("{chars}", String(SCENARIO_QUERY.length)),
+  )).toBeVisible();
+
+  // 2 Records, open first: the corpus list.
+  await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  // 3 Screening: the PRISMA flow.
+  await rail.getByRole("button", { name: new RegExp(`^${S.screening}`) }).click();
+  await page.getByRole("tab", { name: S.prismaFlow, exact: true }).click();
+  await expect(page.getByText(en.scenarioDetail.prisma.stage1)).toBeVisible();
+  // 1 Question and search: the query itself.
+  await rail.getByRole("button", { name: new RegExp(`^${S.search}`) }).click();
+  await expect(page.getByText(SCENARIO_QUERY, { exact: true }).first()).toBeVisible();
+  // Map the field: the clustering.
+  await rail.getByRole("button", { name: S.map, exact: true }).click();
+  await expect(page.getByText("Cluster 1", { exact: true }).first()).toBeVisible();
+
+  // The classic view: the tabs again.
+  await page.getByRole("button", { name: S.previewOff, exact: true }).click();
+  await expect(page.getByRole("tablist", { name: en.a11y.scenarioSections })).toBeVisible();
+  await expect(rail).toHaveCount(0);
   check();
 });
 

@@ -10,10 +10,12 @@ import {
   fetchApiUsers,
   fetchScenarioOwners,
   revokeApiUser,
+  setApiUserPreviews,
   setScenarioOwner,
   type ApiUser,
   type ScenarioOwnerRow,
 } from "../lib/adminMonitor";
+import { PREVIEW_REVIEW_STEPS } from "../lib/preview";
 
 /** Users and their keys, in the admin panel.
  *
@@ -84,6 +86,18 @@ export function AdminUsers() {
     }
   };
 
+  // A preview switched on or off for one key: the line shows the server's answer.
+  const togglePreview = async (u: ApiUser, name: string, on: boolean) => {
+    const now = new Set(u.previews ?? []);
+    if (on) now.add(name); else now.delete(name);
+    try {
+      const r = await setApiUserPreviews(u.id, [...now]);
+      setUsers((list) => list.map((x) => (x.id === u.id ? { ...x, previews: r.user.previews ?? [] } : x)));
+    } catch (e) {
+      say(e);
+    }
+  };
+
   const handOver = async (scenarioId: string, userId: string) => {
     try {
       await setScenarioOwner(scenarioId, userId || null);
@@ -141,6 +155,14 @@ export function AdminUsers() {
                 </span>
               )}
               <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
+              {!u.revoked_at && (
+                <label className="inline-flex items-center gap-1 text-white/70" title={U("previewStepsHint")}>
+                  <input type="checkbox" className="accent-brand-500"
+                    checked={(u.previews ?? []).includes(PREVIEW_REVIEW_STEPS)}
+                    onChange={(e) => void togglePreview(u, PREVIEW_REVIEW_STEPS, e.target.checked)} />
+                  {U("previewSteps")}
+                </label>
+              )}
               <span className="text-muted">
                 {u.last_used_at ? U("lastUsed", { when: formatDate(u.last_used_at, lang, DATE_TIME) }) : U("never")}
               </span>

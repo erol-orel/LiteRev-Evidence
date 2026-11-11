@@ -15,7 +15,7 @@ export type KeyRole = "master" | "user" | "read_only";
 /** Where the answer stands: not asked or on its way, known, or failed (network, old server). */
 export type KeyAccessState =
   | { status: "pending"; role: null }
-  | { status: "known"; role: KeyRole }
+  | { status: "known"; role: KeyRole; previews?: readonly string[] }
   | { status: "failed"; role: null };
 
 const PENDING: KeyAccessState = { status: "pending", role: null };
@@ -41,6 +41,13 @@ export function roleOf(a: Partial<KeyAccess> | null | undefined): KeyRole | null
   return null;
 }
 
+/** The previews an answer of `GET /access/me` names: its list of names, or none (a server
+ *  from before them, an answer that is not a list). */
+export function previewsOf(a: Partial<KeyAccess> | null | undefined): readonly string[] {
+  const p = a?.previews;
+  return Array.isArray(p) ? p.filter((x): x is string => typeof x === "string") : [];
+}
+
 /** Asks the server once (later calls share the answer). A failed answer is not kept: the next
  *  call asks again. */
 export function loadKeyAccess(): Promise<KeyAccessState> {
@@ -48,7 +55,7 @@ export function loadKeyAccess(): Promise<KeyAccessState> {
   asked ??= Promise.resolve().then(() => fetchKeyAccess()).then(
     (a) => {
       const role = roleOf(a);
-      if (role) return settle({ status: "known", role });
+      if (role) return settle({ status: "known", role, previews: previewsOf(a) });
       asked = null;
       return settle({ status: "failed", role: null });
     },
@@ -68,8 +75,8 @@ export function forgetKeyAccess(): void {
 
 /** Sets the answer without asking the server: the tests of the buttons, which then need no
  *  `/access/me` among the calls they count. */
-export function primeKeyAccess(role: KeyRole): void {
-  const next = settle({ status: "known", role });
+export function primeKeyAccess(role: KeyRole, previews: readonly string[] = []): void {
+  const next = settle({ status: "known", role, previews });
   asked = Promise.resolve(next);
 }
 
@@ -85,6 +92,12 @@ export function keyRole(): KeyRole | null {
 export function canWriteIn(s: KeyAccessState): boolean {
   if (s.status === "failed") return true;
   return s.status === "known" && s.role !== "read_only";
+}
+
+/** Whether the server has said this key tries the preview `name`. False until it has
+ *  answered, and when it could not: a preview never shows by default. */
+export function hasPreviewIn(s: KeyAccessState, name: string): boolean {
+  return s.status === "known" && (s.previews ?? []).includes(name);
 }
 
 /** Whether the key is the master key: the actions on the whole server (the library's
@@ -142,6 +155,11 @@ export function useKeyAccess(): KeyAccessState {
  *  7 November 2026, and the context that told a page so went with them. */
 export function useCanWrite(): boolean {
   return canWriteIn(useKeyAccess());
+}
+
+/** Whether this key tries the preview `name` (lib/preview.ts names them). */
+export function useHasPreview(name: string): boolean {
+  return hasPreviewIn(useKeyAccess(), name);
 }
 
 export function useIsMaster(): boolean {

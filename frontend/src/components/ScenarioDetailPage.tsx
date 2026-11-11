@@ -18,6 +18,7 @@ import {
   type ScenarioDetail,
 } from "../lib/api";
 import { useCanWrite } from "../lib/access";
+import { PREVIEW_REVIEW_STEPS, usePreview } from "../lib/preview";
 import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
@@ -34,6 +35,8 @@ import { EnrichmentSection } from "./scenario/EnrichmentSection";
 import { QueriesSection } from "./scenario/QueriesSection";
 import { RagSection } from "./scenario/RagSection";
 import { SituationReportsSection } from "./scenario/SituationReportsSection";
+import { ReviewSteps } from "./scenario/steps/ReviewSteps";
+import { placeOfSection, type PlaceKey } from "./scenario/steps/places";
 
 // The predictive half (variables, SEIR projection, model) is loaded when its tab is first
 // opened: a review scenario never shows it, and never loads it.
@@ -177,6 +180,10 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   useEffect(() => { currentScenario.current = scenarioId; }, [scenarioId]);
   // initialTab="model" ouvre directement l'onglet Variables & Modèle (sous-tab Modèle prédictif).
   const [activeSection, setActiveSection] = useState<SectionKey>(initialTab === "model" ? "variables" : "review");
+  // The seven-step review, for a key that tries it (lib/preview.ts) and has not gone back to
+  // the tabs in this browser: the place open in its rail, the counterpart of `activeSection`.
+  const stepsPreview = usePreview(PREVIEW_REVIEW_STEPS);
+  const [activePlace, setActivePlace] = useState<PlaceKey>(initialTab === "model" ? "forecast" : "records");
   // Les capacités du scénario. Tant que le détail n'est pas chargé, on ne retire
   // rien : mieux vaut un onglet qui apparaît qu'un onglet qui clignote.
   const caps: ScenarioCapability[] | null = detail?.capabilities ?? null;
@@ -197,6 +204,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     requestNonce.current += 1;
     setCorpusRequest({ concepts, mode, nonce: requestNonce.current });
     setActiveSection("review");
+    setActivePlace("records");
   }, []);
   const consumeCorpusRequest = useCallback((nonce: number) => {
     setCorpusRequest((r) => (r && r.nonce === nonce ? null : r));
@@ -432,6 +440,25 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               </button>
             )}
           </div>
+          {stepsPreview.offered && (
+            <div className="mt-2 flex flex-wrap items-center gap-2" title={t("scenarioDetail.steps.previewHint")}>
+              <span className="rounded-full border border-gold-500/40 px-2 py-0.5 text-[10px] uppercase tracking-wide text-gold-300">
+                {t("scenarioDetail.steps.previewBadge")}
+              </span>
+              <div role="group" aria-label={t("scenarioDetail.steps.previewBadge")}
+                className="flex items-center gap-1 rounded-xl border border-white/8 bg-white/3 p-0.5">
+                {([true, false] as const).map((on) => (
+                  <button key={String(on)} type="button" aria-pressed={stepsPreview.shown === on}
+                    onClick={() => stepsPreview.setShown(on)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] transition ${
+                      stepsPreview.shown === on ? "bg-pill text-onpill font-semibold" : "text-muted hover:text-white hover:bg-white/8"
+                    }`}>
+                    {t(on ? "scenarioDetail.steps.previewOn" : "scenarioDetail.steps.previewOff")}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {duplicateOpen && onDuplicate && (
             <DuplicateScenarioDialog name={detail.title} onClose={() => setDuplicateOpen(false)}
               onDuplicate={async (choice) => { await onDuplicate(choice); setDuplicateOpen(false); }} />
@@ -442,7 +469,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               en entier avec ce que chaque base en recevra. Ici, de quoi se repérer. */}
           <p className="mt-1 text-sm text-white/50 leading-5">
             {detail.query
-              ? t("scenarioDetail.page.queryInStrategy")
+              ? t(stepsPreview.shown ? "scenarioDetail.steps.queryInStep" : "scenarioDetail.page.queryInStrategy")
                   .replace("{chars}", (detail.combined_query || detail.query || "").length.toLocaleString())
               : detail.description}
           </p>
@@ -457,7 +484,14 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
           pour voir si quelque chose manquait. */}
       <ReadinessStrip scenarioId={scenarioId} onGoTo={(tab) => {
         if (visibleSections.some((s) => s.key === tab)) setActiveSection(tab as SectionKey);
+        const place = placeOfSection(tab);
+        if (place) setActivePlace(place);
       }} />
+
+      {stepsPreview.shown ? (
+        <ReviewSteps scenarioId={scenarioId} detail={detail} place={activePlace} onPlace={setActivePlace}
+          generation={generation} openModel={initialTab === "model"} />
+      ) : (<>
 
       {/* Navigation par onglets - filtrée par la nature de la question. Un onglet
           qu'un scénario n'utilise jamais ne s'affiche pas grisé : il n'est pas là. */}
@@ -505,6 +539,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
           );
         })}
       </React.Fragment>
+      </>)}
     </div>
     </CorpusNavContext.Provider>
     </ScenarioCountsContext.Provider>

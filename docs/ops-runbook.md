@@ -1646,6 +1646,19 @@ the access key screen, kept on their device if they tick the box.
 **Revoking a key.** Same section, "Revoke": the key stops working at once (the gate's 30-second
 memory is cleared); the user's scenarios stay, and the master key still sees them.
 
+**Trying a new part of the interface** (11 November 2026, delivery 2). A key can carry
+**previews**: a part of the interface it sees before everyone, while every other key keeps the
+interface as it is. The one there is: `review_steps`, the review page as the poster's seven
+steps in a left rail (question and search, records, screening, extraction, synthesis,
+parameters, living updates) with three tools at every step (ask the corpus, map the field,
+situation reports), instead of its nine tabs. The **master key** sees every preview. For a user
+key, tick "Seven-step review (preview)" on its line in "Users and keys"
+(`PUT /admin/users/{id}/previews`, `api_users.previews`); the key sees it at its next request.
+Whoever has it can go back to the tabs from the scenario's header ("Classic view"); the choice
+is kept in that browser. A preview changes what the interface shows, never what the key may do
+on the server: a read-only key with a preview is still refused every write
+(`tests/test_a_preview_is_switched_on_per_key.py`).
+
 **Handing a scenario over.** Same section, "Who sees each scenario": the scenarios created before
 the keys are the master key's alone; choosing a user moves one to that user's list (and out of
 nobody else's: the master key keeps seeing everything).

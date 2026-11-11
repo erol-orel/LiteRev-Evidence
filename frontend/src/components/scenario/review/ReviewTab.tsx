@@ -17,8 +17,12 @@ import { SeuilSection } from "./ThresholdSection";
 
 /** ReviewTab : Corpus + PRISMA + Double-Aveugle (sous-tabs). Exporté pour ses tests.
  *  It reads the page's counts itself (lib/scenarioCounts.ts): `counts` and `onRefreshCounts`
- *  are for a review tab rendered outside a scenario page. */
-export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: refreshGiven }: { scenarioId: string; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
+ *  are for a review tab rendered outside a scenario page. `only` shows one of its parts,
+ *  without the sub-tabs: a step of the seven-step review (scenario/steps/ReviewSteps.tsx). */
+export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: refreshGiven, only }: {
+  scenarioId: string; counts?: CorpusCounts; onRefreshCounts?: () => void;
+  only?: "corpus" | "prisma" | "screening";
+}) {
   const { t } = useI18n();
   const page = useScenarioCounts();
   const counts = countsGiven ?? page.counts?.counts;
@@ -29,7 +33,8 @@ export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: re
   React.useEffect(() => { refreshRef.current = refreshCounts; });
   const onCorpusChanged = React.useCallback(() => refreshRef.current(), []);
   const resources = useResourceCache();
-  const [sub, setSub] = React.useState<"corpus" | "prisma" | "screening">("corpus");
+  const [chosen, setSub] = React.useState<"corpus" | "prisma" | "screening">("corpus");
+  const sub = only ?? chosen;
   const [corpusRefreshKey, setCorpusRefreshKey] = React.useState(0);
   const [askedThreshold, setAskedThreshold] =
     React.useState<{ kind: "similarity" | "rerank"; value: number; nonce: number } | undefined>();
@@ -56,7 +61,7 @@ export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: re
   ];
   return (
     <div className="space-y-4">
-      <SubTabs items={SUB} current={sub} onSelect={showSub} label={t("scenarioDetail.page.sections.review")} />
+      {!only && <SubTabs items={SUB} current={sub} onSelect={showSub} label={t("scenarioDetail.page.sections.review")} />}
       <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
       {sub === "corpus" && (
         <div className="space-y-4">
