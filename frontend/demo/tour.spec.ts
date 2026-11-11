@@ -1279,6 +1279,9 @@ test("records the main pipeline", async ({ page, browser }) => {
   await page.addInitScript(({ lang, key }) => {
     localStorage.setItem("literev-lang", lang);
     if (key) localStorage.setItem("api_key", key);
+    // The tour films the review page's tabs. The local demo's key is the master key, which
+    // tries the seven-step review (lib/preview.ts): the tour asks for the classic view.
+    localStorage.setItem("literev.preview.review_steps", "classic");
   }, { lang: LANG, key: API_KEY });
   if (REMOTE) {
     CACHES = await readCaches(page);
