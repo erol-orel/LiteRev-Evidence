@@ -1142,6 +1142,9 @@ const FILMS: Record<SceneId, Film> = {
   async concepts({ page, rec }) {
     await openSub(page, SECTION.viz, T.scenarioDetail.vizTab.subKnowledgeGraph);
     const k = T.scenarioDetail.knowledgeGraph;
+    // The evidence gap map is the knowledge graph's default mode since 6 November 2026 (#507):
+    // the concept map is its "Map" mode, as the smoke test opens it.
+    await page.getByRole("button", { name: k.modeConcepts, exact: true }).click();
     const title = page.getByText(k.conceptTitle).first();
     await expect(title).toBeVisible({ timeout: 120_000 });
     await settle(page, 1500);
