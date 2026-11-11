@@ -354,8 +354,9 @@ def test_the_role_of_a_key_is_one_of_three():
 def test_access_me_names_the_role_of_every_valid_key(gate):
     def me(key: str):
         return gate.get("/access/me", headers={"X-API-Key": key})
-    assert me(MASTER).json() == {"role": "master", "kind": "master", "read_only": False, "name": None}
-    assert me(U_KEY).json() == {"role": "user", "kind": "user", "read_only": False, "name": "Ula"}
-    assert me(R_KEY).json() == {"role": "read_only", "kind": "user", "read_only": True, "name": "Tour"}
+    assert me(MASTER).json() == {"role": "master", "kind": "master", "read_only": False, "name": None,
+                               "previews": ["review_steps"]}
+    assert me(U_KEY).json() == {"role": "user", "kind": "user", "read_only": False, "name": "Ula", "previews": []}
+    assert me(R_KEY).json() == {"role": "read_only", "kind": "user", "read_only": True, "name": "Tour", "previews": []}
     assert gate.get("/access/me").status_code == 401
     assert me("lrk_" + "Z" * 43).status_code == 401, "an unknown key has no role"

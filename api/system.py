@@ -21,6 +21,7 @@ from .core import (
     _process_stats,
     app,
     caller_of,
+    caller_previews,
     caller_role,
     engine,
     key_is_valid,
@@ -190,10 +191,14 @@ def access_me(request: Request) -> dict[str, Any]:
     shared library and its own scenarios, `read_only` reads only), the same as `kind`
     (`master` or `user`) with `read_only` (the public demo tour's key, refused every write by
     the gate, `access_refusal`), and the user's name. Never the key, its hash nor an id. With
-    the gate off, the master key: the only one that opens anything then."""
+    the gate off, the master key: the only one that opens anything then.
+
+    `previews`: the parts of the interface this key tries before everyone (`caller_previews`):
+    every one for the master key, those the admin panel switched on for a user key. The server
+    serves every key the same routes whatever they are."""
     caller = caller_of(request)
     return {"role": caller_role(caller), "kind": caller.kind, "read_only": bool(caller.read_only),
-            "name": caller.name}
+            "name": caller.name, "previews": list(caller_previews(caller))}
 
 
 @app.get("/llm-usage")

@@ -394,6 +394,8 @@ export interface ApiUser {
   key_prefix: string;
   /** A key that can only read (the public demo tour's): every other request is refused 403. */
   read_only?: boolean;
+  /** The parts of the interface this key tries before everyone (lib/preview.ts). */
+  previews?: string[];
   created_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -408,7 +410,12 @@ export interface ScenarioOwnerRow {
   created_at: string | null;
 }
 
-export const fetchApiUsers = () => adminFetch<{ users: ApiUser[] }>("/admin/users");
+export const fetchApiUsers = () => adminFetch<{ users: ApiUser[]; known_previews?: string[] }>("/admin/users");
+/** Switches the previews of a user's key: the list given replaces the one it had. */
+export const setApiUserPreviews = (id: string, previews: string[]) =>
+  adminFetch<{ user: ApiUser }>(`/admin/users/${encodeURIComponent(id)}/previews`, {
+    method: "PUT", body: JSON.stringify({ previews }),
+  });
 /** The key comes back in this answer only: the server keeps its hash. */
 export const createApiUser = (name: string, email: string, readOnly = false) =>
   adminFetch<{ user: ApiUser; key: string }>("/admin/users", {

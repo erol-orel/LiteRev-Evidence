@@ -4085,6 +4085,10 @@ export interface KeyAccess {
   kind: "master" | "user";
   read_only: boolean;
   name: string | null;
+  /** The parts of the interface this key tries before everyone (`caller_previews`): every one
+   *  for the master key, those the admin panel switched on for a user key. Absent from a
+   *  server older than them: none. */
+  previews?: string[];
 }
 
 export async function fetchKeyAccess(): Promise<KeyAccess> {

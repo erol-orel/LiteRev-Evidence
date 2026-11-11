@@ -15,7 +15,7 @@ import threading
 import time
 import time as _time_mod
 from collections import defaultdict
-from dataclasses import dataclass as _dataclass
+from dataclasses import dataclass as _dataclass, replace as _replace
 from contextlib import asynccontextmanager as _asynccontextmanager
 from typing import Any
 
@@ -1107,6 +1107,10 @@ class Caller:
     #: request but a read is refused 403 (`access_refusal`), and so is a read that asks for
     #: a recomputation (`require_api_key_if_forced`, `require_api_key_if_refresh`).
     read_only: bool = False
+    #: The parts of the interface this key tries before everyone (`api_users.previews`,
+    #: `caller_previews`): what changes is what the interface shows, never what the server
+    #: lets the key do.
+    previews: tuple[str, ...] = ()
 
 
 #: The three kinds of key the gate knows, as `GET /access/me` names them (`caller_role`).
@@ -1120,6 +1124,23 @@ def caller_role(caller: Caller) -> str:
     if caller.kind == "master":
         return ROLE_MASTER
     return ROLE_READ_ONLY if caller.read_only else ROLE_USER
+
+
+#: The previews a key can be given (delivery 2, 11 November 2026): a new part of the interface
+#: shown to the keys that try it, while every other key keeps the interface as it is.
+#:   review_steps  the review page as the poster's seven steps in a left rail, with three
+#:                 tools at every step, instead of its nine tabs.
+PREVIEW_REVIEW_STEPS = "review_steps"
+KNOWN_PREVIEWS: tuple[str, ...] = (PREVIEW_REVIEW_STEPS,)
+
+
+def caller_previews(caller: Caller) -> tuple[str, ...]:
+    """The previews a key sees: every one for the master key (the owner tries them first),
+    those the admin panel switched on for a user key (`PUT /admin/users/{id}/previews`), a
+    retired one left out. Pure."""
+    if caller.kind == "master":
+        return KNOWN_PREVIEWS
+    return tuple(p for p in KNOWN_PREVIEWS if p in caller.previews)
 
 
 MASTER_CALLER = Caller("master")
@@ -1173,9 +1194,26 @@ def resolve_caller(x_api_key: str | None) -> Caller | None:
     except Exception as e:                                   # noqa: BLE001 - no table yet: no user
         logger.debug(f"resolve_caller: {e}")
         caller = _resolve_caller_without_flag(digest)
+    if caller is not None:
+        caller = _replace(caller, previews=_previews_of(caller.user_id))
     with _access_lock:
         _user_keys[digest] = (now + _ACCESS_CACHE_TTL_S, caller)
     return caller
+
+
+def _previews_of(user_id: str | None) -> tuple[str, ...]:
+    """The previews switched on for a user key, read apart from the key itself: a database
+    whose `api_users` has no `previews` yet (its ADD COLUMN failed) gives none, and the key
+    still opens, read-only or not, as it did."""
+    if not user_id:
+        return ()
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT previews FROM api_users WHERE id = :id"), {"id": user_id}).first()
+    except Exception as e:                                   # noqa: BLE001 - no column yet: none
+        logger.debug(f"_previews_of: {e}")
+        return ()
+    return tuple(str(p) for p in (row[0] or ())) if row else ()
 
 
 def _resolve_caller_without_flag(digest: str) -> Caller | None:

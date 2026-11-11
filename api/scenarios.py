@@ -273,6 +273,9 @@ def _ensure_user_scenarios_table() -> None:
             # Une clé qui ne fait que lire (la visite publique de démonstration) : toute
             # requête autre qu'une lecture est refusée 403 (api/core.py, `access_refusal`).
             "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE",
+            # Les aperçus qu'une clé essaie avant tout le monde (api/core.py, `KNOWN_PREVIEWS`) :
+            # ce que l'interface montre, jamais ce que le serveur permet.
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS previews TEXT[] NOT NULL DEFAULT '{}'",
         )
         # Cache PERSISTANT des stratégies booléennes : même requête (clé normalisée) →
         # MÊME booléen, de façon déterministe, à travers les requêtes, les redémarrages

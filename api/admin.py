@@ -44,6 +44,7 @@ import runtime_settings as _runtime_settings
 
 from .core import (
     JOB_RECORD_TTL_S,
+    KNOWN_PREVIEWS,
     _openai_common_pause,
     _openai_pause_reason,
     _openai_role_pauses,
@@ -966,6 +967,7 @@ def _user_row(r) -> dict[str, Any]:
         return v.isoformat() if v else None
     return {"id": r["id"], "name": r["name"], "email": r["email"], "key_prefix": r["key_prefix"],
             "read_only": bool(r.get("read_only")),
+            "previews": [p for p in (r.get("previews") or ()) if p in KNOWN_PREVIEWS],
             "created_at": _iso(r["created_at"]), "last_used_at": _iso(r["last_used_at"]),
             "revoked_at": _iso(r["revoked_at"]), "scenarios": int(r.get("scenarios") or 0)}
 
@@ -976,12 +978,12 @@ def list_api_users() -> dict[str, Any]:
     last used, whether it is revoked, and how many scenarios it owns."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT u.id, u.name, u.email, u.key_prefix, u.read_only, u.created_at, u.last_used_at,
-                   u.revoked_at,
+            SELECT u.id, u.name, u.email, u.key_prefix, u.read_only, u.previews, u.created_at,
+                   u.last_used_at, u.revoked_at,
                    (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = u.id) AS scenarios
             FROM api_users u ORDER BY u.created_at DESC
         """)).mappings().all()
-    return {"users": [_user_row(r) for r in rows]}
+    return {"users": [_user_row(r) for r in rows], "known_previews": list(KNOWN_PREVIEWS)}
 
 
 @app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin_key)],
@@ -1034,6 +1036,42 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
     forget_access_cache()
     logger.info(f"admin: user key revoked for {user_id}")
+    return {"user": _user_row(row)}
+
+
+@app.put("/admin/users/{user_id}/previews", dependencies=[Depends(require_admin_key)],
+         include_in_schema=False)
+async def set_api_user_previews(user_id: str, request: Request) -> dict[str, Any]:
+    """{previews: ["review_steps", ...]}: the parts of the interface this user's key tries
+    before everyone (api/core.py, `KNOWN_PREVIEWS`), every other key keeping the interface as
+    it is. An empty list switches them off. A preview the server does not know answers 422; an
+    unknown user 404. The key sees the change within its next request (the gate's 30-second
+    memory is cleared). What the key may do on the server does not change."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    asked = (body or {}).get("previews") if isinstance(body, dict) else None
+    if not isinstance(asked, list) or not all(isinstance(p, str) for p in asked):
+        raise HTTPException(status_code=422, detail=say("previews must be a list of names",
+                                                        "previews doit être une liste de noms"))
+    unknown = sorted({p for p in asked if p not in KNOWN_PREVIEWS})
+    if unknown:
+        raise HTTPException(status_code=422, detail=say(f"Unknown preview: {', '.join(unknown)}",
+                                                        f"Aperçu inconnu : {', '.join(unknown)}"))
+    previews = [p for p in KNOWN_PREVIEWS if p in asked]
+
+    def _set():
+        with engine.begin() as conn:
+            return conn.execute(text(
+                "UPDATE api_users SET previews = :p WHERE id = :id "
+                "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
+                {"p": previews, "id": user_id}).mappings().first()
+    row = await run_in_threadpool(_set)
+    if row is None:
+        raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
+    forget_access_cache()
+    logger.info(f"admin: previews of {user_id} set to {previews or 'none'}")
     return {"user": _user_row(row)}
 
 
