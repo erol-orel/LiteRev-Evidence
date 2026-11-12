@@ -8,6 +8,9 @@ import { setAdminKey, clearAdminKey } from "../lib/adminMonitor";
 import { ScenarioDetailPage } from "./ScenarioDetailPage";
 import { AdminUsers } from "./AdminUsers";
 import { placeOfSection, STEPS, toolsFor } from "./scenario/steps/places";
+import { ArticleRow } from "./scenario/review/ArticleRow";
+import { ScreeningModeContext } from "../lib/screeningMode";
+import type { CorpusArticle } from "../lib/api";
 
 // Delivery 2 (11 November 2026): the review page as the poster's seven steps, tried by the keys
 // that have the preview `review_steps` while every other key keeps the tabs. The master key has
@@ -24,9 +27,12 @@ function answer(body: unknown, status = 200) {
   } as unknown as Response;
 }
 
-function stubServer(previews: string[] | undefined, capabilities: string[] = []) {
+function stubServer(previews: string[] | undefined, capabilities: string[] = [],
+                    more: (url: string) => Response | null = () => null) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    const extra = more(url);
+    if (extra) return extra;
     if (url.includes("/access/me")) {
       return answer({ role: "user", kind: "user", read_only: false, name: "Uma",
         ...(previews === undefined ? {} : { previews }) });
@@ -128,6 +134,77 @@ describe("the review page of a key with the preview", () => {
     fireEvent.click(await screen.findByRole("button", { name: T.previewOn }));
     expect(await screen.findByRole("navigation", { name: T.railLabel })).toBeInTheDocument();
     expect(localStorage.getItem("literev.preview.review_steps")).toBeNull();
+  });
+});
+
+describe("the rail says where each step stands", () => {
+  it("marks each step done, under way or to do, and the one next", async () => {
+    const counts = {
+      counts: { threshold: 0.45, total: 1200, above_threshold: 400, below_threshold: 700, unscored: 100,
+        scored: 1100, reranked: 0, relevant: 380, above_excluded: 20, above_rerank_cut: 0, included_below: 5,
+        included: 105, excluded: 30, pending: 1065, with_fulltext: 40, chunkless: 0 },
+      in_progress: false, consistent: true, mismatches: [], corpus_links: 1200,
+    };
+    const output = (key: string, state: string, extra: object = {}) => ({
+      key, name: key, shape: "artefact", state, n: null, of: null, n_done: null, generated_at: null, why: null,
+      cost: "free", stage: "x", tab: "x", needs: null, rebuild: null, ...extra });
+    stubServer(["review_steps"], [], (url) => {
+      if (url.includes("/outputs")) {
+        return answer({ scenario_id: SID, kind: "review", n_corpus: 1200, n_relevant: 380, corpus_touched_at: null,
+          tally: {}, todo: [], complete: false, cost_of_todo: {}, outputs: [
+            output("scores", "ready", { shape: "coverage" }),
+            output("pico", "partial", { shape: "coverage", n: 190, of: 380, n_done: 190 }),
+            output("brief_portrait", "ready"), output("brief_report", "ready"),
+            output("epi_params", "missing", { shape: "coverage" }),
+          ] });
+      }
+      if (url.includes("/counts")) return answer(counts);
+      return null;
+    });
+    page();
+    const rail = await screen.findByRole("navigation", { name: T.railLabel });
+    const step = (name: string) => within(rail).getByRole("button", { name: new RegExp(`^${name}`) });
+    await waitFor(() => expect(step(T.records)).toHaveTextContent(T.state.done));
+    expect(step(T.search)).toHaveTextContent(T.state.done);
+    // 120 of the 400 records above the threshold are decided.
+    expect(step(T.screening)).toHaveTextContent(T.state.partial.replace("{n}", "120").replace("{of}", "400"));
+    expect(step(T.screening)).toHaveTextContent("30%");
+    expect(step(T.extraction)).toHaveTextContent(T.state.partial.replace("{n}", "190").replace("{of}", "380"));
+    expect(step(T.synthesis)).toHaveTextContent(T.state.done);
+    expect(step(T.parameters)).toHaveTextContent(T.state.todo);
+    // The first step not finished, in the order of the review.
+    expect(within(rail).getByTestId("next-step").closest("button")).toBe(step(T.screening));
+  });
+});
+
+describe("the decisions on the records", () => {
+  const ARTICLE = {
+    id: 51, title: "Mpox in sexual networks", abstract: "A cohort.", year: 2023, source: "pubmed", url: null,
+    authors: "Doe J", doi: null, journal: null, keywords: null, language: null, study_design: null,
+    sample_size: null, country: null, citation_count: null, open_access: null, has_fulltext: false,
+    similarity_score: 0.61, rerank_score: null, screening_status: "pending",
+  } as unknown as CorpusArticle;
+  const row = (mode: "all" | "records" | "screening") => render(
+    <LanguageProvider>
+      <ScreeningModeContext.Provider value={{ mode }}>
+        <ArticleRow article={ARTICLE} scenarioId={SID} threshold={0.45} isExpanded onToggle={() => {}} />
+      </ScreeningModeContext.Provider>
+    </LanguageProvider>);
+
+  it("are taken in step 3 and in the classic tab, never in step 2", async () => {
+    stubServer(["review_steps"]);
+    const label = en.scenarioDetail.articleRow.exclusionReasonLabel;
+    const first = row("records");
+    // The key's role is asked first: wait for it before saying the decision is absent.
+    await waitFor(() => expect(screen.getByText(ARTICLE.title)).toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+    first.unmount();
+    const second = row("screening");
+    expect(await screen.findByLabelText(label)).toBeInTheDocument();
+    second.unmount();
+    row("all");
+    expect(await screen.findByLabelText(label)).toBeInTheDocument();
   });
 });
 

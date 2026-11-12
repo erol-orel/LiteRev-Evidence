@@ -27,6 +27,7 @@ import { ArticleRow } from "./ArticleRow";
 import { ArticleNeighboursDrawer } from "../NeighbourList";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { BulkExclusionBar, CorpusFilterBar, RelevanceExplanation } from "./CorpusFilters";
+import { decisionsShownIn, useScreeningMode } from "../../../lib/screeningMode";
 import { corpusFilterQuery, hasCorpusFilter } from "../../../lib/corpusFilters";
 import { NO_CONCEPT_FILTER, conceptFilterQuery, useCorpusNav } from "../../../lib/corpusConcepts";
 import { ConceptFilterBar } from "./ConceptFilter";
@@ -562,6 +563,10 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
     onUseAsThreshold?: (kind: "similarity" | "rerank", value: number) => void;
     onCorpusChanged?: () => void }) {
   const { t } = useI18n();
+  // Step 2 of the seven-step review reads the records, step 3 decides on them; the classic
+  // tab does both (lib/screeningMode.ts).
+  const screening = useScreeningMode();
+  const decide = decisionsShownIn(screening.mode);
   // Éteint, la carte des scores ne parle que du score sémantique : ni ligne de rerank, ni
   // voyant Cohere, ni « non configuré ».
   const ceOn = useCrossEncoderOn();
@@ -1028,8 +1033,9 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
               <Upload size={10} />{t("scenarioDetail.corpus.addPapers")}
             </button>
             {/* Les décisions d'une revue déjà screenée ailleurs : lues dans les colonnes de
-                son export, jamais devinées, et annulables. */}
-            <button
+                son export, jamais devinées, et annulables. A decision, so not in step 2 of the
+                seven-step review (lib/screeningMode.ts). */}
+            {decide && <button
               type="button"
               onClick={() => setShowImport(v => !v)}
               aria-pressed={showImport}
@@ -1041,9 +1047,21 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
               }`}
             >
               <ClipboardList size={10} />{t("scenarioDetail.corpus.importDecisions")}
-            </button>
+            </button>}
           </div>
         </div>
+        {/* Step 2 of the seven-step review reads the records; their decisions are step 3's. */}
+        {!decide && (
+          <p className="flex flex-wrap items-center gap-2 text-[11px] text-muted" data-testid="decisions-in-screening">
+            {t("scenarioDetail.steps.decisionsInScreening")}
+            {screening.goToScreening && (
+              <button type="button" onClick={screening.goToScreening}
+                className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-white/80 hover:bg-white/8">
+                {t("scenarioDetail.steps.goToScreening")}
+              </button>
+            )}
+          </p>
+        )}
         {/* "1191 above the threshold" and "414 feed the analyses" side by side read as a
             contradiction (ISS): the terms between them, as the server counts them. */}
         {n.relevant !== n.above_threshold && relevantFormula(n, t) && (
@@ -1056,7 +1074,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         {/* What "relevant" holds: the ISS team read it as "full texts only". */}
         <RelevanceExplanation facets={facets} />
 
-        {showImport && (
+        {decide && showImport && (
           <ImportDecisionsPanel
             scenarioId={scenarioId}
             onClose={() => setShowImport(false)}
@@ -1121,7 +1139,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         )}
         {/* Offered once the counts are read: a scenario whose counts cannot be read has no
             bulk exclusion. */}
-        {facets && <BulkExclusionBar
+        {facets && decide && <BulkExclusionBar
           scenarioId={scenarioId}
           facets={facets}
           filters={filters}

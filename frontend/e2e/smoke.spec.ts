@@ -154,17 +154,25 @@ test("shows the review in seven steps to a key with the preview, and the tabs on
     S.queryInStep.replace("{chars}", String(SCENARIO_QUERY.length)),
   )).toBeVisible();
 
-  // 2 Records, open first: the corpus list.
+  // 2 Records, open first: the corpus list, read only; its decisions are step 3's.
   await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
-  // 3 Screening: the PRISMA flow.
-  await rail.getByRole("button", { name: new RegExp(`^${S.screening}`) }).click();
+  await expect(page.getByTestId("decisions-in-screening")).toBeVisible();
+  await expect(rail.getByRole("button", { name: new RegExp(`^${S.search}`) })).toContainText(S.state.done);
+  // 3 Screening, from the note: the same list with its decisions, then the PRISMA flow.
+  await page.getByRole("button", { name: S.goToScreening, exact: true }).click();
+  await expect(rail.getByRole("button", { name: new RegExp(`^${S.screening}`) })).toHaveAttribute("aria-current", "step");
+  await expect(page.getByRole("tab", { name: S.titleAbstract, exact: true })).toHaveAttribute("aria-selected", "true");
+  // Step 2's list stays mounted, hidden: read the one step 3 shows.
+  const screeningStep = page.locator('[data-section="screening"]');
+  await expect(screeningStep.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  await expect(screeningStep.getByTestId("decisions-in-screening")).toHaveCount(0);
   await page.getByRole("tab", { name: S.prismaFlow, exact: true }).click();
   await expect(page.getByText(en.scenarioDetail.prisma.stage1)).toBeVisible();
   // 1 Question and search: the query itself.
   await rail.getByRole("button", { name: new RegExp(`^${S.search}`) }).click();
   await expect(page.getByText(SCENARIO_QUERY, { exact: true }).first()).toBeVisible();
   // Map the field: the clustering.
-  await rail.getByRole("button", { name: S.map, exact: true }).click();
+  await rail.getByRole("button", { name: new RegExp(`^${S.map}`) }).click();
   await expect(page.getByText("Cluster 1", { exact: true }).first()).toBeVisible();
 
   // The classic view: the tabs again.
