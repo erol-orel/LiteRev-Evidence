@@ -1,0 +1,66 @@
+import { describe, expect, it } from "vitest";
+import type { CorpusCounts, ScenarioOutput } from "./api";
+import { nextPlace, placeStates, screeningState } from "./stepStates";
+
+// Where each step of the seven-step review stands, read from the scenario's outputs and the
+// corpus counts the page already has (delivery 2).
+
+function out(key: string, state: ScenarioOutput["state"], extra: Partial<ScenarioOutput> = {}): ScenarioOutput {
+  return {
+    key, name: key, shape: "artefact", state, n: null, of: null, n_done: null, generated_at: null,
+    why: null, cost: "free", stage: "x", tab: "x", needs: null, rebuild: null, ...extra,
+  };
+}
+
+const COUNTS = {
+  threshold: 0.45, total: 1200, above_threshold: 400, below_threshold: 700, unscored: 100, scored: 1100,
+  reranked: 0, relevant: 380, above_excluded: 20, above_rerank_cut: 0, included_below: 5, included: 105,
+  excluded: 30, pending: 1065, with_fulltext: 40, chunkless: 0,
+} as CorpusCounts;
+
+describe("the state of each step", () => {
+  it("is the worst of its outputs, a coverage under way with its share", () => {
+    const states = placeStates([
+      out("scores", "ready", { shape: "coverage", n: 1100, of: 1200, n_done: 1200 }),
+      out("fulltext", "ready", { shape: "coverage" }),
+      out("pico", "partial", { shape: "coverage", n: 120, of: 380, n_done: 150 }),
+      out("brief_portrait", "ready"),
+      out("brief_report", "stale"),
+      out("epi_params", "missing", { shape: "coverage" }),
+      out("clustering", "unknown"),
+      out("actions", "not_applicable"),
+      out("variables", "not_applicable"),
+    ], COUNTS);
+    expect(states.records).toEqual({ state: "done" });
+    expect(states.extraction).toEqual({ state: "partial", n: 150, of: 380 });
+    expect(states.synthesis).toEqual({ state: "stale" });
+    expect(states.parameters).toEqual({ state: "todo" });
+    expect(states.map).toEqual({ state: "unknown" });
+    // Not applicable to a literature review: no state at all.
+    expect(states.forecast).toBeUndefined();
+  });
+
+  it("counts the screening decided among the records above the threshold", () => {
+    // 20 excluded above, 105 included of which 5 below: 120 of the 400 above are decided.
+    expect(screeningState(COUNTS)).toEqual({ state: "partial", n: 120, of: 400 });
+    expect(screeningState({ ...COUNTS, above_excluded: 0, included: 0, included_below: 0 }))
+      .toEqual({ state: "todo", n: 0, of: 400 });
+    expect(screeningState({ ...COUNTS, above_excluded: 300, included: 100, included_below: 0 }))
+      .toEqual({ state: "done", n: 400, of: 400 });
+    expect(screeningState({ ...COUNTS, above_threshold: 0 })).toBeNull();
+  });
+
+  it("says the search is done once it holds records", () => {
+    expect(placeStates(null, COUNTS).search).toEqual({ state: "done" });
+    expect(placeStates(null, { ...COUNTS, total: 0 }).search).toEqual({ state: "todo" });
+    expect(placeStates(null, null)).toEqual({});
+  });
+
+  it("points at the first step to do, under way or out of date, in the order of the review", () => {
+    expect(nextPlace({ search: { state: "done" }, records: { state: "done" }, screening: { state: "partial" },
+                       extraction: { state: "todo" } })).toBe("screening");
+    expect(nextPlace({ search: { state: "done" }, synthesis: { state: "stale" } })).toBe("synthesis");
+    // A tool is never the next step, and a measure that failed is not work to do.
+    expect(nextPlace({ search: { state: "done" }, map: { state: "todo" }, parameters: { state: "unknown" } })).toBeNull();
+  });
+});

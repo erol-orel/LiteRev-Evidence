@@ -1,0 +1,93 @@
+import type { CorpusCounts, ScenarioOutput } from "./api";
+
+// The state of each step of the seven-step review (scenario/steps/ReviewSteps.tsx), read from
+// what the page already has: the scenario's outputs (`GET /user-scenarios/{id}/outputs`, two
+// SQL queries, no model call) and the corpus counts the page polls. Nothing here is asked of
+// the server on its own.
+//
+//   done     every output of the step is there and up to date
+//   stale    built before the corpus last moved: still shown, worth rebuilding
+//   partial  a per-article fact held by n of the N papers that should carry it
+//   todo     not built yet, or nothing decided yet
+//   unknown  the server could not measure it: never read as done, never as missing
+//
+// A step with nothing to measure (an output not applicable to this scenario, an empty corpus)
+// has no state, and shows none.
+
+export type StepState = "done" | "stale" | "partial" | "todo" | "unknown";
+export interface PlaceState { state: StepState; n?: number | null; of?: number | null }
+
+/** The outputs each step and tool holds (api/outputs.py, `OUTPUTS`). */
+export const OUTPUTS_OF: Readonly<Record<string, readonly string[]>> = {
+  records: ["scores", "rerank"],
+  extraction: ["fulltext", "pico", "extraction", "place"],
+  synthesis: ["brief_portrait", "brief_report"],
+  parameters: ["epi_params"],
+  map: ["clustering", "knowledge_graph", "concept_graph", "concepts"],
+  forecast: ["actions", "variables", "seir"],
+};
+
+/** The steps a "next" can point to, in the order a review is done. */
+export const STEP_ORDER = ["search", "records", "screening", "extraction", "synthesis", "parameters", "updates"] as const;
+
+const WORST: Record<StepState, number> = { todo: 4, partial: 3, stale: 2, unknown: 1, done: 0 };
+
+function stateOf(o: ScenarioOutput): StepState | null {
+  switch (o.state) {
+    case "ready": return "done";
+    case "stale": return "stale";
+    case "partial": return "partial";
+    case "missing": return "todo";
+    case "unknown": return "unknown";
+    default: return null;                       // empty, not_applicable: nothing to say
+  }
+}
+
+/** Screening: the records above the threshold are the ones a reviewer decides on; those
+ *  decided among them (excluded, or included) over all of them. */
+export function screeningState(c: CorpusCounts): PlaceState | null {
+  const candidates = c.above_threshold ?? 0;
+  if (candidates <= 0) return null;
+  const includedAbove = Math.max(0, (c.included ?? 0) - (c.included_below ?? 0));
+  const decided = Math.min(candidates, (c.above_excluded ?? 0) + includedAbove);
+  return { state: decided >= candidates ? "done" : decided > 0 ? "partial" : "todo", n: decided, of: candidates };
+}
+
+/** The state of each step and tool that has one. Pure. */
+export function placeStates(outputs: readonly ScenarioOutput[] | null | undefined,
+                            counts: CorpusCounts | null | undefined): Record<string, PlaceState> {
+  const states: Record<string, PlaceState> = {};
+  if (counts) {
+    states.search = { state: (counts.total ?? 0) > 0 ? "done" : "todo" };
+    const s = screeningState(counts);
+    if (s) states.screening = s;
+  }
+  if (outputs) {
+    const byKey = new Map(outputs.map((o) => [o.key, o]));
+    for (const [place, keys] of Object.entries(OUTPUTS_OF)) {
+      let worst: { state: StepState; o: ScenarioOutput } | null = null;
+      for (const key of keys) {
+        const o = byKey.get(key);
+        if (!o) continue;
+        const st = stateOf(o);
+        if (st && (!worst || WORST[st] > WORST[worst.state])) worst = { state: st, o };
+      }
+      if (!worst) continue;
+      const cov = worst.o.shape === "coverage" && worst.state === "partial";
+      states[place] = cov
+        ? { state: worst.state, n: worst.o.n_done ?? worst.o.n, of: worst.o.of }
+        : { state: worst.state };
+    }
+  }
+  return states;
+}
+
+/** The one next step: the first, in the order of the review, that is to do, under way or out
+ *  of date. Null when every step that has a state is done. */
+export function nextPlace(states: Record<string, PlaceState>): string | null {
+  for (const key of STEP_ORDER) {
+    const s = states[key]?.state;
+    if (s === "todo" || s === "partial" || s === "stale") return key;
+  }
+  return null;
+}
