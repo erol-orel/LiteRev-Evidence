@@ -137,7 +137,7 @@ function StateMark({ st }: { st: PlaceState }) {
     : t(`scenarioDetail.steps.state.${st.state}`);
   const pct = st.state === "partial" && st.of ? Math.floor((100 * (st.n ?? 0)) / st.of) : null;
   const tone = st.state === "done" ? "text-emerald-300"
-    : st.state === "stale" || st.state === "partial" ? "text-amber-300" : "text-white/40";
+    : st.state === "stale" || st.state === "partial" ? "text-amber-300" : "text-muted";
   return (
     <span className={`inline-flex items-center gap-0.5 text-[10px] font-normal ${tone}`} title={words}
       data-state={st.state}>
