@@ -73,8 +73,8 @@ CALL_KINDS: dict[str, dict[str, Any]] = {
              "typical": (2000, 250)},
 }
 
-_cache: dict[str, Any] = {"at": 0.0, "value": None}
-_lock = threading.Lock()
+_prices_cache: dict[str, Any] = {"at": 0.0, "value": None}
+_prices_lock = threading.Lock()
 
 
 def _measured(models: dict[str, str]) -> dict[tuple[str, str], dict[str, float]]:
@@ -135,16 +135,16 @@ def get_call_prices() -> dict[str, Any]:
     # The models in force: a provider switched from the admin panel is priced at once.
     key = tuple(_lu.model_for(r) for r in sorted({k["role"] for k in CALL_KINDS.values()}))
     now = time.time()
-    with _lock:
-        if _cache["value"] is not None and _cache.get("key") == key and now - _cache["at"] < CACHE_TTL_S:
-            return _cache["value"]
+    with _prices_lock:
+        if _prices_cache["value"] is not None and _prices_cache.get("key") == key and now - _prices_cache["at"] < CACHE_TTL_S:
+            return _prices_cache["value"]
     value = call_prices()
-    with _lock:
-        _cache.update(at=now, value=value, key=key)
+    with _prices_lock:
+        _prices_cache.update(at=now, value=value, key=key)
     return value
 
 
 def forget_call_prices() -> None:
     """The tests, and a provider switched: the next read measures again."""
-    with _lock:
-        _cache.update(at=0.0, value=None)
+    with _prices_lock:
+        _prices_cache.update(at=0.0, value=None)
