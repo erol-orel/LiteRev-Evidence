@@ -39,6 +39,7 @@ MODULES = (
     "fulltext_stage",
     "alerts",
     "scenarios",
+    "members",
     "pipeline",
     "relevance",
     "digest",

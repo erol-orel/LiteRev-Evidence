@@ -11,7 +11,7 @@ from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import actor_name_sql, actor_of, app, caller_of, caller_owns, engine, require_api_key, say
+from .core import actor_name_sql, actor_of, app, caller_may_review, caller_of, engine, require_api_key, say
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -693,15 +693,14 @@ def get_user_scenario_double_blind_queue(
     read-only key, this GET writes nothing."""
     _get_user_scenario_or_404(scenario_id)
     code = _normalise_reviewer_code(reviewer_code)
-    # Served, not recorded, to a caller that may not change the scenario: the read-only key
-    # (`caller_owns` stays in the rule, for a caller the gate would have let through without
-    # owning the scenario). The recording below only freezes the stratum each served article
+    # Served, not recorded, to a caller that may not change the scenario: the read-only key, and
+    # a viewer of the review (`caller_may_review`: its owner or one of its reviewers records). The recording below only freezes the stratum each served article
     # was seen under, so that the vote cast on it is ranked there in the kappa; such a caller
     # cannot vote here (its POSTs are refused, 403), so there is nothing to freeze, and its read
     # must not write into a scenario it may not change. The page is the same either way: the
     # pool is read before anything is recorded.
     caller = caller_of(request)
-    records_what_it_serves = caller_owns(caller, scenario_id) and not caller.read_only
+    records_what_it_serves = caller_may_review(caller, scenario_id)
     thr = _get_scenario_threshold(scenario_id)
     n_audit = _audit_sample_size(scenario_id)
     with engine.begin() as conn:

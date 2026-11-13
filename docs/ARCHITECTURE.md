@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  68,000 lines of Python in the `api` package, 60 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 260 routes (one per method and path of `main.app.routes`),
+  68,000 lines of Python in the `api` package, 61 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 268 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -400,7 +400,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 48 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 50 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -441,7 +441,9 @@ erDiagram
 > | `scenario_additions` | `api/additions.py` |
 > | `scenario_concept_synonyms` | `api/schema_boot.py` |
 > | `scenario_decision_import` | `api/review_import.py` |
+> | `scenario_invitations` | `api/scenarios.py` |
 > | `scenario_learning` | `api/learning.py` |
+> | `scenario_members` | `api/scenarios.py` |
 > | `scenario_model_dataset` | `api/schema_boot.py` |
 > | `scenario_model_run` | `api/schema_boot.py` |
 > | `scenario_question` | `api/schema_boot.py` |
@@ -606,6 +608,7 @@ for the scripts, tools and tests.
 | `fulltext_stage` | the full-text stage of the double blind: the records retained at title and abstract read in full by the same two reviewers, their votes with a reason from a closed list (`fulltext_screening`), conflicts and arbitration, the kappa, and the full-text figures of PRISMA once the stage has a vote; an exclusion becomes the review's decision |
 | `alerts` | alert subscriptions, digests (the articles a scenario's links gained since the last one), SMTP |
 | `scenarios` | `user_scenarios` DDL, CRUD, folders, owners and user keys, detail, corpus endpoint, populate/pipeline launchers and job dicts (their status routes answer from the scenario's row when no job is in memory, after a restart), counts, activity, embedding status, model status, the failed sources and their reruns |
+| `members` | a review's members and its invitations: the owner invites for a role (reviewer, viewer) by a link whose token is shown once and kept as its hash, the person accepts it with their key or, without one, receives a key of their own that works only in the reviews it was invited to (`api_users.guest`); the owner changes a role or removes a member, a member leaves (`/user-scenarios/{id}/members`, `/user-scenarios/{id}/invitations`, the open `/invitations/preview` and `/invitations/accept`); what each role may do is `scenario_role` and `scenario_refusal` in `core` |
 | `pipeline` | `_run_user_scenario_populate` and its federation (`FederationRun`, the state the fetchers share, and one module-level fetcher per source, `FETCHERS`, each runnable alone with a run built by hand), `_run_user_scenario_full_pipeline` (launched by `POST /user-scenarios/{id}/pipeline`), the full-text download |
 | `relevance` | semantic scoring, the Cohere cross-encoder rerank (off by default), `scenario_settings`, `_get_above_threshold_articles`, the threshold curve, rerank and settings endpoints, corpus rebuild, chunk backfill |
 | `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note` |

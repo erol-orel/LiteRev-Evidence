@@ -1659,6 +1659,31 @@ is kept in that browser. A preview changes what the interface shows, never what 
 on the server: a read-only key with a preview is still refused every write
 (`tests/test_a_preview_is_switched_on_per_key.py`).
 
+**Roles in a review, and invitations** (13 November 2026, delivery 2). A review has an
+**owner** (the key that made it; the master key acts as the owner of every review),
+**reviewers** and **viewers** (`scenario_members`, `api/core.py` `scenario_role`):
+
+- a **reviewer** opens the review and does its work: the screening decisions, the double
+  blind's votes, the review of extracted data, the duplicates, the assistant, the exports.
+  Everything else that changes the review (its search and reruns, settings, threshold,
+  generations, codebook, bulk actions, members, deletion) stays the owner's: 403 with a
+  sentence saying so (the list is `_REVIEWER_WRITES`);
+- a **viewer** reads, exports, and spends nothing: the route sees a read-only caller, as for the
+  demo key, on that review only;
+- anyone else still finds no review (404).
+
+The owner invites from the review's header ("Share"): a role, a note for whom, and a link valid
+14 days, used once (`POST /user-scenarios/{id}/invitations`; the token is shown once and kept as
+its SHA-256). Whoever opens the link sees the review, the role and who invited them. With the
+key they already have, they accept and the review joins their list. Without one, they give
+their name and receive a key of their own, shown once: a **key made by an invitation**
+(`api_users.guest`) works inside the reviews it was invited to and starts none of its own (no
+new search, folder or alert; `_GUEST_REFUSED`). "Users and keys" lists it with who invited it,
+and revokes it like any key. The owner changes a role or removes a member from the same panel;
+a member leaves it; each change holds at the next request. A used, expired or withdrawn link
+answers 410; a wrong token counts against the address like a wrong key
+(`tests/test_a_review_has_roles_and_invitations.py`).
+
 **Handing a scenario over.** Same section, "Who sees each scenario": the scenarios created before
 the keys are the master key's alone; choosing a user moves one to that user's list (and out of
 nobody else's: the master key keeps seeing everything).

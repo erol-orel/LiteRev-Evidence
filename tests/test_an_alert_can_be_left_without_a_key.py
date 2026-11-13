@@ -346,7 +346,9 @@ def test_without_the_secret_the_route_does_not_exist(routes, monkeypatch):
 
 def test_the_gate_opens_the_link_and_nothing_else(routes):
     assert C.OPEN_ROUTES == ((None, "/health"), ("GET", "/alerts/unsubscribe"),
-                             ("POST", "/alerts/unsubscribe"))
+                             ("POST", "/alerts/unsubscribe"),
+                             # An invitation to a review (tests/test_a_review_has_roles_and_invitations.py).
+                             ("POST", "/invitations/preview"), ("POST", "/invitations/accept"))
     c = routes.client
     assert c.delete(f"/alerts/unsubscribe?email={ANN}&scenario_id={SA}").status_code == 401
     assert c.get(f"/alerts/subscriptions?email={ANN}").status_code == 401

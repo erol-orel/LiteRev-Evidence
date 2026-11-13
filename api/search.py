@@ -4019,7 +4019,7 @@ def post_search_facets(payload: FacetPreviewIn, request: Request = None,
     clean = _normalize_sub_queries(payload.sub_queries)
     filters = payload.filters if isinstance(payload.filters, dict) else {}
     # A scenario named in the filters counts its articles: a user key, its own only.
-    require_scenario_access(request, filters.get("scenario_type"))
+    require_scenario_access(request, filters.get("scenario_type"), need="read")
     facets: list[dict[str, Any]] = []
     id_sets: list[set] = []
     for sq in clean:

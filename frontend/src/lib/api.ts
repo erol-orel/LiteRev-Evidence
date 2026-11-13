@@ -889,6 +889,9 @@ export interface ScenarioDetail {
   title: string;
   kind?: ScenarioKind;
   capabilities?: ScenarioCapability[];
+  /** This key's role in the review (api/core.py, `scenario_role`); absent from an older
+   *  server: the owner. */
+  my_role?: ScenarioRole;
   description: string;
   cluster: string;
   query?: string;   // requête d'origine (user scenarios) - pour un libellé localisé
@@ -3787,7 +3790,19 @@ export interface UserScenario extends ScenarioCard {
   /** Only in the answer of a patch that made a review predictive: what became of the two
    *  steps its pipeline skipped (api/scenarios.py, `start_predictive_steps`). */
   predictive_steps?: PredictiveSteps;
+  /** This key's role in the review (api/core.py, `scenario_role`): `owner` for the key that
+   *  made it and the master key, `reviewer` or `viewer` for a review shared by invitation.
+   *  Absent from a server older than roles: the owner. */
+  my_role?: ScenarioRole;
+  /** How many people it is shared with (its members, the owner apart). */
+  members?: number;
+  /** For a review shared with this key: its owner's name. */
+  owner_name?: string | null;
 }
+
+/** A key's role in one review (api/members.py). */
+export type ScenarioRole = "owner" | "reviewer" | "viewer";
+export type MemberRole = Exclude<ScenarioRole, "owner">;
 
 /** What a switch from review to predictive did about the variables and model spec and the
  *  recommended actions: each `started`, `already_running`, `present` or `not_started`, or the
@@ -4089,6 +4104,9 @@ export interface KeyAccess {
    *  for the master key, those the admin panel switched on for a user key. Absent from a
    *  server older than them: none. */
   previews?: string[];
+  /** A key made by accepting an invitation: it works inside the reviews it was invited to and
+   *  starts none of its own (api/core.py, `_GUEST_REFUSED`). */
+  guest?: boolean;
 }
 
 export async function fetchKeyAccess(): Promise<KeyAccess> {
@@ -6986,6 +7004,147 @@ export async function rebuildScenarioOutputs(
 
 export async function fetchRebuildStatus(scenarioId: string): Promise<RebuildStatus> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/outputs/rebuild/status`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+
+// ─── A review's members and its invitations (api/members.py) ─────────────────────────────
+
+export interface ScenarioMember {
+  user_id: string;
+  name: string | null;
+  role: MemberRole;
+  /** A key made by the invitation itself. */
+  guest: boolean;
+  /** Its key was revoked from the admin panel: it opens nothing any more. */
+  revoked: boolean;
+  added_at: string | null;
+  added_by_name: string | null;
+}
+
+export interface ScenarioInvitation {
+  id: number;
+  role: MemberRole;
+  label: string | null;
+  created_at: string | null;
+  expires_at: string | null;
+  created_by_name: string | null;
+  state: "open" | "accepted" | "expired" | "revoked";
+}
+
+export interface ScenarioMembers {
+  scenario_id: string;
+  my_role: ScenarioRole;
+  owner: { id: string | null; name: string | null };
+  members: ScenarioMember[];
+  /** The invitations still waiting, for the owner only (never their token). */
+  invitations: ScenarioInvitation[];
+  roles: MemberRole[];
+}
+
+export async function getScenarioMembers(scenarioId: string): Promise<ScenarioMembers> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members`,
+    { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function setScenarioMemberRole(scenarioId: string, userId: string, role: MemberRole): Promise<ScenarioMembers> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members/${encodeURIComponent(userId)}`, {
+      method: "PUT", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ role }),
+    });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function removeScenarioMember(scenarioId: string, userId: string): Promise<ScenarioMembers> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members/${encodeURIComponent(userId)}`, {
+      method: "DELETE", headers: authHeaders(),
+    });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A member leaves the review (the owner cannot: 409). */
+export async function leaveScenario(scenarioId: string): Promise<void> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members/me`, {
+    method: "DELETE", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+}
+
+/** The owner invites someone for a role; the answer carries the token this once. */
+export async function createScenarioInvitation(
+  scenarioId: string, opts: { role: MemberRole; label?: string; days?: number },
+): Promise<{ invitation: ScenarioInvitation; token: string }> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/invitations`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ role: opts.role, ...(opts.label ? { label: opts.label } : {}),
+                           ...(opts.days ? { days: opts.days } : {}) }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function revokeScenarioInvitation(scenarioId: string, invitationId: number): Promise<void> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/invitations/${invitationId}`, {
+      method: "DELETE", headers: authHeaders(),
+    });
+  if (!r.ok) throw await fail(r);
+}
+
+/** The link an invitation's token makes: the token in the fragment, which the browser never
+ *  sends to a server (no access log keeps it). */
+export function invitationLink(token: string, base: string = `${globalThis.location?.origin ?? ""}${globalThis.location?.pathname ?? "/"}`): string {
+  return `${base}#invite=${encodeURIComponent(token)}`;
+}
+
+/** The token of an invitation link opened in this tab, or null. */
+export function invitationTokenFromHash(hash: string = globalThis.location?.hash ?? ""): string | null {
+  const m = /^#invite=([^&]+)$/.exec(hash || "");
+  if (!m) return null;
+  try {
+    const t = decodeURIComponent(m[1]);
+    return t.startsWith("lri_") ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+export type InvitationPreview =
+  | { state: "open"; scenario_name: string; role: MemberRole; invited_by: string | null; expires_at: string | null }
+  | { state: "accepted" | "expired" | "revoked"; message: string };
+
+/** What an invitation opens, asked without a key (the person may have none yet). */
+export async function previewInvitation(token: string): Promise<InvitationPreview> {
+  const r = await safeFetch(`${API_BASE_URL}/invitations/preview`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export interface InvitationAccepted {
+  scenario_id: string;
+  scenario_name: string;
+  role: MemberRole;
+  user: { id: string; name: string | null };
+  /** The key made for a person who had none, shown this once; null when they had one. */
+  key: string | null;
+}
+
+/** Accept an invitation: with the key in hand when there is one, otherwise with a name, the
+ *  answer then carrying a new key. */
+export async function acceptInvitation(token: string, opts: { name?: string; withKey: boolean }): Promise<InvitationAccepted> {
+  const headers: Record<string, string> = opts.withKey ? authHeaders({ "Content-Type": "application/json" })
+                                                       : { "Content-Type": "application/json" };
+  const r = await safeFetch(`${API_BASE_URL}/invitations/accept`, {
+    method: "POST", headers, body: JSON.stringify({ token, ...(opts.name ? { name: opts.name } : {}) }),
+  });
   if (!r.ok) throw await fail(r);
   return r.json();
 }

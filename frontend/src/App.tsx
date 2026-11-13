@@ -17,7 +17,7 @@ import {
   fetchScenarioCorpus, type CorpusArticle, fetchUserScenarios, createUserScenario,
   deleteUserScenario, patchUserScenario, duplicateUserScenario, isKeptApart, startUserScenarioPipeline,
   fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
-  assignScenarioToFolder, hasApiKey, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
+  assignScenarioToFolder, hasApiKey, invitationTokenFromHash, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
   type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
   previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus,
 } from "./lib/api";
@@ -36,8 +36,9 @@ import {
 } from "./lib/searchText";
 import type { DetailView, SearchResult, SearchSort } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
+import { InvitePage } from "./components/InvitePage";
 import { AccessKeyButton } from "./components/AccessKeyButton";
-import { forgetKeyAccess, loadKeyAccess, useIsReadOnly } from "./lib/access";
+import { forgetKeyAccess, loadKeyAccess, useIsGuest, useIsReadOnly } from "./lib/access";
 import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
@@ -114,6 +115,8 @@ export default function App() {
   // A key the server has said only reads may not start a search: the button says so rather
   // than answer with the refusal. Not before the server has answered.
   const searchReadOnly = useIsReadOnly();
+  // A key made by an invitation works inside the reviews it was invited to: no search of its own.
+  const searchGuest = useIsGuest();
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     // Un `?scenario=` entrant (email, lien partagé) implique l'onglet Scénarios : c'est
     // le seul où la page de détail est montée.
@@ -131,6 +134,9 @@ export default function App() {
   // Clé d'écriture admin (X-API-Key). Saisie une fois, stockée en localStorage côté
   // navigateur - jamais dans le bundle public (cf. authHeaders dans lib/api).
   const [apiKeySet, setApiKeySet] = useState<boolean>(() => hasApiKey());
+  // An invitation link opened in this tab (`#invite=...`): its page stands in front of the app,
+  // with or without a key (api/members.py).
+  const [inviteToken] = useState<string | null>(() => invitationTokenFromHash());
   // Every API route needs a key since 31 October 2026, one per user (api/core.py,
   // `access_refusal`): a 401 from the API means the key is missing, wrong or revoked, and the
   // application shows the access key screen instead of pages it may not fill.
@@ -1202,6 +1208,10 @@ export default function App() {
     { id: "stats", label: t("nav.stats"), icon: <BarChart2 size={14} /> },
   ];
 
+  if (inviteToken) {
+    return <InvitePage token={inviteToken} hasKey={apiKeySet && !accessRefused} />;
+  }
+
   if (!apiKeySet || accessRefused) {
     return (
       <AccessKeyScreen
@@ -1557,8 +1567,8 @@ export default function App() {
                     id="search-btn"
                     type="button"
                     onClick={handleSearch}
-                    disabled={loading || searchReadOnly}
-                    title={searchReadOnly ? t("search.readOnlyNote") : undefined}
+                    disabled={loading || searchReadOnly || searchGuest}
+                    title={searchReadOnly ? t("search.readOnlyNote") : searchGuest ? t("search.guestNote") : undefined}
                     className="min-h-14 rounded-2xl bg-brand-400 px-6 font-semibold text-forest-950 transition hover:bg-brand-300 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {loading ? t("search.searching") : t("search.searchButton")}
@@ -1566,6 +1576,9 @@ export default function App() {
                 </div>
                 {searchReadOnly && (
                   <p className="text-xs text-muted">{t("search.readOnlyNote")}</p>
+                )}
+                {searchGuest && !searchReadOnly && (
+                  <p className="text-xs text-muted" data-testid="guest-search-note">{t("search.guestNote")}</p>
                 )}
 
                 {/* Chip type détecté (parité avec les sous-requêtes) : auto → Booléen → Naturel */}
