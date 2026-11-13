@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-268 routes (one per method and path), in the modules of the `api` package
+269 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -190,6 +190,7 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/user-scenarios` | open | list |
+| GET | `/costs/per-call` | open | the price of one call of each paid action on the models in force (`extraction`, `brief`, `cluster_summary`...): `usd`, `basis` (`measured`, the average over 30 days of at least 20 calls on that model, or `typical`), `calls_measured`, `model`; no model call, kept 10 minutes. The interface shows calls times this beside each paid button |
 | GET | `/access/me` | open | what the key in hand may do: `role` (`master`, `user` or `read_only`), the same as `kind` (master or user) with `read_only`, the user's name; read once at start-up (`frontend/src/lib/access.ts`), the interface shows the master's actions on the whole server to the master key only and no write to a read-only key |
 | GET | `/user-scenarios/by-owner?owner=<email>` | ✅ | the scenarios of one owner's address |
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |

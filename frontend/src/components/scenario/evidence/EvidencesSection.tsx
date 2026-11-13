@@ -22,6 +22,7 @@ import { DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { articleRef } from "../../../lib/articleId";
 import { useCanWrite } from "../../../lib/access";
+import { CostHint } from "../../CostHint";
 
 /**
  * Which study design is which level of evidence, and why. Served from the same table the
@@ -452,6 +453,7 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
             {regenerating ? (<Loader2 size={11} className="animate-spin" />) : (<RefreshCw size={11} />)}
             {t("scenarioDetail.evidences.regenerateBrief")}
           </button>
+          <CostHint kind="brief" calls={1} />
           {briefData && (
             <button onClick={handleExport} disabled={exporting}
               className="flex items-center gap-2 rounded-2xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50">

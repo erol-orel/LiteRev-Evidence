@@ -20,6 +20,7 @@ import { useResourceCache } from "../../../lib/scenarioResource";
 import { MODEL_STATUS, type ModelStatus, modelStatus } from "../palettes";
 import { ErrorBox, LoadingSpinner, SectionHeader } from "../shared";
 import { specKey } from "../sharedValues";
+import { CostHint } from "../../CostHint";
 
 // Graphe de prévision (SVG autonome) : historique récent + ajustement sur le
 // holdout (réel vs prévu) + prévision future avec intervalle. Rendu quand le
@@ -833,6 +834,7 @@ export function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
           <RefreshCw size={12} className={busy === "propose" ? "animate-spin" : ""} />
           {busy === "propose" ? t("scenarioDetail.model.analyzingEvidence") : t("scenarioDetail.model.checkNewEvidence")}
         </button>
+        <CostHint kind="variables" calls={1} />
       </div>
     </div>
   );

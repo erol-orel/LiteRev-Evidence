@@ -15,6 +15,7 @@ import { getClusterColor } from "../palettes";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { articleRef } from "../../../lib/articleId";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrowPanel } from "../shared";
+import { CostHint } from "../../CostHint";
 
 // ─── Section: Clustering UMAP & HDBSCAN (ENRICHI) ──────────────────────────────
 
@@ -132,6 +133,8 @@ export function ClusteringSection({ scenarioId }: { scenarioId: string }) {
           <RotateCcw size={11} className={loading ? "animate-spin" : ""} />
           {loading ? t("scenarioDetail.clustering.calculating") : t("scenarioDetail.clustering.recalculate")}
         </button>
+        {/* One summary per theme found: as many as the clustering on screen holds. */}
+        <CostHint kind="cluster_summary" calls={(data?.clusters ?? []).filter((c) => !c.is_noise).length} />
       </div>
 
       {(loading || polling) && (

@@ -734,6 +734,11 @@ export const en: Translations = {
     open: "Open the review",
     toApp: "Go to LiteRev",
   },
+  costs: {
+    about: "about {usd}",
+    titleMeasured: "An estimate: {calls} model call(s) at about {each} each, the average of such calls over the last {days} days on {model}.",
+    titleTypical: "An estimate: {calls} model call(s) at about {each} each, a typical call priced on {model} (too few were made to measure).",
+  },
   scenarios: {
     loading: "Loading scenarios...",
     empty: "No scenarios yet. Run a search to create one.",

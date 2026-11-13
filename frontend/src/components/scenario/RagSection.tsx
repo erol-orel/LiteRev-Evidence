@@ -14,6 +14,7 @@ import {
 import { KeyedDownloadLink } from "../KeyedDownloadLink";
 import { ErrorBox, SectionHeader, SubsetExportMenu } from "./shared";
 import { ArticleIdChip } from "../ArticleIdChip";
+import { CostHint } from "../CostHint";
 
 // ─── Section: RAG ─────────────────────────────────────────────────────────────
 
@@ -443,6 +444,8 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
           >{t("scenarioDetail.rag.ask")}</button>
         )}
       </div>
+      {/* One model call per question. */}
+      <CostHint kind="assistant" calls={1} className="block text-right" />
 
       {error && <ErrorBox message={error} />}
 

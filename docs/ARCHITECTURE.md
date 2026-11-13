@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  68,000 lines of Python in the `api` package, 61 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 268 routes (one per method and path of `main.app.routes`),
+  68,000 lines of Python in the `api` package, 62 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 269 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -644,6 +644,7 @@ for the scripts, tools and tests.
 | `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
 | `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
 | `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |
+| `costs` | what one call of each paid action costs before it is made (`GET /costs/per-call`): the average prompt and answer of that kind's calls over 30 days in `llm_usage` on the model its role answers with now, priced from the ceiling's table, or a typical call when fewer than 20 were metered; the interface multiplies it by the calls a button makes and shows the estimate beside it (`CostHint`) |
 | `admin` | the owner's monitor, limits and memory snapshot (`/admin/monitor`, `/admin/limits`, `/admin/memory/tracemalloc`), the users and their keys, the owners of the scenarios, behind the admin key |
 
 Two rules keep the package cycle-free: a module only imports **from the modules

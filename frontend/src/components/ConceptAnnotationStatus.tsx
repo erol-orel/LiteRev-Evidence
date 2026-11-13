@@ -7,6 +7,7 @@ import type { ConceptGraphData } from "../lib/api";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import { conceptRequestSentence } from "../lib/conceptMap";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
+import { CostHint } from "./CostHint";
 
 /** Where the concept annotation stands: how many relevant articles are not annotated yet, how many
  *  cannot be, and a button to run the pass. Reading the map never starts it: it is paid, and it
@@ -74,6 +75,8 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
           {T("run").replace("{n}", String(missing))}
         </button>
       )}
+      {/* One call per batch of eight articles. */}
+      {canRun && missing > 0 && <CostHint kind="concepts" calls={Math.ceil(missing / 8)} />}
       {canRun && givenUp > 0 && (
         <button type="button" disabled={busy} onClick={() => run(true)} className="text-[11px] underline text-brand-300 hover:text-brand-200 disabled:opacity-50">
           {T("retry")}
