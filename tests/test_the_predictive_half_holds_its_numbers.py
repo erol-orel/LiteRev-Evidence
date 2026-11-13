@@ -418,6 +418,53 @@ def test_a_deleted_demo_is_not_seeded_again(demo_row, monkeypatch, db_conn):
         assert cur.fetchone()[0] == 0
 
 
+def test_a_demo_whose_model_files_are_gone_is_trained_again(demo_row, monkeypatch, db_conn, tmp_path):
+    """Production, 12 November 2026: the demo's files had been written under the old data
+    directory, wiped since, and the monitor failed on it every morning; the seed saw the
+    scenario's row and never wrote them again. Now a boot trains it again, and keeps the
+    scenario as it is."""
+    import demo_seed
+    from api import model_training as MT
+    monkeypatch.setenv("SEED_DEMO_SCENARIO", "1")
+    monkeypatch.setattr(MT, "MODEL_DATA_DIR", tmp_path)
+    trained = []
+
+    def fake_train(repo_root, n_trials=20):
+        trained.append(n_trials)
+        df = pd.DataFrame({"flu_a_load": [1.0, 2.0], "flu_b_load": [0.1, 0.2]})
+        return df, demo_seed.demo_model_spec(), {
+            "pipeline": {"fake": True}, "family": "random_forest", "task_type": "regression",
+            "metric": "r2", "metrics": {"r2": 0.5}, "best_params": {}, "feature_importances": []}
+    monkeypatch.setattr(demo_seed, "train_demo", fake_train)
+
+    def active():
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT r.id, r.artifact_path, d.stored_path FROM scenario_model_run r "
+                        "JOIN scenario_model_dataset d ON d.id = r.dataset_id "
+                        "WHERE r.scenario_id = %s AND r.is_active", (demo_row,))
+            return cur.fetchall()
+
+    # The row is there, no model: trained, and the scenario kept as it was.
+    main._seed_demo_scenarios()
+    (run1, art1, data1), = active()
+    assert len(trained) == 1 and os.path.exists(art1) and os.path.exists(data1)
+    assert str(tmp_path) in art1
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT name FROM user_scenarios WHERE id = %s", (demo_row,))
+        assert cur.fetchone()[0] == "Demo"
+        cur.execute("SELECT variables_json->'model_spec'->'outcome'->>'machine_name' FROM scenario_settings "
+                    "WHERE scenario_id = %s", (demo_row,))
+        assert cur.fetchone()[0] == "flu_a_load"
+    # Its files there: nothing is trained again.
+    main._seed_demo_scenarios()
+    assert len(trained) == 1
+    # Its artifact gone: trained again, the old run no longer active.
+    os.remove(art1)
+    main._seed_demo_scenarios()
+    (run2, art2, _), = active()
+    assert len(trained) == 2 and run2 != run1 and os.path.exists(art2)
+
+
 def test_deleting_another_scenario_leaves_no_tombstone(review_scenario):
     assert _client().delete(f"/user-scenarios/{review_scenario}", headers=KEY).status_code == 200
     assert main.has_tombstone(review_scenario) is False

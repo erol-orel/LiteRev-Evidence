@@ -101,6 +101,22 @@ _RUN_INSERT_SQL = """
 """
 
 
+def _demo_model_files_present(conn, sid: str) -> bool:
+    """Do the files of the demo's active model exist: its joblib artifact and its dataset CSV.
+    On 12 November 2026 production's monitor failed on the demo every morning: its files had
+    been written under the old MODEL_DATA_DIR (/opt/literev-api/uploads_datasets), wiped since,
+    and the seed, which saw the scenario's row, never wrote them again."""
+    import os
+    row = conn.execute(text("""
+        SELECT r.artifact_path, d.stored_path
+        FROM scenario_model_run r LEFT JOIN scenario_model_dataset d ON d.id = r.dataset_id
+        WHERE r.scenario_id = :sid AND r.is_active ORDER BY r.id DESC LIMIT 1
+    """), {"sid": sid}).first()
+    if row is None or not row[0] or not os.path.exists(row[0]):
+        return False
+    return not row[1] or os.path.exists(row[1])
+
+
 def _seed_demo_scenarios() -> None:
     """Seed a built-in, model-ready DEMO scenario - a real influenza dataset + a
     freshly trained model - so the real-dataset trial is visible in the scenario
@@ -116,7 +132,11 @@ def _seed_demo_scenarios() -> None:
     Behind a switch, and final once deleted (audit A6-13): `SEED_DEMO_SCENARIO=0` turns
     the seed off, and a demo a user deleted leaves a tombstone (`record_tombstone`, written
     by the DELETE route) that every later boot reads, instead of re-creating the scenario
-    at each start."""
+    at each start.
+
+    Repaired at boot: a demo whose active model's files are gone (a data directory moved or
+    wiped) is trained again and given a new dataset and run, its scenario row, owner and
+    settings kept as they are (`_demo_model_files_present`)."""
     import os
     import joblib
     from datetime import datetime, timezone
@@ -130,11 +150,15 @@ def _seed_demo_scenarios() -> None:
         logger.warning(f"seed demo: import demo_seed failed: {_e}")
         return
     sid = demo_seed.DEMO_SCENARIO_ID
+    repair = False
     try:
         with engine.connect() as conn:
             if conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"), {"id": sid}).first():
-                return  # already seeded → idempotent no-op
-            if has_tombstone(sid, conn=conn):
+                if _demo_model_files_present(conn, sid):
+                    return  # already seeded → idempotent no-op
+                repair = True
+                logger.warning(f"seed demo: the files of {sid}'s model are gone, trained again.")
+            elif has_tombstone(sid, conn=conn):
                 logger.info(f"seed demo: {sid} was deleted by a user, not seeded again.")
                 return
         # Racine du DÉPÔT : ce module a été extrait de main.py, et le chemin est resté
@@ -168,9 +192,10 @@ def _seed_demo_scenarios() -> None:
         summary = {k: v for k, v in result.items()
                    if k not in ("metrics", "best_params", "feature_importances")}
         with engine.begin() as conn:
-            if conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"), {"id": sid}).first():
+            if not repair and conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"), {"id": sid}).first():
                 return  # race: seeded by another worker between the checks
-            conn.execute(text("""
+            if not repair:
+                conn.execute(text("""
                 INSERT INTO user_scenarios
                     (id, name, query, mode, filters, result_count, pinned,
                      pipeline_status, pipeline_step, pipeline_progress)
@@ -178,11 +203,14 @@ def _seed_demo_scenarios() -> None:
                      'done', 'done', 100)
                 ON CONFLICT (id) DO NOTHING
             """), {"id": sid, "name": demo_seed.DEMO_SCENARIO_NAME, "query": demo_seed.DEMO_SCENARIO_QUERY})
-            conn.execute(text("""
+            # A repair keeps the settings the demo has, and writes them only where none are.
+            on_conflict = ("NOTHING" if repair else
+                           "UPDATE SET variables_json = CAST(:vj AS jsonb), variables_validated = TRUE, "
+                           "updated_at = NOW()")
+            conn.execute(text(f"""
                 INSERT INTO scenario_settings (scenario_id, variables_json, variables_validated, updated_at)
                 VALUES (:sid, CAST(:vj AS jsonb), TRUE, NOW())
-                ON CONFLICT (scenario_id) DO UPDATE
-                    SET variables_json = CAST(:vj AS jsonb), variables_validated = TRUE, updated_at = NOW()
+                ON CONFLICT (scenario_id) DO {on_conflict}
             """), {"sid": sid, "vj": json.dumps(demo_seed.demo_variables_json())})
             conn.execute(text(
                 "UPDATE scenario_model_dataset SET is_active = FALSE WHERE scenario_id = :sid AND is_active = TRUE"
@@ -207,7 +235,7 @@ def _seed_demo_scenarios() -> None:
                    "bp": json.dumps(result.get("best_params", {}), default=str),
                    "fi": json.dumps(result.get("feature_importances", []), default=str),
                    "sj": json.dumps(summary, default=str), "ap": artifact_path})
-        logger.info(f"seed demo scenario {sid} created (family={result.get('family')}, "
+        logger.info(f"seed demo scenario {sid} {'repaired' if repair else 'created'} (family={result.get('family')}, "
                     f"R2={(result.get('metrics') or {}).get('r2')})")
     except Exception as _e:
         logger.warning(f"seed demo scenario skipped: {_e}")
