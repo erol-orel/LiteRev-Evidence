@@ -76,4 +76,4 @@ the dashboard/monitor need - `user_scenarios`, `scenario_settings.variables_json
 an active `scenario_model_dataset` (the real CSV), and an active `scenario_model_run` (the
 joblib artifact). It appears in the scenario list with the model dashboard populated:
 predicted value, alert colour, metrics, hyperparameters and feature importances. The seed is
-best-effort (never blocks or breaks startup) and runs once; delete the scenario to drop it.
+best-effort (never blocks or breaks startup) and runs once; delete the scenario to drop it. A boot that finds the demo's active model files gone (a data directory moved or wiped, as on 12 November 2026) trains it again and gives it a new dataset and run, its scenario row, owner and settings kept.
