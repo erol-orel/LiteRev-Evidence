@@ -247,6 +247,9 @@ export function ScenariosView({
   const renderScenarioCard = (scenario: UserScenario) => {
     const isExpanded = expandedId === scenario.id;
     const hasArticles = scenario.articleCount > 0;
+    // A review shared with this key (api/members.py): it opens and works in it, and leaves
+    // its search, name, folder, pin and deletion to its owner.
+    const owned = (scenario.my_role ?? "owner") === "owner";
 
     return (
       <div key={scenario.id} data-testid="scenario-card" data-scenario-id={scenario.id} className={`rounded-3xl border p-5 shadow-xl transition ${
@@ -267,7 +270,7 @@ export function ScenariosView({
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <ScenarioNameEditor name={scenario.title} headingClassName="text-base font-semibold text-white"
-                onRename={renameScenario ? (name) => renameScenario(scenario.id, name) : undefined} />
+                onRename={renameScenario && owned ? (name) => renameScenario(scenario.id, name) : undefined} />
               {/* One style for every cluster: the colours were keyed on French names that no
                   cluster the server sends has ever carried. */}
               <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs font-medium text-forest-400">
@@ -290,6 +293,18 @@ export function ScenariosView({
                   {t("scenarioDetail.page.kindReview")}
                 </span>
               )}
+              {!owned && (
+                <span data-testid="shared-with-me" className="rounded-full border border-brand-500/25 bg-brand-500/10 px-2 py-0.5 text-xs text-brand-300">
+                  {t("members.sharedBy")
+                    .replace("{owner}", scenario.owner_name || t("members.ownerUnnamed"))
+                    .replace("{role}", t(`members.role.${scenario.my_role}`))}
+                </span>
+              )}
+              {owned && (scenario.members ?? 0) > 0 && (
+                <span data-testid="shared-count" className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-muted">
+                  {t("members.sharedWith").replace("{n}", String(scenario.members))}
+                </span>
+              )}
             </div>
             <p className="mt-1 text-sm leading-5 text-forest-400 line-clamp-2">
               {/* Every facet and every AND/OR in view: a pasted first facet of thousands of
@@ -307,7 +322,7 @@ export function ScenariosView({
             >
               {t("scenarios.detailPage")}
             </button>
-            {onPopulateUserScenario && (
+            {owned && onPopulateUserScenario && (
               // Busy until the server has answered the launch: the spinner came back
               // at once, before the request had even left, and a refused launch said
               // nothing.
@@ -318,20 +333,20 @@ export function ScenariosView({
                 {cardAction.busyOn(scenario.id) ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
               </button>
             )}
-            {onReplaySearch && (
+            {owned && onReplaySearch && (
               <button type="button" onClick={(e) => { e.stopPropagation(); const saved = savedSearches.find(ss => ss.id === scenario.id); if (saved) onReplaySearch(saved); }}
                 className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-muted hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")} aria-label={t("scenarios.replaySearchTooltip")}>↻</button>
             )}
-            {duplicateScenario && (
+            {owned && duplicateScenario && (
               <button type="button" onClick={(e) => { e.stopPropagation(); setDuplicatingId(scenario.id); }}
                 className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition"
                 title={t("scenarios.duplicateTooltip")} aria-label={t("scenarios.duplicateTooltip")}><Copy size={11} /></button>
             )}
-            {onAssignFolder && (
+            {owned && onAssignFolder && (
               <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(scenario.id); }}
                 className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")} aria-label={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
             )}
-            {onTogglePin && (
+            {owned && onTogglePin && (
               <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onTogglePin(scenario.id)); }}
                 disabled={cardAction.busyOn(scenario.id)}
                 className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${scenario.pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-faint hover:text-gold-300 hover:bg-white/10"}`}
@@ -339,7 +354,7 @@ export function ScenariosView({
                 title={scenario.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}
                 aria-label={scenario.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
             )}
-            {onDeleteSearch && (
+            {owned && onDeleteSearch && (
               <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
                 disabled={cardAction.busyOn(scenario.id)}
                 className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>

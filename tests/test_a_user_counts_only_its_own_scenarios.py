@@ -172,8 +172,14 @@ def test_the_condition_for_each_caller():
     assert C.visible_scenarios_sql(None, scenario_id="ars.scenario_id") == ("TRUE", {})
     assert C.visible_scenarios_sql(alice, owner="us.owner_user_id") == (
         "us.owner_user_id = :visible_uid", {"visible_uid": A})
+    # With the row's scenario id named, the reviews shared with the key count too (a folder,
+    # which is its owner's alone, names none).
+    assert C.visible_scenarios_sql(alice, owner="us.owner_user_id", id_column="us.id") == (
+        "(us.owner_user_id = :visible_uid OR us.id IN "
+        "(SELECT m.scenario_id FROM scenario_members m WHERE m.user_id = :visible_uid))", {"visible_uid": A})
     sql, params = C.visible_scenarios_sql(alice, scenario_id="ars.scenario_id", param="p")
-    assert sql == "ars.scenario_id IN (SELECT id FROM user_scenarios WHERE owner_user_id = :p)"
+    assert sql == ("ars.scenario_id IN (SELECT id FROM user_scenarios WHERE owner_user_id = :p "
+                   "UNION ALL SELECT m.scenario_id FROM scenario_members m WHERE m.user_id = :p)")
     assert params == {"p": A}
     for bad in ({}, {"owner": "a", "scenario_id": "b"}):
         with pytest.raises(ValueError):

@@ -195,10 +195,14 @@ def access_me(request: Request) -> dict[str, Any]:
 
     `previews`: the parts of the interface this key tries before everyone (`caller_previews`):
     every one for the master key, those the admin panel switched on for a user key. The server
-    serves every key the same routes whatever they are."""
+    serves every key the same routes whatever they are.
+
+    `guest`: a key made by accepting an invitation (api/members.py), which works inside the
+    reviews it was invited to and starts none of its own. Its role in each review is on the
+    review's card (`my_role`)."""
     caller = caller_of(request)
     return {"role": caller_role(caller), "kind": caller.kind, "read_only": bool(caller.read_only),
-            "name": caller.name, "previews": list(caller_previews(caller))}
+            "name": caller.name, "previews": list(caller_previews(caller)), "guest": bool(caller.guest)}
 
 
 @app.get("/llm-usage")

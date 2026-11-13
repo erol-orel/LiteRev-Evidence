@@ -462,7 +462,7 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
     or `error` instead of `done`. The retrieval and the prompt are the shared ones
     (`retrieve`, `prompt_blocks`): the papers a reviewer included come first."""
     # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
-    require_scenario_access(request, payload.scenario_id)
+    require_scenario_access(request, payload.scenario_id, need="review")
     from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI
 
     question = payload.question.strip()

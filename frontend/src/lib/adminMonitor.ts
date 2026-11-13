@@ -400,6 +400,13 @@ export interface ApiUser {
   last_used_at: string | null;
   revoked_at: string | null;
   scenarios: number;
+  /** A key made by accepting an invitation to a review (api/members.py): it works inside the
+   *  reviews it was invited to. */
+  guest?: boolean;
+  /** Who invited it, for a key made by an invitation. */
+  invited_by_name?: string | null;
+  /** The reviews it was invited to. */
+  member_of?: number;
 }
 
 export interface ScenarioOwnerRow {

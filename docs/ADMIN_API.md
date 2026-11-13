@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-260 routes (one per method and path), in the modules of the `api` package
+268 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -19,7 +19,8 @@ Below, `$BASE` = the API base and `$KEY` = the admin key.
 
 **Every route needs a key since 31 October 2026**, reads included: `/health` and the signed
 unsubscribe link of the alert digests (`GET`/`POST /alerts/unsubscribe?token=`, whose token is
-its credential) alone answer without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
+its credential) and an invitation to a review (`POST /invitations/preview`, `/invitations/accept`,
+whose token is its credential too) alone answer without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
 
 - the **master key**, the running service's `WRITE_API_KEY` (compared in constant time): it
   sees and does everything, as before;
@@ -32,7 +33,12 @@ its credential) alone answer without one. The key goes in the **`X-API-Key`** he
   A route that acts on the whole server (`/admin/*`, `/llm-usage`, `/living-review/trigger`,
   `/alerts/subscriptions`, ingest, living review) answers 403. The lists and counts over
   several scenarios (the home page, the Stats tab's matrices, the folders, `/activity`) keep
-  its own. A **read-only** user key
+  its own. Since 13 November 2026 a review also has **members**, who join by invitation
+  (`/user-scenarios/{id}/invitations`): a **reviewer** reads it and does its work (screening,
+  the double blind, the review of extracted data, the duplicates, the assistant), a **viewer**
+  reads it as a read-only key would; the rest stays the owner's, 403 (`scenario_role`,
+  `scenario_refusal`). A key made by accepting an invitation without one (`guest`) starts no
+  review of its own. A **read-only** user key
   (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
   that asks a recomputation. A plain GET that would produce on a cache miss what it shows
   (the recommended actions, the variables or the cluster summaries in the other language, the
@@ -44,7 +50,7 @@ key, or a user key on its own scenario*. Without a key, or with a wrong or revok
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned |
+| GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned, reviews joined (`member_of`), and for a key made by an invitation (`guest`) who invited it |
 | POST | `/admin/users` | admin | `{name, email?, read_only?}`: issues a key, returned **once**; a read-only key is refused 403 on every request but a read |
 | POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
 | PUT | `/admin/users/{user_id}/previews` | admin | `{previews: [...]}`: the parts of the interface this key tries before everyone (`review_steps`: the review page as seven steps); `[]` switches them off; an unknown preview answers 422, an unknown user 404. The master key sees every preview; `GET /access/me` names a key's previews. Nothing the key may do on the server changes |
@@ -190,6 +196,14 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder (an empty name is refused 422) |
 | POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
+| GET | `/user-scenarios/{id}/members` | open | who works on the review: its owner, its members and their role (`reviewer`, `viewer`), `my_role`, and for the owner the invitations still waiting (never their token); any member reads it |
+| PUT | `/user-scenarios/{id}/members/{user_id}` | ✅ | `{role}`: the owner gives a member another role (422 for a role not `reviewer` or `viewer`, 404 for someone who is not a member) |
+| DELETE | `/user-scenarios/{id}/members/{user_id}` | ✅ | the owner removes a member: the review no longer exists for that key (404) |
+| DELETE | `/user-scenarios/{id}/members/me` | ✅ | a member leaves the review (409 for its owner) |
+| POST | `/user-scenarios/{id}/invitations` | ✅ | `{role, label?, days?}`: the owner invites for a role; the answer carries the token **once** (`lri_...`, kept as its SHA-256), valid `days` (14 by default, 60 at most), used once; 409 past 50 waiting |
+| DELETE | `/user-scenarios/{id}/invitations/{invitation_id}` | ✅ | the owner withdraws an invitation not yet used |
+| POST | `/invitations/preview` | open (invitation token) | `{token}`: the review's name, the role and who invited, before accepting; a used, expired or withdrawn one says only that; a wrong token is a 404 counted against the address like a wrong key |
+| POST | `/invitations/accept` | open (invitation token) | `{token, name?}`: with a user key in `X-API-Key`, the review joins that key's list; without one, `name` is required and the answer carries a new key, **once**, that works only in the reviews it is invited to (`guest`); 409 for the master key and the review's owner, 410 for an invitation used, expired or withdrawn |
 | POST | `/scenarios/{id}/model/monitor/run?lang=` | ✅ | compute the monitor of the scenario's active model now and store it (`model_monitor_runs`; the worker does it once a day at `MODEL_MONITOR_SCHEDULE_AT`); the model tab's read serves the latest stored one with its `computed_at` and the last 30 as `history` |
 | GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
 | GET | `/user-scenarios/{id}/prisma/export?format=svg\|png\|docx&lang=en\|fr` | open | the PRISMA 2020 flow diagram as a file, drawn from this scenario's `/prisma` answer at the same `threshold`: SVG (each number names its field, `data-field`), PNG (matplotlib; 501 `png_unavailable` without it), Word (the picture and the table of its figures) |

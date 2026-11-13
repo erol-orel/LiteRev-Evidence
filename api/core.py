@@ -536,12 +536,18 @@ def _route_path(request: Request) -> str:
 #:    client and has no key. Its token, signed by the server, is its credential, and the
 #:    route keeps its own limits (api/alerts.py, `unsubscribe_by_token`). The keyed
 #:    DELETE on the same path stays behind the gate.
+#:  - an invitation to a review, seen then accepted (api/members.py): the person invited may
+#:    have no key yet. Its token is the credential, a wrong one counts against the address
+#:    like a wrong key (`user_key_failures`), and the accepting route resolves a key sent with
+#:    it itself.
 #: A handler of an open route never reads the caller (`caller_of`): the gate did not set
 #: one. tests/test_an_alert_can_be_left_without_a_key.py pins this list.
 OPEN_ROUTES: tuple[tuple[str | None, str], ...] = (
     (None, "/health"),
     ("GET", "/alerts/unsubscribe"),
     ("POST", "/alerts/unsubscribe"),
+    ("POST", "/invitations/preview"),
+    ("POST", "/invitations/accept"),
 )
 
 
@@ -1111,6 +1117,9 @@ class Caller:
     #: `caller_previews`): what changes is what the interface shows, never what the server
     #: lets the key do.
     previews: tuple[str, ...] = ()
+    #: A key made by accepting an invitation (`api_users.guest`, api/members.py): it works
+    #: inside the reviews it was invited to, and starts nothing of its own (`access_refusal`).
+    guest: bool = False
 
 
 #: The three kinds of key the gate knows, as `GET /access/me` names them (`caller_role`).
@@ -1149,6 +1158,8 @@ _ACCESS_CACHE_TTL_S = 30.0
 _user_keys: dict[str, tuple[float, Caller | None]] = {}
 #: scenario id -> (expiry, owner's id or None).
 _scenario_owners: dict[str, tuple[float, str | None]] = {}
+#: (scenario id, user id) -> (expiry, the user's role in that review or None).
+_member_roles: dict[tuple[str, str], tuple[float, str | None]] = {}
 _access_lock = threading.Lock()
 
 
@@ -1163,10 +1174,12 @@ def new_user_key() -> str:
 
 
 def forget_access_cache() -> None:
-    """After a key is issued or revoked, or a scenario changes hands."""
+    """After a key is issued or revoked, a scenario changes hands, or a review's members
+    change."""
     with _access_lock:
         _user_keys.clear()
         _scenario_owners.clear()
+        _member_roles.clear()
 
 
 def resolve_caller(x_api_key: str | None) -> Caller | None:
@@ -1195,10 +1208,29 @@ def resolve_caller(x_api_key: str | None) -> Caller | None:
         logger.debug(f"resolve_caller: {e}")
         caller = _resolve_caller_without_flag(digest)
     if caller is not None:
-        caller = _replace(caller, previews=_previews_of(caller.user_id))
+        previews, guest = _extras_of(caller.user_id)
+        caller = _replace(caller, previews=previews, guest=guest)
     with _access_lock:
         _user_keys[digest] = (now + _ACCESS_CACHE_TTL_S, caller)
     return caller
+
+
+def _extras_of(user_id: str | None) -> tuple[tuple[str, ...], bool]:
+    """(the previews switched on for a user key, whether the key was made by an invitation),
+    read apart from the key itself, like `_previews_of`: a database without `guest` yet gives
+    no guest, and the key opens as it did."""
+    if not user_id:
+        return (), False
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT previews, guest FROM api_users WHERE id = :id"),
+                               {"id": user_id}).first()
+    except Exception as e:                                   # noqa: BLE001 - no column yet
+        logger.debug(f"_extras_of: {e}")
+        return _previews_of(user_id), False
+    if not row:
+        return (), False
+    return tuple(str(p) for p in (row[0] or ())), bool(row[1])
 
 
 def _previews_of(user_id: str | None) -> tuple[str, ...]:
@@ -1279,26 +1311,102 @@ def actor_name_sql(column: str) -> str:
             f"ELSE (SELECT u.name FROM api_users u WHERE u.id = {column}) END")
 
 
-def caller_owns(caller: Caller, scenario_id: str | None) -> bool:
-    """May this caller read and change this scenario: the master key always, a user key its
-    own. Every scenario is a user scenario, so what a key may read is what it owns."""
-    if caller.kind == "master" or not scenario_id:
-        return caller.kind == "master" or not scenario_id
+# ─── Roles in a review (delivery 2, 13 November 2026) ─────────────────────────────────
+# A review has an owner, reviewers and viewers, and people join by invitation (api/members.py).
+#   owner     the key that made it (`user_scenarios.owner_user_id`): everything, its members
+#             and invitations included; the master key acts as the owner of every review;
+#   reviewer  reads everything, and does the review's work: screening decisions, the double
+#             blind's votes, the review of extracted data, the duplicates, the assistant;
+#   viewer    reads, and spends nothing (as a read-only key does, on this review only).
+# A review's other actions (its search, settings, generations, deletion, members) stay its
+# owner's: a reviewer or a viewer is refused 403 with a sentence saying so.
+SCENARIO_OWNER, SCENARIO_REVIEWER, SCENARIO_VIEWER = "owner", "reviewer", "viewer"
+#: The roles an invitation can give (`scenario_members.role`); the owner is never a row there.
+MEMBER_ROLES: tuple[str, ...] = (SCENARIO_REVIEWER, SCENARIO_VIEWER)
+
+
+def member_role(scenario_id: str, user_id: str) -> str | None:
+    """The role `user_id` was given in this review (`scenario_members`), or None. Kept 30 s,
+    like the owners; a change of members clears it (`forget_access_cache`)."""
+    now = time.time()
+    k = (str(scenario_id), str(user_id))
+    with _access_lock:
+        hit = _member_roles.get(k)
+    if hit and hit[0] > now:
+        return hit[1]
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT role FROM scenario_members WHERE scenario_id = :s AND user_id = :u"),
+                               {"s": k[0], "u": k[1]}).first()
+    except Exception as e:                                   # noqa: BLE001 - no table yet: no member
+        logger.debug(f"member_role: {e}")
+        return None
+    role = row[0] if row and row[0] in MEMBER_ROLES else None
+    with _access_lock:
+        _member_roles[k] = (now + _ACCESS_CACHE_TTL_S, role)
+    return role
+
+
+def scenario_role(caller: Caller, scenario_id: str | None) -> str | None:
+    """This caller's role in this review: `owner` for the master key and the key that made it,
+    the role an invitation gave, or None (the review does not exist for this key)."""
+    if caller.kind == "master":
+        return SCENARIO_OWNER
+    if not scenario_id or not caller.user_id:
+        return None
     exists, owner = scenario_record(str(scenario_id))
-    return exists and owner == caller.user_id
+    if not exists:
+        return None
+    if owner is not None and owner == caller.user_id:
+        return SCENARIO_OWNER
+    return member_role(str(scenario_id), caller.user_id)
 
 
-def require_scenario_access(request: Request | None, scenario_id: str | None) -> None:
-    """For a scenario named in a request BODY (the gate reads paths and query strings only):
-    404 for a user key that does not own it, as if it did not exist (`caller_owns`)."""
+def caller_owns(caller: Caller, scenario_id: str | None) -> bool:
+    """Is this caller the review's owner: the master key always, a user key the reviews it
+    made. What a member may do is `caller_may_open` and `caller_may_review`."""
+    if caller.kind == "master" or not scenario_id:
+        return True
+    return scenario_role(caller, str(scenario_id)) == SCENARIO_OWNER
+
+
+def caller_may_open(caller: Caller, scenario_id: str | None) -> bool:
+    """May this caller open this review: its owner, or any of its members."""
+    if caller.kind == "master" or not scenario_id:
+        return True
+    return scenario_role(caller, str(scenario_id)) is not None
+
+
+def caller_may_review(caller: Caller, scenario_id: str | None) -> bool:
+    """May this caller do this review's work (decide, vote, review, ask): its owner or one of
+    its reviewers, with a key that writes."""
+    if caller.read_only:
+        return False
+    if caller.kind == "master" or not scenario_id:
+        return True
+    return scenario_role(caller, str(scenario_id)) in (SCENARIO_OWNER, SCENARIO_REVIEWER)
+
+
+#: What `require_scenario_access` asks of the caller.
+_NEEDS = {"read": caller_may_open, "review": caller_may_review, "own": caller_owns}
+
+
+def require_scenario_access(request: Request | None, scenario_id: str | None, need: str = "own") -> None:
+    """For a scenario named in a request BODY (the gate reads paths and query strings only).
+    `need` is what the route does with it: `read` (any member), `review` (the owner or a
+    reviewer), `own` (the owner, the default). 404 for a key the review does not exist for, as
+    if it did not exist; 403 for a member whose role does not reach."""
     if not scenario_id:
         return
-    if not caller_owns(caller_of(request), str(scenario_id)):
+    caller = caller_of(request)
+    if not caller_may_open(caller, str(scenario_id)):
         raise HTTPException(status_code=404, detail=say("Scenario not found", "Scénario introuvable"))
+    if not _NEEDS[need](caller, str(scenario_id)):
+        raise HTTPException(status_code=403, detail=role_refusal(scenario_role(caller, str(scenario_id))))
 
 
 def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = None,
-                          scenario_id: str | None = None,
+                          scenario_id: str | None = None, id_column: str | None = None,
                           param: str = "visible_uid") -> tuple[str, dict[str, Any]]:
     """The one condition that keeps, of what a list or a count reads over SEVERAL scenarios,
     the scenarios this caller may see: (SQL to AND into a WHERE or a JOIN, its parameters).
@@ -1306,9 +1414,11 @@ def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = N
     Name the column that says whose a row is: `owner` for a row that carries its owner
     (`user_scenarios.owner_user_id`, `user_scenario_folders.owner_user_id`), or `scenario_id`
     for a row keyed by a scenario (`article_scenarios.scenario_id`). The master key, and the
-    gate turned off, see every scenario ("TRUE"); a user key sees those it owns, and none of
-    another user's, nor those made before the keys (no owner). The shared library is the
-    documents, which this condition never touches.
+    gate turned off, see every scenario ("TRUE"); a user key sees those it owns and those it
+    was invited to (`scenario_members`), and none of another user's, nor those made before the
+    keys (no owner). With `owner`, name the row's scenario id in `id_column` for the reviews
+    shared with the key to count too: a row that is the key's own alone (a folder) leaves it
+    out. The shared library is the documents, which this condition never touches.
 
     Every route that counts or lists over several scenarios at once goes through here, so
     that the rule is written once (`tests/test_a_user_counts_only_its_own_scenarios.py`)."""
@@ -1318,8 +1428,13 @@ def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = N
     if (owner is None) == (scenario_id is None):
         raise ValueError("visible_scenarios_sql: name exactly one of owner= or scenario_id=")
     if owner is not None:
-        return f"{owner} = :{param}", {param: caller.user_id}
-    return (f"{scenario_id} IN (SELECT id FROM user_scenarios WHERE owner_user_id = :{param})",
+        if id_column is None:
+            return f"{owner} = :{param}", {param: caller.user_id}
+        return (f"({owner} = :{param} OR {id_column} IN "
+                f"(SELECT m.scenario_id FROM scenario_members m WHERE m.user_id = :{param}))",
+                {param: caller.user_id})
+    return (f"{scenario_id} IN (SELECT id FROM user_scenarios WHERE owner_user_id = :{param} "
+            f"UNION ALL SELECT m.scenario_id FROM scenario_members m WHERE m.user_id = :{param})",
             {param: caller.user_id})
 
 
@@ -1388,20 +1503,88 @@ def may_spend() -> bool:
     return not _read_only_request.get()
 
 
-def scenario_refusal(caller: Caller, scenario_id: str) -> tuple[int, str] | None:
+#: What a reviewer may change in a review, besides reading it: the path after
+#: `/user-scenarios/{id}` (or `/scenarios/{id}`), by method. Everything else that writes is
+#: the owner's.
+_REVIEWER_WRITES = tuple((m, re.compile(p)) for m, p in (
+    ("POST", r"^/articles/[^/]+/screen$"),
+    ("POST", r"^/articles/[^/]+/extraction/review(?:/bulk)?$"),
+    ("POST", r"^/double-blind/(?:register|decision|decision/change|fulltext/decision)$"),
+    ("POST", r"^/neighbours/duplicates/decision$"),
+    ("POST", r"^/rag$"), ("POST", r"^/questions$"),
+    ("POST", r"^/articles/export$"), ("POST", r"^/subset/(?:export|preview)$"),
+    ("DELETE", r"^/members/me$"),
+))
+#: What a viewer may send besides a read: the exports (read through a POST, for their filters)
+#: and leaving the review.
+_VIEWER_WRITES = tuple((m, re.compile(p)) for m, p in (
+    ("POST", r"^/articles/export$"), ("POST", r"^/subset/(?:export|preview)$"),
+    ("DELETE", r"^/members/me$"),
+))
+
+
+def role_refusal(role: str | None) -> str:
+    """Why a member's request was refused, in the language of the request: what its role
+    lets it do, and who can do the rest."""
+    if role == SCENARIO_VIEWER:
+        return say("You can read this review, not change it: you were invited as a viewer.",
+                   "Vous pouvez lire cette revue, pas la modifier : vous y avez été invité en lecture.")
+    return say("Only the review's owner can do this. As a reviewer, you screen, vote, review the "
+               "extracted data and ask the assistant.",
+               "Seul le propriétaire de la revue peut faire cela. En relecteur, vous triez, votez, "
+               "relisez les données extraites et interrogez l'assistant.")
+
+
+def scenario_refusal(caller: Caller, scenario_id: str, method: str = "GET",
+                     rest: str = "") -> tuple[int, str] | None:
     """The one rule of a scenario's routes, for a key that is not the master's (the master
-    passes before): a scenario is its owner's, and does not exist for anyone else (404)."""
-    exists, owner = scenario_record(scenario_id)
-    if exists and owner is not None and owner == caller.user_id:
+    passes before): a review does not exist (404) for a key that is neither its owner nor one
+    of its members; a member reads it, and changes only what its role allows (`rest` is the
+    path after the scenario's id), 403 otherwise."""
+    role = scenario_role(caller, scenario_id)
+    if role is None:
+        return 404, say("Scenario not found", "Scénario introuvable")
+    if role == SCENARIO_OWNER or method in _READ_METHODS:
         return None
-    return 404, say("Scenario not found", "Scénario introuvable")
+    allowed = _REVIEWER_WRITES if role == SCENARIO_REVIEWER else _VIEWER_WRITES
+    if any(m == method and rx.match(rest) for m, rx in allowed):
+        return None
+    return 403, role_refusal(role)
+
+
+#: The query flags with which a read recomputes what it shows, and pays for it
+#: (`require_api_key_if_forced`, `require_api_key_if_refresh`).
+_RECOMPUTE_FLAGS = ("force_refresh", "refresh")
+
+
+def _asks_recompute(query) -> bool:
+    """Does this request's query string ask a recomputation (`?force_refresh=true`)."""
+    return any(str(query.get(f) or "").strip().lower() in ("1", "true", "yes", "on") for f in _RECOMPUTE_FLAGS)
+
+
+#: What a key made by an invitation may not call among a user key's routes: what starts work
+#: of its own (a review, a folder, a search's helpers, an alert). It works inside the reviews
+#: it was invited to.
+_GUEST_REFUSED = tuple((m, re.compile(p)) for m, p in (
+    ("POST", r"^/user-scenarios$"),
+    ("POST", r"^/user-scenario-folders$"), ("PATCH", r"^/user-scenario-folders/[^/]+$"),
+    ("DELETE", r"^/user-scenario-folders/[^/]+$"),
+    ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
+    ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
+    ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),
+))
+GUEST_REFUSAL = ("A key made by an invitation works inside the reviews it was invited to: "
+                 "it cannot start one of its own.")
+GUEST_REFUSAL_FR = ("Une clé reçue par invitation travaille dans les revues où elle a été "
+                    "invitée : elle n'en commence pas une à elle.")
 
 
 def access_refusal(request: Request) -> tuple[int, str] | None:
     """Why the gate refuses this request, as (status, detail), or None; on a pass, the caller
     goes to `request.state.caller`. 401 without a valid key; for a user key, 404 on a scenario
-    it does not own (a scenario of another user does not exist for it) and 403 on a route that
-    acts on the whole server (`scenario_refusal`)."""
+    it neither owns nor was invited to (a scenario of another user does not exist for it), 403
+    on what its role in a review does not allow (`scenario_refusal`), and 403 on a route that
+    acts on the whole server."""
     ip = client_ip(request)
     if user_key_failures.blocked(ip):
         return 429, say("Too many refused keys; try again later.",
@@ -1418,15 +1601,40 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
         return 403, read_only_refusal()
     not_found = say("Scenario not found", "Scénario introuvable")
     query = request.query_params
+    # A viewer reads its review as a read-only key would, and spends nothing there
+    # (`may_spend`): the caller the route sees says so.
+    viewer = False
     # A scenario named in the query string (a count, a list of batches, an alert subscription):
-    # the key's own, or it does not exist.
+    # one the key owns or was invited to, or it does not exist; a viewer only reads.
     for name in ("scenario_id", "sid"):
         sid = query.get(name)
-        if sid and not caller_owns(caller, sid):
+        if not sid:
+            continue
+        role = scenario_role(caller, sid)
+        if role is None:
             return 404, not_found
+        if role == SCENARIO_VIEWER:
+            if method not in _READ_METHODS:
+                return 403, role_refusal(role)
+            viewer = True
     m = _SCENARIO_PATH.match(path)
     if m and m.group(1) not in _NOT_A_SCENARIO:
-        return scenario_refusal(caller, m.group(1))
+        refused = scenario_refusal(caller, m.group(1), method, path[m.end(1):])
+        if refused is not None:
+            return refused
+        role = scenario_role(caller, m.group(1))
+        # A read that asks a recomputation is a generation, and pays: the review's owner's.
+        if role != SCENARIO_OWNER and _asks_recompute(query):
+            return 403, role_refusal(role)
+        if viewer or role == SCENARIO_VIEWER:
+            request.state.caller = _replace(caller, read_only=True)
+        return None
+    if caller.guest and any(meth == method and rx.match(path) for meth, rx in _GUEST_REFUSED):
+        return 403, say(GUEST_REFUSAL, GUEST_REFUSAL_FR)
+    if viewer:
+        if _asks_recompute(query):
+            return 403, role_refusal(SCENARIO_VIEWER)
+        request.state.caller = _replace(caller, read_only=True)
     if any(meth == method and rx.match(path) for meth, rx in _USER_ROUTES):
         return None
     if query.get("scenario_id") and any(meth == method and rx.match(path)

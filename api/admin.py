@@ -968,6 +968,8 @@ def _user_row(r) -> dict[str, Any]:
     return {"id": r["id"], "name": r["name"], "email": r["email"], "key_prefix": r["key_prefix"],
             "read_only": bool(r.get("read_only")),
             "previews": [p for p in (r.get("previews") or ()) if p in KNOWN_PREVIEWS],
+            "guest": bool(r.get("guest")), "invited_by_name": r.get("invited_by_name"),
+            "member_of": int(r.get("member_of") or 0),
             "created_at": _iso(r["created_at"]), "last_used_at": _iso(r["last_used_at"]),
             "revoked_at": _iso(r["revoked_at"]), "scenarios": int(r.get("scenarios") or 0)}
 
@@ -975,12 +977,15 @@ def _user_row(r) -> dict[str, Any]:
 @app.get("/admin/users", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def list_api_users() -> dict[str, Any]:
     """Every user, its key's first characters (never the key, never its hash), when it was
-    last used, whether it is revoked, and how many scenarios it owns."""
+    last used, whether it is revoked, how many scenarios it owns and how many it was invited
+    to, and, for a key made by an invitation (`guest`), who invited it."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT u.id, u.name, u.email, u.key_prefix, u.read_only, u.previews, u.created_at,
-                   u.last_used_at, u.revoked_at,
-                   (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = u.id) AS scenarios
+                   u.last_used_at, u.revoked_at, u.guest,
+                   (SELECT i.name FROM api_users i WHERE i.id = u.invited_by) AS invited_by_name,
+                   (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = u.id) AS scenarios,
+                   (SELECT count(*) FROM scenario_members m WHERE m.user_id = u.id) AS member_of
             FROM api_users u ORDER BY u.created_at DESC
         """)).mappings().all()
     return {"users": [_user_row(r) for r in rows], "known_previews": list(KNOWN_PREVIEWS)}

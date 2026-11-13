@@ -11,13 +11,14 @@ import { moveFocusAmongTabs } from "../lib/a11y";
 import { ActionError } from "./ActionError";
 import {
   ArrowLeft, Database, FileText, Layers, MessageSquare, RotateCcw, Search, Zap, Radio, BookOpen,
-  Bell, Copy,
+  Bell, Copy, Users,
 } from "lucide-react";
 import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
   type ScenarioDetail,
 } from "../lib/api";
-import { useCanWrite } from "../lib/access";
+import { ScenarioRoleContext, useCanWrite } from "../lib/access";
+import { MembersPanel } from "./scenario/MembersPanel";
 import { PREVIEW_REVIEW_STEPS, usePreview } from "../lib/preview";
 import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
@@ -166,6 +167,8 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   const [detail, setDetail] = useState<ScenarioDetail | null>(null);
   // The copy dialog, opened from the header.
   const [duplicateOpen, setDuplicateOpen] = useState(false);
+  // Who works on the review, and its invitations: opened from the header.
+  const [membersOpen, setMembersOpen] = useState(false);
   // `loading` is the first read of a scenario, the only one that shows the spinner. A change
   // of language read the detail again behind a spinner that replaced the whole page: every tab
   // was unmounted and read everything again, and the page went back to the top (audit A8-11).
@@ -251,7 +254,11 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   // toggle came back on the old nature without a word. A new search is a review (6 November
   // 2026); made predictive, it generates its variables and model spec and its recommended
   // actions at once: the cost is said before the switch, and what started after it.
-  const mayWrite = useCanWrite();
+  // This key's role in the review (api/core.py, `scenario_role`): the page below reads it
+  // (`ScenarioRoleContext`), and what changes the review itself waits for its owner.
+  const myRole = detail?.my_role ?? "owner";
+  const isOwner = myRole === "owner";
+  const mayWrite = useCanWrite() && isOwner;
   const [kindNote, setKindNote] = useState<string | null>(null);
   useEffect(() => { setKindNote(null); }, [scenarioId]);
   const kindAction = useAction(async (k: ScenarioKind) => {
@@ -376,6 +383,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   return (
     // L'interrupteur du cross-encoder, lu une fois dans le détail du scénario, pour toute la
     // page : éteint, aucune section ne montre rien du rerank (lib/crossEncoder.ts).
+    <ScenarioRoleContext.Provider value={myRole}>
     <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
     <ScenarioResourceContext.Provider value={resources}>
     <ScenarioCountsContext.Provider value={countsStore}>
@@ -392,7 +400,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <ScenarioNameEditor as="h2" name={detail.title} headingClassName="text-xl font-semibold text-white"
-              onRename={onRename ? async (name) => {
+              onRename={onRename && isOwner ? async (name) => {
                 const kept = await onRename(name);
                 setDetail((d) => (d ? { ...d, title: kept.title } : d));
               } : undefined} />
@@ -432,7 +440,21 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               <span role="status" data-testid="predictive-steps-note"
                 className="max-w-xl text-[11px] leading-4 text-gold-300/90">{kindNote}</span>
             )}
-            {onDuplicate && (
+            {!isOwner && (
+              <button type="button" onClick={() => setMembersOpen(true)} data-testid="my-role"
+                className="flex items-center gap-1.5 rounded-full border border-brand-500/30 bg-brand-500/10 px-2.5 py-0.5 text-[11px] text-brand-300 hover:bg-brand-500/20"
+                title={t(`members.roleHint.${myRole}`)}>
+                <Users size={11} /> {t("members.sharedAs").replace("{role}", t(`members.role.${myRole}`))}
+              </button>
+            )}
+            {isOwner && stepsPreview.offered && (
+              <button type="button" onClick={() => setMembersOpen(true)} data-testid="share-review"
+                className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition"
+                title={t("members.shareHint")}>
+                <Users size={11} /> {t("members.share")}
+              </button>
+            )}
+            {onDuplicate && isOwner && (
               <button type="button" onClick={() => setDuplicateOpen(true)}
                 className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition"
                 title={t("scenarios.duplicateTooltip")}>
@@ -458,6 +480,11 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
                 ))}
               </div>
             </div>
+          )}
+          {membersOpen && (
+            <MembersPanel scenarioId={scenarioId} scenarioName={detail.title}
+              onClose={() => setMembersOpen(false)}
+              onLeft={() => { setMembersOpen(false); onBack(); }} />
           )}
           {duplicateOpen && onDuplicate && (
             <DuplicateScenarioDialog name={detail.title} onClose={() => setDuplicateOpen(false)}
@@ -545,5 +572,6 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     </ScenarioCountsContext.Provider>
     </ScenarioResourceContext.Provider>
     </CrossEncoderContext.Provider>
+    </ScenarioRoleContext.Provider>
   );
 }

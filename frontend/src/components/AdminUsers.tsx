@@ -154,7 +154,13 @@ export function AdminUsers() {
                   {U("readOnlyBadge")}
                 </span>
               )}
+              {u.guest && (
+                <span className="rounded border border-brand-500/40 px-1.5 text-brand-300" title={U("guestHint")}>
+                  {u.invited_by_name ? U("guestBy", { name: u.invited_by_name }) : U("guestBadge")}
+                </span>
+              )}
               <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
+              {(u.member_of ?? 0) > 0 && <span className="text-white/50">{U("memberOf", { n: u.member_of ?? 0 })}</span>}
               {!u.revoked_at && (
                 <label className="inline-flex items-center gap-1 text-white/70" title={U("previewStepsHint")}>
                   <input type="checkbox" className="accent-brand-500"

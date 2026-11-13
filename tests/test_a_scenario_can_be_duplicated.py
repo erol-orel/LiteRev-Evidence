@@ -326,7 +326,7 @@ def test_a_user_copy_of_a_scenario_filed_in_anothers_folder_is_filed_nowhere(gat
 
 def test_access_me_says_whether_the_key_only_reads(gate):
     assert gate.get("/access/me", headers={"X-API-Key": R_KEY}).json() == {
-        "role": "read_only", "kind": "user", "read_only": True, "name": "Tour", "previews": []}
+        "role": "read_only", "kind": "user", "read_only": True, "name": "Tour", "previews": [], "guest": False}
     assert gate.get("/access/me", headers={"X-API-Key": A_KEY}).json()["read_only"] is False
     assert gate.get("/access/me", headers={"X-API-Key": MASTER}).json()["kind"] == "master"
     assert gate.get("/access/me").status_code == 401

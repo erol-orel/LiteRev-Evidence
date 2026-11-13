@@ -459,7 +459,7 @@ def get_corpus_stats_by_year_named(request: Request = None) -> dict[str, Any]:
     now (`visible_scenarios_sql`), rebuilt from the cached rows; the scenarios of the other
     users, and those of the master key, are not in its answer at all."""
     cached = DASHBOARD_CACHE.get("by_year_named", _compute_stats_by_year_named)
-    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id")
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id", id_column="id")
     if visible == "TRUE":
         return cached["payload"]
     with engine.connect() as conn:

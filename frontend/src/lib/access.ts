@@ -1,5 +1,5 @@
-import { useEffect, useSyncExternalStore } from "react";
-import { fetchKeyAccess, type KeyAccess } from "./api";
+import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
+import { fetchKeyAccess, type KeyAccess, type ScenarioRole } from "./api";
 
 // What the key in hand may do, asked once per page load (GET /access/me) and read by every
 // button that writes. Inside the app a key is always set (the access key screen stands in front
@@ -15,7 +15,7 @@ export type KeyRole = "master" | "user" | "read_only";
 /** Where the answer stands: not asked or on its way, known, or failed (network, old server). */
 export type KeyAccessState =
   | { status: "pending"; role: null }
-  | { status: "known"; role: KeyRole; previews?: readonly string[] }
+  | { status: "known"; role: KeyRole; previews?: readonly string[]; guest?: boolean }
   | { status: "failed"; role: null };
 
 const PENDING: KeyAccessState = { status: "pending", role: null };
@@ -55,7 +55,7 @@ export function loadKeyAccess(): Promise<KeyAccessState> {
   asked ??= Promise.resolve().then(() => fetchKeyAccess()).then(
     (a) => {
       const role = roleOf(a);
-      if (role) return settle({ status: "known", role, previews: previewsOf(a) });
+      if (role) return settle({ status: "known", role, previews: previewsOf(a), guest: a?.guest === true });
       asked = null;
       return settle({ status: "failed", role: null });
     },
@@ -75,8 +75,8 @@ export function forgetKeyAccess(): void {
 
 /** Sets the answer without asking the server: the tests of the buttons, which then need no
  *  `/access/me` among the calls they count. */
-export function primeKeyAccess(role: KeyRole, previews: readonly string[] = []): void {
-  const next = settle({ status: "known", role, previews });
+export function primeKeyAccess(role: KeyRole, previews: readonly string[] = [], guest = false): void {
+  const next = settle({ status: "known", role, previews, guest });
   asked = Promise.resolve(next);
 }
 
@@ -154,7 +154,36 @@ export function useKeyAccess(): KeyAccessState {
  *  built-in scenarios, which every key read and only the master changed, were removed on
  *  7 November 2026, and the context that told a page so went with them. */
 export function useCanWrite(): boolean {
-  return canWriteIn(useKeyAccess());
+  // Inside a review, a viewer's key writes nothing there, whatever it may do elsewhere.
+  const role = useContext(ScenarioRoleContext);
+  return canWriteIn(useKeyAccess()) && role !== "viewer";
+}
+
+/** The role of the key in the review the page shows (`UserScenario.my_role`), provided by the
+ *  scenario's page; null outside a review. A reviewer writes the review's work (its decisions,
+ *  votes, extraction review), and the server refuses it the rest with a sentence saying so; a
+ *  viewer writes nothing there (`useCanWrite`). */
+export const ScenarioRoleContext = createContext<ScenarioRole | null>(null);
+
+export function useScenarioRole(): ScenarioRole | null {
+  return useContext(ScenarioRoleContext);
+}
+
+/** Whether the key owns the review the page shows (or no review is shown): what its search,
+ *  settings, generations, members and deletion wait for. */
+export function useIsScenarioOwner(): boolean {
+  const role = useContext(ScenarioRoleContext);
+  return role === null || role === "owner";
+}
+
+/** Whether the server has said the key was made by an invitation: it works inside the reviews
+ *  it was invited to, and starts none of its own (no new search). */
+export function isGuestIn(s: KeyAccessState): boolean {
+  return s.status === "known" && s.guest === true;
+}
+
+export function useIsGuest(): boolean {
+  return isGuestIn(useKeyAccess());
 }
 
 /** Whether this key tries the preview `name` (lib/preview.ts names them). */

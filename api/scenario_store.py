@@ -1570,6 +1570,9 @@ SCENARIO_CHILD_TABLES = (
     "fulltext_screening",
     "alert_subscriptions",
     "situation_report_scenarios",
+    # The review's members and its invitations (api/members.py).
+    "scenario_members",
+    "scenario_invitations",
     # Les décisions sur les observations extraites, propres au scénario depuis le
     # 4 novembre 2026 (api/extraction_review.py) : elles partent avec lui.
     "extraction_review",
@@ -1656,6 +1659,9 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "scenario_model_run": "never",
     # A person's email subscription to the original's alerts.
     "alert_subscriptions": "never",
+    # A copy is its maker's own review: the original's members and invitations stay with it.
+    "scenario_members": "never",
+    "scenario_invitations": "never",
     # The undo journal of a title + DOI merge: the copy's links are already the merged ones.
     "document_merge_link_log": "never",
     # A bulk exclusion's batch and the prior state it can restore are the original's own

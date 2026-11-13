@@ -17,8 +17,9 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
-from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger, redact_keys,
-                   require_api_key, register_job_registry, say, visible_scenarios_sql)
+from .core import (SCENARIO_OWNER, _msg, _norm_lang, app, caller_of, client_ip, engine, logger,
+                   redact_keys, require_api_key, register_job_registry, say, scenario_role,
+                   visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
     CORPUS_IDS_MAX,
@@ -276,6 +277,34 @@ def _ensure_user_scenarios_table() -> None:
             # Les aperçus qu'une clé essaie avant tout le monde (api/core.py, `KNOWN_PREVIEWS`) :
             # ce que l'interface montre, jamais ce que le serveur permet.
             "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS previews TEXT[] NOT NULL DEFAULT '{}'",
+            # Les rôles d'une revue (api/core.py, `scenario_role` ; api/members.py) : une clé
+            # reçue par invitation (`guest`) ne travaille que dans les revues où elle est
+            # invitée, et garde qui l'a invitée.
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS guest BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS invited_by VARCHAR(40)",
+            """CREATE TABLE IF NOT EXISTS scenario_members (
+                scenario_id  VARCHAR(40)  NOT NULL,
+                user_id      VARCHAR(40)  NOT NULL,
+                role         VARCHAR(16)  NOT NULL CHECK (role IN ('reviewer', 'viewer')),
+                added_by     VARCHAR(40),
+                created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (scenario_id, user_id)
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_scenario_members_user ON scenario_members (user_id)",
+            """CREATE TABLE IF NOT EXISTS scenario_invitations (
+                id           BIGSERIAL    PRIMARY KEY,
+                scenario_id  VARCHAR(40)  NOT NULL,
+                token_hash   CHAR(64)     NOT NULL UNIQUE,
+                role         VARCHAR(16)  NOT NULL CHECK (role IN ('reviewer', 'viewer')),
+                label        VARCHAR(120),
+                created_by   VARCHAR(40),
+                created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                expires_at   TIMESTAMPTZ  NOT NULL,
+                accepted_by  VARCHAR(40),
+                accepted_at  TIMESTAMPTZ,
+                revoked_at   TIMESTAMPTZ
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_scenario_invitations_scenario ON scenario_invitations (scenario_id)",
         )
         # Cache PERSISTANT des stratégies booléennes : même requête (clé normalisée) →
         # MÊME booléen, de façon déterministe, à travers les requêtes, les redémarrages
@@ -882,14 +911,14 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
     qu'elle supprimait des lignes : voir `_purge_duplicate_searches`, qui s'exécute
     maintenant à la création.
 
-    THREE statements, whatever the number of scenarios: the rows, the decisions and the
-    models (`_scenario_card_extras`). The article count is the stored one: the list
+    THREE statements, whatever the number of scenarios: the rows (with who shares each,
+    api/members.py), the decisions and the models (`_scenario_card_extras`). The article count is the stored one: the list
     aggregated every link of every scenario, joined to the documents, on each page open,
     and then ran two more queries per scenario (audit A4-18)."""
     # Une clé d'utilisateur ne voit que ses scénarios ; la clé maîtresse, tous (api/core.py,
     # `visible_scenarios_sql`). Les décisions et les modèles des cartes sont lus pour ces
     # scénarios-là seulement, et non pour tous ceux du serveur.
-    visible, vparams = visible_scenarios_sql(request, owner="us.owner_user_id")
+    visible, vparams = visible_scenarios_sql(request, owner="us.owner_user_id", id_column="us.id")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT
@@ -900,14 +929,39 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
                 {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
-                us.sub_queries, us.combinator
+                us.sub_queries, us.combinator,
+                -- Who shares it (api/members.py): read here, not in a statement of its own.
+                us.owner_user_id AS _owner_id,
+                (SELECT ou.name FROM api_users ou WHERE ou.id = us.owner_user_id) AS _owner_name,
+                (SELECT COALESCE(json_object_agg(m.user_id, m.role), '{{}}'::json)
+                   FROM scenario_members m WHERE m.scenario_id = us.id) AS _members
             FROM user_scenarios us
             WHERE {visible}
             ORDER BY us.pinned DESC, us.created_at DESC
         """), {"new_hours": relaunch_new_scenario_hours(), **vparams}).mappings().all()
         decided, models = _scenario_card_extras(
             conn, None if visible == "TRUE" else [str(r["id"]) for r in rows])
-    return [_user_scenario_card(dict(r), decided, models) for r in rows]
+    caller = caller_of(request)
+    return [_with_role(_user_scenario_card(dict(r), decided, models), dict(r), caller) for r in rows]
+
+
+def _with_role(card: dict[str, Any], row: dict[str, Any], caller) -> dict[str, Any]:
+    """The card as this caller reads it: its role in the review (`my_role`), how many people it
+    is shared with, and, for a review shared with it, its owner's name and no folder (the
+    folder is its owner's, which the member does not see). Never the members' ids."""
+    members = row.get("_members") or {}
+    if isinstance(members, str):
+        members = json.loads(members)
+    card["members"] = len(members)
+    owner_id = row.get("_owner_id")
+    if caller.kind == "master" or (owner_id and owner_id == caller.user_id):
+        card["my_role"] = SCENARIO_OWNER
+        return card
+    card["my_role"] = members.get(caller.user_id or "") or SCENARIO_OWNER
+    if card["my_role"] != SCENARIO_OWNER:
+        card["owner_name"] = row.get("_owner_name")
+        card["folder_id"] = None
+    return card
 
 
 @app.post("/user-scenarios", status_code=201)
@@ -1564,7 +1618,8 @@ def delete_folder(folder_id: str, request: Request = None,
 # ── Detail (compatible ScenarioDetail frontend) ───────────────────────────────
 
 @app.get("/user-scenarios/{scenario_id}/detail")
-def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dict[str, Any]:
+def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None),
+                             request: Request = None) -> dict[str, Any]:
     """
     Retourne les informations enrichies d'un scénario utilisateur au format ScenarioDetail.
     Compatible avec ScenarioDetailPage (boolean_queries, nl_queries, corpus_stats, etc.)
@@ -1646,6 +1701,8 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
         "mode": row["mode"],
         "kind": normalise_kind(row.get("kind")),
         "capabilities": sorted(capabilities_for(row.get("kind"))),
+        # This key's role in the review (api/core.py, `scenario_role`): what the page shows it.
+        "my_role": scenario_role(caller_of(request), scenario_id) or SCENARIO_OWNER,
         "filters": row.get("filters") or {},
         "pinned": bool(row.get("pinned", False)),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
@@ -2933,8 +2990,9 @@ def get_activity(request: Request = None) -> dict[str, Any]:
     failed / error, marqués interrompus, pour un scénario existant, qui sort donc d'ici
     (cf. schema_boot._relaunch_orphans)."""
     from datetime import datetime as _dt, timezone as _tz
-    # Une clé d'utilisateur : ses scénarios seulement (api/core.py, `visible_scenarios_sql`).
-    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id")
+    # Une clé d'utilisateur : ses scénarios et ceux où elle est invitée (api/core.py,
+    # `visible_scenarios_sql`).
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id", id_column="id")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT id, name, query, pinned, populate_status, pipeline_status, pipeline_step,
