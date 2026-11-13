@@ -14,6 +14,7 @@ import { pauseReasonText } from "../lib/llmPause";
 import { SelectionBar } from "./SelectionBar";
 import { CrosstabPanel } from "./CrosstabPanel";
 import { ExportButton } from "./ExportButton";
+import { CostHint } from "./CostHint";
 
 /** Le registre des variables d'intérêt : ce que cette revue demande à CHAQUE article, en une
  *  seule liste, compté sur tout le sous-ensemble pertinent.
@@ -199,6 +200,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
               className="rounded-lg border border-gold-400/40 bg-gold-500/20 px-2.5 py-1 text-[11px] font-semibold text-gold-100 hover:bg-gold-500/30 disabled:opacity-40">
               {T("gapAsk").replace("{papers}", gap.n_papers_missing_a_variable.toLocaleString())}
             </button>
+            <CostHint kind="extraction" calls={gap.n_calls_estimate ?? 0} />
             {askNote && <span className="text-[10.5px] text-gold-200">{askNote}</span>}
           </div>
         </div>

@@ -10,6 +10,7 @@ import {
 } from "../../../lib/api";
 import { useCanWrite } from "../../../lib/access";
 import { unitLabel } from "../sharedValues";
+import { CostHint } from "../../CostHint";
 
 /** How a parameter was pooled, said beside its value: a random-effects meta-analysis (its
  *  studies, scale, heterogeneity, prediction interval and the quality sensitivity analysis),
@@ -137,6 +138,7 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
           </p>
         </div>
         {mayWrite ? (
+          <span className="flex shrink-0 items-center gap-2">
           <button
             onClick={run}
             disabled={running}
@@ -144,6 +146,8 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
           >
             {running ? t("common.loadingEllipsis") : t("scenarioDetail.epiParams.recompute")}
           </button>
+          <CostHint kind="epi_parameters" calls={cands?.n_candidates ?? 0} />
+          </span>
         ) : (
           <span className="shrink-0 max-w-[220px] text-right text-[10px] leading-4 text-faint">
             {t("scenarioDetail.epiParams.needsKey")}

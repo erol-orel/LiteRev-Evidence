@@ -18,6 +18,7 @@ import {
 import { useCanWrite } from "../../lib/access";
 import { SectionHeader } from "./shared";
 import { DEFAULT_SIMILARITY_THRESHOLD } from "./sharedValues";
+import { CostHint } from "../CostHint";
 
 // ─── Section: Queries ─────────────────────────────────────────────────────────
 
@@ -285,6 +286,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                     ? t("scenarioDetail.queries.scoringQuestionRegenerate")
                     : t("scenarioDetail.queries.scoringQuestionGenerate")}
               </button>
+              <CostHint kind="scoring_question" calls={1} />
               <button
                 type="button"
                 disabled={qSaving}
@@ -518,6 +520,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
           >
             {strategyLoading ? <Loader2 size={10} className="animate-spin inline" /> : t("scenarioDetail.queries.reloadStrategy")}
           </button>
+          <CostHint kind="search_strategy" calls={1} />
         </div>
         {strategyError && <p className="text-xs text-rose-400">{strategyError}</p>}
         {strategyLoading && !strategy && (

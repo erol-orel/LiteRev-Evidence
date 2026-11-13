@@ -735,6 +735,11 @@ export const fr = {
     open: "Ouvrir la revue",
     toApp: "Aller à LiteRev",
   },
+  costs: {
+    about: "environ {usd}",
+    titleMeasured: "Une estimation : {calls} appel(s) au modèle à environ {each} chacun, la moyenne de tels appels sur les {days} derniers jours avec {model}.",
+    titleTypical: "Une estimation : {calls} appel(s) au modèle à environ {each} chacun, un appel typique au prix de {model} (trop peu ont été faits pour le mesurer).",
+  },
   scenarios: {
     loading: "Chargement des scénarios...",
     empty: "Aucun scénario pour l'instant. Lancez une recherche pour en créer un.",

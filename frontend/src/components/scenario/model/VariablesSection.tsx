@@ -23,6 +23,7 @@ import { pollJob, type PollHandle } from "../../../lib/poll";
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { ArticleSourceLink, ErrorBox, MoreList, SectionHeader } from "../shared";
 import { specKey, useDataConnectors } from "../sharedValues";
+import { CostHint } from "../../CostHint";
 
 // Familles sélectionnables (alignées sur model_trainer + _ALGO_FAMILIES côté API).
 // prophet/sarimax = prévision de série temporelle (nécessite une colonne date).
@@ -487,6 +488,7 @@ export function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: 
           {llmGenerating ? (<Loader2 size={11} className="animate-spin" />) : (<Brain size={11} />)}
           {t("scenarioDetail.variables.generateFromPico")}
         </button>
+        <CostHint kind="variables" calls={1} />
         {llmGenStatus && (
           <span className="text-[10px] text-gold-400 flex items-center gap-1">
             <Loader2 size={10} className="animate-spin" />{llmGenStatus}

@@ -1465,6 +1465,8 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     # The Stats tab reads this list over every scenario: its handler keeps a user key's own
     # (`visible_scenarios_sql`).
     ("GET", r"^/corpus/stats/by-year/named$"),
+    # The price of one call of each paid action, shown beside its button (api/costs.py).
+    ("GET", r"^/costs/per-call$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.

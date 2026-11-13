@@ -7148,3 +7148,33 @@ export async function acceptInvitation(token: string, opts: { name?: string; wit
   if (!r.ok) throw await fail(r);
   return r.json();
 }
+
+// ─── What a paid action costs before it runs (api/costs.py) ──────────────────────────────
+
+/** The kinds of paid call the interface prices (api/costs.py, `CALL_KINDS`). */
+export type CallKind =
+  | "extraction" | "epi_parameters" | "concepts" | "cluster_summary" | "brief" | "actions"
+  | "variables" | "assistant" | "search_strategy" | "scoring_question" | "codebook_read" | "pico";
+
+export interface CallPrice {
+  /** One call, in dollars; null when the model's price is unknown. */
+  usd: number | null;
+  /** `measured`: the average of the calls of that kind over the window on this model;
+   *  `typical`: too few were metered, a typical call priced on this model. */
+  basis: "measured" | "typical";
+  calls_measured: number;
+  model: string;
+  role: string;
+}
+
+export interface CallPrices {
+  provider: string;
+  window_days: number;
+  kinds: Partial<Record<CallKind, CallPrice>>;
+}
+
+export async function fetchCallPrices(): Promise<CallPrices> {
+  const r = await safeFetch(`${API_BASE_URL}/costs/per-call`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}

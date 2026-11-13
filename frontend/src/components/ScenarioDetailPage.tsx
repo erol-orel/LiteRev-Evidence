@@ -9,6 +9,7 @@ import { CrossEncoderContext, crossEncoderOnIn } from "../lib/crossEncoder";
 import { useAction } from "../lib/useAction";
 import { moveFocusAmongTabs } from "../lib/a11y";
 import { ActionError } from "./ActionError";
+import { CostHint } from "./CostHint";
 import {
   ArrowLeft, Database, FileText, Layers, MessageSquare, RotateCcw, Search, Zap, Radio, BookOpen,
   Bell, Copy, Users,
@@ -434,6 +435,11 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
                   </button>
                 ))}
               </div>
+            )}
+            {/* Making a review predictive writes its variables and model spec and its
+                recommended actions: two model calls, priced before the switch. */}
+            {detail.kind === "review" && mayWrite && (
+              <CostHint parts={[{ kind: "variables", calls: 1 }, { kind: "actions", calls: 1 }]} />
             )}
             <ActionError error={kindAction.error} />
             {kindNote && (

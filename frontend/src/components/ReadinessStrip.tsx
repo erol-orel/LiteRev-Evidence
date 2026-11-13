@@ -9,6 +9,7 @@ import { useCanWrite } from "../lib/access";
 import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
 import { outputsShown, useCrossEncoderOn } from "../lib/crossEncoder";
 import { pollJob, type PollHandle } from "../lib/poll";
+import { CostHint, type CostPart } from "./CostHint";
 
 const REBUILD_POLL_MS = 4000;
 
@@ -120,6 +121,14 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
     (o) => data.todo.includes(o.key) && o.shape === "artefact");
   const free = todoArtefacts.filter((o) => o.cost === "free").length;
   const calls = todoArtefacts.filter((o) => o.cost === "one_call").length;
+  // What those calls are, for their price (api/costs.py): the clustering's are one summary per
+  // theme, about a dozen.
+  const callParts: CostPart[] = todoArtefacts.filter((o) => o.cost === "one_call").flatMap((o): CostPart[] =>
+    o.key === "brief_report" ? [{ kind: "brief", calls: 1 }]
+    : o.key === "clustering" ? [{ kind: "cluster_summary", calls: 12 }]
+    : o.key === "actions" ? [{ kind: "actions", calls: 1 }]
+    : o.key === "variables" ? [{ kind: "variables", calls: 1 }]
+    : []);
   // Le PRIX d'une passe par article est son MANQUE, pas la taille du corpus : un article
   // déjà lu ne l'est pas deux fois. Dire « lit chaque article » d'une carte des concepts
   // à laquelle il manque neuf articles sur 881 dissuade de presser un bouton qui coûte
@@ -240,6 +249,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                     .replace("{calls}", String(calls))}
                 </button>
               )}
+              {calls > 0 && <CostHint parts={callParts} />}
               {priced > 0 && (
                 <span className="text-[10px] text-muted">
                   {T("rebuild.perPaper").replace("{n}", String(priced))

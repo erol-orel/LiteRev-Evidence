@@ -27,6 +27,7 @@ import { KeyedDownloadLink } from "./KeyedDownloadLink";
 import { ArticleIdChip } from "./ArticleIdChip";
 import { ItemExportMenu } from "./ItemExportMenu";
 import { pollJob } from "../lib/poll";
+import { CostHint } from "./CostHint";
 
 const PAGE = 100;
 const POLL_MS = 4000;
@@ -346,6 +347,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
               {T("scoresStale").replace("{date}", formatDate(status.scores_stale_since, lang, DATE_TIME))}
             </span>
           ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && mayWrite ? (
+            <span className="flex items-center gap-2">
             <button onClick={() => run()}
               className="flex items-center gap-1.5 rounded-xl border border-brand-500/40 bg-brand-500/15 px-3 py-1.5 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition">
               <Sparkles size={12} />
@@ -357,6 +359,9 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                   ? T("runPending").replace("{n}", String(status.n_pending))
                   : T("runWaiting").replace("{n}", String(status.n_waiting_fulltext ?? 0))}
             </button>
+            {/* One call per article read: those pending, and those waiting for their full text. */}
+            <CostHint kind="extraction" calls={status.n_pending + (status.n_waiting_fulltext ?? 0)} />
+            </span>
           ) : status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0 ? (
             <span className="text-[10px] text-muted">{T("runNeedsKey")}</span>
           ) : (
@@ -413,9 +418,12 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             )}
             {/* Once the cause of the failures is fixed, they can be tried again. */}
             {!status.running && mayWrite && (
-              <button onClick={() => run(true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
-                {T("retryGivenUp")}
-              </button>
+              <>
+                <button onClick={() => run(true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
+                  {T("retryGivenUp")}
+                </button>
+                <CostHint kind="extraction" calls={status.n_given_up} className="ml-1.5" />
+              </>
             )}
           </p>
         )}
