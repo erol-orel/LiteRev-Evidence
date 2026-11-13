@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CorpusCounts, ScenarioOutput } from "./api";
-import { nextPlace, placeStates, screeningState } from "./stepStates";
+import { nextPlace, placeStates, screeningState, updatesState } from "./stepStates";
+import type { LivingReviewStatus } from "./api";
 
 // Where each step of the seven-step review stands, read from the scenario's outputs and the
 // corpus counts the page already has (delivery 2).
@@ -54,6 +55,20 @@ describe("the state of each step", () => {
     expect(placeStates(null, COUNTS).search).toEqual({ state: "done" });
     expect(placeStates(null, { ...COUNTS, total: 0 }).search).toEqual({ state: "todo" });
     expect(placeStates(null, null)).toEqual({});
+  });
+
+  it("says whether the review is watched, its next run, or why not", () => {
+    const base = { scenario_id: "s", covered: true, reason: null, reason_text: null,
+      schedule: { enabled: true, at: "00:00", days: 1 }, next_run_at: "2026-11-14T23:00:00Z", last_run: null,
+      runs: [], alerts: { schedule: { enabled: true, at: "07:10" }, last_run: null, next_run_at: null } } as unknown as LivingReviewStatus;
+    expect(updatesState(base)).toEqual({ state: "done", words: { key: "updatesOn", vars: { when: "2026-11-14T23:00:00Z" } } });
+    expect(updatesState({ ...base, covered: false, reason: "no_owner", reason_text: "no address subscribed" }))
+      .toEqual({ state: "todo", words: { key: "updatesOff", vars: { why: "no address subscribed" } } });
+    expect(updatesState({ ...base, last_run: { state: "error" } as LivingReviewStatus["last_run"] }))
+      .toEqual({ state: "todo", words: { key: "updatesFailed" } });
+    expect(updatesState(null)).toBeNull();
+    // A review not watched while everything else is done: watching it is the next step.
+    expect(nextPlace(placeStates(null, null, { ...base, covered: false }))).toBe("updates");
   });
 
   it("points at the first step to do, under way or out of date, in the order of the review", () => {
