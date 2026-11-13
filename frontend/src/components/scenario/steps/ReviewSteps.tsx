@@ -23,7 +23,10 @@ import { ErrorBoundary } from "../../ErrorBoundary";
 import { ExtractionSection } from "../../ExtractionSection";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
-import { fetchScenarioOutputs, type ScenarioDetail, type ScenarioOutput } from "../../../lib/api";
+import {
+  fetchScenarioOutputs, getLivingReviewStatus, type LivingReviewStatus, type ScenarioDetail, type ScenarioOutput,
+} from "../../../lib/api";
+import { DATE_TIME, formatDate } from "../../../lib/formatDate";
 import { useScenarioCounts } from "../../../lib/scenarioCounts";
 import { ScreeningModeContext, type ScreeningModeValue } from "../../../lib/screeningMode";
 import { nextPlace, placeStates, type PlaceState } from "../../../lib/stepStates";
@@ -130,11 +133,16 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading }: {
 /** Where a step stands, beside its name in the rail: a mark, its words for a screen reader and
  *  as a tooltip, and for a step under way the share done. */
 function StateMark({ st }: { st: PlaceState }) {
-  const { t } = useI18n();
-  const words = st.state === "partial"
+  const { t, lang } = useI18n();
+  const said = st.words
+    ? Object.entries(st.words.vars ?? {}).reduce(
+        (text, [k, v]) => text.replace(`{${k}}`, k === "when" ? formatDate(v, lang, DATE_TIME) : v),
+        t(`scenarioDetail.steps.state.${st.words.key}`)).replace(/\s*:\s*$/, "")
+    : null;
+  const words = said ?? (st.state === "partial"
     ? t("scenarioDetail.steps.state.partial")
         .replace("{n}", (st.n ?? 0).toLocaleString()).replace("{of}", (st.of ?? 0).toLocaleString())
-    : t(`scenarioDetail.steps.state.${st.state}`);
+    : t(`scenarioDetail.steps.state.${st.state}`));
   const pct = st.state === "partial" && st.of ? Math.floor((100 * (st.n ?? 0)) / st.of) : null;
   const tone = st.state === "done" ? "text-emerald-300"
     : st.state === "stale" || st.state === "partial" ? "text-amber-300" : "text-muted";
@@ -194,6 +202,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   // and the counts the page polls already.
   const { counts } = useScenarioCounts();
   const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[] } | null>(null);
+  const [watch, setWatch] = useState<{ for: string; status: LivingReviewStatus } | null>(null);
   const read = useRef<{ for: string; at: number }>({ for: "", at: 0 });
   useEffect(() => {
     const key = `${scenarioId}:${generation}`;
@@ -202,10 +211,14 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
     fetchScenarioOutputs(scenarioId, currentLang())
       .then((d) => { if (read.current.for === key) setOutputs({ for: scenarioId, list: d.outputs ?? [] }); })
       .catch(() => {});
+    getLivingReviewStatus(scenarioId)
+      .then((st) => { if (read.current.for === key) setWatch({ for: scenarioId, status: st }); })
+      .catch(() => {});
   }, [scenarioId, generation, place]);
   const states = useMemo(
-    () => placeStates(outputs?.for === scenarioId ? outputs.list : null, counts?.counts),
-    [outputs, scenarioId, counts]);
+    () => placeStates(outputs?.for === scenarioId ? outputs.list : null, counts?.counts,
+                      watch?.for === scenarioId ? watch.status : null),
+    [outputs, scenarioId, counts, watch]);
   const next = nextPlace(states);
 
   const railButton = (key: PlaceKey, icon: React.ReactNode, label: string, hint: string | null, n: number | null) => {
