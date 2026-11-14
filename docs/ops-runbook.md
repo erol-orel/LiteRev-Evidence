@@ -809,7 +809,12 @@ owner's decision): from low to max it is each Claude role's effort, the bulk rol
 so its thinking stays off; at none (or `default`) each role keeps its own (bulk medium with
 thinking off, write medium, chat low). The panel shows what each Claude model is sent under it,
 and `/health` reports it role by role (`llm_requests`). A higher effort makes Claude think
-longer, and the thinking is billed as output. The evidence
+longer, and the thinking is billed as output. On OpenAI the same effort comes out of each call's answer
+ceiling, so above none every call gets room to think on top of the ceiling its call site
+wrote (`REASONING_HEADROOM_TOKENS` in `llm_usage.py`: 2,000 tokens at low to 64,000 at max;
+a ceiling, not a spend). Without it, the effort high met OpenAI again on 13 November 2026
+and spent the 300 tokens of an article's metadata thinking: 112 articles were given up in
+four hours. The evidence
 brief's provenance (`_meta`, and the report's methods) names the model that served it, read
 off the answer: when Opus 5.5 declines and the server-side fallback writes the brief, that
 model, with `fallback_from`, and the effort the request was sent at. `scripts/gold_standard.py`

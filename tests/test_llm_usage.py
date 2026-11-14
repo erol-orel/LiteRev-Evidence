@@ -377,6 +377,31 @@ def test_asking_the_model_to_reason_drops_the_sampling_parameters_it_would_refus
     assert sent == {"model": "gpt-5.6-luna", "reasoning_effort": effort}
 
 
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "default"])
+def test_a_model_asked_to_reason_gets_room_to_think_on_top_of_the_answer_s_ceiling(
+        monkeypatch, effort):
+    """13 November 2026: with the effort "high" (set from the panel while Claude answered),
+    OpenAI spent the 300 tokens of an article's metadata thinking, and the answer was cut:
+    112 articles given up in four hours. The call site's ceiling is its answer's; the
+    reasoning gets its own room on top."""
+    monkeypatch.setenv("LLM_REASONING_EFFORT", effort)
+    sent = llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "max_tokens": 300})
+    room = llm_usage.REASONING_HEADROOM_TOKENS["" if effort == "default" else effort]
+    assert sent["max_completion_tokens"] == 300 + room and "max_tokens" not in sent
+    # Never less room the more the model is asked to think.
+    rooms = [llm_usage.REASONING_HEADROOM_TOKENS[e] for e in ("low", "medium", "high", "xhigh", "max")]
+    assert rooms == sorted(rooms)
+
+
+def test_without_reasoning_or_on_an_older_model_the_ceiling_is_the_call_site_s(monkeypatch):
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
+    assert llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "max_tokens": 300})["max_completion_tokens"] == 300
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "high")
+    assert llm_usage.shape_chat_kwargs({"model": "gpt-4.1-mini", "max_tokens": 300})["max_tokens"] == 300
+    # A call with no ceiling gets none.
+    assert "max_completion_tokens" not in llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna"})
+
+
 def test_the_api_default_can_be_asked_for_explicitly_and_sends_nothing(monkeypatch):
     monkeypatch.setenv("LLM_REASONING_EFFORT", "default")
     sent = llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "temperature": 0.2})

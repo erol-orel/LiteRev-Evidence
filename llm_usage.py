@@ -415,8 +415,25 @@ def _env_reasoning_effort() -> str:
     return "none"
 
 
+#: Tokens added to a call's ceiling for the model's reasoning, by effort ("" is the API's
+#: own default, medium). Reasoning tokens come out of the SAME ceiling as the answer
+#: (`reasoning_effort`), and every call site writes the ceiling of its ANSWER: 300 tokens
+#: for an article's metadata, 800 for a PICO. The effort raised from the admin panel ("high",
+#: set on 30 October 2026 while Claude answered, which ignores it) met OpenAI again on
+#: 13 November: in four hours the metadata of 112 articles was cut twice and given up, and
+#: 15 more calls were refused with a 400 ("max_tokens or model output limit was reached").
+#: The headroom is a ceiling, not a spend: a call is billed for the tokens it uses.
+REASONING_HEADROOM_TOKENS: dict[str, int] = {
+    "low": 2000, "medium": 6000, "high": 16000, "xhigh": 32000, "max": 64000, "": 6000,
+}
+
+
 def shape_chat_kwargs(kwargs: dict) -> dict:
     """A chat request as the model named in it will actually accept it.
+
+    With the model asked to reason (an effort above "none"), the ceiling the call site wrote,
+    its answer's, gets the effort's headroom on top (`REASONING_HEADROOM_TOKENS`), so the
+    thinking cannot spend the answer's room.
 
     Pure, and a copy: the caller's dict is never modified."""
     out = dict(kwargs)
@@ -437,6 +454,10 @@ def shape_chat_kwargs(kwargs: dict) -> dict:
         # `reasoning_effort` is recorded next to every measurement.
         for param in _SAMPLING_PARAMS:
             out.pop(param, None)
+        ceiling = out.get("max_completion_tokens")
+        if isinstance(ceiling, int) and ceiling > 0:
+            out["max_completion_tokens"] = ceiling + REASONING_HEADROOM_TOKENS.get(
+                effort or "", REASONING_HEADROOM_TOKENS[""])
     return _apply_repairs(model, out)
 
 
