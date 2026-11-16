@@ -2336,11 +2336,16 @@ least as early (a warning counts only when its high end crosses within one week 
 onset, so a forecast that cries wolf gains nothing). `in_service` needs a shadow forecast and
 `services_confirmed: true`. `archived` stops its runs.
 
-On the 16 November 2026 data, Geneva's influenza cases, the boosted quantiles scored a weighted
-interval score of 19.9 against 37.5 for the seasonal baseline over 2021-22 to 2025-26, covered
-76% of the strained weeks with their high end against 43%, and warned 17 days ahead on
-average, as the baseline did: the gate passed on that series. The agreement, not the model, is
-what holds the shadow season.
+Measured on the data of 16 November 2026 (the five seasons 2021-22 to 2025-26, forecasts four
+weeks ahead of the last week published), before the first run on the server:
+
+| Service | Best candidate | Interval score (model / baseline) | High end on strained weeks | Onset warned (days ahead) | Gate |
+|---|---|---|---|---|---|
+| Influenza cases, Geneva | boosted quantiles, without the predictors | 23.6 / 37.5 | 72% / 43% | 22 / 22 | passed |
+| Influenza-like illness, region 1 | boosted quantiles | 22.1 / 28.8 | 75% / 74% | 14 / 24 | not passed (lead time) |
+
+The forecast passes only when every service with data passes: the consultations, which the
+seasonal baseline warns of earlier, hold it in development, as the data agreement does.
 
 **By hand** (master key, or the forecast owner's key; a user key sees only its own forecasts):
 
