@@ -1482,6 +1482,9 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("POST", r"^/forecasts/[^/]+/backtests$"),
     ("GET", r"^/forecasts/[^/]+/season$"),
     ("GET", r"^/forecasts/[^/]+/decisions$"), ("POST", r"^/forecasts/[^/]+/decisions$"),
+    ("GET", r"^/forecasts/[^/]+/questions$"), ("POST", r"^/forecasts/[^/]+/questions/refresh$"),
+    ("GET", r"^/forecasts/[^/]+/questions/[^/]+/versions$"), ("PUT", r"^/forecasts/[^/]+/questions/[^/]+$"),
+    ("POST", r"^/forecasts/[^/]+/questions/[^/]+/proposal$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.

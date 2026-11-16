@@ -510,3 +510,104 @@ def test_the_forecast_is_a_preview_a_key_can_be_given():
     from api import core as C
     assert C.PREVIEW_FORECAST == "forecast" and C.PREVIEW_FORECAST in C.KNOWN_PREVIEWS
     assert C.caller_previews(C.MASTER_CALLER) == C.KNOWN_PREVIEWS
+
+
+# ── The six questions of the evidence (forecast phase F3) ────────────────────
+
+SPEC_V1 = {"model_spec": {
+    "features": [{"machine_name": "flu_a_load", "name": "Influenza A in wastewater", "dtype": "float",
+                  "source": "foph-respiratory-wastewater", "provenance": [11, 12]}],
+    "outcome": {"machine_name": "flu_cases", "task_type": "regression", "provenance": [11]},
+    "algorithm": {"family": "gradient_boosting", "provenance": [13]},
+    "epidemic_parameters": {"applicable": True, "params": {"R0": {"value": 1.3, "provenance": [14]}}},
+}, "alert_thresholds": {"orange": {"value": 90, "provenance": [15]}, "red": {"value": 230}}}
+
+
+@pytest.fixture
+def review(db_conn):
+    sid = "usr-fc-review-1"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO user_scenarios (id, name, query, pipeline_status) VALUES (%s, %s, 'influenza', 'done')",
+                    (sid, "Predictors of respiratory demand"))
+        cur.execute("INSERT INTO scenario_settings (scenario_id, variables_json, variables_generated_at) "
+                    "VALUES (%s, %s, NOW())", (sid, __import__("json").dumps(SPEC_V1)))
+    return sid
+
+
+def test_a_question_takes_its_review_s_answer_as_a_version(client, feeds, review):
+    fc = _new(client)
+    base = f"/forecasts/{fc['id']}/questions"
+    qs = client.get(base, headers=KEY).json()["questions"]
+    assert [q["question"] for q in qs] == ["L1", "L2", "L3", "L4", "L5", "L6"]
+    assert all(q["scenario"] is None and q["in_use"] is None for q in qs)
+    linked = client.put(f"{base}/L1", json={"scenario_id": review}, headers=KEY)
+    assert linked.status_code == 200, linked.text
+    l1 = linked.json()["questions"][0]
+    assert l1["scenario"] == {"id": review, "name": "Predictors of respiratory demand"}
+    assert l1["in_use"]["version"] == 1 and l1["in_use"]["state"] == "in_use" and l1["proposal"] is None
+    ans = l1["in_use"]["answer"]
+    assert ans["part"] == "predictors" and ans["body"][0]["machine_name"] == "flu_a_load"
+    assert ans["cited_papers"] == [11, 12] and ans["relevant_papers"] == 0
+    for q, part in (("L2", "parameters"), ("L3", "algorithm"), ("L4", "outcome"), ("L5", "alert_thresholds")):
+        a = next(x for x in client.put(f"{base}/{q}", json={"scenario_id": review}, headers=KEY).json()["questions"]
+                 if x["question"] == q)["in_use"]["answer"]
+        assert a["part"] == part and not a["empty"]
+    assert client.put(f"{base}/L9", json={"scenario_id": review}, headers=KEY).status_code == 422
+    assert client.put(f"{base}/L1", json={"scenario_id": "usr-nowhere"}, headers=KEY).status_code == 404
+
+
+def test_a_changed_answer_is_proposed_and_never_applied_alone(client, feeds, review, db_conn):
+    from api import forecasts as F
+    fc = _new(client)
+    base = f"/forecasts/{fc['id']}/questions"
+    client.put(f"{base}/L1", json={"scenario_id": review}, headers=KEY)
+    # Nothing changed: nothing proposed.
+    assert client.post(f"{base}/refresh", headers=KEY).json()["proposed"] == {"L1": None}
+    # The review's design is generated again with one more predictor.
+    v2 = __import__("copy").deepcopy(SPEC_V1)
+    v2["model_spec"]["features"].append({"machine_name": "temp_mean", "name": "Temperature", "provenance": [16]})
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_json = %s WHERE scenario_id = %s",
+                    (__import__("json").dumps(v2), review))
+    got = client.post(f"{base}/refresh", headers=KEY).json()
+    assert got["proposed"] == {"L1": 2}
+    l1 = got["questions"][0]
+    assert l1["in_use"]["version"] == 1 and len(l1["in_use"]["answer"]["body"]) == 1, "the version in use stays"
+    assert l1["proposal"]["version"] == 2 and len(l1["proposal"]["answer"]["body"]) == 2
+    # A run records the version it stood on: the one in use, not the proposal.
+    F.fc_make_run(fc["id"], DAY, "worker")
+    run = client.get(f"/forecasts/{fc['id']}/runs/{DAY.isoformat()}", headers=KEY).json()
+    assert run["inputs"]["_questions"] == {"L1": {"version": 1, "scenario_id": review}}
+    # Accepted, it becomes the one in use; the first is kept, superseded.
+    after = client.post(f"{base}/L1/proposal", json={"accept": True}, headers=KEY).json()["questions"][0]
+    assert after["in_use"]["version"] == 2 and after["proposal"] is None and after["versions"] == 2
+    hist = client.get(f"{base}/L1/versions", headers=KEY).json()["versions"]
+    assert [(v["version"], v["state"]) for v in hist] == [(2, "in_use"), (1, "superseded")]
+    assert hist[0]["decided_by"] == "master"
+    assert client.post(f"{base}/L1/proposal", json={"accept": True}, headers=KEY).status_code == 404
+    # Rejected, the one in use stays; the same answer is not proposed again.
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_json = %s WHERE scenario_id = %s",
+                    (__import__("json").dumps(SPEC_V1), review))
+    assert client.post(f"{base}/refresh", headers=KEY).json()["proposed"] == {"L1": 3}
+    kept = client.post(f"{base}/L1/proposal", json={"accept": False}, headers=KEY).json()["questions"][0]
+    assert kept["in_use"]["version"] == 2 and kept["proposal"] is None
+    # Untied, it keeps its versions and has none in use.
+    untied = client.put(f"{base}/L1", json={"scenario_id": None}, headers=KEY).json()["questions"][0]
+    assert untied["scenario"] is None and untied["in_use"] is None and untied["versions"] == 3
+
+
+def test_the_daily_job_proposes_what_changed(client, feeds, review, db_conn):
+    from api import forecasts as F
+    fc = _new(client)
+    client.put(f"/forecasts/{fc['id']}/questions/L2", json={"scenario_id": review}, headers=KEY)
+    v2 = __import__("copy").deepcopy(SPEC_V1)
+    v2["model_spec"]["epidemic_parameters"]["params"]["R0"]["value"] = 1.6
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_json = %s WHERE scenario_id = %s",
+                    (__import__("json").dumps(v2), review))
+    out = F.fc_daily(fc["id"], DAY, "worker")
+    assert out["proposed"] == {"L2": 2}
+    l2 = next(q for q in F.fc_questions(fc["id"]) if q["question"] == "L2")
+    assert l2["in_use"]["answer"]["body"]["params"]["R0"]["value"] == 1.3
+    assert l2["proposal"]["answer"]["body"]["params"]["R0"]["value"] == 1.6

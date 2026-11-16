@@ -2384,6 +2384,15 @@ admin panel (`#admin`, the keys) gives it to a user key. The app gets a Forecast
   `forecast_decisions`): what was done about an alert (acknowledged, staff, beds, escalated,
   nothing, other with a note), by whom, tied to the run and the levels it answered; an entry is
   never changed, a correction is a new one;
+- **Evidence L1 to L6**: each question of the poster (predictors, transmission, algorithm,
+  outcome, alert thresholds, living update) tied to a review (`PUT /forecasts/{id}/questions/{q}`).
+  Its answer is what the review holds for it, read from the database without a model: the
+  features, the epidemic parameters, the algorithm, the outcome or the alert thresholds of its
+  Variables & Model, the papers they cite, and the review's relevant papers. It is kept as a
+  version (`forecast_question_versions`); the forecast uses the one in use, and every run records
+  which (`inputs._questions`). Each morning, and on `POST /forecasts/{id}/questions/refresh`, a
+  review whose answer changed gets a proposed version, which waits: accepted it becomes the one in
+  use, rejected the one in use stays (`POST /forecasts/{id}/questions/{q}/proposal`);
 - **Data**, **Model** and **Setup**: the feeds and their versions, the scores on past seasons and
   the gate, the status, the two gates and each service's capacity and thresholds.
 

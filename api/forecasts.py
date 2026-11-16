@@ -49,7 +49,8 @@ from sqlalchemy import text
 import data_connectors
 import forecast_engine as FE
 
-from .core import actor_name_sql, actor_of, app, caller_of, engine, logger, redact_keys, say
+from .core import (actor_name_sql, actor_of, app, caller_may_open, caller_of, engine, logger, redact_keys,
+                   say)
 from .scheduled_jobs import run_day, run_recorded
 
 FORECAST_ID_PREFIX = "fc-"
@@ -151,6 +152,14 @@ class ForecastDecisionIn(BaseModel):
     action: str
     note: str | None = None
     run_day: str | None = None
+
+
+class ForecastQuestionIn(BaseModel):
+    scenario_id: str | None = None
+
+
+class ForecastProposalIn(BaseModel):
+    accept: bool
 
 
 class ForecastServiceIn(BaseModel):
@@ -564,6 +573,8 @@ def fc_make_run(forecast_id: str, day: date, triggered_by: str, *, fetch: bool =
     previous = fc_previous_run(forecast_id, day)
     inputs = {spec["key"]: {**(fetches.get(spec["key"]) or {}), "feed_key": fc_feed_key(spec)}
               for spec in fc_json(forecast["feeds"]) or []}
+    # The answers of the evidence the forecast stood on that day, each by its version.
+    inputs["_questions"] = fc_questions_in_use(forecast_id)
     changes = fc_changes(forecast, fetches, services, previous, day)
     with_data = [s for s in services.values() if s.get("state") not in ("awaiting_data",)]
     state = "done" if with_data and all(s.get("state") == "done" for s in with_data) else "partial"
@@ -643,7 +654,13 @@ def fc_backtest_due(forecast_id: str) -> bool:
 
 def fc_daily(forecast_id: str, day: date, triggered_by: str) -> dict[str, Any]:
     """The schedule's day of one forecast: its run, then its scores when they are a week old."""
-    out = {"run": fc_make_run(forecast_id, day, triggered_by)}
+    try:
+        proposed = fc_propose_changes(forecast_id)
+    except Exception as e:                                   # noqa: BLE001 - the run goes on
+        logger.warning(f"forecast {forecast_id}: questions not read again ({redact_keys(e)})")
+        proposed = {}
+    out = {"run": fc_make_run(forecast_id, day, triggered_by),
+           "proposed": {q: v for q, v in proposed.items() if v is not None}}
     if fc_backtest_due(forecast_id):
         out["backtest"] = fc_make_backtest(forecast_id, triggered_by, day=day)
     return out
@@ -1252,3 +1269,283 @@ def add_forecast_decision(forecast_id: str, body: ForecastDecisionIn, request: R
                "now": svc.get("level_now"), "high": svc.get("level_high_end"), "action": action,
                "note": note, "actor": actor_of(request)}).scalar()
     return {"forecast_id": forecast_id, "decision_id": int(did), "run_day": fc_iso(run["run_day"])}
+
+
+# ── The six questions of the evidence, L1 to L6 (forecast phase F3) ──────────
+# Each question of the poster is answered by a review: its answer is a snapshot of what the
+# review holds for it (its model design, its parameters, its thresholds, its papers), kept as
+# a version. The forecast uses one version of each answer, and records it in every run; when
+# the review changes (a new paper, a design generated again), the changed answer becomes a
+# proposed version, which someone accepts or rejects: it never replaces the one in use alone.
+# A forecast reads the versioned answers only, never a review's screens, so a review can keep
+# moving without changing a forecast already made.
+
+FORECAST_QUESTIONS: dict[str, dict[str, str]] = {
+    "L1": {"title": "Predictors: which data predict demand, and where to get them", "part": "predictors"},
+    "L2": {"title": "Transmission: R0, incubation, infectious period", "part": "parameters"},
+    "L3": {"title": "Algorithm: which method worked best in published studies", "part": "algorithm"},
+    "L4": {"title": "Outcome: calls, overload or beds", "part": "outcome"},
+    "L5": {"title": "Alert thresholds: where normal, strained and critical begin", "part": "alert_thresholds"},
+    "L6": {"title": "Living update: what was published since", "part": "papers"},
+}
+FORECAST_VERSION_STATES = ("in_use", "proposed", "superseded", "rejected")
+
+
+def fc_provenance_ids(obj: Any) -> list[int]:
+    """Every article id a part of a model design cites (its `provenance` lists), once. Pure."""
+    found: set[int] = set()
+
+    def walk(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k == "provenance" and isinstance(v, list):
+                    found.update(int(i) for i in v if isinstance(i, (int, float)))
+                else:
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(obj)
+    return sorted(found)
+
+
+def fc_question_answer(question: str, scenario_id: str) -> dict[str, Any]:
+    """What a review holds today for one question: the part of its model design the question
+    reads, the papers that part cites, and the review's relevant papers (how many, the latest).
+    Reads the database only: no model is called."""
+    from .scenario_store import _get_scenario_threshold, relevant_gate_sql
+    with engine.connect() as c:
+        sc = c.execute(text("SELECT id, name FROM user_scenarios WHERE id = :s"), {"s": scenario_id}).mappings().first()
+        st = c.execute(text("""
+            SELECT variables_json, variables_generated_at, variables_validated FROM scenario_settings
+             WHERE scenario_id = :s
+        """), {"s": scenario_id}).mappings().first()
+        papers = c.execute(text(f"""
+            SELECT COUNT(*) AS n, MAX(ars.assigned_at) AS last
+              FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id
+             WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars', ':thr')}
+        """), {"sid": scenario_id, "thr": _get_scenario_threshold(scenario_id)}).mappings().first()
+    vj = fc_json((st or {}).get("variables_json")) or {}
+    spec = vj.get("model_spec") or {}
+    part = FORECAST_QUESTIONS[question]["part"]
+    if part == "predictors":
+        body = [{k: f.get(k) for k in ("machine_name", "name", "label", "dtype", "source", "provenance")}
+                for f in (spec.get("features") or []) if isinstance(f, dict)]
+    elif part == "parameters":
+        epi = spec.get("epidemic_parameters") or {}
+        body = {"applicable": epi.get("applicable"), "params": epi.get("params") or {}}
+    elif part == "algorithm":
+        body = spec.get("algorithm") or {}
+    elif part == "outcome":
+        body = spec.get("outcome") or {}
+    elif part == "alert_thresholds":
+        body = vj.get("alert_thresholds") or {}
+    else:
+        body = {}
+    return {
+        "question": question, "scenario_id": scenario_id, "scenario_name": (sc or {}).get("name"),
+        "part": part, "body": body, "cited_papers": fc_provenance_ids(body),
+        "relevant_papers": int((papers or {}).get("n") or 0),
+        "last_paper_at": fc_iso((papers or {}).get("last")),
+        "design_generated_at": fc_iso((st or {}).get("variables_generated_at")),
+        "design_validated": bool((st or {}).get("variables_validated")),
+        "empty": not body and part != "papers",
+    }
+
+
+def fc_answer_sha(answer: dict) -> str:
+    """What makes two answers the same: the part they read and, for the living update, the
+    papers; not the moment they were read."""
+    keep = {k: answer.get(k) for k in ("scenario_id", "part", "body")}
+    if answer.get("part") == "papers":
+        keep["papers"] = [answer.get("relevant_papers"), answer.get("last_paper_at")]
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def fc_version_view(r: Any) -> dict[str, Any] | None:
+    if r is None:
+        return None
+    m = dict(r)
+    return {"version": int(m["version"]), "state": m["state"], "scenario_id": m["scenario_id"],
+            "answer": fc_json(m["answer"]) or {}, "made_at": fc_iso(m["made_at"]), "made_by": m.get("made_by_name"),
+            "decided_at": fc_iso(m.get("decided_at")), "decided_by": m.get("decided_by_name")}
+
+
+_FC_VERSION_COLUMNS = (f"version, state, scenario_id, answer, made_at, decided_at, "
+                       f"{actor_name_sql('made_by')} AS made_by_name, {actor_name_sql('decided_by')} AS decided_by_name")
+
+
+def fc_questions(forecast_id: str) -> list[dict[str, Any]]:
+    """L1 to L6: the review each is tied to, the version of its answer in use, a proposed one
+    waiting for a decision, and how many versions it has had."""
+    with engine.connect() as c:
+        links = {r["question"]: dict(r) for r in c.execute(text("""
+            SELECT q.question, q.scenario_id, s.name AS scenario_name FROM forecast_questions q
+              LEFT JOIN user_scenarios s ON s.id = q.scenario_id WHERE q.forecast_id = :id
+        """), {"id": forecast_id}).mappings()}
+        rows = c.execute(text(f"""
+            SELECT question, {_FC_VERSION_COLUMNS} FROM forecast_question_versions
+             WHERE forecast_id = :id AND state IN ('in_use', 'proposed') ORDER BY version
+        """), {"id": forecast_id}).mappings().all()
+        counts = dict(c.execute(text("""
+            SELECT question, COUNT(*) FROM forecast_question_versions WHERE forecast_id = :id GROUP BY question
+        """), {"id": forecast_id}).all())
+    out = []
+    for q, meta in FORECAST_QUESTIONS.items():
+        link = links.get(q)
+        mine = [r for r in rows if r["question"] == q]
+        out.append({"question": q, "title": meta["title"], "part": meta["part"],
+                    "scenario": ({"id": link["scenario_id"], "name": link["scenario_name"]}
+                                 if link and link.get("scenario_id") else None),
+                    "in_use": fc_version_view(next((r for r in mine if r["state"] == "in_use"), None)),
+                    "proposal": fc_version_view(next((r for r in mine if r["state"] == "proposed"), None)),
+                    "versions": int(counts.get(q) or 0)})
+    return out
+
+
+def fc_add_version(c, forecast_id: str, question: str, answer: dict, state: str, actor: str | None) -> int:
+    nxt = c.execute(text("""
+        SELECT COALESCE(MAX(version), 0) + 1 FROM forecast_question_versions WHERE forecast_id = :id AND question = :q
+    """), {"id": forecast_id, "q": question}).scalar()
+    c.execute(text("""
+        INSERT INTO forecast_question_versions (forecast_id, question, version, state, scenario_id, answer,
+                                                answer_sha, made_by)
+        VALUES (:id, :q, :v, :state, :sid, CAST(:answer AS jsonb), :sha, :by)
+    """), {"id": forecast_id, "q": question, "v": int(nxt), "state": state, "sid": answer.get("scenario_id"),
+           "answer": fc_dumps(answer), "sha": fc_answer_sha(answer), "by": actor})
+    return int(nxt)
+
+
+def fc_propose_changes(forecast_id: str) -> dict[str, int | None]:
+    """For every question tied to a review, read its answer again and propose it when it
+    differs from the one in use (one proposal at a time: a newer one replaces it). Returns
+    the version proposed per question, None where nothing changed."""
+    out: dict[str, int | None] = {}
+    with engine.connect() as c:
+        links = c.execute(text("""
+            SELECT q.question, q.scenario_id, v.answer_sha AS in_use_sha, p.answer_sha AS proposed_sha
+              FROM forecast_questions q
+              LEFT JOIN forecast_question_versions v
+                ON v.forecast_id = q.forecast_id AND v.question = q.question AND v.state = 'in_use'
+              LEFT JOIN forecast_question_versions p
+                ON p.forecast_id = q.forecast_id AND p.question = q.question AND p.state = 'proposed'
+             WHERE q.forecast_id = :id AND q.scenario_id IS NOT NULL
+        """), {"id": forecast_id}).mappings().all()
+    for link in links:
+        answer = fc_question_answer(link["question"], link["scenario_id"])
+        sha = fc_answer_sha(answer)
+        if sha in (link["in_use_sha"], link["proposed_sha"]):
+            out[link["question"]] = None
+            continue
+        with engine.begin() as c:
+            c.execute(text("""
+                UPDATE forecast_question_versions SET state = 'superseded', decided_at = NOW()
+                 WHERE forecast_id = :id AND question = :q AND state = 'proposed'
+            """), {"id": forecast_id, "q": link["question"]})
+            out[link["question"]] = fc_add_version(c, forecast_id, link["question"], answer, "proposed", None)
+    return out
+
+
+def fc_questions_in_use(forecast_id: str) -> dict[str, Any]:
+    """The version of each answer a run used, for its lineage."""
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT question, version, scenario_id FROM forecast_question_versions
+             WHERE forecast_id = :id AND state = 'in_use'
+        """), {"id": forecast_id}).mappings().all()
+    return {r["question"]: {"version": int(r["version"]), "scenario_id": r["scenario_id"]} for r in rows}
+
+
+@app.get("/forecasts/{forecast_id}/questions")
+def list_forecast_questions(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """The six questions of the evidence: the review behind each, the answer in use and its
+    version, and a changed answer waiting for a decision."""
+    fc_load(forecast_id, request)
+    return {"forecast_id": forecast_id, "questions": fc_questions(forecast_id)}
+
+
+@app.get("/forecasts/{forecast_id}/questions/{question}/versions")
+def list_forecast_question_versions(forecast_id: str, question: str, request: Request = None) -> dict[str, Any]:
+    """Every version of one question's answer, newest first, each with its state."""
+    fc_load(forecast_id, request)
+    q = fc_question_or_422(question)
+    with engine.connect() as c:
+        rows = c.execute(text(f"""
+            SELECT {_FC_VERSION_COLUMNS} FROM forecast_question_versions
+             WHERE forecast_id = :id AND question = :q ORDER BY version DESC
+        """), {"id": forecast_id, "q": q}).mappings().all()
+    return {"forecast_id": forecast_id, "question": q, "versions": [fc_version_view(r) for r in rows]}
+
+
+def fc_question_or_422(question: str) -> str:
+    q = (question or "").strip().upper()
+    if q not in FORECAST_QUESTIONS:
+        raise HTTPException(status_code=422, detail=say("the question is one of L1 to L6",
+                                                        "la question est l'une de L1 à L6"))
+    return q
+
+
+@app.put("/forecasts/{forecast_id}/questions/{question}")
+def link_forecast_question(forecast_id: str, question: str, body: ForecastQuestionIn,
+                           request: Request = None) -> dict[str, Any]:
+    """Tie a question to a review (one this key may open), and take the review's answer today
+    as the version in use; without a review, untie it (its versions are kept)."""
+    fc_load(forecast_id, request, write=True)
+    q = fc_question_or_422(question)
+    actor = actor_of(request)
+    sid = (body.scenario_id or "").strip() or None
+    if sid is not None:
+        with engine.connect() as c:
+            exists = c.execute(text("SELECT 1 FROM user_scenarios WHERE id = :s"), {"s": sid}).first()
+        if exists is None or not caller_may_open(caller_of(request), sid):
+            raise HTTPException(status_code=404, detail=say("Scenario not found", "Scénario introuvable"))
+    with engine.begin() as c:
+        c.execute(text("""
+            INSERT INTO forecast_questions (forecast_id, question, scenario_id, linked_by)
+            VALUES (:id, :q, :sid, :by)
+            ON CONFLICT (forecast_id, question) DO UPDATE SET scenario_id = EXCLUDED.scenario_id,
+                linked_by = EXCLUDED.linked_by, linked_at = NOW()
+        """), {"id": forecast_id, "q": q, "sid": sid, "by": actor})
+        c.execute(text("""
+            UPDATE forecast_question_versions SET state = 'superseded', decided_at = NOW(), decided_by = :by
+             WHERE forecast_id = :id AND question = :q AND state IN ('in_use', 'proposed')
+        """), {"id": forecast_id, "q": q, "by": actor})
+        if sid is not None:
+            fc_add_version(c, forecast_id, q, fc_question_answer(q, sid), "in_use", actor)
+    return {"forecast_id": forecast_id, "questions": fc_questions(forecast_id)}
+
+
+@app.post("/forecasts/{forecast_id}/questions/{question}/proposal")
+def decide_forecast_proposal(forecast_id: str, question: str, body: ForecastProposalIn,
+                             request: Request = None) -> dict[str, Any]:
+    """Accept the proposed answer (it becomes the one in use, the one before is kept as
+    superseded) or reject it (the one in use stays)."""
+    fc_load(forecast_id, request, write=True)
+    q = fc_question_or_422(question)
+    actor = actor_of(request)
+    with engine.begin() as c:
+        pid = c.execute(text("""
+            SELECT id FROM forecast_question_versions
+             WHERE forecast_id = :id AND question = :q AND state = 'proposed' FOR UPDATE
+        """), {"id": forecast_id, "q": q}).scalar()
+        if pid is None:
+            raise HTTPException(status_code=404, detail=say("No proposal for this question",
+                                                            "Pas de proposition pour cette question"))
+        if body.accept:
+            c.execute(text("""
+                UPDATE forecast_question_versions SET state = 'superseded', decided_at = NOW(), decided_by = :by
+                 WHERE forecast_id = :id AND question = :q AND state = 'in_use'
+            """), {"id": forecast_id, "q": q, "by": actor})
+        c.execute(text("""
+            UPDATE forecast_question_versions SET state = :state, decided_at = NOW(), decided_by = :by WHERE id = :p
+        """), {"p": int(pid), "state": "in_use" if body.accept else "rejected", "by": actor})
+    return {"forecast_id": forecast_id, "questions": fc_questions(forecast_id)}
+
+
+@app.post("/forecasts/{forecast_id}/questions/refresh")
+def refresh_forecast_questions(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """Read every tied review again now (the schedule does it each morning) and propose the
+    answers that changed. No model is called."""
+    fc_load(forecast_id, request, write=True)
+    proposed = fc_propose_changes(forecast_id)
+    return {"forecast_id": forecast_id, "proposed": proposed, "questions": fc_questions(forecast_id)}

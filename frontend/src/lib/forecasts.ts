@@ -311,3 +311,74 @@ export function worstLevel(levels: Array<Level | null | undefined>): Level | nul
   for (const l of levels) if (l && (worst === null || LEVELS.indexOf(l) > LEVELS.indexOf(worst))) worst = l;
   return worst;
 }
+
+
+// ── The six questions of the evidence (forecast phase F3) ─────────────────────
+
+export type QuestionId = "L1" | "L2" | "L3" | "L4" | "L5" | "L6";
+
+export interface QuestionAnswer {
+  question: QuestionId;
+  scenario_id: string;
+  scenario_name: string | null;
+  part: "predictors" | "parameters" | "algorithm" | "outcome" | "alert_thresholds" | "papers";
+  body: unknown;
+  cited_papers: number[];
+  relevant_papers: number;
+  last_paper_at: string | null;
+  design_generated_at: string | null;
+  design_validated: boolean;
+  empty: boolean;
+}
+
+export interface QuestionVersion {
+  version: number;
+  state: "in_use" | "proposed" | "superseded" | "rejected";
+  scenario_id: string | null;
+  answer: QuestionAnswer;
+  made_at: string | null;
+  made_by: string | null;
+  decided_at: string | null;
+  decided_by: string | null;
+}
+
+export interface Question {
+  question: QuestionId;
+  title: string;
+  part: QuestionAnswer["part"];
+  scenario: { id: string; name: string | null } | null;
+  in_use: QuestionVersion | null;
+  proposal: QuestionVersion | null;
+  versions: number;
+}
+
+export const fetchForecastQuestions = (id: string) => getJson<{ questions: Question[] }>(`${f(id)}/questions`);
+export const linkForecastQuestion = (id: string, q: QuestionId, scenarioId: string | null) =>
+  sendJson<{ questions: Question[] }>("PUT", `${f(id)}/questions/${q}`, { scenario_id: scenarioId });
+export const decideForecastProposal = (id: string, q: QuestionId, accept: boolean) =>
+  sendJson<{ questions: Question[] }>("POST", `${f(id)}/questions/${q}/proposal`, { accept });
+export const refreshForecastQuestions = (id: string) =>
+  sendJson<{ questions: Question[]; proposed: Record<string, number | null> }>("POST", `${f(id)}/questions/refresh`);
+
+/** The few words that say what an answer holds, for its line on the Evidence screen. Pure. */
+export function answerSummary(a: QuestionAnswer): string[] {
+  const b = a.body as Record<string, unknown> | Array<Record<string, unknown>> | null;
+  switch (a.part) {
+    case "predictors":
+      return (Array.isArray(b) ? b : []).map((f) => String(f.name ?? f.label ?? f.machine_name ?? "?"));
+    case "parameters": {
+      const params = ((b as Record<string, unknown>)?.params ?? {}) as Record<string, { value?: unknown; unit?: unknown }>;
+      return Object.entries(params).map(([k, v]) => `${k} = ${v?.value ?? "?"}${v?.unit ? ` ${v.unit}` : ""}`);
+    }
+    case "algorithm":
+    case "outcome": {
+      const o = (b ?? {}) as Record<string, unknown>;
+      return [o.family, o.machine_name, o.task_type, o.name, o.metric].filter((x) => typeof x === "string") as string[];
+    }
+    case "alert_thresholds":
+      return Object.entries((b ?? {}) as Record<string, { value?: unknown; label?: unknown }>)
+        .map(([k, v]) => `${k}: ${v?.label ?? v?.value ?? "?"}`);
+    default:
+      return [];
+  }
+}

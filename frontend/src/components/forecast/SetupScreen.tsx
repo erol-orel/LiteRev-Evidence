@@ -1,6 +1,6 @@
 // Setup: the forecast's name, horizon and status, the two gates of the roadmap (the data
 // agreement, the services' confirmation), and each service's capacity and thresholds. The six
-// evidence questions (L1 to L6) that will fill the model's design come in the next delivery.
+// evidence questions (L1 to L6) have their own screen, Evidence.
 import { useState } from "react";
 import type { ForecastDetail, ForecastStatus, Service } from "../../lib/forecasts";
 import { putForecastService, updateForecast } from "../../lib/forecasts";
@@ -102,7 +102,6 @@ export function SetupScreen({ forecast, canWrite, onSaved }: { forecast: Forecas
           ))}
         </ul>
       </section>
-      <p className="text-muted">{T("setup.evidenceNext")}</p>
     </div>
   );
 }

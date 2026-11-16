@@ -8,8 +8,8 @@ import { fetchForecast, fetchForecastRun, fetchForecasts, quantileAt } from "./f
 // What the forecast screens (components/forecast) share besides components: their strings,
 // the geometry of their chart, and the hooks that read a forecast and its last run.
 
-export type ForecastTab = "today" | "season" | "decisions" | "data" | "model" | "setup";
-export const WORKBENCH_TABS: readonly ForecastTab[] = ["today", "season", "decisions", "data", "model", "setup"];
+export type ForecastTab = "today" | "season" | "decisions" | "evidence" | "data" | "model" | "setup";
+export const WORKBENCH_TABS: readonly ForecastTab[] = ["today", "season", "decisions", "evidence", "data", "model", "setup"];
 export const OPERATIONS_TABS: readonly ForecastTab[] = ["today", "season", "decisions"];
 
 export interface FanPoint { date: string; q10: number; q25?: number; q50: number; q75?: number; q90: number }

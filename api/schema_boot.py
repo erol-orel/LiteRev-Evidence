@@ -3703,7 +3703,9 @@ def _ensure_forecast_tables() -> None:
     (`version_id`, state `unchanged`). `forecast_runs`: the run of each forecast and day, kept
     as it was made (one per day, never made again). `forecast_backtests`: the scores of every
     candidate on past seasons, and whether they beat the seasonal baseline (`passed`).
-    `forecast_decisions`: the decision log, what was done about an alert (acknowledged, staff,
+    `forecast_questions` and `forecast_question_versions`: the six questions of the evidence
+    (L1 to L6), each tied to a review, and every version of its answer (one in use, at most
+    one proposed). `forecast_decisions`: the decision log, what was done about an alert (acknowledged, staff,
     beds, escalated, nothing) and by whom, each entry tied to the run it answered and the
     levels that run gave."""
     _exec_ddl_isolated([
@@ -3808,6 +3810,37 @@ def _ensure_forecast_tables() -> None:
         """,
         "CREATE INDEX IF NOT EXISTS ix_forecast_decisions_forecast "
         "ON forecast_decisions (forecast_id, created_at DESC)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_questions (
+                forecast_id  VARCHAR(40) NOT NULL,
+                question     VARCHAR(4)  NOT NULL,
+                scenario_id  VARCHAR(40),
+                linked_by    VARCHAR(40),
+                linked_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (forecast_id, question)
+            )
+        """,
+        """
+            CREATE TABLE IF NOT EXISTS forecast_question_versions (
+                id           BIGSERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                question     VARCHAR(4)  NOT NULL,
+                version      INTEGER     NOT NULL,
+                state        VARCHAR(12) NOT NULL,
+                scenario_id  VARCHAR(40),
+                answer       JSONB NOT NULL DEFAULT '{}'::jsonb,
+                answer_sha   CHAR(64),
+                made_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                made_by      VARCHAR(40),
+                decided_at   TIMESTAMPTZ,
+                decided_by   VARCHAR(40),
+                UNIQUE (forecast_id, question, version)
+            )
+        """,
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_forecast_question_in_use "
+        "ON forecast_question_versions (forecast_id, question) WHERE state = 'in_use'",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_forecast_question_proposed "
+        "ON forecast_question_versions (forecast_id, question) WHERE state = 'proposed'",
     ], "_ensure_forecast_tables")
 
 

@@ -11,6 +11,7 @@ import { useAction } from "../../lib/useAction";
 import { ActionError } from "../ActionError";
 import { DataScreen } from "./DataScreen";
 import { DecisionsScreen } from "./DecisionsScreen";
+import { EvidenceScreen } from "./EvidenceScreen";
 import { ModelScreen } from "./ModelScreen";
 import { SeasonScreen } from "./SeasonScreen";
 import { SetupScreen } from "./SetupScreen";
@@ -59,6 +60,7 @@ export function ForecastScreens({ id, tabs, compact = false }: { id: string; tab
       {tab === "today" && <TodayScreen run={run} compact={compact} />}
       {tab === "season" && <SeasonScreen forecastId={id} services={services} />}
       {tab === "decisions" && <DecisionsScreen forecastId={id} run={run} canWrite={canWrite} />}
+      {tab === "evidence" && <EvidenceScreen forecastId={id} canWrite={canWrite} />}
       {tab === "data" && <DataScreen forecastId={id} canWrite={canWrite} onWork={() => void reload()} />}
       {tab === "model" && <ModelScreen forecast={detail} canWrite={canWrite} onWork={() => void reload()} />}
       {tab === "setup" && <SetupScreen forecast={detail} canWrite={canWrite} onSaved={() => void reload()} />}

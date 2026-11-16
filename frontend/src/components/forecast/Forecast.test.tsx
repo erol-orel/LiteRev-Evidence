@@ -5,10 +5,11 @@ import { en } from "../../i18n/locales/en";
 import { fr } from "../../i18n/locales/fr";
 import { forgetKeyAccess, primeKeyAccess } from "../../lib/access";
 import type { Run, ServiceForecast } from "../../lib/forecasts";
-import { formatCount, worstLevel } from "../../lib/forecasts";
+import { answerSummary, formatCount, worstLevel } from "../../lib/forecasts";
 import { chartScales, fanOf, runErrors } from "../../lib/forecastView";
 import { KNOWN_PREVIEWS, PREVIEW_FORECAST } from "../../lib/preview";
 import { DecisionsScreen } from "./DecisionsScreen";
+import { EvidenceScreen } from "./EvidenceScreen";
 import { ForecastChart } from "./ForecastChart";
 import { TodayScreen } from "./TodayScreen";
 
@@ -163,5 +164,45 @@ describe("Decisions", () => {
     const post = calls.find((c) => c.init?.method === "POST");
     expect(JSON.parse(String(post?.init?.body))).toEqual(
       { service: "flu_cases", action: "beds", note: "Ten beds opened.", run_day: "2026-11-16" });
+  });
+});
+
+describe("Evidence L1 to L6", () => {
+  const answer = (version: number, names: string[]) => ({
+    version, state: version === 1 ? "in_use" : "proposed", scenario_id: "usr-1", made_at: "2026-11-16T05:40:00Z",
+    made_by: "master", decided_at: null, decided_by: null,
+    answer: { question: "L1", scenario_id: "usr-1", scenario_name: "Predictors review", part: "predictors",
+      body: names.map((n) => ({ name: n, machine_name: n })), cited_papers: [11, 12], relevant_papers: 42,
+      last_paper_at: "2026-11-15T10:00:00Z", design_generated_at: null, design_validated: false, empty: false },
+  });
+  const QS = ["L1", "L2", "L3", "L4", "L5", "L6"].map((q) => ({
+    question: q, title: q, part: q === "L1" ? "predictors" : "papers",
+    scenario: q === "L1" ? { id: "usr-1", name: "Predictors review" } : null,
+    in_use: q === "L1" ? answer(1, ["Influenza A in wastewater"]) : null,
+    proposal: q === "L1" ? answer(2, ["Influenza A in wastewater", "Temperature"]) : null,
+    versions: q === "L1" ? 2 : 0,
+  }));
+
+  it("says what each answer holds", () => {
+    expect(answerSummary(answer(2, ["A", "B"]).answer as never)).toEqual(["A", "B"]);
+    expect(answerSummary({ part: "parameters", body: { params: { R0: { value: 1.3 } } } } as never)).toEqual(["R0 = 1.3"]);
+  });
+
+  it("shows the answer in use and the proposal, and accepts it on request", async () => {
+    primeKeyAccess("master");
+    const posts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") posts.push(String(url));
+      const body = String(url).includes("/user-scenarios") ? [] : { questions: QS };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    wrap(<EvidenceScreen forecastId="fc-1" canWrite />);
+    await waitFor(() => expect(screen.getByText(/Version 1 of 2026-11-16, from Predictors review/)).toBeTruthy());
+    expect(screen.getByText("A changed answer is proposed:")).toBeTruthy();
+    expect(screen.getByText("Influenza A in wastewater · Temperature")).toBeTruthy();
+    expect(screen.getAllByText(/42 relevant papers, 2 cited by this answer/).length).toBe(2);
+    expect(screen.getAllByText("Not answered yet: choose the review that answers it.").length).toBe(5);
+    fireEvent.click(screen.getByRole("button", { name: "Use it" }));
+    await waitFor(() => expect(posts.some((u) => u.endsWith("/forecasts/fc-1/questions/L1/proposal"))).toBe(true));
   });
 });
