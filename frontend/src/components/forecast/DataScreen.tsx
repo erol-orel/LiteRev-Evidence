@@ -8,6 +8,8 @@ import { fetchAccessLog, fetchForecastFeeds, refreshForecastFeeds } from "../../
 import { useAction } from "../../lib/useAction";
 import { ActionError } from "../ActionError";
 import { useFT } from "../../lib/forecastView";
+import { DATE_TIME, formatDate } from "../../lib/formatDate";
+import { useI18n } from "../../i18n/LanguageProvider";
 
 const STATE_CLASS: Record<string, string> = {
   new: "text-emerald-300", unchanged: "text-white/70", empty: "text-amber-300", error: "text-rose-300",
@@ -15,6 +17,7 @@ const STATE_CLASS: Record<string, string> = {
 
 export function DataScreen({ forecastId, canWrite, onWork }: { forecastId: string; canWrite: boolean; onWork?: () => void }) {
   const T = useFT();
+  const { lang } = useI18n();
   const [feeds, setFeeds] = useState<FeedStatus[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(() => {
@@ -81,7 +84,7 @@ export function DataScreen({ forecastId, canWrite, onWork }: { forecastId: strin
           <ul className="mt-1 max-h-64 space-y-0.5 overflow-y-auto">
             {log.map((e) => (
               <li key={e.id} className="text-white/75">
-                <span className="text-muted">{(e.at ?? "").slice(0, 19).replace("T", " ")}</span>{" "}
+                <span className="text-muted">{formatDate(e.at, lang, DATE_TIME, "-")}</span>{" "}
                 {T(`data.access.${e.action}`)} · {e.by === "master" ? T("decisions.master") : e.by === "schedule" ? T("data.schedule") : e.by ?? "-"}
                 {e.service ? ` · ${e.service}` : ""}
               </li>

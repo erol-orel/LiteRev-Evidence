@@ -6,7 +6,8 @@ import { useState } from "react";
 import { Play } from "lucide-react";
 import { useCanWrite } from "../../lib/access";
 import { createForecast, startForecastRun } from "../../lib/forecasts";
-import { type ForecastTab, OPERATIONS_TABS, useFT, useForecast, useForecastList, WORKBENCH_TABS } from "../../lib/forecastView";
+import { type ForecastTab, genevaToday, OPERATIONS_TABS, useFT, useForecast, useForecastList,
+  WORKBENCH_TABS } from "../../lib/forecastView";
 import { useAction } from "../../lib/useAction";
 import { ActionError } from "../ActionError";
 import { DataScreen } from "./DataScreen";
@@ -25,7 +26,7 @@ export function ForecastScreens({ id, tabs, compact = false }: { id: string; tab
   const { detail, run, error, reload } = useForecast(id);
   const [tab, setTab] = useState<ForecastTab>("today");
   const runNow = useAction(async () => { await startForecastRun(id); await reload(); });
-  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/Zurich" });
+  const today = genevaToday();
   const madeToday = detail?.last_run?.run_day === today;
   if (error) return <p className="text-sm text-rose-300">{error}</p>;
   if (!detail) return <p className="text-sm text-muted">{T("loading")}</p>;

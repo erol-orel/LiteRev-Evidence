@@ -9,24 +9,28 @@ import type { Question, QuestionId, QuestionVersion } from "../../lib/forecasts"
 import { answerSummary, decideForecastProposal, fetchForecastQuestions, linkForecastQuestion,
   refreshForecastQuestions } from "../../lib/forecasts";
 import { useFT } from "../../lib/forecastView";
+import { formatDate } from "../../lib/formatDate";
+import { useI18n } from "../../i18n/LanguageProvider";
 import { useAction } from "../../lib/useAction";
 import { ActionError } from "../ActionError";
 
 function Answer({ v }: { v: QuestionVersion }) {
   const T = useFT();
+  const { lang } = useI18n();
   const a = v.answer;
   const words = answerSummary(a);
   return (
     <div className="space-y-0.5">
       <p className="text-white/80">
-        {T("evidence.version", { n: v.version, date: (v.made_at ?? "").slice(0, 10), review: a.scenario_name ?? a.scenario_id })}
+        {T("evidence.version", { n: v.version, date: formatDate(v.made_at, lang, undefined, "-"),
+          review: a.scenario_name ?? a.scenario_id })}
       </p>
       {a.part !== "papers" && (a.empty
         ? <p className="text-amber-300">{T("evidence.empty")}</p>
         : <p className="text-white/70">{words.join(" · ") || "-"}</p>)}
       <p className="text-muted">
         {T("evidence.papers", { relevant: a.relevant_papers, cited: a.cited_papers.length,
-          last: (a.last_paper_at ?? "-").slice(0, 10) })}
+          last: formatDate(a.last_paper_at, lang, undefined, "-") })}
       </p>
     </div>
   );

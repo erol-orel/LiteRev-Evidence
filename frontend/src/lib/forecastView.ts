@@ -12,6 +12,12 @@ export type ForecastTab = "today" | "season" | "decisions" | "evidence" | "data"
 export const WORKBENCH_TABS: readonly ForecastTab[] = ["today", "season", "decisions", "evidence", "data", "model", "setup"];
 export const OPERATIONS_TABS: readonly ForecastTab[] = ["today", "season", "decisions"];
 
+/** Today's date in Geneva, YYYY-MM-DD: the day a run belongs to (api/scheduled_jobs.py). */
+export function genevaToday(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich", year: "numeric", month: "2-digit", day: "2-digit" })
+    .format(now);
+}
+
 export interface FanPoint { date: string; q10: number; q25?: number; q50: number; q75?: number; q90: number }
 export interface ObservedPoint { date: string; value: number | null }
 

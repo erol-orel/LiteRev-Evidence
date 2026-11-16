@@ -197,7 +197,7 @@ describe("Evidence L1 to L6", () => {
       return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
     wrap(<EvidenceScreen forecastId="fc-1" canWrite />);
-    await waitFor(() => expect(screen.getByText(/Version 1 of 2026-11-16, from Predictors review/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Version 1 of Nov 16, 2026, from Predictors review/)).toBeTruthy());
     expect(screen.getByText("A changed answer is proposed:")).toBeTruthy();
     expect(screen.getByText("Influenza A in wastewater · Temperature")).toBeTruthy();
     expect(screen.getAllByText(/42 relevant papers, 2 cited by this answer/).length).toBe(2);

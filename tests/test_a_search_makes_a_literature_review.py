@@ -355,7 +355,7 @@ def test_access_me_names_the_role_of_every_valid_key(gate):
     def me(key: str):
         return gate.get("/access/me", headers={"X-API-Key": key})
     assert me(MASTER).json() == {"role": "master", "kind": "master", "read_only": False, "name": None,
-                               "previews": ["review_steps"], "guest": False}
+                               "previews": list(C.KNOWN_PREVIEWS), "guest": False}
     assert me(U_KEY).json() == {"role": "user", "kind": "user", "read_only": False, "name": "Ula", "previews": [], "guest": False}
     assert me(R_KEY).json() == {"role": "read_only", "kind": "user", "read_only": True, "name": "Tour", "previews": [], "guest": False}
     assert gate.get("/access/me").status_code == 401
