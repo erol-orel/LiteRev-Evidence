@@ -87,6 +87,7 @@ def watch(monkeypatch, tmp_path, engine):
     monkeypatch.setenv("LIVING_REVIEW_SCHEDULE_AT", "00:00")
     monkeypatch.setenv("ALERT_DIGESTS_SCHEDULE_AT", "off")
     monkeypatch.setenv("MODEL_MONITOR_SCHEDULE_AT", "off")
+    monkeypatch.setenv("FORECASTS_SCHEDULE_AT", "off")
     monkeypatch.setattr(L, "time", types.SimpleNamespace(sleep=lambda s: None))
     monkeypatch.setattr(SJ, "_done", {})
     monkeypatch.setattr(SJ, "_look", {"at": 0.0})
@@ -717,7 +718,7 @@ def test_the_admin_monitor_shows_the_schedule_of_the_whole_server(watch, monkeyp
     SJ.alert_digests_day(SJ.run_day())
     sched = admin.monitor_payload()["scheduled"]
     jobs = {j["job"]: j for j in sched["jobs"]}
-    assert set(jobs) == {"living_review", "alert_digests", "model_monitor"}
+    assert set(jobs) == {"living_review", "forecasts", "alert_digests", "model_monitor"}
     assert jobs["living_review"]["today"] == {"done": 2} and jobs["living_review"]["new_papers_today"] == 4
     assert jobs["living_review"]["last_run"]["state"] == "done"
     assert jobs["alert_digests"]["today"] == {"error": 1}

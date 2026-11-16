@@ -3690,6 +3690,107 @@ def _ensure_scheduled_job_tables() -> None:
     ], "_ensure_scheduled_job_tables")
 
 
+def _ensure_forecast_tables() -> None:
+    """The forecast workspace (api/forecasts.py).
+
+    `forecasts`: a place, its feeds (connector, parameters, columns kept) and its settings,
+    its owner (the key that made it; NULL for the master key) and its status (development,
+    shadow, in_service, archived). `forecast_services`: the services a forecast watches, each
+    with its series (a feed and a column, or NULL while it waits for its data), its
+    predictors, its capacity and its thresholds. `forecast_feed_fetches`: every fetch of a
+    feed, at most one usable a day; a fetch whose content changed keeps it, compressed
+    (`body`, state `new`), one that repeats it points to the version it repeats
+    (`version_id`, state `unchanged`). `forecast_runs`: the run of each forecast and day, kept
+    as it was made (one per day, never made again). `forecast_backtests`: the scores of every
+    candidate on past seasons, and whether they beat the seasonal baseline (`passed`)."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS forecasts (
+                id            VARCHAR(40) PRIMARY KEY,
+                owner_user_id VARCHAR(40),
+                name          VARCHAR(200) NOT NULL,
+                place         VARCHAR(120) NOT NULL DEFAULT 'Geneva',
+                horizon_days  INTEGER NOT NULL DEFAULT 14,
+                status        VARCHAR(16) NOT NULL DEFAULT 'development',
+                template      VARCHAR(60),
+                feeds         JSONB NOT NULL DEFAULT '[]'::jsonb,
+                settings      JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_by    VARCHAR(40),
+                created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecasts_owner ON forecasts (owner_user_id)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_services (
+                forecast_id  VARCHAR(40) NOT NULL,
+                key          VARCHAR(60) NOT NULL,
+                label        VARCHAR(200) NOT NULL,
+                unit         VARCHAR(80),
+                position     INTEGER NOT NULL DEFAULT 0,
+                target       JSONB,
+                predictors   JSONB NOT NULL DEFAULT '[]'::jsonb,
+                capacity     DOUBLE PRECISION,
+                strained     DOUBLE PRECISION,
+                critical     DOUBLE PRECISION,
+                note         TEXT,
+                updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (forecast_id, key)
+            )
+        """,
+        """
+            CREATE TABLE IF NOT EXISTS forecast_feed_fetches (
+                id             BIGSERIAL PRIMARY KEY,
+                feed_key       CHAR(64) NOT NULL,
+                connector      VARCHAR(60) NOT NULL,
+                params         JSONB NOT NULL DEFAULT '{}'::jsonb,
+                fetched_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                fetch_day      DATE NOT NULL,
+                state          VARCHAR(12) NOT NULL,
+                content_sha256 CHAR(64),
+                version_id     BIGINT,
+                rows_count     INTEGER,
+                first_date     DATE,
+                last_date      DATE,
+                columns        JSONB,
+                body           BYTEA,
+                error          TEXT
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_feed_fetches_key "
+        "ON forecast_feed_fetches (feed_key, fetched_at DESC)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_runs (
+                id           BIGSERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                run_day      DATE NOT NULL,
+                made_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                triggered_by VARCHAR(16) NOT NULL,
+                state        VARCHAR(12) NOT NULL,
+                level        VARCHAR(12),
+                inputs       JSONB NOT NULL DEFAULT '{}'::jsonb,
+                services     JSONB NOT NULL DEFAULT '{}'::jsonb,
+                changes      JSONB,
+                UNIQUE (forecast_id, run_day)
+            )
+        """,
+        """
+            CREATE TABLE IF NOT EXISTS forecast_backtests (
+                id           BIGSERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                made_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                triggered_by VARCHAR(16) NOT NULL,
+                state        VARCHAR(12) NOT NULL,
+                inputs       JSONB NOT NULL DEFAULT '{}'::jsonb,
+                services     JSONB NOT NULL DEFAULT '{}'::jsonb,
+                passed       BOOLEAN
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_backtests_forecast "
+        "ON forecast_backtests (forecast_id, made_at DESC)",
+    ], "_ensure_forecast_tables")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Le DDL de démarrage, dans l'ordre
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3726,6 +3827,7 @@ STARTUP_SCHEMA = (
     _ensure_model_run_table,
     _ensure_neighbours_tables,
     _ensure_scheduled_job_tables,
+    _ensure_forecast_tables,
 )
 
 

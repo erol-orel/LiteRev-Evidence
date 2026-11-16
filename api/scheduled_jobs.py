@@ -6,8 +6,9 @@ silently once: the system `python3` had no `fastapi`, every night ended on an im
 a log nobody read, and nobody noticed until November 2026 (docs/ops-runbook.md, section 25).
 The alert digests ran from /etc/cron.d at 07:10. Both are now run by the API's own background
 worker (`run_due_jobs`, called by `schema_boot._enrichment_cycle` like
-`resume_requested_extractions`), and so is the daily monitor of each trained model
-(`model_monitor_runs`, api/model_training.py).
+`resume_requested_extractions`), and so are the daily monitor of each trained model
+(`model_monitor_runs`, api/model_training.py) and the day of each forecast (its feeds, its
+run, its scores on past seasons once a week; api/forecasts.py).
 
 Every run is a row of `scheduled_job_run`: its start and end, who ran it (`triggered_by`: the
 worker, the crontab while it remains, or someone by hand), what it found and its error. A run
@@ -16,14 +17,14 @@ of the schedule is also the lock of its day: a unique partial index admits one s
 process, a restart, the old crontab) finds it and skips. A run whose process died is read
 `interrupted` and taken again the same day, up to SCHEDULED_MAX_ATTEMPTS times.
 
-The hours: LIVING_REVIEW_SCHEDULE_AT, ALERT_DIGESTS_SCHEDULE_AT and MODEL_MONITOR_SCHEDULE_AT
-("HH:MM" in Geneva, or "off"); SCHEDULED_JOBS_ENABLED=0 stops all three (the tests do). A job
+The hours: LIVING_REVIEW_SCHEDULE_AT, FORECASTS_SCHEDULE_AT, ALERT_DIGESTS_SCHEDULE_AT and
+MODEL_MONITOR_SCHEDULE_AT ("HH:MM" in Geneva, or "off"); SCHEDULED_JOBS_ENABLED=0 stops all
+four (the tests do). A job
 is due from its hour to the end of its day: an API that was down at that hour runs it at its
 first look afterwards. Except on the first look ever at a job (no run of it recorded, the day
 of the deploy that brings the schedule, `first_look`): the living review the old crontab ran
-that night is recorded from its report instead of run again, and the model monitor or the
-alert digests, when their hour passed more than FIRST_LOOK_GRACE_H hours before, wait for their
-next hour.
+that night is recorded from its report instead of run again, and the other jobs, when their
+hour passed more than FIRST_LOOK_GRACE_H hours before, wait for their next hour.
 
 Every string of a run's record (its error, its detail) goes through `redact_keys`, on the way
 in and on the way out: the error of a search names its URL, and NCBI's carries `api_key=`.
@@ -48,11 +49,16 @@ from .core import _msg, app, engine, logger, redact_keys, redact_keys_in
 JOB_LIVING_REVIEW = "living_review"
 JOB_ALERT_DIGESTS = "alert_digests"
 JOB_MODEL_MONITOR = "model_monitor"
+#: The day of every active forecast (api/forecasts.py): its feeds, its run, and its scores on
+#: past seasons when they are a week old.
+JOB_FORECASTS = "forecasts"
 #: In the order a look runs them: the digests carry what the night's living review brought.
-JOBS = (JOB_LIVING_REVIEW, JOB_MODEL_MONITOR, JOB_ALERT_DIGESTS)
+JOBS = (JOB_LIVING_REVIEW, JOB_FORECASTS, JOB_MODEL_MONITOR, JOB_ALERT_DIGESTS)
 #: "HH:MM" in Geneva when each job runs, unless its variable says otherwise. Midnight is the
-#: hour of the old crontab line, 07:10 that of /etc/cron.d/literev-alerts.
-SCHEDULE_DEFAULTS = {JOB_LIVING_REVIEW: "00:00", JOB_MODEL_MONITOR: "06:00", JOB_ALERT_DIGESTS: "07:10"}
+#: hour of the old crontab line, 07:10 that of /etc/cron.d/literev-alerts. The forecasts run
+#: before the day's work starts, once the night's feeds are out.
+SCHEDULE_DEFAULTS = {JOB_LIVING_REVIEW: "00:00", JOB_FORECASTS: "05:40", JOB_MODEL_MONITOR: "06:00",
+                     JOB_ALERT_DIGESTS: "07:10"}
 SCHEDULE_TIMEZONE = "Europe/Zurich"
 #: The `scenario_id` of a job of the whole server (the alert digests).
 SERVER_WIDE = "*"
@@ -107,6 +113,8 @@ def _schedule_setting(job: str) -> str | None:
         return os.getenv("ALERT_DIGESTS_SCHEDULE_AT")
     if job == JOB_MODEL_MONITOR:
         return os.getenv("MODEL_MONITOR_SCHEDULE_AT")
+    if job == JOB_FORECASTS:
+        return os.getenv("FORECASTS_SCHEDULE_AT")
     return None
 
 
@@ -675,8 +683,28 @@ def model_monitor_day(day: date) -> bool:
     return complete
 
 
+def forecasts_day(day: date) -> bool:
+    """The day of every active forecast, each under its lock: its feeds, its run, its scores
+    when they are a week old (api/forecasts.py, `fc_daily`). False when the list of forecasts,
+    or the lock of any, could not be read: the next look takes the ones the day has not done."""
+    from .forecasts import fc_active_forecasts, fc_daily, fc_job_outcome
+    try:
+        forecasts = fc_active_forecasts()
+    except Exception as e:                                   # noqa: BLE001 - the next look
+        logger.warning(f"scheduled jobs: forecasts: the forecasts cannot be listed ({redact_keys(e)})")
+        return False
+    complete = True
+    for fid in forecasts:
+        status, _ = run_recorded(JOB_FORECASTS, fid, lambda fid=fid: fc_daily(fid, day, "worker"),
+                                 triggered_by="worker", outcome=fc_job_outcome, day=day)
+        if status == "unlocked":
+            complete = False
+    return complete
+
+
 _RUNNERS: dict[str, Callable[[date], bool]] = {
     JOB_LIVING_REVIEW: living_review_day,
+    JOB_FORECASTS: forecasts_day,
     JOB_ALERT_DIGESTS: alert_digests_day,
     JOB_MODEL_MONITOR: model_monitor_day,
 }

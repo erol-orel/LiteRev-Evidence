@@ -299,7 +299,7 @@ curl -sI "https://literev-scenario.com/$JS" | grep -i '^strict-transport\|^x-con
 
 ## Tables DB
 
-Le code crée 50 tables : `schema.sql`, le DDL de démarrage (`api/schema_boot.py`) et quelques
+Le code crée 55 tables : `schema.sql`, le DDL de démarrage (`api/schema_boot.py`) et quelques
 modules. La liste, avec le fichier qui crée chacune : `docs/ARCHITECTURE.md`, section 3
 (« Schema note »). Les plus lues : `literature_document` (une ligne par article de la
 bibliothèque partagée), `document_chunk` (les morceaux de texte et leurs embeddings),
