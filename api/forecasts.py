@@ -673,8 +673,11 @@ def fc_make_backtest(forecast_id: str, triggered_by: str, *, seasons: int = 5,
             elif s.get("capacity"):
                 fixed = FE.service_thresholds(setup.target, day, capacity=s["capacity"])
             try:
+                # A daily series trains on every third day as an origin: three years of days
+                # times the steps ahead would otherwise make each fit seven times a weekly one's.
                 res = FE.backtest(setup, seasons=seasons, fixed_thresholds=fixed,
-                                  candidates=FORECAST_BACKTEST_CANDIDATES)
+                                  candidates=FORECAST_BACKTEST_CANDIDATES,
+                                  stride=3 if setup.step == 1 else 1)
             except Exception as e:                           # noqa: BLE001 - said in the scores
                 logger.warning(f"forecast {forecast_id} backtest {s['key']}: {e}", exc_info=True)
                 res = {"state": "error", "error": f"{type(e).__name__}: {e}"[:300]}
