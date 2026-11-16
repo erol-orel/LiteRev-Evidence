@@ -2361,9 +2361,9 @@ curl -s -H "X-API-Key: $KEY" -X POST localhost:8000/forecasts/<id>/runs
 curl -s -H "X-API-Key: $KEY" -X POST localhost:8000/forecasts/<id>/backtests
 ```
 
-`GET /forecasts/<id>` shows the feeds at their last fetch, the services, the last run, the last
-scores, the work in progress and the recent recorded work; `GET /forecasts/<id>/runs/<day>`
-one run as it was made; `GET /forecasts/<id>/feeds` the freshness, gaps and versions of each
+`GET /forecasts/{id}` shows the feeds at their last fetch, the services, the last run, the last
+scores, the work in progress and the recent recorded work; `GET /forecasts/{id}/runs/{day}`
+one run as it was made; `GET /forecasts/{id}/feeds` the freshness, gaps and versions of each
 feed. In SQL (read-only):
 
 ```sql
