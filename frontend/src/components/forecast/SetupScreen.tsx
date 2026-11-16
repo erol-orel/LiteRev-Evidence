@@ -3,7 +3,8 @@
 // evidence questions (L1 to L6) have their own screen, Evidence.
 import { useState } from "react";
 import type { ForecastDetail, ForecastStatus, Service } from "../../lib/forecasts";
-import { putForecastService, updateForecast } from "../../lib/forecasts";
+import { deleteServiceCounts, downloadServiceTemplate, putForecastService, updateForecast,
+  uploadServiceCounts } from "../../lib/forecasts";
 import { useAction } from "../../lib/useAction";
 import { ActionError } from "../ActionError";
 import { useFT } from "../../lib/forecastView";
@@ -15,7 +16,53 @@ function num(v: string): number | null {
   return v.trim() === "" || !Number.isFinite(n) ? null : n;
 }
 
-function ServiceRow({ forecastId, s, onSaved, canWrite }: { forecastId: string; s: Service; onSaved: () => void; canWrite: boolean }) {
+function ServiceCounts({ forecastId, s, agreement, canWrite, onSaved }: { forecastId: string; s: Service;
+  agreement: boolean; canWrite: boolean; onSaved: () => void }) {
+  const T = useFT();
+  const uploaded = s.target?.feed === `service_${s.key}`;
+  const [done, setDone] = useState<string | null>(null);
+  const upload = useAction(async (file: File) => {
+    const r = await uploadServiceCounts(forecastId, s.key, file);
+    setDone(T("setup.uploaded", { rows: r.rows, first: r.first_date, last: r.last_date }));
+    onSaved();
+  });
+  const remove = useAction(async () => {
+    if (!window.confirm(T("setup.deleteConfirm", { service: s.label }))) return;
+    await deleteServiceCounts(forecastId, s.key);
+    setDone(null);
+    onSaved();
+  });
+  const template = useAction(() => downloadServiceTemplate(forecastId, s.key));
+  if (s.target && !uploaded) return null;
+  return (
+    <div className="mt-1 space-y-1 border-t border-white/5 pt-1">
+      {!agreement ? (
+        <p className="text-muted">{T("setup.countsWait")}</p>
+      ) : canWrite && (
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="cursor-pointer rounded border border-white/15 px-2 py-1 hover:bg-white/5">
+            {uploaded ? T("setup.uploadAgain") : T("setup.upload")}
+            <input type="file" accept=".csv,text/csv" className="sr-only" disabled={upload.busy}
+              onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void upload.run(file); }} />
+          </label>
+          <button type="button" onClick={() => void template.run()} className="text-brand-300 hover:underline">
+            {T("setup.template")}
+          </button>
+          {uploaded && (
+            <button type="button" onClick={() => void remove.run()} disabled={remove.busy}
+              className="text-rose-300 hover:underline disabled:opacity-50">{T("setup.deleteCounts")}</button>
+          )}
+          <ActionError error={upload.error ?? remove.error ?? template.error} />
+        </div>
+      )}
+      {done && <p className="text-emerald-300">{done}</p>}
+      <p className="text-[11px] text-muted">{T("setup.countsRule")}</p>
+    </div>
+  );
+}
+
+function ServiceRow({ forecastId, s, onSaved, canWrite, agreement }: { forecastId: string; s: Service; onSaved: () => void;
+  canWrite: boolean; agreement: boolean }) {
   const T = useFT();
   const [capacity, setCapacity] = useState(s.capacity?.toString() ?? "");
   const [strained, setStrained] = useState(s.strained?.toString() ?? "");
@@ -50,6 +97,7 @@ function ServiceRow({ forecastId, s, onSaved, canWrite }: { forecastId: string; 
         <ActionError error={save.error} />
       </div>
       <p className="mt-1 text-[11px] text-muted">{T("setup.thresholdsHint")}</p>
+      <ServiceCounts forecastId={forecastId} s={s} agreement={agreement} canWrite={canWrite} onSaved={onSaved} />
     </li>
   );
 }
@@ -98,7 +146,8 @@ export function SetupScreen({ forecast, canWrite, onSaved }: { forecast: Forecas
         <h3 className="font-semibold text-white/90">{T("setup.services")}</h3>
         <ul className="space-y-2">
           {forecast.services.map((s) => (
-            <ServiceRow key={s.key} forecastId={forecast.id} s={s} onSaved={onSaved} canWrite={canWrite} />
+            <ServiceRow key={s.key} forecastId={forecast.id} s={s} onSaved={onSaved} canWrite={canWrite}
+              agreement={forecast.data_agreement_signed} />
           ))}
         </ul>
       </section>

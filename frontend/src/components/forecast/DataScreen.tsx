@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { errorText } from "../../lib/api";
-import type { FeedStatus } from "../../lib/forecasts";
-import { fetchForecastFeeds, refreshForecastFeeds } from "../../lib/forecasts";
+import type { AccessEntry, FeedStatus } from "../../lib/forecasts";
+import { fetchAccessLog, fetchForecastFeeds, refreshForecastFeeds } from "../../lib/forecasts";
 import { useAction } from "../../lib/useAction";
 import { ActionError } from "../ActionError";
 import { useFT } from "../../lib/forecastView";
@@ -22,6 +22,8 @@ export function DataScreen({ forecastId, canWrite, onWork }: { forecastId: strin
   }, [forecastId]);
   useEffect(load, [load]);
   const refresh = useAction(async () => { await refreshForecastFeeds(forecastId); onWork?.(); });
+  const [log, setLog] = useState<AccessEntry[] | null>(null);
+  useEffect(() => { fetchAccessLog(forecastId).then((r) => setLog(r.entries), () => setLog(null)); }, [forecastId]);
   return (
     <div className="space-y-3">
       {canWrite && (
@@ -72,6 +74,21 @@ export function DataScreen({ forecastId, canWrite, onWork }: { forecastId: strin
           )}
         </section>
       ))}
+      {log && log.length > 0 && (
+        <section className="rounded-xl border border-white/10 p-3 text-[12px]">
+          <h3 className="font-semibold text-white/90">{T("data.accessLog")}</h3>
+          <p className="text-muted">{T("data.accessLogHint")}</p>
+          <ul className="mt-1 max-h-64 space-y-0.5 overflow-y-auto">
+            {log.map((e) => (
+              <li key={e.id} className="text-white/75">
+                <span className="text-muted">{(e.at ?? "").slice(0, 19).replace("T", " ")}</span>{" "}
+                {T(`data.access.${e.action}`)} · {e.by === "master" ? T("decisions.master") : e.by === "schedule" ? T("data.schedule") : e.by ?? "-"}
+                {e.service ? ` · ${e.service}` : ""}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

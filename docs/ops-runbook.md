@@ -2396,6 +2396,28 @@ admin panel (`#admin`, the keys) gives it to a user key. The app gets a Forecast
 - **Data**, **Model** and **Setup**: the feeds and their versions, the scores on past seasons and
   the gate, the status, the two gates and each service's capacity and thresholds.
 
+**The services' own counts** (forecast phase F4). Calls to 144, the HUG's emergency visits and
+beds occupied are health-service data, even aggregated. They come in only:
+
+- once the data agreement is signed (`data_agreement_signed`, Setup); before, the upload answers
+  409;
+- as aggregated counts: a CSV of two columns, `date` (YYYY-MM-DD) and `value` (a count at least
+  zero), one line per day or week; any other column (a name, an identifier) is refused, and so
+  are a date twice, a negative count, more than 20,000 lines or 2 MB
+  (`POST /forecasts/{id}/services/{key}/data`; the blank file is
+  `GET /forecasts/{id}/services/{key}/template`);
+- into a feed of their own (`service_<key>`, connector `service-upload`), kept as versions in
+  `forecast_feed_fetches` like the public feeds, never in the shared library, and never fetched:
+  a new file is a new version. The service's series becomes that feed.
+
+From the first upload, **every access to the forecast is logged** (`forecast_data_access`,
+`GET /forecasts/{id}/access-log`, the Data screen): each request with its key, route and address,
+each upload, each run that reads the counts (by the schedule or by hand), each deletion. The
+owner can delete a service's counts (`DELETE /forecasts/{id}/services/{key}/data`): every version
+goes, the runs lose the observed values they had copied (`observed`, `last_observed`), and the
+service waits for its data again; the deletion is logged too. Where the counts are hosted (this
+server and its database) is for the agreement to accept.
+
 The services' front door is the same app opened with `#ops` (or `#ops=<forecast id>`): Today,
 Season and Decisions only, on one column for a phone, without the review workbench.
 

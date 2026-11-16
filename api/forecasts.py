@@ -42,7 +42,8 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import File, HTTPException, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import text
 
@@ -72,6 +73,13 @@ FORECAST_MODELS = ("auto",) + FE.CANDIDATES
 FORECAST_BACKTEST_CANDIDATES: tuple[str, ...] = FE.CANDIDATES
 #: The scheduled job's name in `scheduled_job_run` (api/scheduled_jobs.py, JOB_FORECASTS).
 FORECAST_JOB = "forecasts"
+#: The services' own counts (calls, visits, beds): uploaded as aggregated daily or weekly counts,
+#: under the data agreement only, kept as versions of a feed of their own, every access logged.
+SERVICE_UPLOAD_CONNECTOR = "service-upload"
+FORECAST_UPLOAD_MAX_BYTES = 2_000_000
+FORECAST_UPLOAD_MAX_ROWS = 20_000
+#: The two columns an upload holds, and nothing else: a date and a count.
+FORECAST_UPLOAD_COLUMNS = ("date", "value")
 #: What a decision about an alert can record: seen, staff added, beds opened, raised to the
 #: next level of command, nothing done, or something else said in its note.
 FORECAST_DECISION_ACTIONS = ("acknowledged", "staff", "beds", "escalated", "no_action", "other")
@@ -252,7 +260,35 @@ def fc_load(forecast_id: str, request: Request | None, *, write: bool = False) -
     caller = caller_of(request)
     if row is None or (caller.kind != "master" and row["owner_user_id"] != caller.user_id):
         raise HTTPException(status_code=404, detail=say("Forecast not found", "Prévision introuvable"))
+    if request is not None and fc_holds_service_data(row):
+        fc_log_access(forecast_id, request, "write" if write else "read")
     return dict(row)
+
+
+def fc_holds_service_data(row: dict) -> bool:
+    return any(s.get("connector") == SERVICE_UPLOAD_CONNECTOR for s in fc_json(row.get("feeds")) or [])
+
+
+def fc_log_access(forecast_id: str, request: Request | None, action: str, *, service: str | None = None,
+                  detail: dict | None = None) -> None:
+    """One line of the access log of a forecast that holds the services' own counts: who, what,
+    when, from where. Every request on such a forecast is one, and so is each run that reads
+    them. Never raises: the request it records is not refused for its log."""
+    try:
+        from .core import client_ip
+        path = getattr(getattr(request, "url", None), "path", None) if request is not None else None
+        method = getattr(request, "method", None) if request is not None else None
+        with engine.begin() as c:
+            c.execute(text("""
+                INSERT INTO forecast_data_access (forecast_id, actor, action, service_key, route, ip, detail)
+                VALUES (:id, :actor, :action, :svc, :route, :ip, CAST(:detail AS jsonb))
+            """), {"id": forecast_id, "actor": actor_of(request) if request is not None else "schedule",
+                   "action": action, "svc": service,
+                   "route": f"{method} {path}" if path else None,
+                   "ip": client_ip(request) if request is not None else None,
+                   "detail": fc_dumps(detail or {})})
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"forecast {forecast_id}: access not logged ({redact_keys(e)})")
 
 
 def fc_services(forecast_id: str) -> list[dict[str, Any]]:
@@ -323,6 +359,10 @@ def fc_refresh_feed(spec: dict, day: date, *, force: bool = False) -> dict[str, 
     its content as a new version when it changed, and say what happened. Never raises: an
     error is a fetch of its own, with its message."""
     key = fc_feed_key(spec)
+    if spec.get("connector") == SERVICE_UPLOAD_CONNECTOR:
+        # The services' own counts are uploaded, never fetched: their last version is theirs.
+        return fc_latest_fetch(key, usable=True) or {"state": "empty", "version_id": None, "fetch_id": None,
+                                                      "rows": 0, "last_date": None, "error": None}
     if not force:
         with engine.connect() as c:
             row = c.execute(text(f"""
@@ -344,6 +384,14 @@ def fc_refresh_feed(spec: dict, day: date, *, force: bool = False) -> dict[str, 
             """), {**base, "err": redact_keys(f"{type(e).__name__}: {e}")[:FORECAST_FEED_ERROR_CHARS]}).scalar()
         logger.warning(f"forecast feed {spec.get('key')}: {redact_keys(e)}")
         return fc_fetch_view_by_id(rid)
+    return fc_keep_version(spec, rows, day, params)
+
+
+def fc_keep_version(spec: dict, rows: list[dict], day: date, params: dict) -> dict[str, Any]:
+    """Keep what a feed holds on `day`: a new version when its content changed, a fetch that
+    points to the version it repeats otherwise, an empty fetch when it holds nothing."""
+    key = fc_feed_key(spec)
+    base = {"k": key, "conn": spec["connector"], "params": json.dumps(params), "d": day}
     rows = sorted((r for r in rows if r.get("date")), key=lambda r: str(r["date"]))
     if not rows:
         with engine.begin() as c:
@@ -589,6 +637,9 @@ def fc_make_run(forecast_id: str, day: date, triggered_by: str, *, fetch: bool =
                "changes": fc_dumps(changes)}).scalar()
     if rid is None:
         return {"state": "existing", "run_day": day.isoformat()}
+    if fc_holds_service_data(forecast):
+        fc_log_access(forecast_id, None, "run", detail={"run_id": int(rid), "run_day": day.isoformat(),
+                                                         "by": triggered_by})
     return {"state": state, "run_id": int(rid), "run_day": day.isoformat(), "level": fc_level(services),
             "changes": len(changes)}
 
@@ -1549,3 +1600,163 @@ def refresh_forecast_questions(forecast_id: str, request: Request = None) -> dic
     fc_load(forecast_id, request, write=True)
     proposed = fc_propose_changes(forecast_id)
     return {"forecast_id": forecast_id, "proposed": proposed, "questions": fc_questions(forecast_id)}
+
+
+# ── The services' own counts (forecast phase F4) ─────────────────────────────
+# Calls to 144, emergency visits, beds occupied: health-service data, even aggregated. They
+# come in only once the data agreement is signed (`data_agreement_signed`), as aggregated
+# counts only (two columns: a date and a number, nothing that could name a person), into a
+# feed of their own kept apart from the shared library, and every access to a forecast that
+# holds them is logged (`forecast_data_access`): each request, each upload, each run that
+# reads them, each deletion. Their owner can delete them; the runs that read them then lose
+# the observed values they had copied.
+
+def fc_parse_counts(raw: bytes) -> list[dict]:
+    """An upload of aggregated counts → rows {date, value}, or a 422 that says what is wrong:
+    any column but `date` and `value`, a date that is not YYYY-MM-DD, a date twice, a value
+    that is not a number at least zero. Pure."""
+    import csv as _csv
+    import io as _io
+    if len(raw) > FORECAST_UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=say("The file is larger than 2 MB: aggregated counts are smaller.",
+                                                        "Le fichier dépasse 2 Mo : des comptes agrégés sont plus petits."))
+    try:
+        text_ = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=422, detail=say("The file is not UTF-8 text.",
+                                                        "Le fichier n'est pas du texte UTF-8.")) from None
+    sample = text_[:2048]
+    delim = ";" if sample.count(";") > sample.count(",") else ","
+    reader = _csv.DictReader(_io.StringIO(text_), delimiter=delim)
+    cols = [(c or "").strip().lower() for c in (reader.fieldnames or [])]
+    if sorted(cols) != sorted(FORECAST_UPLOAD_COLUMNS):
+        raise HTTPException(status_code=422, detail=say(
+            f"Aggregated counts only: two columns, date and value (found: {', '.join(cols) or 'none'}).",
+            f"Des comptes agrégés seulement : deux colonnes, date et value (trouvé : {', '.join(cols) or 'aucune'})."))
+    rows, seen = [], set()
+    for n, r in enumerate(reader, start=2):
+        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items()}
+        if not norm.get("date") and not norm.get("value"):
+            continue
+        try:
+            d = date.fromisoformat(norm["date"][:10]).isoformat()
+        except ValueError:
+            raise HTTPException(status_code=422, detail=say(f"Line {n}: the date is not YYYY-MM-DD.",
+                                                            f"Ligne {n} : la date n'est pas AAAA-MM-JJ.")) from None
+        try:
+            v = float(norm["value"].replace(",", "."))
+        except ValueError:
+            raise HTTPException(status_code=422, detail=say(f"Line {n}: the value is not a number.",
+                                                            f"Ligne {n} : la valeur n'est pas un nombre.")) from None
+        if v < 0 or v != v:
+            raise HTTPException(status_code=422, detail=say(f"Line {n}: a count is at least zero.",
+                                                            f"Ligne {n} : un compte vaut au moins zéro."))
+        if d in seen:
+            raise HTTPException(status_code=422, detail=say(f"Line {n}: the date {d} comes twice.",
+                                                            f"Ligne {n} : la date {d} revient deux fois."))
+        seen.add(d)
+        rows.append({"date": d, "value": v})
+        if len(rows) > FORECAST_UPLOAD_MAX_ROWS:
+            raise HTTPException(status_code=413, detail=say("More than 20,000 rows.", "Plus de 20 000 lignes."))
+    if not rows:
+        raise HTTPException(status_code=422, detail=say("The file holds no row.", "Le fichier ne contient aucune ligne."))
+    return rows
+
+
+def fc_service_spec(forecast_id: str, service: dict) -> dict:
+    return {"key": f"service_{service['key']}", "connector": SERVICE_UPLOAD_CONNECTOR,
+            "params": {"forecast": forecast_id, "service": service["key"]}, "columns": ["value"],
+            "label": f"{service['label']} (uploaded, aggregated counts)", "lag_days": 2}
+
+
+def fc_service_or_404(forecast_id: str, key: str) -> dict:
+    s = next((x for x in fc_services(forecast_id) if x["key"] == key), None)
+    if s is None:
+        raise HTTPException(status_code=404, detail=say("Service not found", "Service introuvable"))
+    return s
+
+
+@app.get("/forecasts/{forecast_id}/services/{key}/template")
+def get_forecast_service_template(forecast_id: str, key: str, request: Request = None) -> Response:
+    """The blank file a service fills: a date and a count per line, nothing else."""
+    fc_load(forecast_id, request)
+    s = fc_service_or_404(forecast_id, key)
+    body = "date,value\n2026-11-01,\n2026-11-02,\n"
+    return Response(content=body, media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{s["key"]}_counts.csv"'})
+
+
+@app.post("/forecasts/{forecast_id}/services/{key}/data")
+async def upload_forecast_service_data(forecast_id: str, key: str, request: Request = None,
+                                       file: UploadFile = File(...)) -> dict[str, Any]:
+    """Upload a service's aggregated counts (date, value), once the data agreement is signed.
+    The file is kept as a version of the service's own feed, which becomes its series; the
+    upload is logged."""
+    row = fc_load(forecast_id, request, write=True)
+    settings = fc_json(row.get("settings")) or {}
+    if not settings.get("data_agreement_signed"):
+        raise HTTPException(status_code=409, detail=say(
+            "The services' counts come in once the data agreement is signed.",
+            "Les chiffres des services entrent une fois l'accord sur les données signé."))
+    s = fc_service_or_404(forecast_id, key)
+    rows = fc_parse_counts(await file.read())
+    spec = fc_service_spec(forecast_id, s)
+    feeds = [f for f in fc_json(row["feeds"]) or [] if f.get("key") != spec["key"]] + [spec]
+    kept = fc_keep_version(spec, rows, run_day(), spec["params"])
+    with engine.begin() as c:
+        c.execute(text("UPDATE forecasts SET feeds = CAST(:f AS jsonb), updated_at = NOW() WHERE id = :id"),
+                  {"id": forecast_id, "f": json.dumps(feeds)})
+        if not s.get("target"):
+            c.execute(text("""
+                UPDATE forecast_services SET target = CAST(:t AS jsonb), updated_at = NOW()
+                 WHERE forecast_id = :id AND key = :k
+            """), {"id": forecast_id, "k": key, "t": json.dumps({"feed": spec["key"], "column": "value"})})
+    fc_log_access(forecast_id, request, "upload", service=key,
+                  detail={"rows": len(rows), "first": rows[0]["date"], "last": rows[-1]["date"],
+                          "version_id": (kept or {}).get("version_id"), "state": (kept or {}).get("state")})
+    return {"forecast_id": forecast_id, "service": key, "rows": len(rows), "first_date": rows[0]["date"],
+            "last_date": rows[-1]["date"], "fetch": kept}
+
+
+@app.delete("/forecasts/{forecast_id}/services/{key}/data")
+def delete_forecast_service_data(forecast_id: str, key: str, request: Request = None) -> dict[str, Any]:
+    """Delete every version of a service's uploaded counts, and the observed values the runs
+    copied from them; the service waits for its data again. Logged."""
+    row = fc_load(forecast_id, request, write=True)
+    s = fc_service_or_404(forecast_id, key)
+    spec = fc_service_spec(forecast_id, s)
+    feeds = [f for f in fc_json(row["feeds"]) or [] if f.get("key") != spec["key"]]
+    with engine.begin() as c:
+        n = c.execute(text("DELETE FROM forecast_feed_fetches WHERE feed_key = :k"), {"k": fc_feed_key(spec)}).rowcount
+        scrubbed = c.execute(text("""
+            UPDATE forecast_runs
+               SET services = jsonb_set(jsonb_set(services, ARRAY[:k, 'observed'], '[]'::jsonb),
+                                        ARRAY[:k, 'last_observed'], 'null'::jsonb)
+             WHERE forecast_id = :id AND services ? :k
+        """), {"id": forecast_id, "k": key}).rowcount
+        c.execute(text("UPDATE forecasts SET feeds = CAST(:f AS jsonb), updated_at = NOW() WHERE id = :id"),
+                  {"id": forecast_id, "f": json.dumps(feeds)})
+        c.execute(text("""
+            UPDATE forecast_services SET target = NULL, updated_at = NOW()
+             WHERE forecast_id = :id AND key = :k AND target ->> 'feed' = :feed
+        """), {"id": forecast_id, "k": key, "feed": spec["key"]})
+    fc_log_access(forecast_id, request, "delete", service=key, detail={"versions": int(n or 0),
+                                                                       "runs_scrubbed": int(scrubbed or 0)})
+    return {"forecast_id": forecast_id, "service": key, "versions_deleted": int(n or 0),
+            "runs_scrubbed": int(scrubbed or 0)}
+
+
+@app.get("/forecasts/{forecast_id}/access-log")
+def get_forecast_access_log(forecast_id: str, request: Request = None, limit: int = 200) -> dict[str, Any]:
+    """Every access to a forecast that holds the services' counts, newest first: who, what,
+    when, from where."""
+    fc_load(forecast_id, request)
+    with engine.connect() as c:
+        rows = c.execute(text(f"""
+            SELECT id, {actor_name_sql('actor')} AS who, actor, action, service_key, route, at, detail
+              FROM forecast_data_access WHERE forecast_id = :id ORDER BY at DESC, id DESC LIMIT :n
+        """), {"id": forecast_id, "n": max(1, min(int(limit), 1000))}).mappings().all()
+    return {"forecast_id": forecast_id,
+            "entries": [{"id": int(r["id"]), "by": r["who"] or r["actor"], "action": r["action"],
+                         "service": r["service_key"], "route": r["route"], "at": fc_iso(r["at"]),
+                         "detail": fc_json(r["detail"]) or {}} for r in rows]}

@@ -1,4 +1,4 @@
-import { fail, safeFetch } from "./api";
+import { downloadUrl, fail, safeFetch } from "./api";
 
 // The forecast workspace (api/forecasts.py, forecast phase F2): a place, the services it
 // watches and its feeds; a run a day, kept as it was made; the scores of the candidate models
@@ -382,3 +382,32 @@ export function answerSummary(a: QuestionAnswer): string[] {
       return [];
   }
 }
+
+
+// ── The services' own counts (forecast phase F4) ─────────────────────────────
+
+export interface AccessEntry {
+  id: number;
+  by: string | null;
+  action: "read" | "write" | "upload" | "run" | "delete";
+  service: string | null;
+  route: string | null;
+  at: string | null;
+  detail: Record<string, unknown>;
+}
+
+/** Uploads a service's aggregated counts (date, value), once the data agreement is signed. */
+export async function uploadServiceCounts(id: string, key: string, file: File): Promise<{ rows: number;
+  first_date: string; last_date: string }> {
+  const form = new FormData();
+  form.append("file", file);
+  const r = await safeFetch(`${API_BASE_URL}${f(id)}/services/${encodeURIComponent(key)}/data`, { method: "POST", body: form });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export const deleteServiceCounts = (id: string, key: string) =>
+  sendJson<{ versions_deleted: number; runs_scrubbed: number }>("DELETE", `${f(id)}/services/${encodeURIComponent(key)}/data`);
+export const downloadServiceTemplate = (id: string, key: string) =>
+  downloadUrl(`${API_BASE_URL}${f(id)}/services/${encodeURIComponent(key)}/template`, `${key}_counts.csv`);
+export const fetchAccessLog = (id: string) => getJson<{ entries: AccessEntry[] }>(`${f(id)}/access-log`);

@@ -611,3 +611,77 @@ def test_the_daily_job_proposes_what_changed(client, feeds, review, db_conn):
     l2 = next(q for q in F.fc_questions(fc["id"]) if q["question"] == "L2")
     assert l2["in_use"]["answer"]["body"]["params"]["R0"]["value"] == 1.3
     assert l2["proposal"]["answer"]["body"]["params"]["R0"]["value"] == 1.6
+
+
+# ── The services' own counts (forecast phase F4) ─────────────────────────────
+
+def _daily_counts(start=date(2024, 7, 1), end=date(2026, 11, 14)) -> str:
+    lines, d = ["date,value"], start
+    while d <= end:
+        lines.append(f"{d.isoformat()},{round(40 + _season_curve(d) / 4)}")
+        d += timedelta(days=1)
+    return "\n".join(lines) + "\n"
+
+
+def _upload(client, fid, key, body: str):
+    return client.post(f"/forecasts/{fid}/services/{key}/data", headers=KEY,
+                       files={"file": ("counts.csv", body.encode("utf-8"), "text/csv")})
+
+
+def test_the_services_counts_wait_for_the_agreement_and_are_counts_only(client, feeds):
+    fc = _new(client)
+    fid = fc["id"]
+    assert client.get(f"/forecasts/{fid}/services/calls_144/template", headers=KEY).text.startswith("date,value\n")
+    r = _upload(client, fid, "calls_144", _daily_counts())
+    assert r.status_code == 409 and "agreement" in r.json()["detail"]
+    client.patch(f"/forecasts/{fid}", json={"data_agreement_signed": True}, headers=KEY)
+    for body, why in (("date,value,patient_name\n2026-11-01,3,Jane\n", "two columns"),
+                      ("date,value\n01.11.2026,3\n", "YYYY-MM-DD"),
+                      ("date,value\n2026-11-01,-3\n", "at least zero"),
+                      ("date,value\n2026-11-01,3\n2026-11-01,4\n", "twice"),
+                      ("date,value\n", "no row")):
+        bad = _upload(client, fid, "calls_144", body)
+        assert bad.status_code == 422 and why in bad.json()["detail"], (body, bad.text)
+    assert _upload(client, fid, "nowhere", _daily_counts()).status_code == 404
+
+
+def test_uploaded_counts_become_the_service_s_series_and_every_access_is_logged(client, feeds):
+    from api import forecasts as F
+    fc = _new(client)
+    fid = fc["id"]
+    client.patch(f"/forecasts/{fid}", json={"data_agreement_signed": True}, headers=KEY)
+    up = _upload(client, fid, "calls_144", _daily_counts())
+    assert up.status_code == 200, up.text
+    assert up.json()["rows"] > 800 and up.json()["last_date"] == "2026-11-14" and up.json()["fetch"]["state"] == "new"
+    detail = client.get(f"/forecasts/{fid}", headers=KEY).json()
+    calls = next(s for s in detail["services"] if s["key"] == "calls_144")
+    assert calls["target"] == {"feed": "service_calls_144", "column": "value"}
+    assert any(f["key"] == "service_calls_144" and f["connector"] == "service-upload" for f in detail["feeds"])
+    # The same file again is the same version.
+    assert _upload(client, fid, "calls_144", _daily_counts()).json()["fetch"]["state"] == "unchanged"
+    F.fc_make_run(fid, DAY, "worker")
+    run = client.get(f"/forecasts/{fid}/runs/{DAY.isoformat()}", headers=KEY).json()
+    svc = run["services"]["calls_144"]
+    assert svc["state"] == "done" and svc["step_days"] == 1 and svc["last_observed"]["date"] == "2026-11-14"
+    assert len(svc["dates"]) == 16, "two days late and fourteen ahead"
+    log = client.get(f"/forecasts/{fid}/access-log", headers=KEY).json()["entries"]
+    actions = [e["action"] for e in log]
+    assert "upload" in actions and "run" in actions and "read" in actions
+    upload = next(e for e in log if e["action"] == "upload")
+    assert upload["by"] == "master" and upload["service"] == "calls_144" and upload["detail"]["rows"] > 800
+    assert next(e for e in log if e["action"] == "run")["by"] == "schedule"
+    # Deleted, the counts are gone, and so are the values the runs had copied.
+    gone = client.delete(f"/forecasts/{fid}/services/calls_144/data", headers=KEY).json()
+    assert gone["versions_deleted"] == 2 and gone["runs_scrubbed"] == 1
+    after = client.get(f"/forecasts/{fid}/runs/{DAY.isoformat()}", headers=KEY).json()["services"]["calls_144"]
+    assert after["observed"] == [] and after["last_observed"] is None
+    detail = client.get(f"/forecasts/{fid}", headers=KEY).json()
+    assert next(s for s in detail["services"] if s["key"] == "calls_144")["target"] is None
+    assert not any(f["key"] == "service_calls_144" for f in detail["feeds"])
+    assert client.get(f"/forecasts/{fid}/access-log", headers=KEY).json()["entries"][0]["action"] in ("delete", "read")
+
+
+def test_a_forecast_without_the_services_counts_logs_nothing(client, feeds):
+    fc = _new(client)
+    client.get(f"/forecasts/{fc['id']}", headers=KEY)
+    assert client.get(f"/forecasts/{fc['id']}/access-log", headers=KEY).json()["entries"] == []

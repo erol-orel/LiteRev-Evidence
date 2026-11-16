@@ -3705,7 +3705,9 @@ def _ensure_forecast_tables() -> None:
     candidate on past seasons, and whether they beat the seasonal baseline (`passed`).
     `forecast_questions` and `forecast_question_versions`: the six questions of the evidence
     (L1 to L6), each tied to a review, and every version of its answer (one in use, at most
-    one proposed). `forecast_decisions`: the decision log, what was done about an alert (acknowledged, staff,
+    one proposed). `forecast_data_access`: every access to a forecast that holds the services'
+    own counts (each request, upload, run that reads them, deletion). `forecast_decisions`: the
+    decision log, what was done about an alert (acknowledged, staff,
     beds, escalated, nothing) and by whom, each entry tied to the run it answered and the
     levels that run gave."""
     _exec_ddl_isolated([
@@ -3841,6 +3843,21 @@ def _ensure_forecast_tables() -> None:
         "ON forecast_question_versions (forecast_id, question) WHERE state = 'in_use'",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_forecast_question_proposed "
         "ON forecast_question_versions (forecast_id, question) WHERE state = 'proposed'",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_data_access (
+                id           BIGSERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                actor        VARCHAR(40),
+                action       VARCHAR(12) NOT NULL,
+                service_key  VARCHAR(60),
+                route        TEXT,
+                ip           VARCHAR(64),
+                at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                detail       JSONB
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_data_access_forecast "
+        "ON forecast_data_access (forecast_id, at DESC)",
     ], "_ensure_forecast_tables")
 
 
