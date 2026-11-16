@@ -457,3 +457,56 @@ def test_the_schedule_runs_each_forecast_once_a_day(client, feeds, monkeypatch, 
 def test_a_number_that_is_not_finite_is_stored_as_null():
     from api import forecasts as F
     assert F.fc_dumps({"a": [1.0, float("nan")], "b": float("inf")}) == '{"a": [1.0, null], "b": null}'
+
+
+# ── The season and the decision log (forecast phase F2) ──────────────────────
+
+def test_the_season_shows_every_forecast_made_as_it_was_made(client, feeds):
+    from api import forecasts as F
+    fc = _new(client)
+    F.fc_make_run(fc["id"], DAY, "worker")
+    feeds.extra_week = True
+    F.fc_make_run(fc["id"], DAY + timedelta(days=1), "worker")
+    r = client.get(f"/forecasts/{fc['id']}/season?service=flu_cases", headers=KEY)
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert v["season"] == "2026-27" and v["start"] == "2026-07-01"
+    assert v["observed"][0]["date"] >= "2026-07-01" and v["observed"][-1]["date"] == "2026-11-09"
+    assert v["previous_season"] and all("2026-07-01" <= p["date"] <= "2027-06-30" for p in v["previous_season"])
+    assert [x["run_day"] for x in v["runs"]] == ["2026-11-16", "2026-11-17"]
+    first = v["runs"][0]
+    assert len(first["q50"]) == len(first["dates"]) == 4 and first["q10"][0] <= first["q50"][0] <= first["q90"][0]
+    assert v["thresholds"]["source"] == "history"
+    # A service with no run, or waiting for its data, has no season to show.
+    assert client.get(f"/forecasts/{fc['id']}/season?service=nowhere", headers=KEY).status_code == 404
+
+
+def test_a_decision_is_tied_to_the_run_and_the_levels_it_answered(client, feeds):
+    from api import forecasts as F
+    fc = _new(client)
+    url = f"/forecasts/{fc['id']}/decisions"
+    assert client.post(url, json={"service": "flu_cases", "action": "acknowledged"}, headers=KEY).status_code == 404
+    F.fc_make_run(fc["id"], DAY, "worker")
+    assert client.post(url, json={"service": "flu_cases", "action": "panic"}, headers=KEY).status_code == 422
+    assert client.post(url, json={"service": "flu_cases", "action": "other"}, headers=KEY).status_code == 422
+    ok = client.post(url, json={"service": "flu_cases", "action": "staff", "note": "Two nurses added on the night shift."},
+                     headers=KEY)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["run_day"] == DAY.isoformat()
+    client.post(url, json={"service": "flu_cases", "action": "acknowledged", "run_day": DAY.isoformat()}, headers=KEY)
+    got = client.get(url, headers=KEY).json()
+    assert got["actions"] == list(F.FORECAST_DECISION_ACTIONS)
+    assert [d["action"] for d in got["decisions"]] == ["acknowledged", "staff"]
+    staff = got["decisions"][1]
+    run = client.get(f"/forecasts/{fc['id']}/runs/{DAY.isoformat()}", headers=KEY).json()
+    assert staff["level_now"] == run["services"]["flu_cases"]["level_now"]
+    assert staff["level_high_end"] == run["services"]["flu_cases"]["level_high_end"]
+    assert staff["by"] == "master" and staff["note"].startswith("Two nurses") and staff["run_day"] == DAY.isoformat()
+    assert client.post(url, json={"service": "flu_cases", "action": "beds", "run_day": "2020-01-01"},
+                       headers=KEY).status_code == 404
+
+
+def test_the_forecast_is_a_preview_a_key_can_be_given():
+    from api import core as C
+    assert C.PREVIEW_FORECAST == "forecast" and C.PREVIEW_FORECAST in C.KNOWN_PREVIEWS
+    assert C.caller_previews(C.MASTER_CALLER) == C.KNOWN_PREVIEWS

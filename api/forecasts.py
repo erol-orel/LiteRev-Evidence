@@ -49,7 +49,7 @@ from sqlalchemy import text
 import data_connectors
 import forecast_engine as FE
 
-from .core import actor_of, app, caller_of, engine, logger, redact_keys, say
+from .core import actor_name_sql, actor_of, app, caller_of, engine, logger, redact_keys, say
 from .scheduled_jobs import run_day, run_recorded
 
 FORECAST_ID_PREFIX = "fc-"
@@ -71,6 +71,10 @@ FORECAST_MODELS = ("auto",) + FE.CANDIDATES
 FORECAST_BACKTEST_CANDIDATES: tuple[str, ...] = FE.CANDIDATES
 #: The scheduled job's name in `scheduled_job_run` (api/scheduled_jobs.py, JOB_FORECASTS).
 FORECAST_JOB = "forecasts"
+#: What a decision about an alert can record: seen, staff added, beds opened, raised to the
+#: next level of command, nothing done, or something else said in its note.
+FORECAST_DECISION_ACTIONS = ("acknowledged", "staff", "beds", "escalated", "no_action", "other")
+FORECAST_DECISION_NOTE_CHARS = 2000
 
 # ── The template: Geneva, respiratory season ─────────────────────────────────
 
@@ -140,6 +144,13 @@ class ForecastPatchIn(BaseModel):
     model: str | None = None
     data_agreement_signed: bool | None = None
     services_confirmed: bool | None = None
+
+
+class ForecastDecisionIn(BaseModel):
+    service: str
+    action: str
+    note: str | None = None
+    run_day: str | None = None
 
 
 class ForecastServiceIn(BaseModel):
@@ -1128,3 +1139,116 @@ def start_forecast_backtest(forecast_id: str, request: Request = None) -> dict[s
     fc_load(forecast_id, request, write=True)
     started = fc_start(forecast_id, "backtest", lambda: fc_make_backtest(forecast_id, "manual"))
     return {"forecast_id": forecast_id, "started": started}
+
+
+# ── The season and the decisions (forecast phase F2) ─────────────────────────
+
+@app.get("/forecasts/{forecast_id}/season")
+def get_forecast_season(forecast_id: str, service: str, request: Request = None,
+                        season: int | None = None) -> dict[str, Any]:
+    """One service over a season: its observed values (from the version the season's last run
+    read), the same weeks of the season before, the thresholds and phase of each run, and every
+    forecast made during the season as it was made, so its accuracy shows."""
+    fc_load(forecast_id, request)
+    with engine.connect() as c:
+        last = c.execute(text("""
+            SELECT run_day, services -> :svc AS svc FROM forecast_runs
+             WHERE forecast_id = :id AND services ? :svc
+               AND (CAST(:season AS integer) IS NULL OR run_day <= make_date(CAST(:season AS integer) + 1, 6, 30))
+             ORDER BY run_day DESC LIMIT 1
+        """), {"id": forecast_id, "svc": service, "season": season}).mappings().first()
+    if last is None:
+        raise HTTPException(status_code=404, detail=say("No run of this service yet", "Pas encore de passage pour ce service"))
+    svc = fc_json(last["svc"]) or {}
+    s = season if season is not None else FE.season_of(last["run_day"])
+    start, end = FE.season_bounds(s)
+    target = ((svc.get("lineage") or {}).get("target") or {})
+    observed, previous = [], []
+    if target.get("version_id") and target.get("column"):
+        series = FE.series_from_rows(fc_version_rows(target["version_id"]), target["column"])
+        for d, v in zip(series.dates, series.values, strict=False):
+            if start <= d <= end:
+                observed.append({"date": d.isoformat(), "value": v})
+            elif start - timedelta(days=364) <= d <= end - timedelta(days=364):
+                previous.append({"date": (d + timedelta(days=364)).isoformat(), "value": v})
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT run_day, services -> :svc AS svc FROM forecast_runs
+             WHERE forecast_id = :id AND run_day BETWEEN :a AND :b AND services ? :svc
+             ORDER BY run_day
+        """), {"id": forecast_id, "svc": service, "a": start, "b": end}).mappings().all()
+    runs = []
+    for r in rows:
+        v = fc_json(r["svc"]) or {}
+        q = v.get("quantiles") or {}
+        if v.get("state") != "done" or not q:
+            continue
+        runs.append({"run_day": fc_iso(r["run_day"]), "dates": v.get("dates") or [],
+                     "q10": q.get("0.1"), "q50": q.get("0.5"), "q90": q.get("0.9"),
+                     "level_now": v.get("level_now"), "level_high_end": v.get("level_high_end"),
+                     "phase": v.get("phase"), "model": (v.get("model") or {}).get("candidate")})
+    return {"forecast_id": forecast_id, "service": service, "label": svc.get("label"), "unit": svc.get("unit"),
+            "season": f"{s}-{(s + 1) % 100:02d}", "start": start.isoformat(), "end": end.isoformat(),
+            "step_days": svc.get("step_days"), "thresholds": svc.get("thresholds"),
+            "observed": observed, "previous_season": previous, "runs": runs}
+
+
+@app.get("/forecasts/{forecast_id}/decisions")
+def list_forecast_decisions(forecast_id: str, request: Request = None, limit: int = 100) -> dict[str, Any]:
+    """The decision log, newest first: what was done about each alert, by whom, and the run
+    and levels it answered."""
+    fc_load(forecast_id, request)
+    with engine.connect() as c:
+        rows = c.execute(text(f"""
+            SELECT id, run_id, run_day, service_key, level_now, level_high_end, action, note,
+                   {actor_name_sql('actor')} AS actor_name, created_at
+              FROM forecast_decisions WHERE forecast_id = :id
+             ORDER BY created_at DESC, id DESC LIMIT :n
+        """), {"id": forecast_id, "n": max(1, min(int(limit), 500))}).mappings().all()
+    return {"forecast_id": forecast_id, "actions": list(FORECAST_DECISION_ACTIONS),
+            "decisions": [{"id": int(r["id"]), "run_id": int(r["run_id"]), "run_day": fc_iso(r["run_day"]),
+                           "service": r["service_key"], "level_now": r["level_now"],
+                           "level_high_end": r["level_high_end"], "action": r["action"], "note": r["note"],
+                           "by": r["actor_name"], "created_at": fc_iso(r["created_at"])} for r in rows]}
+
+
+@app.post("/forecasts/{forecast_id}/decisions")
+def add_forecast_decision(forecast_id: str, body: ForecastDecisionIn, request: Request = None) -> dict[str, Any]:
+    """Record what was done about a service's alert, tied to a run (the last one by default)
+    and to the levels that run gave. An entry is never changed: a correction is a new entry."""
+    fc_load(forecast_id, request, write=True)
+    action = (body.action or "").strip().lower()
+    if action not in FORECAST_DECISION_ACTIONS:
+        raise HTTPException(status_code=422, detail=say(
+            f"action must be one of {', '.join(FORECAST_DECISION_ACTIONS)}",
+            f"l'action doit être l'une de {', '.join(FORECAST_DECISION_ACTIONS)}"))
+    note = (body.note or "").strip()[:FORECAST_DECISION_NOTE_CHARS] or None
+    if action == "other" and not note:
+        raise HTTPException(status_code=422, detail=say("say in the note what was done",
+                                                        "dites dans la note ce qui a été fait"))
+    day = None
+    if body.run_day:
+        try:
+            day = date.fromisoformat(body.run_day)
+        except ValueError:
+            raise HTTPException(status_code=422, detail=say("run_day is YYYY-MM-DD",
+                                                            "run_day s'écrit AAAA-MM-JJ")) from None
+    with engine.connect() as c:
+        run = c.execute(text("""
+            SELECT id, run_day, services -> :svc AS svc FROM forecast_runs
+             WHERE forecast_id = :id AND (CAST(:d AS date) IS NULL OR run_day = CAST(:d AS date))
+             ORDER BY run_day DESC LIMIT 1
+        """), {"id": forecast_id, "svc": body.service, "d": day}).mappings().first()
+    if run is None or run["svc"] is None:
+        raise HTTPException(status_code=404, detail=say("No run of this service that day",
+                                                        "Pas de passage de ce service ce jour-là"))
+    svc = fc_json(run["svc"]) or {}
+    with engine.begin() as c:
+        did = c.execute(text("""
+            INSERT INTO forecast_decisions (forecast_id, run_id, run_day, service_key, level_now, level_high_end,
+                                            action, note, actor)
+            VALUES (:id, :run, :d, :svc, :now, :high, :action, :note, :actor) RETURNING id
+        """), {"id": forecast_id, "run": int(run["id"]), "d": run["run_day"], "svc": body.service,
+               "now": svc.get("level_now"), "high": svc.get("level_high_end"), "action": action,
+               "note": note, "actor": actor_of(request)}).scalar()
+    return {"forecast_id": forecast_id, "decision_id": int(did), "run_day": fc_iso(run["run_day"])}

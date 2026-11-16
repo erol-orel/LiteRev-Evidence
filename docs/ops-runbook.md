@@ -2370,6 +2370,26 @@ feed. In SQL (read-only):
 SELECT run_day, state, level, jsonb_object_keys(services) FROM forecast_runs WHERE forecast_id = '<id>' ORDER BY run_day DESC LIMIT 10;
 ```
 
+**The screens** (forecast phase F2), behind the preview `forecast`: the master key has it, and the
+admin panel (`#admin`, the keys) gives it to a user key. The app gets a Forecast tab:
+
+- **Today**: for each service, its level now and at the high end, the forecast against its
+  thresholds and capacity, the phase, what moved since yesterday, and "Why this number?" (the
+  feed versions, the model, where the thresholds come from); the services that await their data
+  are shown as such;
+- **Season**: the observed curve of the season, the same weeks of the season before, and every
+  forecast made in it, with the error of each on the weeks observed since
+  (`GET /forecasts/{id}/season?service=`);
+- **Decisions**: the decision log (`GET` and `POST /forecasts/{id}/decisions`, table
+  `forecast_decisions`): what was done about an alert (acknowledged, staff, beds, escalated,
+  nothing, other with a note), by whom, tied to the run and the levels it answered; an entry is
+  never changed, a correction is a new one;
+- **Data**, **Model** and **Setup**: the feeds and their versions, the scores on past seasons and
+  the gate, the status, the two gates and each service's capacity and thresholds.
+
+The services' front door is the same app opened with `#ops` (or `#ops=<forecast id>`): Today,
+Season and Decisions only, on one column for a phone, without the review workbench.
+
 **Storage.** The weekly feeds change once a week and keep one version a week; the weather
 changes every day (about 40 KB compressed a day). A run is a few dozen kilobytes. Nothing of
 it is pruned: the runs are the record of what was forecast.

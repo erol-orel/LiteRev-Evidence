@@ -3702,7 +3702,10 @@ def _ensure_forecast_tables() -> None:
     (`body`, state `new`), one that repeats it points to the version it repeats
     (`version_id`, state `unchanged`). `forecast_runs`: the run of each forecast and day, kept
     as it was made (one per day, never made again). `forecast_backtests`: the scores of every
-    candidate on past seasons, and whether they beat the seasonal baseline (`passed`)."""
+    candidate on past seasons, and whether they beat the seasonal baseline (`passed`).
+    `forecast_decisions`: the decision log, what was done about an alert (acknowledged, staff,
+    beds, escalated, nothing) and by whom, each entry tied to the run it answered and the
+    levels that run gave."""
     _exec_ddl_isolated([
         """
             CREATE TABLE IF NOT EXISTS forecasts (
@@ -3788,6 +3791,23 @@ def _ensure_forecast_tables() -> None:
         """,
         "CREATE INDEX IF NOT EXISTS ix_forecast_backtests_forecast "
         "ON forecast_backtests (forecast_id, made_at DESC)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_decisions (
+                id           BIGSERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                run_id       BIGINT NOT NULL,
+                run_day      DATE NOT NULL,
+                service_key  VARCHAR(60) NOT NULL,
+                level_now    VARCHAR(12),
+                level_high_end VARCHAR(12),
+                action       VARCHAR(20) NOT NULL,
+                note         TEXT,
+                actor        VARCHAR(40),
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_decisions_forecast "
+        "ON forecast_decisions (forecast_id, created_at DESC)",
     ], "_ensure_forecast_tables")
 
 

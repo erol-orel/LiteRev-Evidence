@@ -6,7 +6,7 @@ import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
 import { stillKept, type Kept } from "./lib/keptFor";
 import {
-  Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, PlayCircle, X,
+  Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, PlayCircle, TrendingUp, X,
 } from "lucide-react";
 import {
   fetchDocumentDetail, fetchCorpusStats, getYearBounds, getReadableExcerpt,
@@ -38,7 +38,8 @@ import type { DetailView, SearchResult, SearchSort } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
 import { InvitePage } from "./components/InvitePage";
 import { AccessKeyButton } from "./components/AccessKeyButton";
-import { forgetKeyAccess, loadKeyAccess, useIsGuest, useIsReadOnly } from "./lib/access";
+import { forgetKeyAccess, loadKeyAccess, useHasPreview, useIsGuest, useIsReadOnly } from "./lib/access";
+import { PREVIEW_FORECAST } from "./lib/preview";
 import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
@@ -60,6 +61,10 @@ import { SubQueriesPanel } from "./components/search/SubQueriesPanel";
 // its place shows what the page itself shows while it reads its data.
 const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
 const TerrainView = lazy(() => import("./components/TerrainView").then((m) => ({ default: m.TerrainView })));
+// The forecast workspace, behind the preview `forecast` (lib/preview.ts), and its light front
+// door for the services (#ops): loaded only by the keys that open them.
+const ForecastWorkspace = lazy(() => import("./components/forecast/ForecastWorkspace").then((m) => ({ default: m.ForecastWorkspace })));
+const OperationsPage = lazy(() => import("./components/forecast/ForecastWorkspace").then((m) => ({ default: m.OperationsPage })));
 
 const PAGE_SIZE = 20;
 // Every search has sent `projectContext: "literev"` in its filters, the only value the screen
@@ -107,8 +112,14 @@ function corpusToResults(corpus: ScenarioCorpus): SearchResult[] {
   }));
 }
 
-type AppTab = "search" | "scenarios" | "stats" | "terrain";
-const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain"];
+type AppTab = "search" | "scenarios" | "stats" | "terrain" | "forecast";
+const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain", "forecast"];
+
+/** The forecast an #ops link names (`#ops` or `#ops=<id>`), or null when the hash is not one. */
+function operationsHash(hash: string = globalThis.location?.hash ?? ""): { id: string | null } | null {
+  const m = /^#ops(?:=([A-Za-z0-9_-]+))?$/.exec(hash || "");
+  return m ? { id: m[1] ?? null } : null;
+}
 
 export default function App() {
   const { t, lang, setLang } = useI18n();
@@ -137,6 +148,9 @@ export default function App() {
   // An invitation link opened in this tab (`#invite=...`): its page stands in front of the app,
   // with or without a key (api/members.py).
   const [inviteToken] = useState<string | null>(() => invitationTokenFromHash());
+  // The services' front door (#ops), and the workspace's tab, for the keys trying the forecast.
+  const [opsTarget] = useState(() => operationsHash());
+  const forecastPreview = useHasPreview(PREVIEW_FORECAST);
   // Every API route needs a key since 31 October 2026, one per user (api/core.py,
   // `access_refusal`): a 401 from the API means the key is missing, wrong or revoked, and the
   // application shows the access key screen instead of pages it may not fill.
@@ -1206,6 +1220,9 @@ export default function App() {
       ? [{ id: "terrain" as const, label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> }]
       : []),
     { id: "stats", label: t("nav.stats"), icon: <BarChart2 size={14} /> },
+    ...(forecastPreview
+      ? [{ id: "forecast" as const, label: t("nav.forecast"), icon: <TrendingUp size={14} /> }]
+      : []),
   ];
 
   if (inviteToken) {
@@ -1222,6 +1239,16 @@ export default function App() {
           globalThis.location?.reload();
         }}
       />
+    );
+  }
+
+  if (opsTarget && forecastPreview) {
+    return (
+      <ErrorBoundary resetKey="ops" label="nav.forecast">
+        <Suspense fallback={<div className="p-6 text-sm text-forest-400">{t("forecast.loading")}</div>}>
+          <OperationsPage forecastId={opsTarget.id} />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -1401,6 +1428,14 @@ export default function App() {
           </ErrorBoundary>
         )}
 
+
+        {activeTab === "forecast" && forecastPreview && (
+          <ErrorBoundary resetKey="forecast" label="nav.forecast">
+            <Suspense fallback={<div className="text-sm text-forest-400">{t("forecast.loading")}</div>}>
+              <ForecastWorkspace />
+            </Suspense>
+          </ErrorBoundary>
+        )}
 
         {activeTab === "terrain" && terrainShown && (
           <ErrorBoundary resetKey="terrain" label="nav.terrain">

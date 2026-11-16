@@ -155,7 +155,9 @@ export function useResolvedTheme(): ResolvedTheme {
  * `forecast` et `holdout` sont les deux traits pointillés de la prévision : le bleu ciel et
  * l'ambre 400, à peine 2:1 sur fond blanc, passent à la nuance 600 en clair, celle que
  * `bg-sky-400` et `bg-amber-400` y prennent aussi, donc la légende reste la même couleur que
- * le trait. `highlight` est l'anneau ambre de « nouveau cette année ».
+ * le trait. `highlight` est l'anneau ambre de « nouveau cette année ». `critical` est le trait
+ * du seuil critique d'une prévision (rose 600 en clair, 400 en sombre), `holdout` celui du seuil
+ * de tension.
  *
  * Les couleurs des séries catégorielles (clusters, types de concepts) ne changent pas : des
  * nuances moyennes pleines, lisibles sur les deux fonds, et les changer casserait la
@@ -164,9 +166,9 @@ export function useResolvedTheme(): ResolvedTheme {
 export function chartColors(theme: ResolvedTheme) {
   return theme === "light"
     ? { ink: "#0b1a12", surface: "#ffffff", edge: "#2d7a52", noise: "#64748b",
-        forecast: "#0284c7", holdout: "#d97706", highlight: "#d97706" }
+        forecast: "#0284c7", holdout: "#d97706", highlight: "#d97706", critical: "#e11d48" }
     : { ink: "#ffffff", surface: "#070f0a", edge: "#9be7c4", noise: "#94a3b8",
-        forecast: "#38bdf8", holdout: "#fbbf24", highlight: "#fbbf24" };
+        forecast: "#38bdf8", holdout: "#fbbf24", highlight: "#fbbf24", critical: "#fb7185" };
 }
 
 /** The type of what `chartColors` returns, for a helper that takes it. */

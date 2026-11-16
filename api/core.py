@@ -1140,7 +1140,10 @@ def caller_role(caller: Caller) -> str:
 #:   review_steps  the review page as the poster's seven steps in a left rail, with three
 #:                 tools at every step, instead of its nine tabs.
 PREVIEW_REVIEW_STEPS = "review_steps"
-KNOWN_PREVIEWS: tuple[str, ...] = (PREVIEW_REVIEW_STEPS,)
+#:   forecast      the forecast workspace (api/forecasts.py): Today, Season, Decisions, Data,
+#:                 Model and Setup, and the light Operations entry (#ops) for the services.
+PREVIEW_FORECAST = "forecast"
+KNOWN_PREVIEWS: tuple[str, ...] = (PREVIEW_REVIEW_STEPS, PREVIEW_FORECAST)
 
 
 def caller_previews(caller: Caller) -> tuple[str, ...]:
@@ -1477,6 +1480,8 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("POST", r"^/forecasts/[^/]+/runs$"), ("POST", r"^/forecasts/[^/]+/preview$"),
     ("GET", r"^/forecasts/[^/]+/backtests$"), ("GET", r"^/forecasts/[^/]+/backtests/[^/]+$"),
     ("POST", r"^/forecasts/[^/]+/backtests$"),
+    ("GET", r"^/forecasts/[^/]+/season$"),
+    ("GET", r"^/forecasts/[^/]+/decisions$"), ("POST", r"^/forecasts/[^/]+/decisions$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.

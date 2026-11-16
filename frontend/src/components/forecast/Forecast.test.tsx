@@ -1,0 +1,167 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../../i18n/LanguageProvider";
+import { en } from "../../i18n/locales/en";
+import { fr } from "../../i18n/locales/fr";
+import { forgetKeyAccess, primeKeyAccess } from "../../lib/access";
+import type { Run, ServiceForecast } from "../../lib/forecasts";
+import { formatCount, worstLevel } from "../../lib/forecasts";
+import { chartScales, fanOf, runErrors } from "../../lib/forecastView";
+import { KNOWN_PREVIEWS, PREVIEW_FORECAST } from "../../lib/preview";
+import { DecisionsScreen } from "./DecisionsScreen";
+import { ForecastChart } from "./ForecastChart";
+import { TodayScreen } from "./TodayScreen";
+
+// The forecast workspace (forecast phase F2): Today reads a stored run and nothing else, the
+// chart draws its fan against the thresholds, the Season screen scores each past forecast on
+// what was observed since, and the decision log ties an entry to the run it answered.
+
+const FLU: ServiceForecast = {
+  label: "Lab-confirmed influenza cases, canton of Geneva",
+  unit: "cases per week",
+  state: "done",
+  step_days: 7,
+  last_observed: { date: "2026-11-02", value: 4 },
+  dates: ["2026-11-09", "2026-11-16", "2026-11-23", "2026-11-30"],
+  quantiles: {
+    "0.1": [3, 3, 4, 5], "0.25": [6, 7, 8, 9], "0.5": [10, 12, 16, 17], "0.75": [12, 20, 31, 40], "0.9": [14, 29, 54, 95],
+  },
+  observed: [{ date: "2026-10-19", value: 2 }, { date: "2026-10-26", value: 7 }, { date: "2026-11-02", value: 4 }],
+  thresholds: { strained: 91, critical: 230, source: "history", seasons: [2021, 2025] },
+  level_now: "normal",
+  level_expected: "normal",
+  level_high_end: "strained",
+  strained_from: "2026-11-30",
+  phase: { phase: 2, name: "rise" },
+  model: { candidate: "boosted_quantiles_target_only", asked: "auto", backtest_id: 3, trained_rows: 2804,
+    trained_from: "2012-12-31", trained_to: "2026-11-02", n_steps: 4, horizon_days: 14, target_lag_days: 8, features: [] },
+  lineage: {
+    target: { feed: "flu_cases", column: "flu_cases", version_id: 41, last_date: "2026-11-02", lag_days: 8 },
+    predictors: [{ feed: "wastewater", column: "flu_a_load", version_id: 42, last_date: "2026-11-02", lag_days: 14 },
+      { feed: "weather", column: "temp_mean", missing: true }],
+  },
+};
+
+const RUN: Run = {
+  forecast_id: "fc-1",
+  run_id: 7,
+  run_day: "2026-11-16",
+  made_at: "2026-11-16T04:40:00Z",
+  triggered_by: "worker",
+  state: "done",
+  level: "normal",
+  inputs: {},
+  changes: [{ kind: "new_data", feed: "flu_cases", last_date: "2026-11-02" },
+    { kind: "level_changed", service: "flu_cases", level: "level_high_end", from: "normal", to: "strained" }],
+  services: {
+    flu_cases: FLU,
+    calls_144: { label: "Calls to 144", unit: "calls per day", state: "awaiting_data",
+      note: "Awaits the data agreement with the services: aggregated daily counts only." },
+  },
+};
+
+function wrap(ui: React.ReactNode) {
+  localStorage.setItem("literev-lang", "en");
+  return render(<LanguageProvider>{ui}</LanguageProvider>);
+}
+
+function keys(o: unknown, prefix = ""): string[] {
+  return Object.entries(o as Record<string, unknown>).flatMap(([k, v]) =>
+    typeof v === "object" && v !== null ? keys(v, `${prefix}${k}.`) : [`${prefix}${k}`]);
+}
+
+beforeEach(() => { forgetKeyAccess(); localStorage.clear(); });
+afterEach(() => { vi.unstubAllGlobals(); });
+
+describe("the pieces", () => {
+  it("is a preview a key can be given, in both languages", () => {
+    expect(KNOWN_PREVIEWS).toContain(PREVIEW_FORECAST);
+    expect(keys(en.forecast).sort()).toEqual(keys(fr.forecast).sort());
+  });
+
+  it("draws the fan from the stored quantiles, and reads numbers without false precision", () => {
+    const fan = fanOf(FLU);
+    expect(fan).toHaveLength(4);
+    expect(fan[3]).toEqual({ date: "2026-11-30", q10: 5, q25: 9, q50: 17, q75: 40, q90: 95 });
+    expect(formatCount(1234.4)).toBe("1,234");
+    expect(formatCount(12.6)).toBe("13");
+    expect(formatCount(4.04)).toBe("4.0");
+    expect(formatCount(null)).toBe("-");
+    expect(worstLevel(["normal", null, "critical", "strained"])).toBe("critical");
+    const s = chartScales(["2026-11-02", "2026-11-30"], [10, 95]);
+    expect(s.x("2026-11-02")).toBeLessThan(s.x("2026-11-30"));
+    expect(s.y(0)).toBeGreaterThan(s.y(95));
+  });
+
+  it("scores each past forecast on the weeks observed since", () => {
+    const errors = runErrors({
+      observed: [{ date: "2026-11-09", value: 12 }, { date: "2026-11-16", value: null }],
+      runs: [
+        { run_day: "2026-11-03", dates: ["2026-11-09", "2026-11-16"], q10: null, q50: [10, 20], q90: null,
+          level_now: null, level_high_end: null, phase: null, model: null },
+        { run_day: "2026-11-10", dates: ["2026-11-16"], q10: null, q50: [15], q90: null,
+          level_now: null, level_high_end: null, phase: null, model: null },
+      ],
+    });
+    expect(errors).toEqual([2, null]);
+  });
+
+  it("draws the thresholds and a band, in the interface's words", () => {
+    const { container } = wrap(
+      <ForecastChart observed={FLU.observed ?? []} fan={fanOf(FLU)} thresholds={FLU.thresholds} label="chart"
+        words={{ strained: "strained", critical: "critical", capacity: "capacity" }} />,
+    );
+    expect(screen.getByRole("img", { name: "chart" })).toBeTruthy();
+    expect(container.querySelectorAll("path").length).toBeGreaterThanOrEqual(4);
+    expect(screen.getByText("strained")).toBeTruthy();
+    expect(screen.getByText("critical")).toBeTruthy();
+  });
+});
+
+describe("Today", () => {
+  it("says the levels, what moved, the services that wait, and why each number", () => {
+    wrap(<TodayScreen run={RUN} />);
+    expect(screen.getByText(/Run of 2026-11-16/)).toBeTruthy();
+    expect(screen.getByText("New data in flu_cases, up to 2026-11-02.")).toBeTruthy();
+    expect(screen.getByText(/the high end went from normal to strained/)).toBeTruthy();
+    expect(screen.getByText(/The high end reaches the strained level from 2026-11-30/)).toBeTruthy();
+    expect(screen.getByText(/phase 2: rise/)).toBeTruthy();
+    expect(screen.getByText("Awaits its data: the agreement with the services.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Why this number/ }));
+    expect(screen.getByText(/version 41, last value 2026-11-02/)).toBeTruthy();
+    expect(screen.getByText(/Predictor weather · temp_mean: no data, left out/)).toBeTruthy();
+    expect(screen.getByText(/Chosen as the best of the scores on past seasons no. 3/)).toBeTruthy();
+    expect(screen.getByText(/Thresholds from history/)).toBeTruthy();
+  });
+
+  it("says there is no run yet", () => {
+    wrap(<TodayScreen run={null} />);
+    expect(screen.getByText(/No run yet/)).toBeTruthy();
+  });
+});
+
+describe("Decisions", () => {
+  it("records an entry about the run shown, and lists the log", async () => {
+    primeKeyAccess("master");
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const log = [{ id: 1, run_id: 7, run_day: "2026-11-16", service: "flu_cases", level_now: "normal",
+      level_high_end: "strained", action: "staff", note: "Two nurses added.", by: "master", created_at: "2026-11-16T08:00:00Z" }];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      const body = String(url).endsWith("/decisions") && init?.method === "POST"
+        ? { decision_id: 2, run_day: "2026-11-16" }
+        : { actions: [], decisions: log };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    wrap(<DecisionsScreen forecastId="fc-1" run={RUN} canWrite />);
+    await waitFor(() => expect(screen.getByText("Two nurses added.")).toBeTruthy());
+    expect(screen.getByText(/the administrator/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "What was done" }), { target: { value: "beds" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Note" }), { target: { value: "Ten beds opened." } });
+    fireEvent.click(screen.getByRole("button", { name: "Record" }));
+    await waitFor(() => expect(calls.some((c) => c.init?.method === "POST")).toBe(true));
+    const post = calls.find((c) => c.init?.method === "POST");
+    expect(JSON.parse(String(post?.init?.body))).toEqual(
+      { service: "flu_cases", action: "beds", note: "Ten beds opened.", run_day: "2026-11-16" });
+  });
+});
