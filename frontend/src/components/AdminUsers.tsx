@@ -15,7 +15,7 @@ import {
   type ApiUser,
   type ScenarioOwnerRow,
 } from "../lib/adminMonitor";
-import { PREVIEW_REVIEW_STEPS } from "../lib/preview";
+import { PREVIEW_FORECAST, PREVIEW_REVIEW_STEPS } from "../lib/preview";
 
 /** Users and their keys, in the admin panel.
  *
@@ -167,6 +167,14 @@ export function AdminUsers() {
                     checked={(u.previews ?? []).includes(PREVIEW_REVIEW_STEPS)}
                     onChange={(e) => void togglePreview(u, PREVIEW_REVIEW_STEPS, e.target.checked)} />
                   {U("previewSteps")}
+                </label>
+              )}
+              {!u.revoked_at && (
+                <label className="inline-flex items-center gap-1 text-white/70" title={U("previewForecastHint")}>
+                  <input type="checkbox" className="accent-brand-500"
+                    checked={(u.previews ?? []).includes(PREVIEW_FORECAST)}
+                    onChange={(e) => void togglePreview(u, PREVIEW_FORECAST, e.target.checked)} />
+                  {U("previewForecast")}
                 </label>
               )}
               <span className="text-muted">

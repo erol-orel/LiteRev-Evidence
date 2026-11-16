@@ -67,7 +67,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   73,000 lines of Python in the `api` package, 63 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 285 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 297 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -400,7 +400,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 55 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 59 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -431,7 +431,11 @@ erDiagram
 > | `duplicate_pair_decision` | `api/schema_boot.py` |
 > | `extraction_review` | `api/extraction_review.py` |
 > | `forecast_backtests` | `api/schema_boot.py` |
+> | `forecast_data_access` | `api/schema_boot.py` |
+> | `forecast_decisions` | `api/schema_boot.py` |
 > | `forecast_feed_fetches` | `api/schema_boot.py` |
+> | `forecast_question_versions` | `api/schema_boot.py` |
+> | `forecast_questions` | `api/schema_boot.py` |
 > | `forecast_runs` | `api/schema_boot.py` |
 > | `forecast_services` | `api/schema_boot.py` |
 > | `forecasts` | `api/schema_boot.py` |
@@ -638,7 +642,7 @@ for the scripts, tools and tests.
 | `situation_reports` | ReliefWeb tables, budget, ingestion and listing |
 | `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring (the stored monitor of a model, `model_monitor_runs`: computed once a day by the worker and by `POST /scenarios/{id}/model/monitor/run`, served with its date and its history) |
 | `scheduled_jobs` | the jobs the API runs once a day by itself, at an hour of Geneva (`*_SCHEDULE_AT`): the living review, the day of each forecast, the model monitor, the alert digests. The background worker looks every minute (`run_due_jobs`, from `_enrichment_cycle`) and runs what is due in a thread of its own; each run is a row of `scheduled_job_run` (start, end, new papers, links, error, who ran it), and a run of the schedule takes the day's lock, one row per (job, scenario, day) under a unique partial index, so that two processes, a restart or the old crontab never run a day twice; the status of one scenario's watch (`/user-scenarios/{id}/living-review/status`) and the server's (`/admin/monitor`, `scheduled`) |
-| `forecasts` | the forecast workspace (runbook section 31): a forecast is a place, its feeds and the services it watches (`forecasts`, `forecast_services`), made from a template (Geneva's respiratory season: the FOPH's lab-confirmed influenza cases of the canton and Sentinella consultations as public stand-ins for the services' counts, which await their data agreement; wastewater and weather as predictors); each feed fetched at most once a day and kept as versions (`forecast_feed_fetches`); a run a day per forecast, kept as it was made (`forecast_runs`: quantiles, seasonal baseline, alert levels, phase, model, the version of every series read, what moved since the day before); the scores of every candidate on past seasons and the gate against the seasonal baseline (`forecast_backtests`); the arithmetic is `forecast_engine.py`, pure. `/forecasts`, `/forecast-templates`; a user key sees its own forecasts only |
+| `forecasts` | the forecast workspace (runbook section 31): a forecast is a place, its feeds and the services it watches (`forecasts`, `forecast_services`), made from a template (Geneva's respiratory season: the FOPH's lab-confirmed influenza cases of the canton and Sentinella consultations as public stand-ins for the services' counts, which await their data agreement; wastewater and weather as predictors); each feed fetched at most once a day and kept as versions (`forecast_feed_fetches`); a run a day per forecast, kept as it was made (`forecast_runs`: quantiles, seasonal baseline, alert levels, phase, model, the version of every series read, what moved since the day before); the scores of every candidate on past seasons and the gate against the seasonal baseline (`forecast_backtests`); the arithmetic is `forecast_engine.py`, pure; the season of a service with every forecast made in it as it was made (`/forecasts/{id}/season`) and the decision log, each entry tied to the run and levels it answered (`forecast_decisions`); the six questions of the evidence, L1 to L6, each tied to a review whose answer (its model design, parameters, thresholds, papers) is kept as versions, one in use and recorded in every run, a changed one proposed and never applied alone (`forecast_questions`, `forecast_question_versions`). the services' own counts, uploaded under the data agreement only as aggregated counts (a date and a value), kept as versions of a feed of their own, deletable by their owner, every access to a forecast that holds them logged (`forecast_data_access`). `/forecasts`, `/forecast-templates`; a user key sees its own forecasts only. The screens (Today, Season, Decisions, Evidence, Data, Model, Setup, and the services' entry `#ops`) are `frontend/src/components/forecast/`, behind the preview `forecast` |
 | `diseases` | one key per disease, decided when the extraction is read, so one infection worded six ways pools once |
 | `codebook` | the label codebook of the extraction (up to three levels per sheet), applied at read time, never rewritten into the stored extraction |
 | `extraction_review` | accept, edit or reject each extracted observation, per reviewer, stored apart from the extraction |

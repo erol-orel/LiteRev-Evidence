@@ -457,3 +457,231 @@ def test_the_schedule_runs_each_forecast_once_a_day(client, feeds, monkeypatch, 
 def test_a_number_that_is_not_finite_is_stored_as_null():
     from api import forecasts as F
     assert F.fc_dumps({"a": [1.0, float("nan")], "b": float("inf")}) == '{"a": [1.0, null], "b": null}'
+
+
+# ── The season and the decision log (forecast phase F2) ──────────────────────
+
+def test_the_season_shows_every_forecast_made_as_it_was_made(client, feeds):
+    from api import forecasts as F
+    fc = _new(client)
+    F.fc_make_run(fc["id"], DAY, "worker")
+    feeds.extra_week = True
+    F.fc_make_run(fc["id"], DAY + timedelta(days=1), "worker")
+    r = client.get(f"/forecasts/{fc['id']}/season?service=flu_cases", headers=KEY)
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert v["season"] == "2026-27" and v["start"] == "2026-07-01"
+    assert v["observed"][0]["date"] >= "2026-07-01" and v["observed"][-1]["date"] == "2026-11-09"
+    assert v["previous_season"] and all("2026-07-01" <= p["date"] <= "2027-06-30" for p in v["previous_season"])
+    assert [x["run_day"] for x in v["runs"]] == ["2026-11-16", "2026-11-17"]
+    first = v["runs"][0]
+    assert len(first["q50"]) == len(first["dates"]) == 4 and first["q10"][0] <= first["q50"][0] <= first["q90"][0]
+    assert v["thresholds"]["source"] == "history"
+    # A service with no run, or waiting for its data, has no season to show.
+    assert client.get(f"/forecasts/{fc['id']}/season?service=nowhere", headers=KEY).status_code == 404
+
+
+def test_a_decision_is_tied_to_the_run_and_the_levels_it_answered(client, feeds):
+    from api import forecasts as F
+    fc = _new(client)
+    url = f"/forecasts/{fc['id']}/decisions"
+    assert client.post(url, json={"service": "flu_cases", "action": "acknowledged"}, headers=KEY).status_code == 404
+    F.fc_make_run(fc["id"], DAY, "worker")
+    assert client.post(url, json={"service": "flu_cases", "action": "panic"}, headers=KEY).status_code == 422
+    assert client.post(url, json={"service": "flu_cases", "action": "other"}, headers=KEY).status_code == 422
+    ok = client.post(url, json={"service": "flu_cases", "action": "staff", "note": "Two nurses added on the night shift."},
+                     headers=KEY)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["run_day"] == DAY.isoformat()
+    client.post(url, json={"service": "flu_cases", "action": "acknowledged", "run_day": DAY.isoformat()}, headers=KEY)
+    got = client.get(url, headers=KEY).json()
+    assert got["actions"] == list(F.FORECAST_DECISION_ACTIONS)
+    assert [d["action"] for d in got["decisions"]] == ["acknowledged", "staff"]
+    staff = got["decisions"][1]
+    run = client.get(f"/forecasts/{fc['id']}/runs/{DAY.isoformat()}", headers=KEY).json()
+    assert staff["level_now"] == run["services"]["flu_cases"]["level_now"]
+    assert staff["level_high_end"] == run["services"]["flu_cases"]["level_high_end"]
+    assert staff["by"] == "master" and staff["note"].startswith("Two nurses") and staff["run_day"] == DAY.isoformat()
+    assert client.post(url, json={"service": "flu_cases", "action": "beds", "run_day": "2020-01-01"},
+                       headers=KEY).status_code == 404
+
+
+def test_the_forecast_is_a_preview_a_key_can_be_given():
+    from api import core as C
+    assert C.PREVIEW_FORECAST == "forecast" and C.PREVIEW_FORECAST in C.KNOWN_PREVIEWS
+    assert C.caller_previews(C.MASTER_CALLER) == C.KNOWN_PREVIEWS
+
+
+# ── The six questions of the evidence (forecast phase F3) ────────────────────
+
+SPEC_V1 = {"model_spec": {
+    "features": [{"machine_name": "flu_a_load", "name": "Influenza A in wastewater", "dtype": "float",
+                  "source": "foph-respiratory-wastewater", "provenance": [11, 12]}],
+    "outcome": {"machine_name": "flu_cases", "task_type": "regression", "provenance": [11]},
+    "algorithm": {"family": "gradient_boosting", "provenance": [13]},
+    "epidemic_parameters": {"applicable": True, "params": {"R0": {"value": 1.3, "provenance": [14]}}},
+}, "alert_thresholds": {"orange": {"value": 90, "provenance": [15]}, "red": {"value": 230}}}
+
+
+@pytest.fixture
+def review(db_conn):
+    sid = "usr-fc-review-1"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO user_scenarios (id, name, query, pipeline_status) VALUES (%s, %s, 'influenza', 'done')",
+                    (sid, "Predictors of respiratory demand"))
+        cur.execute("INSERT INTO scenario_settings (scenario_id, variables_json, variables_generated_at) "
+                    "VALUES (%s, %s, NOW())", (sid, __import__("json").dumps(SPEC_V1)))
+    return sid
+
+
+def test_a_question_takes_its_review_s_answer_as_a_version(client, feeds, review):
+    fc = _new(client)
+    base = f"/forecasts/{fc['id']}/questions"
+    qs = client.get(base, headers=KEY).json()["questions"]
+    assert [q["question"] for q in qs] == ["L1", "L2", "L3", "L4", "L5", "L6"]
+    assert all(q["scenario"] is None and q["in_use"] is None for q in qs)
+    linked = client.put(f"{base}/L1", json={"scenario_id": review}, headers=KEY)
+    assert linked.status_code == 200, linked.text
+    l1 = linked.json()["questions"][0]
+    assert l1["scenario"] == {"id": review, "name": "Predictors of respiratory demand"}
+    assert l1["in_use"]["version"] == 1 and l1["in_use"]["state"] == "in_use" and l1["proposal"] is None
+    ans = l1["in_use"]["answer"]
+    assert ans["part"] == "predictors" and ans["body"][0]["machine_name"] == "flu_a_load"
+    assert ans["cited_papers"] == [11, 12] and ans["relevant_papers"] == 0
+    for q, part in (("L2", "parameters"), ("L3", "algorithm"), ("L4", "outcome"), ("L5", "alert_thresholds")):
+        a = next(x for x in client.put(f"{base}/{q}", json={"scenario_id": review}, headers=KEY).json()["questions"]
+                 if x["question"] == q)["in_use"]["answer"]
+        assert a["part"] == part and not a["empty"]
+    assert client.put(f"{base}/L9", json={"scenario_id": review}, headers=KEY).status_code == 422
+    assert client.put(f"{base}/L1", json={"scenario_id": "usr-nowhere"}, headers=KEY).status_code == 404
+
+
+def test_a_changed_answer_is_proposed_and_never_applied_alone(client, feeds, review, db_conn):
+    from api import forecasts as F
+    fc = _new(client)
+    base = f"/forecasts/{fc['id']}/questions"
+    client.put(f"{base}/L1", json={"scenario_id": review}, headers=KEY)
+    # Nothing changed: nothing proposed.
+    assert client.post(f"{base}/refresh", headers=KEY).json()["proposed"] == {"L1": None}
+    # The review's design is generated again with one more predictor.
+    v2 = __import__("copy").deepcopy(SPEC_V1)
+    v2["model_spec"]["features"].append({"machine_name": "temp_mean", "name": "Temperature", "provenance": [16]})
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_json = %s WHERE scenario_id = %s",
+                    (__import__("json").dumps(v2), review))
+    got = client.post(f"{base}/refresh", headers=KEY).json()
+    assert got["proposed"] == {"L1": 2}
+    l1 = got["questions"][0]
+    assert l1["in_use"]["version"] == 1 and len(l1["in_use"]["answer"]["body"]) == 1, "the version in use stays"
+    assert l1["proposal"]["version"] == 2 and len(l1["proposal"]["answer"]["body"]) == 2
+    # A run records the version it stood on: the one in use, not the proposal.
+    F.fc_make_run(fc["id"], DAY, "worker")
+    run = client.get(f"/forecasts/{fc['id']}/runs/{DAY.isoformat()}", headers=KEY).json()
+    assert run["inputs"]["_questions"] == {"L1": {"version": 1, "scenario_id": review}}
+    # Accepted, it becomes the one in use; the first is kept, superseded.
+    after = client.post(f"{base}/L1/proposal", json={"accept": True}, headers=KEY).json()["questions"][0]
+    assert after["in_use"]["version"] == 2 and after["proposal"] is None and after["versions"] == 2
+    hist = client.get(f"{base}/L1/versions", headers=KEY).json()["versions"]
+    assert [(v["version"], v["state"]) for v in hist] == [(2, "in_use"), (1, "superseded")]
+    assert hist[0]["decided_by"] == "master"
+    assert client.post(f"{base}/L1/proposal", json={"accept": True}, headers=KEY).status_code == 404
+    # Rejected, the one in use stays; the same answer is not proposed again.
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_json = %s WHERE scenario_id = %s",
+                    (__import__("json").dumps(SPEC_V1), review))
+    assert client.post(f"{base}/refresh", headers=KEY).json()["proposed"] == {"L1": 3}
+    kept = client.post(f"{base}/L1/proposal", json={"accept": False}, headers=KEY).json()["questions"][0]
+    assert kept["in_use"]["version"] == 2 and kept["proposal"] is None
+    # Untied, it keeps its versions and has none in use.
+    untied = client.put(f"{base}/L1", json={"scenario_id": None}, headers=KEY).json()["questions"][0]
+    assert untied["scenario"] is None and untied["in_use"] is None and untied["versions"] == 3
+
+
+def test_the_daily_job_proposes_what_changed(client, feeds, review, db_conn):
+    from api import forecasts as F
+    fc = _new(client)
+    client.put(f"/forecasts/{fc['id']}/questions/L2", json={"scenario_id": review}, headers=KEY)
+    v2 = __import__("copy").deepcopy(SPEC_V1)
+    v2["model_spec"]["epidemic_parameters"]["params"]["R0"]["value"] = 1.6
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_json = %s WHERE scenario_id = %s",
+                    (__import__("json").dumps(v2), review))
+    out = F.fc_daily(fc["id"], DAY, "worker")
+    assert out["proposed"] == {"L2": 2}
+    l2 = next(q for q in F.fc_questions(fc["id"]) if q["question"] == "L2")
+    assert l2["in_use"]["answer"]["body"]["params"]["R0"]["value"] == 1.3
+    assert l2["proposal"]["answer"]["body"]["params"]["R0"]["value"] == 1.6
+
+
+# ── The services' own counts (forecast phase F4) ─────────────────────────────
+
+def _daily_counts(start=date(2024, 7, 1), end=date(2026, 11, 14)) -> str:
+    lines, d = ["date,value"], start
+    while d <= end:
+        lines.append(f"{d.isoformat()},{round(40 + _season_curve(d) / 4)}")
+        d += timedelta(days=1)
+    return "\n".join(lines) + "\n"
+
+
+def _upload(client, fid, key, body: str):
+    return client.post(f"/forecasts/{fid}/services/{key}/data", headers=KEY,
+                       files={"file": ("counts.csv", body.encode("utf-8"), "text/csv")})
+
+
+def test_the_services_counts_wait_for_the_agreement_and_are_counts_only(client, feeds):
+    fc = _new(client)
+    fid = fc["id"]
+    assert client.get(f"/forecasts/{fid}/services/calls_144/template", headers=KEY).text.startswith("date,value\n")
+    r = _upload(client, fid, "calls_144", _daily_counts())
+    assert r.status_code == 409 and "agreement" in r.json()["detail"]
+    client.patch(f"/forecasts/{fid}", json={"data_agreement_signed": True}, headers=KEY)
+    for body, why in (("date,value,patient_name\n2026-11-01,3,Jane\n", "two columns"),
+                      ("date,value\n01.11.2026,3\n", "YYYY-MM-DD"),
+                      ("date,value\n2026-11-01,-3\n", "at least zero"),
+                      ("date,value\n2026-11-01,3\n2026-11-01,4\n", "twice"),
+                      ("date,value\n", "no row")):
+        bad = _upload(client, fid, "calls_144", body)
+        assert bad.status_code == 422 and why in bad.json()["detail"], (body, bad.text)
+    assert _upload(client, fid, "nowhere", _daily_counts()).status_code == 404
+
+
+def test_uploaded_counts_become_the_service_s_series_and_every_access_is_logged(client, feeds):
+    from api import forecasts as F
+    fc = _new(client)
+    fid = fc["id"]
+    client.patch(f"/forecasts/{fid}", json={"data_agreement_signed": True}, headers=KEY)
+    up = _upload(client, fid, "calls_144", _daily_counts())
+    assert up.status_code == 200, up.text
+    assert up.json()["rows"] > 800 and up.json()["last_date"] == "2026-11-14" and up.json()["fetch"]["state"] == "new"
+    detail = client.get(f"/forecasts/{fid}", headers=KEY).json()
+    calls = next(s for s in detail["services"] if s["key"] == "calls_144")
+    assert calls["target"] == {"feed": "service_calls_144", "column": "value"}
+    assert any(f["key"] == "service_calls_144" and f["connector"] == "service-upload" for f in detail["feeds"])
+    # The same file again is the same version.
+    assert _upload(client, fid, "calls_144", _daily_counts()).json()["fetch"]["state"] == "unchanged"
+    F.fc_make_run(fid, DAY, "worker")
+    run = client.get(f"/forecasts/{fid}/runs/{DAY.isoformat()}", headers=KEY).json()
+    svc = run["services"]["calls_144"]
+    assert svc["state"] == "done" and svc["step_days"] == 1 and svc["last_observed"]["date"] == "2026-11-14"
+    assert len(svc["dates"]) == 16, "two days late and fourteen ahead"
+    log = client.get(f"/forecasts/{fid}/access-log", headers=KEY).json()["entries"]
+    actions = [e["action"] for e in log]
+    assert "upload" in actions and "run" in actions and "read" in actions
+    upload = next(e for e in log if e["action"] == "upload")
+    assert upload["by"] == "master" and upload["service"] == "calls_144" and upload["detail"]["rows"] > 800
+    assert next(e for e in log if e["action"] == "run")["by"] == "schedule"
+    # Deleted, the counts are gone, and so are the values the runs had copied.
+    gone = client.delete(f"/forecasts/{fid}/services/calls_144/data", headers=KEY).json()
+    assert gone["versions_deleted"] == 2 and gone["runs_scrubbed"] == 1
+    after = client.get(f"/forecasts/{fid}/runs/{DAY.isoformat()}", headers=KEY).json()["services"]["calls_144"]
+    assert after["observed"] == [] and after["last_observed"] is None
+    detail = client.get(f"/forecasts/{fid}", headers=KEY).json()
+    assert next(s for s in detail["services"] if s["key"] == "calls_144")["target"] is None
+    assert not any(f["key"] == "service_calls_144" for f in detail["feeds"])
+    assert client.get(f"/forecasts/{fid}/access-log", headers=KEY).json()["entries"][0]["action"] in ("delete", "read")
+
+
+def test_a_forecast_without_the_services_counts_logs_nothing(client, feeds):
+    fc = _new(client)
+    client.get(f"/forecasts/{fc['id']}", headers=KEY)
+    assert client.get(f"/forecasts/{fc['id']}/access-log", headers=KEY).json()["entries"] == []

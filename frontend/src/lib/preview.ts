@@ -8,8 +8,11 @@ import { useHasPreview } from "./access";
 //
 //   review_steps  the review page as the poster's seven steps in a left rail, with three tools
 //                 at every step, instead of its nine tabs.
+//   forecast      the forecast workspace (Today, Season, Decisions, Data, Model, Setup) and its
+//                 light front door for the services (#ops).
 export const PREVIEW_REVIEW_STEPS = "review_steps";
-export const KNOWN_PREVIEWS: readonly string[] = [PREVIEW_REVIEW_STEPS];
+export const PREVIEW_FORECAST = "forecast";
+export const KNOWN_PREVIEWS: readonly string[] = [PREVIEW_REVIEW_STEPS, PREVIEW_FORECAST];
 
 // Whoever tries a preview can go back to the classic interface, and back again: the choice is
 // kept in this browser only (a per-viewer convenience: the server never reads it). Storage can

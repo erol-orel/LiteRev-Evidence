@@ -2370,6 +2370,57 @@ feed. In SQL (read-only):
 SELECT run_day, state, level, jsonb_object_keys(services) FROM forecast_runs WHERE forecast_id = '<id>' ORDER BY run_day DESC LIMIT 10;
 ```
 
+**The screens** (forecast phase F2), behind the preview `forecast`: the master key has it, and the
+admin panel (`#admin`, the keys) gives it to a user key. The app gets a Forecast tab:
+
+- **Today**: for each service, its level now and at the high end, the forecast against its
+  thresholds and capacity, the phase, what moved since yesterday, and "Why this number?" (the
+  feed versions, the model, where the thresholds come from); the services that await their data
+  are shown as such;
+- **Season**: the observed curve of the season, the same weeks of the season before, and every
+  forecast made in it, with the error of each on the weeks observed since
+  (`GET /forecasts/{id}/season?service=`);
+- **Decisions**: the decision log (`GET` and `POST /forecasts/{id}/decisions`, table
+  `forecast_decisions`): what was done about an alert (acknowledged, staff, beds, escalated,
+  nothing, other with a note), by whom, tied to the run and the levels it answered; an entry is
+  never changed, a correction is a new one;
+- **Evidence L1 to L6**: each question of the poster (predictors, transmission, algorithm,
+  outcome, alert thresholds, living update) tied to a review (`PUT /forecasts/{id}/questions/{q}`).
+  Its answer is what the review holds for it, read from the database without a model: the
+  features, the epidemic parameters, the algorithm, the outcome or the alert thresholds of its
+  Variables & Model, the papers they cite, and the review's relevant papers. It is kept as a
+  version (`forecast_question_versions`); the forecast uses the one in use, and every run records
+  which (`inputs._questions`). Each morning, and on `POST /forecasts/{id}/questions/refresh`, a
+  review whose answer changed gets a proposed version, which waits: accepted it becomes the one in
+  use, rejected the one in use stays (`POST /forecasts/{id}/questions/{q}/proposal`);
+- **Data**, **Model** and **Setup**: the feeds and their versions, the scores on past seasons and
+  the gate, the status, the two gates and each service's capacity and thresholds.
+
+**The services' own counts** (forecast phase F4). Calls to 144, the HUG's emergency visits and
+beds occupied are health-service data, even aggregated. They come in only:
+
+- once the data agreement is signed (`data_agreement_signed`, Setup); before, the upload answers
+  409;
+- as aggregated counts: a CSV of two columns, `date` (YYYY-MM-DD) and `value` (a count at least
+  zero), one line per day or week; any other column (a name, an identifier) is refused, and so
+  are a date twice, a negative count, more than 20,000 lines or 2 MB
+  (`POST /forecasts/{id}/services/{key}/data`; the blank file is
+  `GET /forecasts/{id}/services/{key}/template`);
+- into a feed of their own (`service_<key>`, connector `service-upload`), kept as versions in
+  `forecast_feed_fetches` like the public feeds, never in the shared library, and never fetched:
+  a new file is a new version. The service's series becomes that feed.
+
+From the first upload, **every access to the forecast is logged** (`forecast_data_access`,
+`GET /forecasts/{id}/access-log`, the Data screen): each request with its key, route and address,
+each upload, each run that reads the counts (by the schedule or by hand), each deletion. The
+owner can delete a service's counts (`DELETE /forecasts/{id}/services/{key}/data`): every version
+goes, the runs lose the observed values they had copied (`observed`, `last_observed`), and the
+service waits for its data again; the deletion is logged too. Where the counts are hosted (this
+server and its database) is for the agreement to accept.
+
+The services' front door is the same app opened with `#ops` (or `#ops=<forecast id>`): Today,
+Season and Decisions only, on one column for a phone, without the review workbench.
+
 **Storage.** The weekly feeds change once a week and keep one version a week; the weather
 changes every day (about 40 KB compressed a day). A run is a few dozen kilobytes. Nothing of
 it is pruned: the runs are the record of what was forecast.

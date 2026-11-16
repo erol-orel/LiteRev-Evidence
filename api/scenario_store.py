@@ -1593,6 +1593,10 @@ SCENARIO_CHILD_TABLES = (
     # monitor), and the stored monitors of its model (api/scheduled_jobs.py, model_training).
     "scheduled_job_run",
     "model_monitor_runs",
+    # A forecast's questions tied to this review, and the versions of their answers read from
+    # it (api/forecasts.py): without the review, the question waits for another.
+    "forecast_questions",
+    "forecast_question_versions",
 )
 
 
@@ -1684,6 +1688,9 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     # which has no model yet and is reviewed by the schedule under its own name.
     "scheduled_job_run": "never",
     "model_monitor_runs": "never",
+    # A forecast is tied to the review it chose, not to a copy of it (api/forecasts.py).
+    "forecast_questions": "never",
+    "forecast_question_versions": "never",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,
