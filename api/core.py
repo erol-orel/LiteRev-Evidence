@@ -1467,6 +1467,16 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("GET", r"^/corpus/stats/by-year/named$"),
     # The price of one call of each paid action, shown beside its button (api/costs.py).
     ("GET", r"^/costs/per-call$"),
+    # The forecasts of the key (api/forecasts.py): each handler answers 404 for another key's.
+    ("GET", r"^/forecast-templates$"),
+    ("GET", r"^/forecasts$"), ("POST", r"^/forecasts$"),
+    ("GET", r"^/forecasts/[^/]+$"), ("PATCH", r"^/forecasts/[^/]+$"),
+    ("PUT", r"^/forecasts/[^/]+/services/[^/]+$"), ("DELETE", r"^/forecasts/[^/]+/services/[^/]+$"),
+    ("GET", r"^/forecasts/[^/]+/feeds$"), ("POST", r"^/forecasts/[^/]+/feeds/refresh$"),
+    ("GET", r"^/forecasts/[^/]+/runs$"), ("GET", r"^/forecasts/[^/]+/runs/[^/]+$"),
+    ("POST", r"^/forecasts/[^/]+/runs$"), ("POST", r"^/forecasts/[^/]+/preview$"),
+    ("GET", r"^/forecasts/[^/]+/backtests$"), ("GET", r"^/forecasts/[^/]+/backtests/[^/]+$"),
+    ("POST", r"^/forecasts/[^/]+/backtests$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.
@@ -1574,6 +1584,7 @@ _GUEST_REFUSED = tuple((m, re.compile(p)) for m, p in (
     ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
     ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
     ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),
+    ("POST", r"^/forecasts$"),
 ))
 GUEST_REFUSAL = ("A key made by an invitation works inside the reviews it was invited to: "
                  "it cannot start one of its own.")

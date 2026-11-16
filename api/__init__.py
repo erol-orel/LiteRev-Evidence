@@ -71,6 +71,9 @@ MODULES = (
     # The jobs the API runs once a day by itself (the living review, the alert digests, the
     # monitor of each model), each run locked and recorded; it reads the three lazily.
     "scheduled_jobs",
+    # The forecast workspace: a place, its services, its feeds kept as versions, a run a day
+    # kept as it was made, and the scores on past seasons; reads scheduled_jobs at import.
+    "forecasts",
     "diseases",
     "codebook",
     "extraction_review",

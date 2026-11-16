@@ -15,20 +15,25 @@ Design goals (mirrors model_trainer.py):
   - Registry: `CONNECTORS[id] -> Connector`. The app maps a scenario's public
     columns to a connector + params, fetches, and assembles the dataset.
 
-Connectors shipped here (`CONNECTORS` holds all six):
+Connectors shipped here (`CONNECTORS` holds all ten):
   - open-meteo-weather      → historical daily temperature/precip/wind/humidity
   - open-meteo-air-quality  → daily PM2.5 / PM10 / NO2 / O3 (Copernicus CAMS)
   - eawag-wastewater        → daily SARS-CoV-2 / IAV / IBV / RSV wastewater load
   - foph-wastewater         → OFSP wastewater monitoring, daily viral load
   - foph-sentinella-ili     → OFSP Sentinella, weekly ILI consultations (forward-filled)
+  - foph-influenza-cases    → OFSP mandatory notifications, weekly lab-confirmed influenza by canton
+  - foph-ili-consultations  → OFSP Sentinella, weekly ILI consultations by Sentinella region
+  - foph-respiratory-wastewater → OFSP/EAWAG, daily respiratory viruses in wastewater by canton
+  - open-meteo-forecast     → the daily weather forecast of the next 16 days
   - seir-projection         → the scenario's own SEIR run, registered at import time by
                               `CONNECTORS[SEIR_CONNECTOR_ID] = …` further down this file.
-                              Unlike the five above it calls no external API: it reads the
+                              Unlike the others it calls no external API: it reads the
                               scenario's calibrated parameters and returns the projected
                               curve, so a model can be trained against it.
 
-The two Open-Meteo connectors are point sources (query by lat/lon → any Romandie city);
-the three Swiss public-health connectors are national/station series (CSV sources).
+The three Open-Meteo connectors are point sources (query by lat/lon → any Romandie city);
+the Swiss public-health connectors are national, regional, cantonal or plant series (CSV
+sources).
 """
 from __future__ import annotations
 
@@ -510,6 +515,167 @@ _SENTINELLA_PARAMS = {
 }
 
 
+# ── FOPH infectious-disease dashboard (IDD) exports ──────────────────────────
+# The FOPH publishes its surveillance as CSV exports of the infectious-disease dashboard
+# (idd.bag.admin.ch), the resources of opendata.swiss 'influenza1' and 'respiratorische-
+# viren1'. Read on 16 November 2026: the mandatory notifications of lab-confirmed influenza
+# by canton and ISO week since 2013 (INFLUENZA_oblig), the Sentinella consultations for
+# influenza-like illness by Sentinella region since 2013 (INFLUENZA_sentinella; region 1 is
+# Geneva, Vaud, Neuchâtel and Valais), and the respiratory viruses in wastewater by
+# treatment plant and day since 2022 (RESPVIRUSES_wastewater; Geneva is the Aïre plant).
+# The three forecast feeds of a canton read them (api/forecasts.py).
+_IDD_BASE_URL = "https://www.idd.bag.admin.ch/api/v1/export/latest"
+_IDD_WEEK_TYPES = {"iso_week", "week"}
+_IDD_PATHOGEN_COL = {"influenza_a": "flu_a_load", "influenza_b": "flu_b_load",
+                     "respiratory_syncytial_virus": "rsv_load", "sars-cov-2": "sars_cov2_load"}
+
+
+def _idd_url(dataset: str, params: dict) -> str:
+    """The export of one IDD dataset: `url=` when given, else FOPH_IDD_BASE_URL (the
+    dashboard's own by default) and the dataset's name."""
+    import os as _os
+    if params.get("url"):
+        return str(params["url"])
+    base = (_os.getenv("FOPH_IDD_BASE_URL") or _IDD_BASE_URL).rstrip("/")
+    return f"{base}/{dataset}/csv"
+
+
+def _idd_number(raw) -> float | None:
+    if raw in (None, "", "NA", "NaN", "nan"):
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_idd_weekly(csv_text: str, *, region: str, category: str,
+                      columns: dict[str, str]) -> list[dict]:
+    """An IDD weekly export (INFLUENZA_oblig, INFLUENZA_sentinella) → one row per ISO week of
+    one region, every age group, sex and type together: {date (the week's Monday), each of
+    `columns` renamed, complete (1 when the FOPH marks the week complete, else 0)}. PURE."""
+    import csv as _csv
+    import io as _io
+    rows: dict[str, dict] = {}
+    for r in _csv.DictReader(_io.StringIO(csv_text)):
+        if (r.get("georegion") or "").strip() != region:
+            continue
+        if (r.get("valueCategory") or "").strip() != category:
+            continue
+        if (r.get("temporal_type") or "").strip() not in _IDD_WEEK_TYPES:
+            continue
+        if any((r.get(k) or "all").strip() != "all" for k in ("agegroup", "sex", "type")):
+            continue
+        d = _isoweek_to_date(r.get("temporal"))
+        if not d:
+            continue
+        row: dict = {"date": d}
+        for src, dst in columns.items():
+            v = _idd_number(r.get(src))
+            if v is not None:
+                row[dst] = v
+        row["complete"] = 1.0 if (r.get("dataComplete") or "").strip().upper() == "TRUE" else 0.0
+        rows[d] = row
+    return [rows[d] for d in sorted(rows)]
+
+
+def _parse_idd_wastewater(csv_text: str, *, canton: str | None = None,
+                          plant: str | None = None) -> list[dict]:
+    """RESPVIRUSES_wastewater → one row per day of one canton (or one treatment plant), the
+    load of each virus as a column (flu_a_load, flu_b_load, rsv_load, sars_cov2_load); a
+    canton with several plants gets their mean. PURE."""
+    import csv as _csv
+    import io as _io
+    acc: dict[str, dict[str, list[float]]] = {}
+    for r in _csv.DictReader(_io.StringIO(csv_text)):
+        if plant:
+            if (r.get("georegion2") or "").strip().lower() != plant.strip().lower():
+                continue
+        elif canton and ((r.get("georegion1") or "").strip() != canton
+                         or (r.get("georegion1_type") or "canton").strip() != "canton"):
+            continue
+        col = _IDD_PATHOGEN_COL.get((r.get("valueCategory") or "").strip())
+        v = _idd_number(r.get("value"))
+        d = (r.get("temporal") or "").strip()[:10]
+        if not col or v is None or len(d) != 10:
+            continue
+        acc.setdefault(d, {}).setdefault(col, []).append(v)
+    return [{"date": d, **{c: sum(vs) / len(vs) for c, vs in acc[d].items()}} for d in sorted(acc)]
+
+
+def _date_window(rows: list[dict], params: dict) -> list[dict]:
+    s, e = params.get("start_date"), params.get("end_date")
+    if not (s or e):
+        return rows
+    return [r for r in rows if (not s or r["date"] >= str(s)) and (not e or r["date"] <= str(e))]
+
+
+def _fetch_foph_influenza_cases(params: dict) -> list[dict]:
+    canton = str(params.get("canton") or "GE").strip().upper()
+    rows = _parse_idd_weekly(_http_get_text(_idd_url("INFLUENZA_oblig", params), timeout=120),
+                             region=canton, category="cases",
+                             columns={"value": "flu_cases", "incValue": "flu_incidence"})
+    return _date_window(rows, params)
+
+
+def _fetch_foph_ili_consultations(params: dict) -> list[dict]:
+    region = str(params.get("region") or "region_1").strip().lower()
+    rows = _parse_idd_weekly(_http_get_text(_idd_url("INFLUENZA_sentinella", params), timeout=120),
+                             region=region, category="consultations",
+                             columns={"value": "ili_consultations", "incValue": "ili_incidence"})
+    return _date_window(rows, params)
+
+
+def _fetch_foph_respiratory_wastewater(params: dict) -> list[dict]:
+    rows = _parse_idd_wastewater(_http_get_text(_idd_url("RESPVIRUSES_wastewater", params), timeout=180),
+                                 canton=str(params.get("canton") or "GE").strip().upper(),
+                                 plant=params.get("plant"))
+    return _date_window(rows, params)
+
+
+_IDD_CANTON_PARAMS = {
+    "canton": "two-letter canton code (default GE)",
+    "url": "override CSV URL (optional; else FOPH_IDD_BASE_URL or the dashboard's export)",
+    "start_date": "YYYY-MM-DD (optional filter)", "end_date": "YYYY-MM-DD (optional filter)",
+}
+_IDD_REGION_PARAMS = {
+    "region": "Sentinella region (region_1 = GE, VD, NE, VS; default region_1)",
+    "url": "override CSV URL (optional)",
+    "start_date": "YYYY-MM-DD (optional filter)", "end_date": "YYYY-MM-DD (optional filter)",
+}
+_IDD_WASTEWATER_PARAMS = {
+    "canton": "two-letter canton code (default GE)",
+    "plant": "a treatment plant instead of a canton (the export's georegion2, e.g. aire)",
+    "url": "override CSV URL (optional)",
+    "start_date": "YYYY-MM-DD (optional filter)", "end_date": "YYYY-MM-DD (optional filter)",
+}
+
+
+# ── Open-Meteo: the weather forecast of the next 16 days ─────────────────────
+_OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
+_FORECAST_DAILY = ["temperature_2m_mean", "temperature_2m_max", "temperature_2m_min",
+                   "relative_humidity_2m_mean", "precipitation_sum"]
+_FORECAST_ALIAS = {**_WEATHER_ALIAS, "relative_humidity_2m_mean": "relative_humidity_mean"}
+
+
+def _fetch_open_meteo_forecast(params: dict) -> list[dict]:
+    """The daily weather forecast of a point for the next `days` days (16 at most). Kept as
+    it was made, night after night (api/forecasts.py): an archive of past forecasts is the
+    only way to score later a model that reads them."""
+    lat, lon = resolve_region(params)
+    days = max(1, min(16, int(params.get("days") or 16)))
+    url = (f"{_OPEN_METEO_FORECAST}?latitude={lat}&longitude={lon}"
+           f"&daily={','.join(_FORECAST_DAILY)}&forecast_days={days}&timezone=Europe%2FZurich")
+    daily = (_http_get_json(url) or {}).get("daily", {}) or {}
+    times = daily.get("time", []) or []
+    rows: dict[str, dict] = {t: {"date": t} for t in times}
+    for var in _FORECAST_DAILY:
+        for t, val in zip(times, daily.get(var) or [], strict=False):
+            if val is not None:
+                rows[t][_FORECAST_ALIAS[var]] = val
+    return [rows[t] for t in times]
+
+
 CONNECTORS: dict[str, Connector] = {
     "open-meteo-weather": Connector(
         id="open-meteo-weather",
@@ -607,6 +773,79 @@ CONNECTORS: dict[str, Connector] = {
               "air-quality connectors after weekly resampling. The opendata.swiss resource id "
               "shifts by season → set FOPH_SENTINELLA_CSV_URL or pass url=/value_col= to pin the "
               "source. This is the live ILI target for a weather → influenza-ILI predictive model.",
+    ),
+    "foph-influenza-cases": Connector(
+        id="foph-influenza-cases",
+        name="FOPH - Lab-confirmed influenza cases by canton (weekly)",
+        provider="Federal Office of Public Health - mandatory notifications (IDD export INFLUENZA_oblig)",
+        license="opendata.swiss terms of use",
+        geo="canton",
+        commercial_ok=True,
+        variables=[
+            {"machine_name": "flu_cases", "label": "Lab-confirmed influenza cases", "unit": "cases per week", "dtype": "float"},
+            {"machine_name": "flu_incidence", "label": "Lab-confirmed influenza incidence", "unit": "per 100,000 per week", "dtype": "float"},
+            {"machine_name": "complete", "label": "Week marked complete by the FOPH", "unit": "0/1", "dtype": "float"},
+        ],
+        fetch=_fetch_foph_influenza_cases,
+        params_schema=_IDD_CANTON_PARAMS,
+        notes="Weekly since 2013-W01, every canton. The week's Monday is its date. A recent week "
+              "can still grow as late notifications arrive (`complete`).",
+    ),
+    "foph-ili-consultations": Connector(
+        id="foph-ili-consultations",
+        name="FOPH Sentinella - Consultations for influenza-like illness by region (weekly)",
+        provider="Federal Office of Public Health - Sentinella (IDD export INFLUENZA_sentinella)",
+        license="opendata.swiss terms of use",
+        geo="region",
+        commercial_ok=True,
+        variables=[
+            {"machine_name": "ili_consultations", "label": "Consultations for influenza-like illness (extrapolated)",
+             "unit": "consultations per week", "dtype": "float"},
+            {"machine_name": "ili_incidence", "label": "Influenza-like illness consultation incidence",
+             "unit": "per 100,000 per week", "dtype": "float"},
+            {"machine_name": "complete", "label": "Week marked complete by the FOPH", "unit": "0/1", "dtype": "float"},
+        ],
+        fetch=_fetch_foph_ili_consultations,
+        params_schema=_IDD_REGION_PARAMS,
+        notes="Weekly since 2013-W01 by Sentinella region; region_1 covers Geneva, Vaud, "
+              "Neuchâtel and Valais.",
+    ),
+    "foph-respiratory-wastewater": Connector(
+        id="foph-respiratory-wastewater",
+        name="FOPH - Respiratory viruses in wastewater by canton (daily)",
+        provider="Federal Office of Public Health / EAWAG (IDD export RESPVIRUSES_wastewater)",
+        license="opendata.swiss terms of use",
+        geo="catchment",
+        commercial_ok=True,
+        variables=[
+            {"machine_name": "flu_a_load", "label": "Influenza A load in wastewater", "unit": "gc/day", "dtype": "float"},
+            {"machine_name": "flu_b_load", "label": "Influenza B load in wastewater", "unit": "gc/day", "dtype": "float"},
+            {"machine_name": "rsv_load", "label": "RSV load in wastewater", "unit": "gc/day", "dtype": "float"},
+            {"machine_name": "sars_cov2_load", "label": "SARS-CoV-2 load in wastewater", "unit": "gc/day", "dtype": "float"},
+        ],
+        fetch=_fetch_foph_respiratory_wastewater,
+        params_schema=_IDD_WASTEWATER_PARAMS,
+        notes="Daily since February 2022 for ten cantons (Geneva: the Aïre plant), published with "
+              "a delay of one to two weeks.",
+    ),
+    "open-meteo-forecast": Connector(
+        id="open-meteo-forecast",
+        name="Open-Meteo - Weather forecast (next 16 days)",
+        provider="Open-Meteo (national weather services' models)",
+        license="CC BY 4.0 - free tier NON-commercial",
+        geo="point",
+        commercial_ok=False,
+        variables=[
+            {"machine_name": "temp_mean", "label": "Mean temperature (forecast)", "unit": "°C", "dtype": "float"},
+            {"machine_name": "temp_max", "label": "Max temperature (forecast)", "unit": "°C", "dtype": "float"},
+            {"machine_name": "temp_min", "label": "Min temperature (forecast)", "unit": "°C", "dtype": "float"},
+            {"machine_name": "relative_humidity_mean", "label": "Mean relative humidity (forecast)", "unit": "%", "dtype": "float"},
+            {"machine_name": "precip_sum", "label": "Precipitation (forecast)", "unit": "mm", "dtype": "float"},
+        ],
+        fetch=_fetch_open_meteo_forecast,
+        params_schema={**_POINT_PARAMS, "days": "days ahead, 1 to 16 (default 16)"},
+        notes="A forecast, not an observation: each night's is kept as a version by the forecast "
+              "workspace, so that a model reading it can later be scored on what was forecast.",
     ),
 }
 

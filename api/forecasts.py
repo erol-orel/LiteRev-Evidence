@@ -1,0 +1,1130 @@
+"""The forecast workspace, its backend (forecast phase F1, 16 November 2026).
+
+A forecast is a place, the services it watches and a season (docs/ops-runbook.md, section
+31). Each service follows one series (its target) with others as predictors, every series
+read from a feed. Where the services' own counts (calls to 144, emergency visits, beds
+occupied) await their data agreement, a service waits for its data, and the public series
+of the same place stand in for them: the lab-confirmed influenza cases of the canton and the
+consultations for influenza-like illness of its Sentinella region (FOPH), with the
+respiratory viruses in its wastewater and its weather as predictors.
+
+- **Feeds, kept as versions.** Each feed is fetched at most once a day
+  (`fc_refresh_feed`), and a fetch that brings new content is kept as a version, compressed
+  (`forecast_feed_fetches.body`); a fetch that brings the same content refers to the version
+  it repeats. A forecast reads a version, never a live answer, so every number says which
+  data it came from.
+- **A daily run, kept forever** (`forecast_runs`, one per forecast and day): for each
+  service, the last value observed, the quantiles of the periods ahead, the seasonal baseline
+  of the same periods, the alert levels (now, expected, at the high end), the phase of the
+  season, the model and how it was trained, and the version of every series it read. A run is
+  never made again: a past forecast is read as it was made. `changes` says what moved since
+  the run before: new data, a feed missing or late, a level that changed.
+- **Scores on past seasons** (`forecast_backtests`): every candidate model replayed origin
+  by origin on the last five complete seasons, against the seasonal baseline
+  (forecast_engine.py, `backtest`), and the verdict of the gate the shadow season waits for.
+- **The schedule**: the worker runs every active forecast once a day at FORECASTS_SCHEDULE_AT
+  (api/scheduled_jobs.py, job `forecasts`): its feeds, its run, and the scores again when they
+  are a week old.
+
+A forecast is its owner's (the key that made it) and the master key's; a user key sees only
+its own (404 for another's). Its status says how far it may be relied on: `development` (it
+runs and is scored), `shadow` (the data agreement is signed and its model beat the seasonal
+baseline on past seasons; it runs and is scored every day, and no decision relies on it),
+`in_service` (the services confirmed its lead time and its high end), `archived` (it stops).
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import threading
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import HTTPException, Request
+from pydantic import BaseModel
+from sqlalchemy import text
+
+import data_connectors
+import forecast_engine as FE
+
+from .core import actor_of, app, caller_of, engine, logger, redact_keys, say
+from .scheduled_jobs import run_day, run_recorded
+
+FORECAST_ID_PREFIX = "fc-"
+FORECAST_STATUSES = ("development", "shadow", "in_service", "archived")
+#: The statuses whose forecast the schedule runs every day.
+FORECAST_RUNNING_STATUSES = ("development", "shadow", "in_service")
+FORECAST_HORIZON_DAYS = (7, 28)
+#: Forecasts one user key may hold (the master key has no limit): each costs a run a day and
+#: a minute of scores a week.
+FORECASTS_PER_USER_MAX = 5
+FORECAST_SERVICES_MAX = 12
+FORECAST_FEED_ERROR_CHARS = 500
+#: A feed later than its usual delay by this many days is "late" in a run's changes.
+FORECAST_FEED_LATE_DAYS = 7
+#: Scores older than this many days are made again by the schedule.
+FORECAST_BACKTEST_EVERY_DAYS = 7
+FORECAST_MODELS = ("auto",) + FE.CANDIDATES
+#: The candidates the scores on past seasons replay (all of them; the tests keep the quick ones).
+FORECAST_BACKTEST_CANDIDATES: tuple[str, ...] = FE.CANDIDATES
+#: The scheduled job's name in `scheduled_job_run` (api/scheduled_jobs.py, JOB_FORECASTS).
+FORECAST_JOB = "forecasts"
+
+# ── The template: Geneva, respiratory season ─────────────────────────────────
+
+FORECAST_TEMPLATES: dict[str, dict[str, Any]] = {
+    "geneva-respiratory": {
+        "name": "Geneva respiratory season",
+        "place": "Geneva",
+        "horizon_days": 14,
+        "feeds": [
+            {"key": "flu_cases", "connector": "foph-influenza-cases", "params": {"canton": "GE"},
+             "label": "Lab-confirmed influenza cases, canton of Geneva (FOPH, weekly)", "lag_days": 10},
+            {"key": "ili", "connector": "foph-ili-consultations", "params": {"region": "region_1"},
+             "label": "Consultations for influenza-like illness, Sentinella region 1 (FOPH, weekly)",
+             "lag_days": 10},
+            {"key": "wastewater", "connector": "foph-respiratory-wastewater", "params": {"canton": "GE"},
+             "label": "Respiratory viruses in Geneva's wastewater, Aïre plant (FOPH/EAWAG, daily)",
+             "lag_days": 14},
+            {"key": "weather", "connector": "open-meteo-weather",
+             "params": {"region": "geneva", "start_date": "2013-01-01", "end_date": "{today}"},
+             "columns": ["temp_mean", "relative_humidity_mean"],
+             "label": "Weather observed in Geneva (Open-Meteo, daily)", "lag_days": 6},
+            {"key": "weather_forecast", "connector": "open-meteo-forecast", "params": {"region": "geneva"},
+             "columns": ["temp_mean", "relative_humidity_mean"],
+             "label": "Weather forecast for Geneva, next 16 days (Open-Meteo); kept, not read by the model yet",
+             "lag_days": 0},
+        ],
+        "services": [
+            {"key": "flu_cases", "label": "Lab-confirmed influenza cases, canton of Geneva",
+             "unit": "cases per week",
+             "target": {"feed": "flu_cases", "column": "flu_cases"},
+             "predictors": [{"feed": "ili", "column": "ili_incidence"},
+                            {"feed": "wastewater", "column": "flu_a_load"},
+                            {"feed": "weather", "column": "temp_mean"},
+                            {"feed": "weather", "column": "relative_humidity_mean"}],
+             "note": "A public series that stands in for the demand on the services until their own counts arrive."},
+            {"key": "ili", "label": "Consultations for influenza-like illness, western Switzerland",
+             "unit": "per 100,000 per week",
+             "target": {"feed": "ili", "column": "ili_incidence"},
+             "predictors": [{"feed": "flu_cases", "column": "flu_incidence"},
+                            {"feed": "wastewater", "column": "flu_a_load"},
+                            {"feed": "wastewater", "column": "rsv_load"},
+                            {"feed": "weather", "column": "temp_mean"}],
+             "note": "Sentinella region 1: Geneva, Vaud, Neuchâtel and Valais."},
+            {"key": "calls_144", "label": "Calls to 144", "unit": "calls per day", "target": None,
+             "note": "Awaits the data agreement with the services: aggregated daily counts only."},
+            {"key": "ed_visits", "label": "Emergency department visits, HUG", "unit": "visits per day",
+             "target": None, "note": "Awaits the data agreement with the services: aggregated daily counts only."},
+            {"key": "beds", "label": "Beds occupied, HUG", "unit": "beds", "target": None,
+             "note": "Awaits the data agreement with the services: aggregated daily counts only."},
+        ],
+    },
+}
+
+
+class ForecastIn(BaseModel):
+    template: str | None = "geneva-respiratory"
+    name: str | None = None
+    place: str | None = None
+    horizon_days: int | None = None
+
+
+class ForecastPatchIn(BaseModel):
+    name: str | None = None
+    place: str | None = None
+    horizon_days: int | None = None
+    status: str | None = None
+    model: str | None = None
+    data_agreement_signed: bool | None = None
+    services_confirmed: bool | None = None
+
+
+class ForecastServiceIn(BaseModel):
+    label: str
+    unit: str | None = None
+    target: dict | None = None
+    predictors: list[dict] | None = None
+    capacity: float | None = None
+    strained: float | None = None
+    critical: float | None = None
+    note: str | None = None
+    position: int | None = None
+
+
+# ── Small helpers ────────────────────────────────────────────────────────────
+
+def fc_iso(v: Any) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    return str(v)
+
+
+def fc_json(v: Any) -> Any:
+    if v is None or isinstance(v, (dict, list)):
+        return v
+    try:
+        return json.loads(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def fc_dumps(v: Any) -> str:
+    """JSON for a JSONB column: a number that is not finite (a NaN from a series with a hole)
+    becomes null, which Postgres accepts and NaN it does not."""
+    import math
+
+    def clean(x):
+        if isinstance(x, float) and not math.isfinite(x):
+            return None
+        if isinstance(x, dict):
+            return {str(k): clean(val) for k, val in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [clean(val) for val in x]
+        return x
+    return json.dumps(clean(v), default=str)
+
+
+def fc_feed_key(spec: dict) -> str:
+    """A feed's identity: its connector, its parameters as written (before `{today}` is
+    resolved) and the columns it keeps. Two forecasts reading the same feed share its
+    versions."""
+    ident = {"connector": spec.get("connector"), "params": spec.get("params") or {},
+             "columns": sorted(spec.get("columns") or [])}
+    return hashlib.sha256(json.dumps(ident, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def fc_resolve_params(params: dict, day: date) -> dict:
+    return {k: (day.isoformat() if v == "{today}" else v) for k, v in (params or {}).items()}
+
+
+def fc_keep_columns(rows: list[dict], columns: list[str] | None) -> list[dict]:
+    if not columns:
+        return rows
+    keep = set(columns)
+    out = []
+    for r in rows:
+        row = {"date": r.get("date"), **{k: v for k, v in r.items() if k in keep and v is not None}}
+        if len(row) > 1:
+            out.append(row)
+    return out
+
+
+def fc_check_spec(spec: dict) -> None:
+    if spec.get("connector") not in data_connectors.CONNECTORS:
+        raise HTTPException(status_code=422, detail=say(
+            f"unknown connector: {spec.get('connector')}", f"connecteur inconnu : {spec.get('connector')}"))
+
+
+# ── Access ───────────────────────────────────────────────────────────────────
+
+def fc_load(forecast_id: str, request: Request | None, *, write: bool = False) -> dict[str, Any]:
+    """The forecast, for its owner or the master key; 404 for any other key, as if it did not
+    exist."""
+    with engine.connect() as c:
+        row = c.execute(text("SELECT * FROM forecasts WHERE id = :id"), {"id": forecast_id}).mappings().first()
+    caller = caller_of(request)
+    if row is None or (caller.kind != "master" and row["owner_user_id"] != caller.user_id):
+        raise HTTPException(status_code=404, detail=say("Forecast not found", "Prévision introuvable"))
+    return dict(row)
+
+
+def fc_services(forecast_id: str) -> list[dict[str, Any]]:
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT key, label, unit, position, target, predictors, capacity, strained, critical, note, updated_at
+              FROM forecast_services WHERE forecast_id = :id ORDER BY position, key
+        """), {"id": forecast_id}).mappings().all()
+    return [{**dict(r), "target": fc_json(r["target"]), "predictors": fc_json(r["predictors"]) or [],
+             "updated_at": fc_iso(r["updated_at"])} for r in rows]
+
+
+# ── Feeds and their versions ─────────────────────────────────────────────────
+
+_fc_rows_cache: dict[int, list[dict]] = {}
+_fc_rows_lock = threading.Lock()
+
+
+def fc_version_rows(version_id: int | None) -> list[dict]:
+    """The rows of one version of a feed (kept in memory: a run reads each several times)."""
+    if version_id is None:
+        return []
+    with _fc_rows_lock:
+        hit = _fc_rows_cache.get(int(version_id))
+    if hit is not None:
+        return hit
+    with engine.connect() as c:
+        body = c.execute(text("SELECT body FROM forecast_feed_fetches WHERE id = :id"),
+                         {"id": int(version_id)}).scalar()
+    rows = json.loads(gzip.decompress(bytes(body)).decode("utf-8")) if body else []
+    with _fc_rows_lock:
+        if len(_fc_rows_cache) > 32:
+            _fc_rows_cache.clear()
+        _fc_rows_cache[int(version_id)] = rows
+    return rows
+
+
+_FC_FETCH_COLUMNS = ("id, feed_key, connector, params, fetched_at, fetch_day, state, content_sha256, "
+                     "COALESCE(version_id, CASE WHEN state = 'new' THEN id END) AS version_id, "
+                     "rows_count, first_date, last_date, columns, error")
+
+
+def fc_fetch_view(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    m = dict(row._mapping if hasattr(row, "_mapping") else row)
+    return {"fetch_id": int(m["id"]), "state": m["state"], "fetched_at": fc_iso(m["fetched_at"]),
+            "fetch_day": fc_iso(m["fetch_day"]),
+            "version_id": int(m["version_id"]) if m.get("version_id") is not None else None,
+            "rows": m.get("rows_count"), "first_date": fc_iso(m.get("first_date")),
+            "last_date": fc_iso(m.get("last_date")), "columns": fc_json(m.get("columns")),
+            "error": m.get("error")}
+
+
+def fc_latest_fetch(feed_key: str, *, usable: bool = False) -> dict[str, Any] | None:
+    """The last fetch of a feed; with `usable`, the last that holds or repeats a version."""
+    cond = "AND state IN ('new', 'unchanged')" if usable else ""
+    with engine.connect() as c:
+        row = c.execute(text(f"""
+            SELECT {_FC_FETCH_COLUMNS} FROM forecast_feed_fetches
+             WHERE feed_key = :k {cond} ORDER BY fetched_at DESC, id DESC LIMIT 1
+        """), {"k": feed_key}).first()
+    return fc_fetch_view(row)
+
+
+def fc_refresh_feed(spec: dict, day: date, *, force: bool = False) -> dict[str, Any]:
+    """Fetch a feed once for `day` (a usable fetch of the day is reused unless `force`), keep
+    its content as a new version when it changed, and say what happened. Never raises: an
+    error is a fetch of its own, with its message."""
+    key = fc_feed_key(spec)
+    if not force:
+        with engine.connect() as c:
+            row = c.execute(text(f"""
+                SELECT {_FC_FETCH_COLUMNS} FROM forecast_feed_fetches
+                 WHERE feed_key = :k AND fetch_day = :d AND state IN ('new', 'unchanged')
+                 ORDER BY id DESC LIMIT 1
+            """), {"k": key, "d": day}).first()
+        if row is not None:
+            return fc_fetch_view(row)
+    params = fc_resolve_params(spec.get("params") or {}, day)
+    base = {"k": key, "conn": spec["connector"], "params": json.dumps(params), "d": day}
+    try:
+        rows = fc_keep_columns(data_connectors.fetch_series(spec["connector"], params), spec.get("columns"))
+    except Exception as e:                                   # noqa: BLE001 - kept as a failed fetch
+        with engine.begin() as c:
+            rid = c.execute(text("""
+                INSERT INTO forecast_feed_fetches (feed_key, connector, params, fetch_day, state, error)
+                VALUES (:k, :conn, CAST(:params AS jsonb), :d, 'error', :err) RETURNING id
+            """), {**base, "err": redact_keys(f"{type(e).__name__}: {e}")[:FORECAST_FEED_ERROR_CHARS]}).scalar()
+        logger.warning(f"forecast feed {spec.get('key')}: {redact_keys(e)}")
+        return fc_fetch_view_by_id(rid)
+    rows = sorted((r for r in rows if r.get("date")), key=lambda r: str(r["date"]))
+    if not rows:
+        with engine.begin() as c:
+            rid = c.execute(text("""
+                INSERT INTO forecast_feed_fetches (feed_key, connector, params, fetch_day, state, rows_count)
+                VALUES (:k, :conn, CAST(:params AS jsonb), :d, 'empty', 0) RETURNING id
+            """), base).scalar()
+        return fc_fetch_view_by_id(rid)
+    content = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str)
+    sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    columns = sorted({k for r in rows for k in r if k != "date"})
+    meta = {**base, "sha": sha, "n": len(rows), "first": str(rows[0]["date"])[:10],
+            "last": str(rows[-1]["date"])[:10], "cols": json.dumps(columns)}
+    with engine.begin() as c:
+        prev = c.execute(text("""
+            SELECT id, content_sha256 FROM forecast_feed_fetches
+             WHERE feed_key = :k AND state = 'new' ORDER BY id DESC LIMIT 1
+        """), {"k": key}).first()
+        if prev is not None and prev[1] == sha:
+            rid = c.execute(text("""
+                INSERT INTO forecast_feed_fetches (feed_key, connector, params, fetch_day, state,
+                    content_sha256, version_id, rows_count, first_date, last_date, columns)
+                VALUES (:k, :conn, CAST(:params AS jsonb), :d, 'unchanged', :sha, :v, :n,
+                        CAST(:first AS date), CAST(:last AS date), CAST(:cols AS jsonb)) RETURNING id
+            """), {**meta, "v": int(prev[0])}).scalar()
+        else:
+            rid = c.execute(text("""
+                INSERT INTO forecast_feed_fetches (feed_key, connector, params, fetch_day, state,
+                    content_sha256, rows_count, first_date, last_date, columns, body)
+                VALUES (:k, :conn, CAST(:params AS jsonb), :d, 'new', :sha, :n,
+                        CAST(:first AS date), CAST(:last AS date), CAST(:cols AS jsonb), :body) RETURNING id
+            """), {**meta, "body": gzip.compress(content.encode("utf-8"))}).scalar()
+    return fc_fetch_view_by_id(rid)
+
+
+def fc_fetch_view_by_id(fetch_id: int) -> dict[str, Any] | None:
+    with engine.connect() as c:
+        row = c.execute(text(f"SELECT {_FC_FETCH_COLUMNS} FROM forecast_feed_fetches WHERE id = :id"),
+                        {"id": int(fetch_id)}).first()
+    return fc_fetch_view(row)
+
+
+def fc_refresh_feeds(forecast: dict, day: date, *, force: bool = False) -> dict[str, dict]:
+    """Every feed of a forecast, fetched for `day`: {feed key: its fetch}."""
+    out = {}
+    for spec in fc_json(forecast.get("feeds")) or []:
+        out[spec["key"]] = fc_refresh_feed(spec, day, force=force)
+    return out
+
+
+def fc_current_feeds(forecast: dict) -> dict[str, dict]:
+    """Every feed of a forecast at its last usable fetch, without fetching: {feed key: fetch}."""
+    out = {}
+    for spec in fc_json(forecast.get("feeds")) or []:
+        out[spec["key"]] = fc_latest_fetch(fc_feed_key(spec), usable=True)
+    return out
+
+
+# ── A service's setup, from the versions of its feeds ────────────────────────
+
+def fc_series(fetch: dict | None, column: str, *, complete_only: bool = False) -> FE.Series:
+    rows = fc_version_rows((fetch or {}).get("version_id"))
+    if complete_only:
+        rows = [r for r in rows if r.get("complete", 1) not in (0, 0.0)]
+    return FE.series_from_rows(rows, column, name=column)
+
+
+def fc_lag_days(series: FE.Series, day: date) -> int | None:
+    last = series.last_observed()
+    if last is None:
+        return None
+    return max(0, (day - series.period_end(last)).days)
+
+
+def fc_setup(forecast: dict, service: dict, fetches: dict[str, dict], day: date
+             ) -> tuple[FE.Setup | None, dict[str, Any]]:
+    """The engine's setup of one service on `day`, and its lineage: which version of which
+    feed each series came from, and how late each was."""
+    target = service.get("target") or {}
+    lineage: dict[str, Any] = {"target": None, "predictors": []}
+    tf = fetches.get(target.get("feed"))
+    if not target or tf is None or tf.get("version_id") is None:
+        return None, lineage
+    t = fc_series(tf, target["column"], complete_only=True)
+    lineage["target"] = {"feed": target["feed"], "column": target["column"], "fetch_id": tf["fetch_id"],
+                         "version_id": tf["version_id"], "last_date": fc_iso(t.dates[t.last_observed()])
+                         if t.last_observed() is not None else None, "lag_days": fc_lag_days(t, day)}
+    if t.last_observed() is None:
+        return None, lineage
+    exo, lags = {}, {}
+    for p in service.get("predictors") or []:
+        pf = fetches.get(p.get("feed"))
+        if pf is None or pf.get("version_id") is None:
+            lineage["predictors"].append({**p, "missing": True})
+            continue
+        s = fc_series(pf, p["column"])
+        if s.last_observed() is None:
+            lineage["predictors"].append({**p, "missing": True})
+            continue
+        name = f"{p['feed']}.{p['column']}"
+        exo[name], lags[name] = s, fc_lag_days(s, day) or 0
+        lineage["predictors"].append({**p, "fetch_id": pf["fetch_id"], "version_id": pf["version_id"],
+                                      "last_date": fc_iso(s.dates[s.last_observed()]), "lag_days": lags[name]})
+    setup = FE.Setup(target=t, exogenous=exo, target_lag_days=fc_lag_days(t, day) or 0, exo_lags=lags,
+                     horizon_days=int(forecast.get("horizon_days") or 14))
+    return setup, lineage
+
+
+def fc_thresholds(service: dict, setup: FE.Setup, day: date) -> dict | None:
+    return FE.service_thresholds(setup.target, day, strained=service.get("strained"),
+                                 critical=service.get("critical"), capacity=service.get("capacity"),
+                                 window=setup.window)
+
+
+def fc_latest_backtest(forecast_id: str) -> dict[str, Any] | None:
+    with engine.connect() as c:
+        row = c.execute(text("""
+            SELECT id, made_at, triggered_by, state, passed, services FROM forecast_backtests
+             WHERE forecast_id = :id AND state IN ('done', 'partial') ORDER BY made_at DESC, id DESC LIMIT 1
+        """), {"id": forecast_id}).mappings().first()
+    if row is None:
+        return None
+    return {**dict(row), "services": fc_json(row["services"]) or {}, "made_at": fc_iso(row["made_at"])}
+
+
+def fc_model_of(forecast: dict, service_key: str, backtest: dict | None) -> tuple[str, str]:
+    """The candidate a service runs on, and why: the one set on the forecast, or (`auto`) the
+    best of the last scores on past seasons, the boosted quantiles before any score."""
+    asked = (fc_json(forecast.get("settings")) or {}).get("model") or "auto"
+    if asked != "auto" and asked in FE.CANDIDATES:
+        return asked, "set"
+    scores = ((backtest or {}).get("services") or {}).get(service_key) or {}
+    if scores.get("best") in FE.CANDIDATES:
+        return scores["best"], f"best on past seasons (scores {backtest['id']})"
+    return FE.CANDIDATE_BOOSTED, "default: no scores on past seasons yet"
+
+
+def fc_compute(forecast: dict, fetches: dict[str, dict], day: date) -> dict[str, Any]:
+    """The forecast of every service on `day` from the given feed versions: what a run stores,
+    and what a preview shows."""
+    from threadpoolctl import threadpool_limits
+    backtest = fc_latest_backtest(forecast["id"])
+    services: dict[str, Any] = {}
+    with threadpool_limits(1):
+        for s in fc_services(forecast["id"]):
+            base = {"label": s["label"], "unit": s.get("unit"), "note": s.get("note"),
+                    "capacity": s.get("capacity")}
+            if not s.get("target"):
+                services[s["key"]] = {**base, "state": "awaiting_data"}
+                continue
+            setup, lineage = fc_setup(forecast, s, fetches, day)
+            if setup is None:
+                services[s["key"]] = {**base, "state": "no_data", "lineage": lineage}
+                continue
+            candidate, why = fc_model_of(forecast, s["key"], backtest)
+            try:
+                out = FE.forecast_service(setup, candidate, thresholds=fc_thresholds(s, setup, day))
+            except Exception as e:                           # noqa: BLE001 - said in the run
+                logger.warning(f"forecast {forecast['id']} {s['key']}: {e}", exc_info=True)
+                out = {"state": "error", "error": f"{type(e).__name__}: {e}"[:300]}
+            if out.get("model"):
+                out["model"]["why"] = why
+                out["model"]["backtest_id"] = (backtest or {}).get("id")
+            services[s["key"]] = {**base, **out, "lineage": lineage}
+    return services
+
+
+def fc_level(services: dict[str, Any], field: str = "level_now") -> str | None:
+    return FE.worst_level(s.get(field) for s in services.values())
+
+
+def fc_changes(forecast: dict, fetches: dict[str, dict], services: dict[str, Any],
+               previous: dict | None, day: date) -> list[dict[str, Any]]:
+    """What moved since the run before: a feed with new data, a feed that failed or is late,
+    a level that changed."""
+    out: list[dict[str, Any]] = []
+    prev_inputs = (previous or {}).get("inputs") or {}
+    prev_services = (previous or {}).get("services") or {}
+    for spec in fc_json(forecast.get("feeds")) or []:
+        k, f = spec["key"], fetches.get(spec["key"]) or {}
+        if f.get("state") in ("error", "empty"):
+            out.append({"kind": "feed_failed", "feed": k, "detail": f.get("error") or f.get("state")})
+        before = (prev_inputs.get(k) or {}).get("version_id")
+        if previous is not None and f.get("version_id") and f.get("version_id") != before:
+            out.append({"kind": "new_data", "feed": k, "last_date": f.get("last_date"),
+                        "before": (prev_inputs.get(k) or {}).get("last_date")})
+        last = f.get("last_date")
+        if last and spec.get("lag_days") is not None:
+            late = (day - date.fromisoformat(last)).days - int(spec["lag_days"])
+            if late > FORECAST_FEED_LATE_DAYS:
+                out.append({"kind": "feed_late", "feed": k, "last_date": last, "days_late": late})
+    for key, s in services.items():
+        p = prev_services.get(key) or {}
+        for field in ("level_now", "level_high_end"):
+            if previous is not None and s.get(field) != p.get(field) and (s.get(field) or p.get(field)):
+                out.append({"kind": "level_changed", "service": key, "level": field,
+                            "from": p.get(field), "to": s.get(field)})
+    return out
+
+
+def fc_previous_run(forecast_id: str, day: date) -> dict | None:
+    with engine.connect() as c:
+        row = c.execute(text("""
+            SELECT id, run_day, inputs, services FROM forecast_runs
+             WHERE forecast_id = :id AND run_day < :d ORDER BY run_day DESC LIMIT 1
+        """), {"id": forecast_id, "d": day}).mappings().first()
+    if row is None:
+        return None
+    return {"id": row["id"], "run_day": row["run_day"], "inputs": fc_json(row["inputs"]) or {},
+            "services": fc_json(row["services"]) or {}}
+
+
+def fc_make_run(forecast_id: str, day: date, triggered_by: str, *, fetch: bool = True) -> dict[str, Any]:
+    """Make the run of `day`, once: refresh the feeds, forecast every service, keep it. A day
+    that has its run already keeps it (`existing`): a past forecast is never made again."""
+    with engine.connect() as c:
+        forecast = c.execute(text("SELECT * FROM forecasts WHERE id = :id"), {"id": forecast_id}).mappings().first()
+        made = c.execute(text("SELECT id FROM forecast_runs WHERE forecast_id = :id AND run_day = :d"),
+                         {"id": forecast_id, "d": day}).scalar()
+    if forecast is None:
+        raise ValueError(f"no forecast {forecast_id}")
+    if made is not None:
+        return {"state": "existing", "run_id": int(made), "run_day": day.isoformat()}
+    forecast = dict(forecast)
+    fetches = fc_refresh_feeds(forecast, day) if fetch else fc_current_feeds(forecast)
+    services = fc_compute(forecast, fetches, day)
+    previous = fc_previous_run(forecast_id, day)
+    inputs = {spec["key"]: {**(fetches.get(spec["key"]) or {}), "feed_key": fc_feed_key(spec)}
+              for spec in fc_json(forecast["feeds"]) or []}
+    changes = fc_changes(forecast, fetches, services, previous, day)
+    with_data = [s for s in services.values() if s.get("state") not in ("awaiting_data",)]
+    state = "done" if with_data and all(s.get("state") == "done" for s in with_data) else "partial"
+    with engine.begin() as c:
+        rid = c.execute(text("""
+            INSERT INTO forecast_runs (forecast_id, run_day, triggered_by, state, level, inputs, services, changes)
+            VALUES (:id, :d, :by, :state, :level, CAST(:inputs AS jsonb), CAST(:services AS jsonb),
+                    CAST(:changes AS jsonb))
+            ON CONFLICT (forecast_id, run_day) DO NOTHING RETURNING id
+        """), {"id": forecast_id, "d": day, "by": triggered_by, "state": state, "level": fc_level(services),
+               "inputs": fc_dumps(inputs), "services": fc_dumps(services),
+               "changes": fc_dumps(changes)}).scalar()
+    if rid is None:
+        return {"state": "existing", "run_day": day.isoformat()}
+    return {"state": state, "run_id": int(rid), "run_day": day.isoformat(), "level": fc_level(services),
+            "changes": len(changes)}
+
+
+def fc_make_backtest(forecast_id: str, triggered_by: str, *, seasons: int = 5,
+                     day: date | None = None) -> dict[str, Any]:
+    """Score every service with data on its past seasons, from the current versions of its
+    feeds (each predictor as late as it is on `day`), and keep the scores."""
+    from threadpoolctl import threadpool_limits
+    with engine.connect() as c:
+        forecast = c.execute(text("SELECT * FROM forecasts WHERE id = :id"), {"id": forecast_id}).mappings().first()
+    if forecast is None:
+        raise ValueError(f"no forecast {forecast_id}")
+    forecast = dict(forecast)
+    day = day or run_day()
+    fetches = fc_current_feeds(forecast)
+    if not any(f and f.get("version_id") for f in fetches.values()):
+        fetches = fc_refresh_feeds(forecast, day)
+    services: dict[str, Any] = {}
+    with threadpool_limits(1):
+        for s in fc_services(forecast_id):
+            if not s.get("target"):
+                continue
+            setup, lineage = fc_setup(forecast, s, fetches, day)
+            if setup is None:
+                services[s["key"]] = {"state": "no_data", "lineage": lineage}
+                continue
+            fixed = None
+            if s.get("strained") is not None and s.get("critical") is not None:
+                fixed = {"strained": s["strained"], "critical": s["critical"], "source": "manual"}
+            elif s.get("capacity"):
+                fixed = FE.service_thresholds(setup.target, day, capacity=s["capacity"])
+            try:
+                res = FE.backtest(setup, seasons=seasons, fixed_thresholds=fixed,
+                                  candidates=FORECAST_BACKTEST_CANDIDATES)
+            except Exception as e:                           # noqa: BLE001 - said in the scores
+                logger.warning(f"forecast {forecast_id} backtest {s['key']}: {e}", exc_info=True)
+                res = {"state": "error", "error": f"{type(e).__name__}: {e}"[:300]}
+            services[s["key"]] = {**res, "label": s["label"], "lineage": lineage}
+    scored = [v for v in services.values() if v.get("state") == "done"]
+    state = "done" if scored and len(scored) == len(services) else ("partial" if scored else "error")
+    passed = bool(scored) and all((v.get("gate") or {}).get("passed") for v in scored)
+    inputs = {k: f for k, f in fetches.items()}
+    with engine.begin() as c:
+        bid = c.execute(text("""
+            INSERT INTO forecast_backtests (forecast_id, triggered_by, state, inputs, services, passed)
+            VALUES (:id, :by, :state, CAST(:inputs AS jsonb), CAST(:services AS jsonb), :passed) RETURNING id
+        """), {"id": forecast_id, "by": triggered_by, "state": state, "passed": passed,
+               "inputs": fc_dumps(inputs), "services": fc_dumps(services)}).scalar()
+    return {"state": state, "backtest_id": int(bid), "passed": passed}
+
+
+def fc_backtest_due(forecast_id: str) -> bool:
+    with engine.connect() as c:
+        last = c.execute(text("""
+            SELECT MAX(made_at) FROM forecast_backtests WHERE forecast_id = :id AND state IN ('done', 'partial')
+        """), {"id": forecast_id}).scalar()
+    if last is None:
+        return True
+    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - last >= timedelta(days=FORECAST_BACKTEST_EVERY_DAYS)
+
+
+def fc_daily(forecast_id: str, day: date, triggered_by: str) -> dict[str, Any]:
+    """The schedule's day of one forecast: its run, then its scores when they are a week old."""
+    out = {"run": fc_make_run(forecast_id, day, triggered_by)}
+    if fc_backtest_due(forecast_id):
+        out["backtest"] = fc_make_backtest(forecast_id, triggered_by, day=day)
+    return out
+
+
+def fc_job_outcome(result: dict) -> dict:
+    """The record of one forecast's scheduled day (`scheduled_job_run`). Pure."""
+    result = result if isinstance(result, dict) else {}
+    run = result.get("run") or {}
+    bt = result.get("backtest") or {}
+    state = "done" if run.get("state") in ("done", "existing") and bt.get("state", "done") == "done" else "partial"
+    error = None
+    if state == "partial":
+        error = (f"run {run.get('state')}" + (f", scores {bt.get('state')}" if bt else ""))
+    return {"state": state, "error": error,
+            "detail": {"kind": "daily", "run": run, "backtest": bt or None}}
+
+
+def fc_active_forecasts() -> list[str]:
+    """The forecasts the schedule runs. Raises on a database error."""
+    with engine.connect() as c:
+        return [str(r[0]) for r in c.execute(text(
+            "SELECT id FROM forecasts WHERE status = ANY(:s) ORDER BY created_at"),
+            {"s": list(FORECAST_RUNNING_STATUSES)})]
+
+
+# ── Work in the background ───────────────────────────────────────────────────
+
+_fc_busy: dict[str, dict[str, Any]] = {}
+_fc_busy_lock = threading.Lock()
+
+
+def fc_start(forecast_id: str, kind: str, fn) -> dict[str, Any]:
+    """Run `fn` in a thread of its own, recorded as a run of the forecasts job by hand; one
+    piece of work per forecast at a time (409 otherwise)."""
+    with _fc_busy_lock:
+        busy = _fc_busy.get(forecast_id)
+        if busy is not None:
+            raise HTTPException(status_code=409, detail=say(
+                f"This forecast is already busy: {busy['kind']}", f"Cette prévision travaille déjà : {busy['kind']}"))
+        started = {"kind": kind, "started_at": datetime.now(timezone.utc).isoformat()}
+        _fc_busy[forecast_id] = started
+
+    def work():
+        try:
+            run_recorded(FORECAST_JOB, forecast_id, fn, triggered_by="manual",
+                         outcome=lambda r: {"state": "done" if (r or {}).get("state") in ("done", "existing")
+                                            else "partial", "detail": {"kind": kind, **(r or {})}})
+        finally:
+            with _fc_busy_lock:
+                _fc_busy.pop(forecast_id, None)
+
+    threading.Thread(target=work, daemon=True, name=f"forecast-{kind}").start()
+    return started
+
+
+def fc_busy(forecast_id: str) -> dict[str, Any] | None:
+    with _fc_busy_lock:
+        return dict(_fc_busy[forecast_id]) if forecast_id in _fc_busy else None
+
+
+# ── Views ────────────────────────────────────────────────────────────────────
+
+def fc_run_summary(row: Any) -> dict[str, Any]:
+    m = dict(row)
+    services = fc_json(m.get("services")) or {}
+    return {"run_id": int(m["id"]), "run_day": fc_iso(m["run_day"]), "made_at": fc_iso(m["made_at"]),
+            "triggered_by": m["triggered_by"], "state": m["state"], "level": m.get("level"),
+            "services": {k: {f: v.get(f) for f in ("state", "level_now", "level_expected", "level_high_end",
+                                                   "strained_from", "phase", "last_observed")}
+                         for k, v in services.items()},
+            "changes": fc_json(m.get("changes")) or []}
+
+
+def fc_backtest_summary(row: dict | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    services = row.get("services") or {}
+    return {"backtest_id": int(row["id"]), "made_at": fc_iso(row["made_at"]),
+            "triggered_by": row.get("triggered_by"), "state": row.get("state"), "passed": row.get("passed"),
+            "services": {k: {"best": v.get("best"), "gate": v.get("gate"), "summary": v.get("summary"),
+                             "state": v.get("state")} for k, v in services.items()}}
+
+
+def fc_view(row: dict, *, full: bool = False) -> dict[str, Any]:
+    settings = fc_json(row.get("settings")) or {}
+    out = {"id": row["id"], "name": row["name"], "place": row["place"], "status": row["status"],
+           "horizon_days": row["horizon_days"], "template": row.get("template"),
+           "model": settings.get("model") or "auto",
+           "data_agreement_signed": bool(settings.get("data_agreement_signed")),
+           "services_confirmed": bool(settings.get("services_confirmed")),
+           "created_at": fc_iso(row.get("created_at")), "updated_at": fc_iso(row.get("updated_at"))}
+    if full:
+        out["feeds"] = [{k: spec.get(k) for k in ("key", "connector", "params", "columns", "label", "lag_days")}
+                        for spec in fc_json(row.get("feeds")) or []]
+    return out
+
+
+# ── Routes ───────────────────────────────────────────────────────────────────
+
+@app.get("/forecast-templates")
+def list_forecast_templates() -> dict[str, Any]:
+    """The templates a new forecast starts from: its feeds and its services."""
+    return {"templates": [{"id": k, "name": t["name"], "place": t["place"], "horizon_days": t["horizon_days"],
+                           "feeds": t["feeds"], "services": t["services"]} for k, t in FORECAST_TEMPLATES.items()]}
+
+
+@app.get("/forecasts")
+def list_forecasts(request: Request = None, include_archived: bool = False) -> dict[str, Any]:
+    """The forecasts of this key (every one for the master key), each with its last run."""
+    caller = caller_of(request)
+    cond, params = ("TRUE", {}) if caller.kind == "master" else ("f.owner_user_id = :uid", {"uid": caller.user_id})
+    if not include_archived:
+        cond += " AND f.status <> 'archived'"
+    with engine.connect() as c:
+        rows = c.execute(text(f"""
+            SELECT f.*, r.id AS run_id, r.run_day, r.made_at, r.triggered_by, r.state AS run_state,
+                   r.level, r.services AS run_services, r.changes
+              FROM forecasts f
+              LEFT JOIN LATERAL (SELECT * FROM forecast_runs x WHERE x.forecast_id = f.id
+                                  ORDER BY x.run_day DESC LIMIT 1) r ON TRUE
+             WHERE {cond} ORDER BY f.created_at
+        """), params).mappings().all()
+    out = []
+    for r in rows:
+        item = fc_view(dict(r))
+        item["last_run"] = (fc_run_summary({"id": r["run_id"], "run_day": r["run_day"], "made_at": r["made_at"],
+                                            "triggered_by": r["triggered_by"], "state": r["run_state"],
+                                            "level": r["level"], "services": r["run_services"],
+                                            "changes": r["changes"]}) if r["run_id"] is not None else None)
+        out.append(item)
+    return {"forecasts": out}
+
+
+@app.post("/forecasts")
+def create_forecast(body: ForecastIn, request: Request = None) -> dict[str, Any]:
+    """A new forecast from a template, with its feeds and its services, in development. Its
+    first run and its first scores are made by the next look of the schedule, or at once by
+    `POST /forecasts/{id}/runs` and `POST /forecasts/{id}/backtests`."""
+    tpl = FORECAST_TEMPLATES.get(body.template or "geneva-respiratory")
+    if tpl is None:
+        raise HTTPException(status_code=422, detail=say(
+            f"unknown template; known: {', '.join(FORECAST_TEMPLATES)}",
+            f"modèle inconnu ; connus : {', '.join(FORECAST_TEMPLATES)}"))
+    caller = caller_of(request)
+    horizon = int(body.horizon_days or tpl["horizon_days"])
+    if not FORECAST_HORIZON_DAYS[0] <= horizon <= FORECAST_HORIZON_DAYS[1]:
+        raise HTTPException(status_code=422, detail=say("horizon_days must be between 7 and 28",
+                                                        "horizon_days doit être entre 7 et 28"))
+    fid = FORECAST_ID_PREFIX + uuid.uuid4().hex[:12]
+    with engine.begin() as c:
+        if caller.kind != "master":
+            n = c.execute(text("SELECT COUNT(*) FROM forecasts WHERE owner_user_id = :u AND status <> 'archived'"),
+                          {"u": caller.user_id}).scalar()
+            if int(n or 0) >= FORECASTS_PER_USER_MAX:
+                raise HTTPException(status_code=409, detail=say(
+                    f"A key holds at most {FORECASTS_PER_USER_MAX} forecasts; archive one first.",
+                    f"Une clé tient au plus {FORECASTS_PER_USER_MAX} prévisions ; archivez-en une d'abord."))
+        c.execute(text("""
+            INSERT INTO forecasts (id, owner_user_id, name, place, horizon_days, status, template, feeds,
+                                   settings, created_by)
+            VALUES (:id, :owner, :name, :place, :h, 'development', :tpl, CAST(:feeds AS jsonb),
+                    CAST(:settings AS jsonb), :by)
+        """), {"id": fid, "owner": caller.user_id if caller.kind != "master" else None,
+               "name": (body.name or tpl["name"]).strip()[:200], "place": (body.place or tpl["place"]).strip()[:120],
+               "h": horizon, "tpl": body.template or "geneva-respiratory", "feeds": json.dumps(tpl["feeds"]),
+               "settings": json.dumps({"model": "auto"}), "by": actor_of(request)})
+        for pos, s in enumerate(tpl["services"]):
+            c.execute(text("""
+                INSERT INTO forecast_services (forecast_id, key, label, unit, position, target, predictors, note)
+                VALUES (:id, :key, :label, :unit, :pos, CAST(:target AS jsonb), CAST(:pred AS jsonb), :note)
+            """), {"id": fid, "key": s["key"], "label": s["label"], "unit": s.get("unit"), "pos": pos,
+                   "target": json.dumps(s.get("target")), "pred": json.dumps(s.get("predictors") or []),
+                   "note": s.get("note")})
+    return get_forecast(fid, request)
+
+
+@app.get("/forecasts/{forecast_id}")
+def get_forecast(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """A forecast: its feeds at their last fetch, its services, its last run, its last scores
+    on past seasons, what it is doing now and its recent recorded work."""
+    from .scheduled_jobs import JOB_FORECASTS, job_schedule
+    row = fc_load(forecast_id, request)
+    out = fc_view(row, full=True)
+    for f in out["feeds"]:
+        spec = next(s for s in fc_json(row["feeds"]) if s["key"] == f["key"])
+        f["last_fetch"] = fc_latest_fetch(fc_feed_key(spec))
+        f["version"] = fc_latest_fetch(fc_feed_key(spec), usable=True)
+    out["services"] = fc_services(forecast_id)
+    with engine.connect() as c:
+        last = c.execute(text("""
+            SELECT id, run_day, made_at, triggered_by, state, level, services, changes FROM forecast_runs
+             WHERE forecast_id = :id ORDER BY run_day DESC LIMIT 1
+        """), {"id": forecast_id}).mappings().first()
+        work = c.execute(text("""
+            SELECT id, run_day, triggered_by, state, started_at, finished_at, error, detail
+              FROM scheduled_job_run WHERE job = :job AND scenario_id = :id
+             ORDER BY started_at DESC, id DESC LIMIT 5
+        """), {"job": FORECAST_JOB, "id": forecast_id}).mappings().all()
+    out["last_run"] = fc_run_summary(last) if last is not None else None
+    out["last_backtest"] = fc_backtest_summary(fc_latest_backtest(forecast_id))
+    out["busy"] = fc_busy(forecast_id)
+    out["schedule"] = job_schedule(JOB_FORECASTS)
+    out["recent_work"] = [{"id": int(w["id"]), "run_day": fc_iso(w["run_day"]), "triggered_by": w["triggered_by"],
+                           "state": w["state"], "started_at": fc_iso(w["started_at"]),
+                           "finished_at": fc_iso(w["finished_at"]), "error": w["error"],
+                           "kind": (fc_json(w["detail"]) or {}).get("kind")} for w in work]
+    return out
+
+
+@app.patch("/forecasts/{forecast_id}")
+def update_forecast(forecast_id: str, body: ForecastPatchIn, request: Request = None) -> dict[str, Any]:
+    """Its name, place, horizon, model and status. `shadow` asks for the data agreement signed
+    and the last scores on past seasons passed; `in_service` asks for a shadow forecast whose
+    lead time and high end the services confirmed."""
+    row = fc_load(forecast_id, request, write=True)
+    settings = fc_json(row.get("settings")) or {}
+    sets, params = [], {"id": forecast_id}
+    if body.name is not None:
+        if not body.name.strip():
+            raise HTTPException(status_code=422, detail=say("name is empty", "le nom est vide"))
+        sets.append("name = :name")
+        params["name"] = body.name.strip()[:200]
+    if body.place is not None:
+        sets.append("place = :place")
+        params["place"] = body.place.strip()[:120]
+    if body.horizon_days is not None:
+        if not FORECAST_HORIZON_DAYS[0] <= body.horizon_days <= FORECAST_HORIZON_DAYS[1]:
+            raise HTTPException(status_code=422, detail=say("horizon_days must be between 7 and 28",
+                                                            "horizon_days doit être entre 7 et 28"))
+        sets.append("horizon_days = :h")
+        params["h"] = int(body.horizon_days)
+    if body.model is not None:
+        if body.model not in FORECAST_MODELS:
+            raise HTTPException(status_code=422, detail=say(
+                f"model must be one of {', '.join(FORECAST_MODELS)}",
+                f"le modèle doit être l'un de {', '.join(FORECAST_MODELS)}"))
+        settings["model"] = body.model
+    for flag in ("data_agreement_signed", "services_confirmed"):
+        value = getattr(body, flag)
+        if value is not None:
+            settings[flag] = bool(value)
+            settings[f"{flag}_by"] = actor_of(request)
+            settings[f"{flag}_at"] = datetime.now(timezone.utc).isoformat()
+    if body.status is not None:
+        status = body.status.strip().lower()
+        if status not in FORECAST_STATUSES:
+            raise HTTPException(status_code=422, detail=say(
+                f"status must be one of {', '.join(FORECAST_STATUSES)}",
+                f"le statut doit être l'un de {', '.join(FORECAST_STATUSES)}"))
+        refused = fc_status_refusal(forecast_id, row["status"], status, settings)
+        if refused:
+            raise HTTPException(status_code=409, detail=refused)
+        sets.append("status = :status")
+        params["status"] = status
+    sets.append("settings = CAST(:settings AS jsonb)")
+    params["settings"] = json.dumps(settings)
+    with engine.begin() as c:
+        c.execute(text(f"UPDATE forecasts SET {', '.join(sets)}, updated_at = NOW() WHERE id = :id"), params)
+    return get_forecast(forecast_id, request)
+
+
+def fc_status_refusal(forecast_id: str, current: str, status: str, settings: dict) -> str | None:
+    """Why a forecast may not take `status` now (the two gates of the roadmap), or None."""
+    if status == "shadow" and current != "shadow":
+        if not settings.get("data_agreement_signed"):
+            return say("The shadow season waits for the data agreement with the services.",
+                       "La saison à blanc attend l'accord sur les données avec les services.")
+        bt = fc_latest_backtest(forecast_id)
+        if not bt or not bt.get("passed"):
+            return say("The shadow season waits for scores that beat the seasonal baseline on past seasons.",
+                       "La saison à blanc attend des scores qui battent la référence saisonnière sur les saisons passées.")
+    if status == "in_service" and current != "in_service":
+        if current != "shadow":
+            return say("A forecast goes into service after its shadow season.",
+                       "Une prévision entre en service après sa saison à blanc.")
+        if not settings.get("services_confirmed"):
+            return say("Service waits for the services to confirm its lead time and its high end.",
+                       "La mise en service attend que les services confirment son avance et sa borne haute.")
+    return None
+
+
+@app.put("/forecasts/{forecast_id}/services/{key}")
+def put_forecast_service(forecast_id: str, key: str, body: ForecastServiceIn, request: Request = None) -> dict[str, Any]:
+    """Add or change a service: its series (a feed and a column of the forecast, or none while
+    it waits for its data), its predictors, its capacity and its thresholds."""
+    row = fc_load(forecast_id, request, write=True)
+    key = key.strip().lower()
+    if not key or len(key) > 60 or not all(ch.isalnum() or ch in "_-" for ch in key):
+        raise HTTPException(status_code=422, detail=say("a service key is letters, digits, _ and -",
+                                                        "une clé de service est faite de lettres, chiffres, _ et -"))
+    feeds = {s["key"]: s for s in fc_json(row["feeds"]) or []}
+    for ref in ([body.target] if body.target else []) + list(body.predictors or []):
+        if ref.get("feed") not in feeds or not ref.get("column"):
+            raise HTTPException(status_code=422, detail=say(
+                f"a series names a feed of this forecast and a column: {ref}",
+                f"une série nomme un flux de cette prévision et une colonne : {ref}"))
+    if (body.strained is None) != (body.critical is None):
+        raise HTTPException(status_code=422, detail=say("give both thresholds, or neither",
+                                                        "donnez les deux seuils, ou aucun"))
+    if body.strained is not None and body.critical is not None and body.critical <= body.strained:
+        raise HTTPException(status_code=422, detail=say("the critical threshold is above the strained one",
+                                                        "le seuil critique est au-dessus du seuil de tension"))
+    with engine.begin() as c:
+        n = c.execute(text("SELECT COUNT(*) FROM forecast_services WHERE forecast_id = :id AND key <> :k"),
+                      {"id": forecast_id, "k": key}).scalar()
+        if int(n or 0) >= FORECAST_SERVICES_MAX:
+            raise HTTPException(status_code=409, detail=say(
+                f"A forecast follows at most {FORECAST_SERVICES_MAX} services.",
+                f"Une prévision suit au plus {FORECAST_SERVICES_MAX} services."))
+        c.execute(text("""
+            INSERT INTO forecast_services (forecast_id, key, label, unit, position, target, predictors,
+                                           capacity, strained, critical, note)
+            VALUES (:id, :k, :label, :unit, COALESCE(:pos, :n), CAST(:target AS jsonb), CAST(:pred AS jsonb),
+                    :cap, :st, :cr, :note)
+            ON CONFLICT (forecast_id, key) DO UPDATE SET
+                label = EXCLUDED.label, unit = EXCLUDED.unit,
+                position = COALESCE(:pos, forecast_services.position),
+                target = EXCLUDED.target, predictors = EXCLUDED.predictors, capacity = EXCLUDED.capacity,
+                strained = EXCLUDED.strained, critical = EXCLUDED.critical, note = EXCLUDED.note,
+                updated_at = NOW()
+        """), {"id": forecast_id, "k": key, "label": body.label.strip()[:200], "unit": (body.unit or None),
+               "pos": body.position, "n": int(n or 0), "target": json.dumps(body.target),
+               "pred": json.dumps(body.predictors or []), "cap": body.capacity, "st": body.strained,
+               "cr": body.critical, "note": body.note})
+        c.execute(text("UPDATE forecasts SET updated_at = NOW() WHERE id = :id"), {"id": forecast_id})
+    return {"forecast_id": forecast_id, "services": fc_services(forecast_id)}
+
+
+@app.delete("/forecasts/{forecast_id}/services/{key}")
+def delete_forecast_service(forecast_id: str, key: str, request: Request = None) -> dict[str, Any]:
+    """Stop following a service. Its past runs keep it, as they were made."""
+    fc_load(forecast_id, request, write=True)
+    with engine.begin() as c:
+        n = c.execute(text("DELETE FROM forecast_services WHERE forecast_id = :id AND key = :k"),
+                      {"id": forecast_id, "k": key}).rowcount
+    if not n:
+        raise HTTPException(status_code=404, detail=say("Service not found", "Service introuvable"))
+    return {"forecast_id": forecast_id, "services": fc_services(forecast_id)}
+
+
+@app.get("/forecasts/{forecast_id}/feeds")
+def get_forecast_feeds(forecast_id: str, request: Request = None, limit: int = 30) -> dict[str, Any]:
+    """Every feed with its freshness (how late its last value is, against its usual delay), its
+    gaps over the last year, and its fetches, each with the version it holds or repeats."""
+    row = fc_load(forecast_id, request)
+    day = run_day()
+    out = []
+    for spec in fc_json(row["feeds"]) or []:
+        key = fc_feed_key(spec)
+        with engine.connect() as c:
+            fetches = c.execute(text(f"""
+                SELECT {_FC_FETCH_COLUMNS} FROM forecast_feed_fetches WHERE feed_key = :k
+                 ORDER BY fetched_at DESC, id DESC LIMIT :n
+            """), {"k": key, "n": max(1, min(int(limit), 200))}).all()
+            versions = c.execute(text("SELECT COUNT(*) FROM forecast_feed_fetches WHERE feed_key = :k AND state = 'new'"),
+                                 {"k": key}).scalar()
+        views = [fc_fetch_view(f) for f in fetches]
+        usable = next((v for v in views if v["state"] in ("new", "unchanged")), None)
+        item = {k: spec.get(k) for k in ("key", "connector", "params", "columns", "label", "lag_days")}
+        item.update({"versions": int(versions or 0), "fetches": views, "current": usable})
+        if usable and usable.get("last_date"):
+            delay = (day - date.fromisoformat(usable["last_date"])).days
+            item["delay_days"] = delay
+            item["late"] = spec.get("lag_days") is not None and delay - int(spec["lag_days"]) > FORECAST_FEED_LATE_DAYS
+            item["gaps_last_year"] = fc_gaps(fc_version_rows(usable["version_id"]), day)
+        out.append(item)
+    return {"forecast_id": forecast_id, "day": day.isoformat(), "feeds": out}
+
+
+def fc_gaps(rows: list[dict], day: date) -> dict[str, Any]:
+    """The periods of the last year with no row, for a series of weekly or daily rows."""
+    days = sorted({date.fromisoformat(str(r["date"])[:10]) for r in rows if r.get("date")})
+    if len(days) < 2:
+        return {"missing": None, "step_days": None}
+    gaps = [(b - a).days for a, b in zip(days, days[1:], strict=False)]
+    step = 7 if all(g % 7 == 0 for g in gaps) else 1
+    since = day - timedelta(days=365)
+    recent = [d for d in days if d >= since]
+    if not recent:
+        return {"missing": None, "step_days": step}
+    expected = (recent[-1] - max(since, days[0])).days // step + 1
+    return {"missing": max(0, expected - len(recent)), "step_days": step}
+
+
+@app.post("/forecasts/{forecast_id}/feeds/refresh")
+def refresh_forecast_feeds(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """Fetch every feed again now, in the background; a new content becomes a new version."""
+    row = fc_load(forecast_id, request, write=True)
+    day = run_day()
+
+    def work():
+        fetched = fc_refresh_feeds(row, day, force=True)
+        return {"state": "done" if all(f and f["state"] in ("new", "unchanged") for f in fetched.values())
+                else "partial", "feeds": {k: (f or {}).get("state") for k, f in fetched.items()}}
+
+    return {"forecast_id": forecast_id, "started": fc_start(forecast_id, "feeds", work)}
+
+
+@app.get("/forecasts/{forecast_id}/runs")
+def list_forecast_runs(forecast_id: str, request: Request = None, limit: int = 60) -> dict[str, Any]:
+    """The runs of a forecast, newest first: their day, levels and what moved."""
+    fc_load(forecast_id, request)
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT id, run_day, made_at, triggered_by, state, level, services, changes FROM forecast_runs
+             WHERE forecast_id = :id ORDER BY run_day DESC LIMIT :n
+        """), {"id": forecast_id, "n": max(1, min(int(limit), 400))}).mappings().all()
+    return {"forecast_id": forecast_id, "runs": [fc_run_summary(r) for r in rows]}
+
+
+@app.get("/forecasts/{forecast_id}/runs/{day}")
+def get_forecast_run(forecast_id: str, day: str, request: Request = None) -> dict[str, Any]:
+    """One run as it was made: every service's forecast, its baseline, its levels, its model,
+    and the versions of the series it read."""
+    fc_load(forecast_id, request)
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(status_code=422, detail=say("day is YYYY-MM-DD", "le jour s'écrit AAAA-MM-JJ")) from None
+    with engine.connect() as c:
+        r = c.execute(text("SELECT * FROM forecast_runs WHERE forecast_id = :id AND run_day = :d"),
+                      {"id": forecast_id, "d": d}).mappings().first()
+    if r is None:
+        raise HTTPException(status_code=404, detail=say("No run that day", "Pas de passage ce jour-là"))
+    return {**fc_run_summary(r), "forecast_id": forecast_id, "inputs": fc_json(r["inputs"]) or {},
+            "services": fc_json(r["services"]) or {}}
+
+
+@app.post("/forecasts/{forecast_id}/runs")
+def start_forecast_run(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """Make today's run now, in the background, when the day has none yet (409 otherwise: a
+    run is made once, and read as it was made)."""
+    fc_load(forecast_id, request, write=True)
+    day = run_day()
+    with engine.connect() as c:
+        made = c.execute(text("SELECT id FROM forecast_runs WHERE forecast_id = :id AND run_day = :d"),
+                         {"id": forecast_id, "d": day}).scalar()
+    if made is not None:
+        raise HTTPException(status_code=409, detail=say(
+            "Today's run is made already; it is kept as it was made.",
+            "Le passage du jour est déjà fait ; il est gardé tel qu'il a été fait."))
+    started = fc_start(forecast_id, "run", lambda: fc_make_run(forecast_id, day, "manual"))
+    return {"forecast_id": forecast_id, "run_day": day.isoformat(), "started": started}
+
+
+@app.post("/forecasts/{forecast_id}/preview")
+def preview_forecast(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """The forecast every service would get now from the current versions of its feeds,
+    without keeping it: what the setup shows while it is being changed."""
+    row = fc_load(forecast_id, request, write=True)
+    fetches = fc_current_feeds(row)
+    if not any(f and f.get("version_id") for f in fetches.values()):
+        raise HTTPException(status_code=409, detail=say(
+            "No feed has been fetched yet: refresh the feeds first.",
+            "Aucun flux n'a encore été lu : actualisez d'abord les flux."))
+    day = run_day()
+    return {"forecast_id": forecast_id, "day": day.isoformat(), "kept": False,
+            "services": fc_compute(row, fetches, day)}
+
+
+@app.get("/forecasts/{forecast_id}/backtests")
+def list_forecast_backtests(forecast_id: str, request: Request = None, limit: int = 20) -> dict[str, Any]:
+    """The scores on past seasons, newest first, with each service's verdict."""
+    fc_load(forecast_id, request)
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT id, made_at, triggered_by, state, passed, services FROM forecast_backtests
+             WHERE forecast_id = :id ORDER BY made_at DESC, id DESC LIMIT :n
+        """), {"id": forecast_id, "n": max(1, min(int(limit), 100))}).mappings().all()
+    return {"forecast_id": forecast_id,
+            "backtests": [fc_backtest_summary({**dict(r), "services": fc_json(r["services"]) or {}}) for r in rows]}
+
+
+@app.get("/forecasts/{forecast_id}/backtests/{backtest_id}")
+def get_forecast_backtest(forecast_id: str, backtest_id: int, request: Request = None) -> dict[str, Any]:
+    """One set of scores in full: per service, per season and per candidate."""
+    fc_load(forecast_id, request)
+    with engine.connect() as c:
+        r = c.execute(text("SELECT * FROM forecast_backtests WHERE forecast_id = :id AND id = :b"),
+                      {"id": forecast_id, "b": int(backtest_id)}).mappings().first()
+    if r is None:
+        raise HTTPException(status_code=404, detail=say("Scores not found", "Scores introuvables"))
+    return {"backtest_id": int(r["id"]), "forecast_id": forecast_id, "made_at": fc_iso(r["made_at"]),
+            "triggered_by": r["triggered_by"], "state": r["state"], "passed": r["passed"],
+            "inputs": fc_json(r["inputs"]) or {}, "services": fc_json(r["services"]) or {}}
+
+
+@app.post("/forecasts/{forecast_id}/backtests")
+def start_forecast_backtest(forecast_id: str, request: Request = None) -> dict[str, Any]:
+    """Score every candidate on past seasons again now, in the background (about a minute per
+    service)."""
+    fc_load(forecast_id, request, write=True)
+    started = fc_start(forecast_id, "backtest", lambda: fc_make_backtest(forecast_id, "manual"))
+    return {"forecast_id": forecast_id, "started": started}

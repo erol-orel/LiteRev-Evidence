@@ -2272,3 +2272,99 @@ written where `/living-review/status` reads it.
 `manual`). The CLI with `--user-scenarios` (or its old name `--all-scenarios`) and no
 `--trigger` counts as the crontab's run and skips what the day has already done;
 `--trigger manual` runs regardless.
+
+## 31. The forecast workspace: feeds, a run a day, the scores on past seasons (forecast phase F1, 16 November 2026)
+
+**What it is.** A forecast (`api/forecasts.py`, the arithmetic in `forecast_engine.py`) is a
+place, the services it watches and its feeds. The template `geneva-respiratory` makes one for
+Geneva's respiratory season:
+
+| Feed | Connector | What it holds |
+|---|---|---|
+| `flu_cases` | `foph-influenza-cases` (canton GE) | lab-confirmed influenza cases per ISO week since 2013 (FOPH mandatory notifications) |
+| `ili` | `foph-ili-consultations` (region_1) | consultations for influenza-like illness per 100,000 per week since 2013 (Sentinella region 1: GE, VD, NE, VS) |
+| `wastewater` | `foph-respiratory-wastewater` (canton GE) | influenza A and B, RSV and SARS-CoV-2 in the Aïre plant's wastewater, daily since 2022 |
+| `weather` | `open-meteo-weather` | mean temperature and humidity observed in Geneva, daily since 2013 |
+| `weather_forecast` | `open-meteo-forecast` | the next 16 days, kept night after night; no model reads it yet |
+
+The three FOPH feeds read the CSV exports of the FOPH's infectious-disease dashboard
+(`https://www.idd.bag.admin.ch/api/v1/export/latest/<dataset>/csv`, the resources of
+opendata.swiss `influenza1`; `FOPH_IDD_BASE_URL` moves them). Its services: the influenza
+cases of the canton and the consultations of the region, two public series that stand in for
+the demand, and three that wait for their data: calls to 144, the HUG's emergency visits and
+beds occupied. Those counts are health-service data, even aggregated: they come in under the
+data agreement with the services, as aggregated daily counts only, kept apart from the
+library (forecast phase F4).
+
+**What runs, and when.** Every forecast not archived has its day at 05:40 in Geneva
+(`FORECASTS_SCHEDULE_AT`, job `forecasts` in `scheduled_job_run`, one row per forecast and day
+under the day's lock):
+
+1. its feeds are fetched, each at most once a day (`forecast_feed_fetches`): a content that
+   changed is kept as a new version, compressed; the same content is a fetch that points to the
+   version it repeats; a failure is a fetch of its own, with its message (no key in it);
+2. its run of the day (`forecast_runs`, one per forecast and day): for each service with data,
+   the quantiles (10, 25, 50, 75 and 90%) of the next periods up to the horizon (14 days after
+   the day of the run, so four weeks ahead of a weekly series published eight days late), the
+   seasonal baseline of the same periods, the levels now, expected (the median's worst) and at
+   the high end (the 90th percentile's worst), the phase of the season (1 before, 2 rise,
+   3 peak, 4 decline, 5 after), the model and how it was trained, and the version of every
+   series it read. `changes` lists what moved since the run before: a feed with new data, a
+   feed that failed, a feed late by more than a week on its usual delay, a level that changed.
+   **A run is made once and never again**: a past forecast is read as it was made;
+3. when its last scores are a week old, its scores on past seasons (`forecast_backtests`):
+   every candidate (boosted quantiles with and without the predictors, persistence, and the
+   seasonal baseline: the same weeks of the last five seasons) replayed origin by origin over
+   the last five complete seasons, each trained only on what was observed by its origin and
+   each predictor read with its delay, the thresholds of a season taken from the five seasons
+   before it. About a minute per service, on one thread.
+
+**The model in service** is, by default (`model: auto`), the candidate with the lowest weighted
+interval score in the last scores; before any scores, the boosted quantiles. The seasonal
+baseline can win: then the forecast runs on it, and says so (`model.why`).
+
+**The thresholds** of a service where "strained" and "critical" begin: those set by hand on
+the service, else 85% and 95% of its capacity, else its history (the 75th and 90th percentiles
+of its October-to-May values over the last five seasons).
+
+**The two gates.** A forecast starts in `development`. `shadow` (it runs and is scored every
+day, and no decision relies on it) needs the data agreement signed
+(`PATCH /forecasts/{id}` with `data_agreement_signed: true`) and its last scores passed: over
+at least three seasons, the model's weighted interval score is lower than the baseline's, its
+high end covers at least as many of the strained weeks, and it warns of the season's onset at
+least as early (a warning counts only when its high end crosses within one week of the true
+onset, so a forecast that cries wolf gains nothing). `in_service` needs a shadow forecast and
+`services_confirmed: true`. `archived` stops its runs.
+
+On the 16 November 2026 data, Geneva's influenza cases, the boosted quantiles scored a weighted
+interval score of 19.9 against 37.5 for the seasonal baseline over 2021-22 to 2025-26, covered
+76% of the strained weeks with their high end against 43%, and warned 17 days ahead on
+average, as the baseline did: the gate passed on that series. The agreement, not the model, is
+what holds the shadow season.
+
+**By hand** (master key, or the forecast owner's key; a user key sees only its own forecasts):
+
+```bash
+curl -s -H "X-API-Key: $KEY" -X POST localhost:8000/forecasts -H 'Content-Type: application/json' -d '{"template":"geneva-respiratory"}'
+```
+
+```bash
+curl -s -H "X-API-Key: $KEY" -X POST localhost:8000/forecasts/<id>/runs
+```
+
+```bash
+curl -s -H "X-API-Key: $KEY" -X POST localhost:8000/forecasts/<id>/backtests
+```
+
+`GET /forecasts/<id>` shows the feeds at their last fetch, the services, the last run, the last
+scores, the work in progress and the recent recorded work; `GET /forecasts/<id>/runs/<day>`
+one run as it was made; `GET /forecasts/<id>/feeds` the freshness, gaps and versions of each
+feed. In SQL (read-only):
+
+```sql
+SELECT run_day, state, level, jsonb_object_keys(services) FROM forecast_runs WHERE forecast_id = '<id>' ORDER BY run_day DESC LIMIT 10;
+```
+
+**Storage.** The weekly feeds change once a week and keep one version a week; the weather
+changes every day (about 40 KB compressed a day). A run is a few dozen kilobytes. Nothing of
+it is pruned: the runs are the record of what was forecast.
