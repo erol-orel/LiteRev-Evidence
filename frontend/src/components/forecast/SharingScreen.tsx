@@ -4,7 +4,7 @@
 // shares it, and may leave. Anyone who opens it may ask for the email, levels only.
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, Link2, LogOut, Mail, Trash2 } from "lucide-react";
-import { useI18n } from "../../i18n/LanguageProvider";
+import { type Lang, useI18n } from "../../i18n/LanguageProvider";
 import { errorText, invitationLink } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import { DATE, formatDate } from "../../lib/formatDate";
@@ -24,7 +24,8 @@ function Emails({ forecastId, canWrite }: { forecastId: string; canWrite: boolea
   const [subs, setSubs] = useState<ForecastSubscriptions | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [email, setEmail] = useState("");
-  const [mailLang, setMailLang] = useState<"fr" | "en">(lang === "fr" ? "fr" : "en");
+  // The emails' language starts as the interface's.
+  const [mailLang, setMailLang] = useState<Lang>(lang);
   useEffect(() => {
     fetchForecastSubscriptions(forecastId).then(setSubs, (e) => setError(errorText(e)));
   }, [forecastId]);
@@ -80,7 +81,7 @@ function Emails({ forecastId, canWrite }: { forecastId: string; canWrite: boolea
           </label>
           <label className="space-y-1">
             <span className="block text-white/60">{T("share.emailLang")}</span>
-            <select value={mailLang} onChange={(e) => setMailLang(e.target.value as "fr" | "en")}
+            <select value={mailLang} onChange={(e) => setMailLang(e.target.value as Lang)}
               className="rounded-lg border border-white/15 bg-[rgb(var(--surface))] px-2 py-1.5 text-white">
               <option value="fr">Français</option>
               <option value="en">English</option>

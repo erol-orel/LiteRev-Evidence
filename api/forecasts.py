@@ -291,9 +291,11 @@ def fc_role_refusal(role: str, need: str) -> str:
         return say("A viewer reads this forecast: logging a decision is for its deciders and its owner.",
                    "Un lecteur lit cette prévision : noter une décision revient à ses décideurs et à son "
                    "propriétaire.")
-    return say(f"Only the owner of this forecast can do this (you are its {role}).",
-               "Seul le propriétaire de cette prévision peut le faire (vous en êtes "
-               f"{'décideur' if role == FORECAST_DECIDER else 'lecteur'}).")
+    if role == FORECAST_DECIDER:
+        return say("Only the owner of this forecast can do this (you are one of its deciders).",
+                   "Seul le propriétaire de cette prévision peut le faire (vous en êtes décideur).")
+    return say("Only the owner of this forecast can do this (you are one of its viewers).",
+               "Seul le propriétaire de cette prévision peut le faire (vous en êtes lecteur).")
 
 
 def fc_load(forecast_id: str, request: Request | None, *, write: bool = False,
