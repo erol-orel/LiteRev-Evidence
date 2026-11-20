@@ -196,7 +196,15 @@ export interface Forecast {
   created_at: string | null;
   updated_at: string | null;
   last_run?: RunSummary | null;
+  /** This key's role in the forecast (api/forecast_sharing.py): its owner, or a member. */
+  my_role?: ForecastRole;
 }
+
+/** Who may do what with a forecast: its owner everything, a decider reads and logs decisions,
+ *  a viewer reads. */
+export type ForecastRole = "owner" | "decider" | "viewer";
+export type ForecastMemberRole = Exclude<ForecastRole, "owner">;
+export const FORECAST_MEMBER_ROLES: readonly ForecastMemberRole[] = ["viewer", "decider"];
 
 export interface ForecastDetail extends Forecast {
   feeds: Array<FeedSpec & { last_fetch: FetchView | null; version: FetchView | null }>;
@@ -411,3 +419,68 @@ export const deleteServiceCounts = (id: string, key: string) =>
 export const downloadServiceTemplate = (id: string, key: string) =>
   downloadUrl(`${API_BASE_URL}${f(id)}/services/${encodeURIComponent(key)}/template`, `${key}_counts.csv`);
 export const fetchAccessLog = (id: string) => getJson<{ entries: AccessEntry[] }>(`${f(id)}/access-log`);
+
+// ─── Sharing and the emails of a level that changed (api/forecast_sharing.py) ────────────
+
+export interface ForecastMember {
+  user_id: string;
+  name: string | null;
+  role: ForecastMemberRole;
+  guest: boolean;
+  revoked: boolean;
+  added_at: string | null;
+  added_by_name: string | null;
+}
+
+export interface ForecastInvitation {
+  id: number;
+  role: ForecastMemberRole;
+  label: string | null;
+  created_at: string | null;
+  expires_at: string | null;
+  created_by_name: string | null;
+  state: "open" | "accepted" | "revoked" | "expired";
+}
+
+export interface ForecastMembers {
+  forecast_id: string;
+  my_role: ForecastRole;
+  owner: { id: string | null; name: string | null; master: boolean };
+  members: ForecastMember[];
+  invitations: ForecastInvitation[];
+  roles: ForecastMemberRole[];
+}
+
+export interface ForecastSubscription {
+  id: number;
+  email: string;
+  lang: "fr" | "en";
+  mine: boolean;
+  by: string | null;
+  created_at: string | null;
+  last_sent_at: string | null;
+}
+
+export interface ForecastSubscriptions {
+  forecast_id: string;
+  mine: ForecastSubscription[];
+  others: ForecastSubscription[];
+  others_count: number;
+  delivery: { smtp_configured: boolean; unsubscribe_link: boolean };
+}
+
+export const fetchForecastMembers = (id: string) => getJson<ForecastMembers>(`${f(id)}/members`);
+export const setForecastMemberRole = (id: string, userId: string, role: ForecastMemberRole) =>
+  sendJson<ForecastMembers>("PUT", `${f(id)}/members/${encodeURIComponent(userId)}`, { role });
+export const removeForecastMember = (id: string, userId: string) =>
+  sendJson<ForecastMembers>("DELETE", `${f(id)}/members/${encodeURIComponent(userId)}`);
+export const leaveForecast = (id: string) => sendJson<{ left: boolean }>("DELETE", `${f(id)}/members/me`);
+export const createForecastInvitation = (id: string, body: { role: ForecastMemberRole; label?: string; days?: number }) =>
+  sendJson<{ invitation: ForecastInvitation; token: string }>("POST", `${f(id)}/invitations`, body);
+export const revokeForecastInvitation = (id: string, invitationId: number) =>
+  sendJson<{ invitation: ForecastInvitation }>("DELETE", `${f(id)}/invitations/${invitationId}`);
+export const fetchForecastSubscriptions = (id: string) => getJson<ForecastSubscriptions>(`${f(id)}/subscriptions`);
+export const subscribeForecast = (id: string, email: string, lang: "fr" | "en") =>
+  sendJson<ForecastSubscriptions>("POST", `${f(id)}/subscriptions`, { email, lang });
+export const unsubscribeForecast = (id: string, subscriptionId: number) =>
+  sendJson<ForecastSubscriptions>("DELETE", `${f(id)}/subscriptions/${subscriptionId}`);

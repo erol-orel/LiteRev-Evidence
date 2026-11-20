@@ -837,6 +837,9 @@ def run_due_alert_digests(dry_run: bool = False, force: bool = False,
 UNSUBSCRIBE_SECRET_MIN_CHARS = 32
 #: An id, a dot, and the 43 characters of an unpadded base64url SHA-256.
 _TOKEN_RE = re.compile(r"^([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{43})$")
+#: The same for an email of a forecast's alert levels (api/forecast_sharing.py): an `f`, then
+#: the id of its `forecast_subscriptions` row, signed in a domain of its own.
+_FORECAST_TOKEN_RE = re.compile(r"^f([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{43})$")
 #: `alert_subscriptions.id` is a SERIAL: a larger number names no row and would not bind.
 _MAX_SUBSCRIPTION_ID = 2**31 - 1
 #: Per client address: the route's own ceiling, and the refused tokens after which every
@@ -851,8 +854,8 @@ def _unsubscribe_secret() -> bytes | None:
     return value.encode("utf-8") if len(value) >= UNSUBSCRIBE_SECRET_MIN_CHARS else None
 
 
-def _token_signature(secret: bytes, sub_id: int, email: str) -> str:
-    message = f"literev-alert-unsubscribe:v1:{int(sub_id)}:{email}".encode("utf-8")
+def _token_signature(secret: bytes, sub_id: int, email: str, domain: str = "alert") -> str:
+    message = f"literev-{domain}-unsubscribe:v1:{int(sub_id)}:{email}".encode("utf-8")
     mac = _hmac.new(secret, message, _hashlib.sha256).digest()
     return _base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
 
@@ -864,6 +867,19 @@ def unsubscribe_token(sub_id, email) -> str | None:
     if secret is None or sub_id is None or not email:
         return None
     return f"{int(sub_id)}.{_token_signature(secret, int(sub_id), str(email))}"
+
+
+def forecast_unsubscribe_token(sub_id, email) -> str | None:
+    """The token of one forecast subscription (`forecast_subscriptions`); None without the secret."""
+    secret = _unsubscribe_secret()
+    if secret is None or sub_id is None or not email:
+        return None
+    return f"f{int(sub_id)}.{_token_signature(secret, int(sub_id), str(email), 'forecast')}"
+
+
+def forecast_unsubscribe_url(sub_id, email, base_url: str) -> str | None:
+    token = forecast_unsubscribe_token(sub_id, email)
+    return f"{base_url}/api/alerts/unsubscribe?token={token}" if token else None
 
 
 def unsubscribe_url(sub_id, email, base_url: str = "https://literev-scenario.com") -> str | None:
@@ -886,6 +902,8 @@ def subscription_for_token(token) -> dict | None:
     is checked against an empty address all the same, so that it takes the path of a wrong
     signature; the caller answers every None the same way."""
     secret = _unsubscribe_secret()
+    if secret is not None and isinstance(token, str) and token.startswith("f"):
+        return _forecast_subscription_for_token(secret, token)
     m = _TOKEN_RE.match(token) if (secret is not None and isinstance(token, str)) else None
     if m is None or int(m.group(1)) > _MAX_SUBSCRIPTION_ID:
         return None
@@ -898,6 +916,24 @@ def subscription_for_token(token) -> dict | None:
     if not _hmac.compare_digest(expected.encode("ascii"), m.group(2).encode("ascii")) or row is None:
         return None
     return dict(row)
+
+
+def _forecast_subscription_for_token(secret: bytes, token: str) -> dict | None:
+    """A forecast's subscription, as `subscription_for_token` reads a review's: `kind`
+    forecast, and the forecast's name for the page."""
+    m = _FORECAST_TOKEN_RE.match(token)
+    if m is None or int(m.group(1)) > _MAX_SUBSCRIPTION_ID:
+        return None
+    sub_id = int(m.group(1))
+    with engine.connect() as conn:
+        row = conn.execute(text("""
+            SELECT s.id, s.email, s.forecast_id, s.is_active, f.name AS forecast_name
+              FROM forecast_subscriptions s LEFT JOIN forecasts f ON f.id = s.forecast_id WHERE s.id = :id
+        """), {"id": sub_id}).mappings().first()
+    expected = _token_signature(secret, sub_id, str(row["email"]) if row else "", "forecast")
+    if not _hmac.compare_digest(expected.encode("ascii"), m.group(2).encode("ascii")) or row is None:
+        return None
+    return {**dict(row), "kind": "forecast"}
 
 
 def _unsubscribe_lang(request: Request, lang: str | None) -> str:
@@ -939,6 +975,13 @@ _UNSUBSCRIBE_TEXT = {
                     "Ce lien de désabonnement n'est pas valable. Pour vous désabonner, ouvrez le "
                     "scénario dans LiteRev, onglet Alertes, ou demandez-le à la personne qui vous "
                     "a donné accès à LiteRev."),
+        "confirm_forecast": ("Se désabonner de ces emails ?",
+                             "L'adresse {email} ne recevra plus d'email quand un niveau d'alerte de la "
+                             "prévision « {scenario} » change."),
+        "unsubscribed_forecast": ("Désabonnement enregistré",
+                                  "L'adresse {email} ne reçoit plus d'email quand un niveau d'alerte de la "
+                                  "prévision « {scenario} » change. Pour vous réabonner, ouvrez cette "
+                                  "prévision dans LiteRev, onglet Partage."),
         "busy": ("Trop de tentatives",
                  "Trop de tentatives depuis cette adresse : réessayez dans quelques minutes."),
         "error": ("Désabonnement impossible pour l'instant",
@@ -956,6 +999,13 @@ _UNSUBSCRIBE_TEXT = {
         "invalid": ("This link is not valid",
                     "This unsubscribe link is not valid. To unsubscribe, open the scenario in "
                     "LiteRev, tab Alerts, or ask the person who gave you access to LiteRev."),
+        "confirm_forecast": ("Unsubscribe from these emails?",
+                             "The address {email} will no longer receive an email when an alert level "
+                             "of the forecast \"{scenario}\" changes."),
+        "unsubscribed_forecast": ("You are unsubscribed",
+                                  "The address {email} no longer receives an email when an alert level of "
+                                  "the forecast \"{scenario}\" changes. To subscribe again, open this "
+                                  "forecast in LiteRev, tab Sharing."),
         "busy": ("Too many attempts",
                  "Too many attempts from this address: try again in a few minutes."),
         "error": ("Unsubscribing is not possible right now",
@@ -977,10 +1027,11 @@ _PAGE_HEADERS = {
 
 def _unsubscribe_answer(request: Request, lang: str, state: str, *, status: int = 200,
                         email: str | None = None, scenario: str | None = None,
-                        headers: dict[str, str] | None = None):
-    """A small page for a browser, JSON for anything else, in `lang`."""
+                        headers: dict[str, str] | None = None, forecast: bool = False):
+    """A small page for a browser, JSON for anything else, in `lang`; `forecast` for the
+    emails of a forecast's alert levels."""
     texts = _UNSUBSCRIBE_TEXT[lang]
-    heading, para = texts[state]
+    heading, para = texts.get(f"{state}_forecast" if forecast else state) or texts[state]
     para = para.format(email=email or "", scenario=scenario or "")
     all_headers = {**_PAGE_HEADERS, **(headers or {})}
     if "text/html" not in (request.headers.get("accept") or "").lower():
@@ -1033,24 +1084,28 @@ def _unsubscribe_by_token(request: Request, token: str | None, lang: str | None,
         unsubscribe_failures.record(ip)
         logger.info("alerts: an unsubscribe link that does not verify was refused")
         return _unsubscribe_answer(request, lang, "invalid", status=400)
-    sid = sub["scenario_id"]
-    try:
-        scenario = _get_scenario_name(sid) or sid
-    except Exception:                                         # noqa: BLE001 - a name, not a refusal
-        scenario = sid
+    forecast = sub.get("kind") == "forecast"
+    if forecast:
+        scenario = sub.get("forecast_name") or sub["forecast_id"]
+    else:
+        sid = sub["scenario_id"]
+        try:
+            scenario = _get_scenario_name(sid) or sid
+        except Exception:                                     # noqa: BLE001 - a name, not a refusal
+            scenario = sid
     masked = _mask_email(sub["email"])
     if confirm and sub.get("is_active"):
+        table = "forecast_subscriptions" if forecast else "alert_subscriptions"
         try:
             with engine.begin() as conn:
-                conn.execute(text("UPDATE alert_subscriptions SET is_active = FALSE "
-                                  "WHERE id = :id AND email = :email"),
+                conn.execute(text(f"UPDATE {table} SET is_active = FALSE WHERE id = :id AND email = :email"),
                              {"id": sub["id"], "email": sub["email"]})
         except Exception as e:                                # noqa: BLE001
             logger.warning(f"alerts: subscription {sub['id']} could not be left ({type(e).__name__})")
             return _unsubscribe_answer(request, lang, "error", status=503)
-        logger.info(f"alerts: subscription {sub['id']} left by its unsubscribe link")
+        logger.info(f"alerts: {'forecast ' if forecast else ''}subscription {sub['id']} left by its unsubscribe link")
     state = "unsubscribed" if (confirm or not sub.get("is_active")) else "confirm"
-    return _unsubscribe_answer(request, lang, state, email=masked, scenario=scenario)
+    return _unsubscribe_answer(request, lang, state, email=masked, scenario=scenario, forecast=forecast)
 
 
 @app.get("/alerts/unsubscribe")

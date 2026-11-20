@@ -95,7 +95,7 @@ def test_a_person_without_a_key_joins_as_a_reviewer_and_does_the_review_s_work(g
     # Seen before it is accepted, without a key.
     p = gate.post("/invitations/preview", json={"token": token})
     assert p.status_code == 200, p.text
-    assert p.json() == {"state": "open", "scenario_name": "Measles review", "role": "reviewer",
+    assert p.json() == {"state": "open", "kind": "review", "scenario_name": "Measles review", "role": "reviewer",
                         "invited_by": "Olga", "expires_at": p.json()["expires_at"]}
 
     # Without a key, a name is required; with it, a key of one's own, shown once.

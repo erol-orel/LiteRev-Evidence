@@ -7109,15 +7109,17 @@ export function invitationTokenFromHash(hash: string = globalThis.location?.hash
   if (!m) return null;
   try {
     const t = decodeURIComponent(m[1]);
-    return t.startsWith("lri_") ? t : null;
+    // `lri_` a review's invitation, `lrf_` a forecast's (api/forecast_sharing.py).
+    return t.startsWith("lri_") || t.startsWith("lrf_") ? t : null;
   } catch {
     return null;
   }
 }
 
 export type InvitationPreview =
-  | { state: "open"; scenario_name: string; role: MemberRole; invited_by: string | null; expires_at: string | null }
-  | { state: "accepted" | "expired" | "revoked"; message: string };
+  | { state: "open"; kind?: "review" | "forecast"; scenario_name: string; forecast_name?: string;
+      role: MemberRole | "decider"; invited_by: string | null; expires_at: string | null }
+  | { state: "accepted" | "expired" | "revoked"; kind?: "review" | "forecast"; message: string };
 
 /** What an invitation opens, asked without a key (the person may have none yet). */
 export async function previewInvitation(token: string): Promise<InvitationPreview> {
@@ -7129,9 +7131,12 @@ export async function previewInvitation(token: string): Promise<InvitationPrevie
 }
 
 export interface InvitationAccepted {
-  scenario_id: string;
+  /** `forecast` for a forecast's invitation: it opens on `#ops=<forecast_id>`. */
+  kind?: "review" | "forecast";
+  scenario_id?: string;
+  forecast_id?: string;
   scenario_name: string;
-  role: MemberRole;
+  role: MemberRole | "decider";
   user: { id: string; name: string | null };
   /** The key made for a person who had none, shown this once; null when they had one. */
   key: string | null;

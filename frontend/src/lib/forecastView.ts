@@ -8,9 +8,10 @@ import { fetchForecast, fetchForecastRun, fetchForecasts, quantileAt } from "./f
 // What the forecast screens (components/forecast) share besides components: their strings,
 // the geometry of their chart, and the hooks that read a forecast and its last run.
 
-export type ForecastTab = "today" | "season" | "decisions" | "evidence" | "data" | "model" | "setup";
-export const WORKBENCH_TABS: readonly ForecastTab[] = ["today", "season", "decisions", "evidence", "data", "model", "setup"];
-export const OPERATIONS_TABS: readonly ForecastTab[] = ["today", "season", "decisions"];
+export type ForecastTab = "today" | "season" | "decisions" | "evidence" | "data" | "model" | "setup" | "sharing";
+export const WORKBENCH_TABS: readonly ForecastTab[] = ["today", "season", "decisions", "evidence", "data", "model", "setup",
+  "sharing"];
+export const OPERATIONS_TABS: readonly ForecastTab[] = ["today", "season", "decisions", "sharing"];
 
 /** Today's date in Geneva, YYYY-MM-DD: the day a run belongs to (api/scheduled_jobs.py). */
 export function genevaToday(now: Date = new Date()): string {

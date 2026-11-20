@@ -684,10 +684,13 @@ def model_monitor_day(day: date) -> bool:
 
 
 def forecasts_day(day: date) -> bool:
-    """The day of every active forecast, each under its lock: its feeds, its run, its scores
-    when they are a week old (api/forecasts.py, `fc_daily`). False when the list of forecasts,
-    or the lock of any, could not be read: the next look takes the ones the day has not done."""
-    from .forecasts import fc_active_forecasts, fc_daily, fc_job_outcome
+    """The day of every active forecast, each under its lock: first every forecast's feeds and
+    run, then the scores of those whose scores are a week old (api/forecasts.py, `fc_daily`,
+    `fc_daily_scores`): scores take minutes, and no forecast's run of the day waits behind
+    another's. False when the list of forecasts, or the lock of any, could not be read: the
+    next look takes what the day has not done."""
+    from .forecasts import (fc_active_forecasts, fc_backtest_due, fc_daily, fc_daily_scores, fc_job_outcome,
+                            fc_scores_key, fc_scores_outcome)
     try:
         forecasts = fc_active_forecasts()
     except Exception as e:                                   # noqa: BLE001 - the next look
@@ -695,8 +698,22 @@ def forecasts_day(day: date) -> bool:
         return False
     complete = True
     for fid in forecasts:
-        status, _ = run_recorded(JOB_FORECASTS, fid, lambda fid=fid: fc_daily(fid, day, "worker"),
+        status, _ = run_recorded(JOB_FORECASTS, fid, lambda fid=fid: fc_daily(fid, day, "worker", backtest=False),
                                  triggered_by="worker", outcome=fc_job_outcome, day=day)
+        if status == "unlocked":
+            complete = False
+    for fid in forecasts:
+        try:
+            due = fc_backtest_due(fid)
+        except Exception as e:                               # noqa: BLE001 - the next look
+            logger.warning(f"scheduled jobs: forecasts: {fid}: the age of its scores cannot be read ({redact_keys(e)})")
+            complete = False
+            continue
+        if not due:
+            continue
+        status, _ = run_recorded(JOB_FORECASTS, fc_scores_key(fid),
+                                 lambda fid=fid: fc_daily_scores(fid, day, "worker"),
+                                 triggered_by="worker", outcome=fc_scores_outcome, day=day)
         if status == "unlocked":
             complete = False
     return complete

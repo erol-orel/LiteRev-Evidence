@@ -74,6 +74,9 @@ MODULES = (
     # The forecast workspace: a place, its services, its feeds kept as versions, a run a day
     # kept as it was made, and the scores on past seasons; reads scheduled_jobs at import.
     "forecasts",
+    # Who shares a forecast (viewers, deciders, invitations) and who hears of its alert levels
+    # by email; reads forecasts, members and alerts at import.
+    "forecast_sharing",
     "diseases",
     "codebook",
     "extraction_review",
