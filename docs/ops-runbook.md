@@ -2312,9 +2312,13 @@ under the day's lock):
    series it read. `changes` lists what moved since the run before: a feed with new data, a
    feed that failed, a feed late by more than a week on its usual delay, a level that changed.
    **A run is made once and never again**: a past forecast is read as it was made;
-3. when its last scores are a week old, its scores on past seasons (`forecast_backtests`):
-   every candidate (boosted quantiles with and without the predictors, persistence, and the
-   seasonal baseline: the same weeks of the last five seasons) replayed origin by origin over
+3. when its last scores are a week old, its scores on past seasons (`forecast_backtests`),
+   made after every forecast's run of the day, as a record of their own
+   (`scheduled_job_run.scenario_id` = `<id>:scores`), so no forecast's run waits behind
+   another's scores: every candidate (boosted quantiles with and without the predictors,
+   persistence, the ensemble of the boosted quantiles and the seasonal baseline averaged
+   quantile by quantile, and the seasonal baseline: the same weeks of the last five seasons)
+   replayed origin by origin over
    the last five complete seasons, each trained only on what was observed by its origin and
    each predictor read with its delay, the thresholds of a season taken from the five seasons
    before it. About a minute per service, on one thread.
@@ -2347,7 +2351,16 @@ weeks ahead of the last week published), before the first run on the server:
 The forecast passes only when every service with data passes: the consultations, which the
 seasonal baseline warns of earlier, hold it in development, as the data agreement does.
 
-**By hand** (master key, or the forecast owner's key; a user key sees only its own forecasts):
+On 20 November 2026 (engine 2) the ensemble joined the candidates: on the consultations it has
+the lowest interval score (21.1) and covers the strained weeks better with its high end (85%),
+and it does not warn earlier (17 days). The model warns 14 days ahead in each of the five
+seasons, where the baseline warns 14 to 28: three and four weeks out, the model's high end
+crosses the strained level too early (the consultations sit just below it before the season),
+which the rule counts as no warning. Nothing tried changed that (a heavier baseline at longer
+horizons, the higher of the two high ends): the gate stays as it is, and the consultations wait.
+
+**By hand** (master key, or the forecast owner's key; a user key sees only its own forecasts and
+those shared with it):
 
 ```bash
 curl -s -H "X-API-Key: $KEY" -X POST localhost:8000/forecasts -H 'Content-Type: application/json' -d '{"template":"geneva-respiratory"}'
@@ -2419,7 +2432,33 @@ service waits for its data again; the deletion is logged too. Where the counts a
 server and its database) is for the agreement to accept.
 
 The services' front door is the same app opened with `#ops` (or `#ops=<forecast id>`): Today,
-Season and Decisions only, on one column for a phone, without the review workbench.
+Season, Decisions and Sharing, on one column for a phone, without the review workbench. It
+opens for any key: the list holds the forecasts the key owns or was invited to.
+
+**Sharing** (forecast phase F5, `api/forecast_sharing.py`). The owner of a forecast (the key that
+made it, or the master key) invites people from its Sharing tab, as a review's owner does
+(section 22), for one of two roles: a **viewer** reads everything the forecast shows; a
+**decider** reads it and records the decisions taken on its levels. Everything else (runs and
+scores by hand, services, feeds, evidence links, the services' counts, the access log, members,
+invitations) stays the owner's; a member is refused it with a 403 that says so, and a key the
+forecast is not shared with sees nothing (404). An invitation is a link `#invite=lrf_...`
+(`forecast_invitations`, the token kept as its SHA-256 only, valid 14 days by default and used
+once), answered by the reviews' two open routes; a person without a key gets one of their own
+(a guest key: it starts nothing, the admin panel revokes it), and lands on `#ops=<id>`. A member
+leaves from the same tab; the owner changes a role or removes a member (`forecast_members`).
+Every access by a member to a forecast that holds the services' counts is logged as the owner's
+are.
+
+**The email of a level that changed.** Anyone who opens a forecast may add an address
+(`POST /forecasts/{id}/subscriptions`, the Sharing tab, French or English). After each run that
+changed a level, now or at the high end, one email per address names the services and their
+levels (`normal`, `strained`, `critical`), never a count: the services' own counts may be under
+the data agreement. It carries a link to `#ops=<id>`, a note when the forecast is not in service,
+and a link that unsubscribes without a key, signed like a digest's (`ALERT_UNSUBSCRIBE_SECRET`,
+section 10; without it, the email says to unsubscribe from the Sharing tab). Each email is kept
+in `forecast_notifications`, once per run and address: `sent`, `failed` (with its error, no key
+in it) or `not_sent` (no `SMTP_HOST`); `GET /forecasts/{id}/notifications` lists them for the
+owner. A member removed, or whose key is revoked, receives nothing more.
 
 **Storage.** The weekly feeds change once a week and keep one version a week; the weather
 changes every day (about 40 KB compressed a day). A run is a few dozen kilobytes. Nothing of

@@ -188,6 +188,23 @@ def test_the_backtest_scores_each_season_and_the_gate_names_its_failed_check():
     assert g["passed"] or g["reason"] in g["checks"]
 
 
+def test_the_ensemble_averages_each_quantile_with_the_seasonal_baseline():
+    model = {0.1: 10.0, 0.25: 20.0, 0.5: 30.0, 0.75: 40.0, 0.9: 50.0}
+    base = {0.1: 30.0, 0.25: 40.0, 0.5: 50.0, 0.75: 60.0, 0.9: 90.0}
+    assert FE.ensemble_point(model, base) == {0.1: 20.0, 0.25: 30.0, 0.5: 40.0, 0.75: 50.0, 0.9: 70.0}
+    assert FE.ensemble_point(model, None) == model, "without enough past seasons, the model alone"
+    odd = FE.ensemble_point({**model, 0.9: 0.0}, base)
+    assert list(odd.values()) == sorted(odd.values()), "quantiles never cross"
+    assert FE.CANDIDATE_ENSEMBLE in FE.CANDIDATES and FE.CANDIDATES[-1] == FE.CANDIDATE_BASELINE
+    t = FE.series_from_rows(weekly_rows(), "flu_cases")
+    setup = FE.Setup(target=t, target_lag_days=7, horizon_days=14)
+    f = FE.forecast_service(setup, FE.CANDIDATE_ENSEMBLE, thresholds=FE.service_thresholds(t, DAY))
+    assert f["model"]["candidate"] == FE.CANDIDATE_ENSEMBLE and f["model"]["features"]
+    for k in range(len(f["dates"])):
+        qs = [f["quantiles"][q][k] for q in ("0.1", "0.25", "0.5", "0.75", "0.9")]
+        assert qs == sorted(qs)
+
+
 def test_the_gate_needs_three_seasons_and_the_baseline():
     summary = {FE.CANDIDATE_BOOSTED: {"wis": 1.0, "high_end_coverage": 0.9, "lead_time_days": 14, "seasons": 2},
                FE.CANDIDATE_BASELINE: {"wis": 2.0, "high_end_coverage": 0.5, "lead_time_days": 7, "seasons": 2}}
@@ -308,8 +325,11 @@ def test_a_failed_feed_is_kept_as_a_failed_fetch_without_its_key(client, feeds, 
     assert got["state"] == "error" and "SECRET123456" not in got["error"] and got["version_id"] is None
 
 
-def test_a_run_is_made_once_a_day_and_read_as_it_was_made(client, feeds):
+def test_a_run_is_made_once_a_day_and_read_as_it_was_made(client, feeds, monkeypatch):
     from api import forecasts as F
+    # "Today" is the test's day: the route's run of the day is DAY's, never the calendar's
+    # (a run of the real date, made in a thread, raced the list of runs below).
+    monkeypatch.setattr(F, "run_day", lambda *a, **k: DAY)
     fc = _new(client)
     made = F.fc_make_run(fc["id"], DAY, "manual")
     assert made["state"] == "done", made
@@ -331,7 +351,7 @@ def test_a_run_is_made_once_a_day_and_read_as_it_was_made(client, feeds):
     assert run["changes"] == [] and run["level"] in FE.LEVELS
     # Made once: the route refuses a second run of the day.
     r = client.post(f"/forecasts/{fc['id']}/runs", headers=KEY)
-    assert r.status_code in (200, 409)
+    assert r.status_code == 409, r.text
     # The next day: the new week of cases is what moved.
     feeds.extra_week = True
     F.fc_make_run(fc["id"], DAY + timedelta(days=1), "worker")
@@ -685,3 +705,175 @@ def test_a_forecast_without_the_services_counts_logs_nothing(client, feeds):
     fc = _new(client)
     client.get(f"/forecasts/{fc['id']}", headers=KEY)
     assert client.get(f"/forecasts/{fc['id']}/access-log", headers=KEY).json()["entries"] == []
+
+
+# ── Sharing, and the email of a level that changed (forecast phase F5) ───────
+
+@pytest.fixture
+def gate(db_conn, monkeypatch):
+    """The access gate on, the master key known, and two user keys: `a` (who will own a
+    forecast) and `b` (who will not)."""
+    from api import core as C
+    monkeypatch.setenv("ACCESS_GATE", "1")
+    monkeypatch.setattr(C, "WRITE_API_KEY", "test-write-key")
+    C.forget_access_cache()
+    C.user_key_failures.clear()
+    keys = {"a": "lrk_" + "S" * 43, "b": "lrk_" + "T" * 43}
+    with db_conn.cursor() as cur:
+        for name, key in keys.items():
+            cur.execute("INSERT INTO api_users (id, name, key_hash, key_prefix) VALUES (%s, %s, %s, %s)",
+                        (f"usk-sh-{name}", name.upper(), hashlib.sha256(key.encode()).hexdigest(), key[:10]))
+    yield {k: {"X-API-Key": v} for k, v in keys.items()}
+    C.forget_access_cache()
+
+
+def _invite_to(client, fid: str, headers: dict, role: str) -> str:
+    r = client.post(f"/forecasts/{fid}/invitations", json={"role": role, "label": "the night shift"}, headers=headers)
+    assert r.status_code == 201, r.text
+    token = r.json()["token"]
+    assert token.startswith("lrf_") and r.json()["invitation"]["state"] == "open"
+    return token
+
+
+def test_a_forecast_is_shared_with_viewers_and_deciders_by_invitation(client, feeds, gate, db_conn):
+    from api import forecasts as F
+    a, b = gate["a"], gate["b"]
+    made = client.post("/forecasts", json={}, headers=a)
+    assert made.status_code == 200, made.text
+    fid = made.json()["id"]
+    assert made.json()["my_role"] == "owner"
+    F.fc_make_run(fid, DAY, "worker")
+    token = _invite_to(client, fid, a, "viewer")
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT token_hash FROM forecast_invitations WHERE forecast_id = %s", (fid,))
+        assert cur.fetchone()[0] == hashlib.sha256(token.encode()).hexdigest(), "the token is kept as its hash"
+
+    # Seen without a key, through the reviews' open route; accepted with a name, a key made.
+    p = client.post("/invitations/preview", json={"token": token}).json()
+    assert p["state"] == "open" and p["kind"] == "forecast" and p["role"] == "viewer"
+    assert p["forecast_name"] == "Geneva respiratory season" and p["invited_by"] == "A"
+    joined = client.post("/invitations/accept", json={"token": token, "name": "Night nurse"})
+    assert joined.status_code == 200, joined.text
+    body = joined.json()
+    assert body["kind"] == "forecast" and body["forecast_id"] == fid and body["key"].startswith("lrk_")
+    g = {"X-API-Key": body["key"]}
+    assert client.post("/invitations/accept", json={"token": token, "name": "Again"}).status_code == 410
+
+    # A viewer reads everything, and changes nothing.
+    listed = client.get("/forecasts", headers=g).json()["forecasts"]
+    assert [(f["id"], f["my_role"]) for f in listed] == [(fid, "viewer")]
+    assert client.get(f"/forecasts/{fid}", headers=g).json()["my_role"] == "viewer"
+    assert client.get(f"/forecasts/{fid}/runs/{DAY.isoformat()}", headers=g).status_code == 200
+    assert client.get(f"/forecasts/{fid}/questions", headers=g).status_code == 200
+    decision = {"service": "flu_cases", "action": "acknowledged"}
+    assert client.post(f"/forecasts/{fid}/decisions", json=decision, headers=g).status_code == 403
+    assert client.patch(f"/forecasts/{fid}", json={"name": "x"}, headers=g).status_code == 403
+    assert client.post(f"/forecasts/{fid}/runs", headers=g).status_code == 403
+    assert client.post(f"/forecasts/{fid}/invitations", json={"role": "viewer"}, headers=g).status_code == 403
+    assert client.post("/forecasts", json={}, headers=g).status_code == 403, "a guest key starts nothing"
+    members = client.get(f"/forecasts/{fid}/members", headers=g).json()
+    assert members["my_role"] == "viewer" and members["invitations"] == []
+    guest_id = members["members"][0]["user_id"]
+    assert members["members"][0]["guest"] is True and members["owner"]["name"] == "A"
+
+    # A decider logs decisions; a key it is not shared with does not see it.
+    assert client.put(f"/forecasts/{fid}/members/{guest_id}", json={"role": "decider"}, headers=a).status_code == 200
+    assert client.post(f"/forecasts/{fid}/decisions", json=decision, headers=g).status_code == 200
+    assert client.get(f"/forecasts/{fid}", headers=b).status_code == 404
+    assert client.get("/forecasts", headers=b).json()["forecasts"] == []
+    # With a key of one's own; the master key and the owner cannot accept.
+    token_b = _invite_to(client, fid, a, "viewer")
+    assert client.post("/invitations/accept", json={"token": token_b}, headers=KEY).status_code == 409
+    assert client.post("/invitations/accept", json={"token": token_b}, headers=a).status_code == 409
+    assert client.post("/invitations/accept", json={"token": token_b}, headers=b).json()["key"] is None
+    assert client.get(f"/forecasts/{fid}", headers=b).json()["my_role"] == "viewer"
+    assert client.delete(f"/forecasts/{fid}/members/me", headers=b).json()["left"] is True
+    assert client.get(f"/forecasts/{fid}", headers=b).status_code == 404
+    assert client.delete(f"/forecasts/{fid}/members/me", headers=a).status_code == 409, "the owner stays"
+    # A revoked invitation says so; a member removed loses the forecast and its emails.
+    token_c = _invite_to(client, fid, a, "decider")
+    inv_id = client.get(f"/forecasts/{fid}/members", headers=a).json()["invitations"][0]["id"]
+    assert client.delete(f"/forecasts/{fid}/invitations/{inv_id}", headers=a).status_code == 200
+    assert client.post("/invitations/preview", json={"token": token_c}).json()["state"] == "revoked"
+    assert client.post(f"/forecasts/{fid}/subscriptions", json={"email": "Nurse@Example.org"},
+                       headers=g).json()["mine"][0]["email"] == "nurse@example.org"
+    assert client.delete(f"/forecasts/{fid}/members/{guest_id}", headers=a).status_code == 200
+    assert client.get(f"/forecasts/{fid}", headers=g).status_code == 404
+    assert client.get(f"/forecasts/{fid}/subscriptions", headers=a).json()["others_count"] == 0
+
+
+def test_a_level_that_changed_is_emailed_levels_only(client, feeds, monkeypatch, db_conn):
+    from api import alerts as AL
+    from api import forecast_sharing as FS
+    from api import forecasts as F
+    fc = _new(client)
+    fid = fc["id"]
+    sub = client.post(f"/forecasts/{fid}/subscriptions", json={"email": "duty@example.org", "lang": "fr"},
+                      headers=KEY).json()
+    assert sub["mine"][0]["lang"] == "fr" and sub["delivery"]["smtp_configured"] is False
+    assert client.post(f"/forecasts/{fid}/subscriptions", json={"email": "not an address"},
+                       headers=KEY).status_code == 422
+    sent: list[dict] = []
+    monkeypatch.setattr(FS, "_send_email_smtp", lambda host, user, pw, to, subject, html_body, text_body, **kw:
+                        sent.append({"to": to, "subject": subject, "text": text_body, "html": html_body, **kw}))
+    monkeypatch.setenv("ALERT_UNSUBSCRIBE_SECRET", "s" * 40)
+    # The first day moves nothing: no email.
+    F.fc_make_run(fid, DAY, "worker")
+    assert sent == []
+    # A day whose level changed: one email, in the language asked, naming levels and no count.
+    change = {"kind": "level_changed", "service": "flu_cases", "level": "level_now", "from": "normal", "to": "strained"}
+    monkeypatch.setattr(F, "fc_changes", lambda *a, **k: [change])
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.org")
+    rid = F.fc_make_run(fid, DAY + timedelta(days=1), "worker")["run_id"]
+    assert len(sent) == 1 and sent[0]["to"] == "duty@example.org"
+    mail = sent[0]
+    assert mail["subject"].startswith("LiteRev, prévision Geneva respiratory season") and "2026-11-17" in mail["subject"]
+    assert "- Lab-confirmed influenza cases, canton of Geneva : niveau actuel, normal → tendu" in mail["text"]
+    run = client.get(f"/forecasts/{fid}/runs/2026-11-17", headers=KEY).json()
+    observed = run["services"]["flu_cases"]["last_observed"]["value"]
+    assert str(int(observed)) not in mail["text"].split("--")[0].replace("2026-11-17", ""), "a level, never a count"
+    assert f"#ops={fid}" in mail["text"] and mail["headers"]["List-Unsubscribe"].startswith("<http")
+    # Once per run and address.
+    assert FS.fc_notify_levels(fid, rid)["sent"] == 0 and len(sent) == 1
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT state FROM forecast_notifications WHERE forecast_id = %s", (fid,))
+        assert [r[0] for r in cur.fetchall()] == ["sent"]
+    assert client.get(f"/forecasts/{fid}/notifications", headers=KEY).json()["notifications"][0]["email"] == "d***@example.org"
+    # Its link unsubscribes without a key, and says it is a forecast.
+    sub_id = sub["mine"][0]["id"]
+    token = AL.forecast_unsubscribe_token(sub_id, "duty@example.org")
+    assert token.startswith("f") and AL.subscription_for_token(token)["kind"] == "forecast"
+    assert AL.subscription_for_token("f" + AL.unsubscribe_token(sub_id, "duty@example.org")) is None, \
+        "a review's signature does not open a forecast's subscription"
+    page = client.get(f"/alerts/unsubscribe?token={token}", headers={"Accept": "application/json"})
+    assert page.status_code == 200 and page.json()["status"] == "confirm"
+    done = client.post(f"/alerts/unsubscribe?token={token}&lang=en", headers={"Accept": "application/json"})
+    assert done.json()["status"] == "unsubscribed" and "forecast" in done.json()["message"]
+    assert client.get(f"/forecasts/{fid}/subscriptions", headers=KEY).json()["mine"] == []
+    # Without SMTP, the email is kept as not sent.
+    client.post(f"/forecasts/{fid}/subscriptions", json={"email": "duty@example.org"}, headers=KEY)
+    monkeypatch.delenv("SMTP_HOST")
+    F.fc_make_run(fid, DAY + timedelta(days=2), "worker")
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT state, error FROM forecast_notifications WHERE forecast_id = %s ORDER BY id", (fid,))
+        assert cur.fetchall()[-1] == ("not_sent", "smtp_not_configured")
+    assert len(sent) == 1
+
+
+def test_the_schedule_makes_every_run_before_any_scores(client, feeds, monkeypatch):
+    from api import forecasts as F
+    from api import scheduled_jobs as SJ
+    one, two = _new(client)["id"], _new(client)["id"]
+    order: list[tuple[str, str]] = []
+    real_run, real_scores = F.fc_make_run, F.fc_make_backtest
+    monkeypatch.setattr(F, "fc_make_run", lambda fid, *a, **k: order.append(("run", fid)) or real_run(fid, *a, **k))
+    monkeypatch.setattr(F, "fc_make_backtest",
+                        lambda fid, *a, **k: order.append(("scores", fid)) or real_scores(fid, *a, **k))
+    monkeypatch.setenv("SCHEDULED_JOBS_ENABLED", "1")
+    assert SJ.forecasts_day(DAY) is True
+    assert order == [("run", one), ("run", two), ("scores", one), ("scores", two)]
+    detail = client.get(f"/forecasts/{one}", headers=KEY).json()
+    assert {w["kind"] for w in detail["recent_work"]} == {"daily", "scores"}
+    # The day again: nothing more.
+    order.clear()
+    assert SJ.forecasts_day(DAY) is True and order == []

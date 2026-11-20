@@ -1487,6 +1487,13 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("POST", r"^/forecasts/[^/]+/questions/[^/]+/proposal$"),
     ("GET", r"^/forecasts/[^/]+/services/[^/]+/template$"), ("POST", r"^/forecasts/[^/]+/services/[^/]+/data$"),
     ("DELETE", r"^/forecasts/[^/]+/services/[^/]+/data$"), ("GET", r"^/forecasts/[^/]+/access-log$"),
+    # Who shares a forecast and who hears of its levels (api/forecast_sharing.py): each handler
+    # answers by the key's role in the forecast.
+    ("GET", r"^/forecasts/[^/]+/members$"), ("PUT", r"^/forecasts/[^/]+/members/[^/]+$"),
+    ("DELETE", r"^/forecasts/[^/]+/members/[^/]+$"),
+    ("POST", r"^/forecasts/[^/]+/invitations$"), ("DELETE", r"^/forecasts/[^/]+/invitations/[^/]+$"),
+    ("GET", r"^/forecasts/[^/]+/subscriptions$"), ("POST", r"^/forecasts/[^/]+/subscriptions$"),
+    ("DELETE", r"^/forecasts/[^/]+/subscriptions/[^/]+$"), ("GET", r"^/forecasts/[^/]+/notifications$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.

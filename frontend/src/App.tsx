@@ -148,7 +148,8 @@ export default function App() {
   // An invitation link opened in this tab (`#invite=...`): its page stands in front of the app,
   // with or without a key (api/members.py).
   const [inviteToken] = useState<string | null>(() => invitationTokenFromHash());
-  // The services' front door (#ops), and the workspace's tab, for the keys trying the forecast.
+  // The services' front door (#ops), for any key a forecast is shared with; the workspace's tab,
+  // for the keys trying the forecast.
   const [opsTarget] = useState(() => operationsHash());
   const forecastPreview = useHasPreview(PREVIEW_FORECAST);
   // Every API route needs a key since 31 October 2026, one per user (api/core.py,
@@ -1242,7 +1243,9 @@ export default function App() {
     );
   }
 
-  if (opsTarget && forecastPreview) {
+  // #ops opens for any key: the server lists only the forecasts this key owns or was invited
+  // to (api/forecast_sharing.py), and says when there is none.
+  if (opsTarget) {
     return (
       <ErrorBoundary resetKey="ops" label="nav.forecast">
         <Suspense fallback={<div className="p-6 text-sm text-forest-400">{t("forecast.loading")}</div>}>

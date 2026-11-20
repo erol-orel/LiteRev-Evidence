@@ -37,6 +37,9 @@ from .core import (MASTER_ACTOR, MEMBER_ROLES, SCENARIO_OWNER, actor_name_sql, a
 from .scenario_store import _get_user_scenario_or_404
 
 INVITATION_PREFIX = "lri_"
+#: An invitation to a forecast (api/forecast_sharing.py): the same link and the same two open
+#: routes, told apart by the prefix of their token.
+FORECAST_INVITATION_PREFIX = "lrf_"
 #: How long an invitation waits by default, and at most, in days.
 INVITATION_DAYS_DEFAULT, INVITATION_DAYS_MAX = 14, 60
 #: Invitations not yet used that one review may hold at once.
@@ -260,13 +263,50 @@ def revoke_scenario_invitation(scenario_id: str, invitation_id: int, request: Re
 
 # ─── The two routes that answer without a key ────────────────────────────────────────────
 
-def _find_invitation(conn, token: str | None, request: Request, *, lock: bool = False) -> dict[str, Any]:
-    """The invitation a token names, with its review's name and owner; 429 for an address
-    that sent too many wrong keys or tokens, 404 (counted) for a token that names none."""
+def refuse_if_blocked(request: Request) -> str:
+    """429 for an address that sent too many wrong keys or tokens; its address otherwise."""
     ip = client_ip(request)
     if user_key_failures.blocked(ip):
         raise HTTPException(status_code=429, detail=say("Too many refused keys; try again later.",
                                                         "Trop de clés refusées ; réessayez plus tard."))
+    return ip
+
+
+def accepting_caller(request: Request, *, master_en: str, master_fr: str):
+    """The key sent with an invitation being accepted, or None without one: 401 (counted) for
+    a key that does not open, 409 for the master key (it opens everything already), 403 for a
+    key that may only look."""
+    sent = request.headers.get("x-api-key")
+    if not sent:
+        return None
+    caller = resolve_caller(sent)
+    if caller is None:
+        user_key_failures.record(client_ip(request))
+        raise HTTPException(status_code=401, detail=say("This key does not open", "Cette clé n'ouvre pas"))
+    if caller.kind == "master":
+        raise HTTPException(status_code=409, detail=say(master_en, master_fr))
+    if caller.read_only:
+        raise HTTPException(status_code=403, detail=read_only_refusal())
+    return caller
+
+
+def make_guest_key(conn, name: str, invited_by: str | None) -> tuple[str, str]:
+    """A key of its own for a person who accepts an invitation without one (`api_users.guest`):
+    its id and the key, shown once."""
+    key = new_user_key()
+    user_id = "usk-" + uuid.uuid4().hex[:12]
+    conn.execute(text("""
+        INSERT INTO api_users (id, name, key_hash, key_prefix, guest, invited_by)
+        VALUES (:id, :name, :h, :p, TRUE, :by)
+    """), {"id": user_id, "name": name, "h": hash_user_key(key), "p": key[:10],
+           "by": invited_by if invited_by != MASTER_ACTOR else None})
+    return user_id, key
+
+
+def _find_invitation(conn, token: str | None, request: Request, *, lock: bool = False) -> dict[str, Any]:
+    """The invitation a token names, with its review's name and owner; 429 for an address
+    that sent too many wrong keys or tokens, 404 (counted) for a token that names none."""
+    ip = refuse_if_blocked(request)
     t = (token or "").strip()
     row = None
     if t.startswith(INVITATION_PREFIX) and len(t) <= 120:
@@ -304,14 +344,18 @@ def _state_of(inv: dict[str, Any]) -> str:
 @app.post("/invitations/preview")
 def preview_invitation(payload: InvitationTokenIn, request: Request) -> dict[str, Any]:
     """What an invitation opens, before it is accepted: the review's name, the role and who
-    invited. A used, expired or withdrawn one says only that."""
+    invited. A used, expired or withdrawn one says only that. A forecast's invitation
+    (`lrf_`) is answered by api/forecast_sharing.py."""
+    if str(payload.token or "").strip().startswith(FORECAST_INVITATION_PREFIX):
+        from .forecast_sharing import preview_forecast_invitation
+        return preview_forecast_invitation(payload, request)
     with engine.connect() as conn:
         inv = _find_invitation(conn, payload.token, request)
     state = _state_of(inv)
     if state != "open":
         en, fr = _GONE[state]
         return {"state": state, "message": say(en, fr)}
-    return {"state": "open", "scenario_name": inv["scenario_name"], "role": inv["role"],
+    return {"state": "open", "kind": "review", "scenario_name": inv["scenario_name"], "role": inv["role"],
             "invited_by": inv["created_by_name"], "expires_at": _iso(inv["expires_at"])}
 
 
@@ -321,19 +365,13 @@ def accept_invitation(payload: InvitationTokenIn, request: Request) -> dict[str,
     without a key, `name` is required, and the answer carries a new key, this once, that works
     inside the reviews it is invited to. 401 for a key sent that does not open; 409 for the
     master key (it opens every review already) and for the review's own owner; 410 for an
-    invitation used, expired or withdrawn."""
-    sent = request.headers.get("x-api-key")
-    caller = None
-    if sent:
-        caller = resolve_caller(sent)
-        if caller is None:
-            user_key_failures.record(client_ip(request))
-            raise HTTPException(status_code=401, detail=say("This key does not open", "Cette clé n'ouvre pas"))
-        if caller.kind == "master":
-            raise HTTPException(status_code=409, detail=say("The master key already opens every review",
-                                                            "La clé maîtresse ouvre déjà toutes les revues"))
-        if caller.read_only:
-            raise HTTPException(status_code=403, detail=read_only_refusal())
+    invitation used, expired or withdrawn. A forecast's invitation (`lrf_`) is answered by
+    api/forecast_sharing.py."""
+    if str(payload.token or "").strip().startswith(FORECAST_INVITATION_PREFIX):
+        from .forecast_sharing import accept_forecast_invitation
+        return accept_forecast_invitation(payload, request)
+    caller = accepting_caller(request, master_en="The master key already opens every review",
+                              master_fr="La clé maîtresse ouvre déjà toutes les revues")
     name = " ".join(str(payload.name or "").split())[:GUEST_NAME_MAX]
     if caller is None and not name:
         raise HTTPException(status_code=422, detail=say(
@@ -351,13 +389,7 @@ def accept_invitation(payload: InvitationTokenIn, request: Request) -> dict[str,
             raise HTTPException(status_code=409, detail=say("You already own this review",
                                                             "Vous êtes déjà le propriétaire de cette revue"))
         if caller is None:
-            key = new_user_key()
-            user_id = "usk-" + uuid.uuid4().hex[:12]
-            invited_by = inv["created_by"] if inv["created_by"] != MASTER_ACTOR else None
-            conn.execute(text("""
-                INSERT INTO api_users (id, name, key_hash, key_prefix, guest, invited_by)
-                VALUES (:id, :name, :h, :p, TRUE, :by)
-            """), {"id": user_id, "name": name, "h": hash_user_key(key), "p": key[:10], "by": invited_by})
+            user_id, key = make_guest_key(conn, name, inv["created_by"])
             user_name = name
         else:
             user_id, user_name = caller.user_id, caller.name
@@ -371,5 +403,5 @@ def accept_invitation(payload: InvitationTokenIn, request: Request) -> dict[str,
     forget_access_cache()
     logger.info(f"members: invitation {inv['id']} accepted by {user_id} ({inv['role']} of {sid}"
                 f"{', new key' if key else ''})")
-    return {"scenario_id": sid, "scenario_name": inv["scenario_name"], "role": inv["role"],
+    return {"kind": "review", "scenario_id": sid, "scenario_name": inv["scenario_name"], "role": inv["role"],
             "user": {"id": user_id, "name": user_name}, "key": key}

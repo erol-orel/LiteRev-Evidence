@@ -9,8 +9,10 @@ import { answerSummary, formatCount, worstLevel } from "../../lib/forecasts";
 import { chartScales, fanOf, runErrors } from "../../lib/forecastView";
 import { KNOWN_PREVIEWS, PREVIEW_FORECAST } from "../../lib/preview";
 import { DecisionsScreen } from "./DecisionsScreen";
+import { invitationTokenFromHash } from "../../lib/api";
 import { EvidenceScreen } from "./EvidenceScreen";
 import { ForecastChart } from "./ForecastChart";
+import { SharingScreen } from "./SharingScreen";
 import { TodayScreen } from "./TodayScreen";
 
 // The forecast workspace (forecast phase F2): Today reads a stored run and nothing else, the
@@ -206,3 +208,70 @@ describe("Evidence L1 to L6", () => {
     await waitFor(() => expect(posts.some((u) => u.endsWith("/forecasts/fc-1/questions/L1/proposal"))).toBe(true));
   });
 });
+
+describe("Sharing", () => {
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  const SUBS = { forecast_id: "fc-1", mine: [], others: [], others_count: 2,
+    delivery: { smtp_configured: false, unsubscribe_link: true } };
+
+  it("reads a forecast's invitation link as well as a review's", () => {
+    expect(invitationTokenFromHash("#invite=lrf_abc-DEF_1")).toBe("lrf_abc-DEF_1");
+    expect(invitationTokenFromHash("#invite=lri_abc")).toBe("lri_abc");
+    expect(invitationTokenFromHash("#invite=xyz")).toBeNull();
+  });
+
+  it("lets its owner invite a decider by a link shown once, and anyone ask for the emails", async () => {
+    primeKeyAccess("master");
+    const sent: Array<{ url: string; method: string; body: unknown }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      const method = init?.method ?? "GET";
+      if (method !== "GET") sent.push({ url: u, method, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (u.endsWith("/members")) {
+        return json({ forecast_id: "fc-1", my_role: "owner", owner: { id: null, name: null, master: true },
+          members: [{ user_id: "usk-1", name: "Night nurse", role: "viewer", guest: true, revoked: false,
+            added_at: null, added_by_name: null }], invitations: [], roles: ["decider", "viewer"] });
+      }
+      if (u.endsWith("/invitations")) {
+        return json({ token: "lrf_tok", invitation: { id: 3, role: "decider", label: null, created_at: null,
+          expires_at: "2026-12-04T00:00:00Z", created_by_name: "master", state: "open" } });
+      }
+      if (u.endsWith("/subscriptions") && method === "POST") {
+        return json({ ...SUBS, mine: [{ id: 9, email: "duty@example.org", lang: "en", mine: true, by: null,
+          created_at: null, last_sent_at: null }] });
+      }
+      return json(SUBS);
+    }));
+    wrap(<SharingScreen forecastId="fc-1" forecastName="Geneva" canWrite onLeft={() => undefined} />);
+    await waitFor(() => expect(screen.getByText("Night nurse")).toBeTruthy());
+    expect(screen.getByText("The administrator")).toBeTruthy();
+    expect(screen.getByText(/This server sends no email yet/)).toBeTruthy();
+    expect(screen.getByText("and 2 other addresses")).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "As" }), { target: { value: "decider" } });
+    fireEvent.submit(screen.getByRole("combobox", { name: "As" }).closest("form") as HTMLFormElement);
+    await waitFor(() => expect(screen.getByTestId("forecast-invitation-link")).toBeTruthy());
+    expect((screen.getByTestId("forecast-invitation-link").querySelector("input") as HTMLInputElement).value)
+      .toMatch(/#invite=lrf_tok$/);
+    expect(sent.find((c) => c.url.endsWith("/invitations"))?.body).toEqual({ role: "decider" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Address" }), { target: { value: "duty@example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send me these emails" }));
+    await waitFor(() => expect(screen.getByText(/duty@example.org/)).toBeTruthy());
+    expect(sent.find((c) => c.url.endsWith("/subscriptions"))?.body).toEqual({ email: "duty@example.org", lang: "en" });
+  });
+
+  it("shows a member who else shares it, and lets them leave", async () => {
+    primeKeyAccess("user");
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).endsWith("/members")) {
+        return json({ forecast_id: "fc-1", my_role: "viewer", owner: { id: "usk-o", name: "Olga", master: false },
+          members: [], invitations: [], roles: ["decider", "viewer"] });
+      }
+      return json(SUBS);
+    }));
+    wrap(<SharingScreen forecastId="fc-1" forecastName="Geneva" canWrite onLeft={() => undefined} />);
+    await waitFor(() => expect(screen.getByText("Olga")).toBeTruthy());
+    expect(screen.queryByText("Invite someone")).toBeNull();
+    expect(screen.getByRole("button", { name: /Leave this forecast/ })).toBeTruthy();
+  });
+});
+

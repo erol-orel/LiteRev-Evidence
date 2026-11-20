@@ -26,8 +26,9 @@ respiratory viruses in its wastewater and its weather as predictors.
   (api/scheduled_jobs.py, job `forecasts`): its feeds, its run, and the scores again when they
   are a week old.
 
-A forecast is its owner's (the key that made it) and the master key's; a user key sees only
-its own (404 for another's). Its status says how far it may be relied on: `development` (it
+A forecast is its owner's (the key that made it) and the master key's, and is shared by
+invitation (api/forecast_sharing.py) with viewers, who read it, and deciders, who also log
+the decisions taken on its levels; any other key does not see it (404). Its status says how far it may be relied on: `development` (it
 runs and is scored), `shadow` (the data agreement is signed and its model beat the seasonal
 baseline on past seasons; it runs and is scored every day, and no decision relies on it),
 `in_service` (the services confirmed its lead time and its high end), `archived` (it stops).
@@ -84,6 +85,17 @@ FORECAST_UPLOAD_COLUMNS = ("date", "value")
 #: next level of command, nothing done, or something else said in its note.
 FORECAST_DECISION_ACTIONS = ("acknowledged", "staff", "beds", "escalated", "no_action", "other")
 FORECAST_DECISION_NOTE_CHARS = 2000
+#: Who may do what with a forecast (forecast phase F5): its owner (the key that made it, and
+#: the master key) everything; a decider reads it and logs decisions; a viewer reads it.
+FORECAST_OWNER, FORECAST_DECIDER, FORECAST_VIEWER = "owner", "decider", "viewer"
+#: The roles an invitation can give (`forecast_members.role`); the owner is never a row there.
+FORECAST_MEMBER_ROLES: tuple[str, ...] = (FORECAST_DECIDER, FORECAST_VIEWER)
+#: What each kind of request needs: to read, to log a decision, to change the forecast.
+FORECAST_NEEDS: dict[str, tuple[str, ...]] = {
+    "read": (FORECAST_OWNER, FORECAST_DECIDER, FORECAST_VIEWER),
+    "decide": (FORECAST_OWNER, FORECAST_DECIDER),
+    "own": (FORECAST_OWNER,),
+}
 
 # ── The template: Geneva, respiratory season ─────────────────────────────────
 
@@ -252,17 +264,56 @@ def fc_check_spec(spec: dict) -> None:
 
 # ── Access ───────────────────────────────────────────────────────────────────
 
-def fc_load(forecast_id: str, request: Request | None, *, write: bool = False) -> dict[str, Any]:
-    """The forecast, for its owner or the master key; 404 for any other key, as if it did not
-    exist."""
+def fc_member_role(forecast_id: str, user_id: str | None) -> str | None:
+    """The role an invitation gave this user in this forecast, or None."""
+    if not user_id:
+        return None
+    with engine.connect() as c:
+        role = c.execute(text("SELECT role FROM forecast_members WHERE forecast_id = :f AND user_id = :u"),
+                         {"f": forecast_id, "u": user_id}).scalar()
+    return role if role in FORECAST_MEMBER_ROLES else None
+
+
+def fc_role(caller, row: dict | None) -> str | None:
+    """This caller's role in this forecast: `owner` for the master key and the key that made
+    it, the role an invitation gave, or None (the forecast does not exist for this key)."""
+    if row is None:
+        return None
+    if caller.kind == "master":
+        return FORECAST_OWNER
+    if caller.user_id and row.get("owner_user_id") == caller.user_id:
+        return FORECAST_OWNER
+    return fc_member_role(row["id"], caller.user_id)
+
+
+def fc_role_refusal(role: str, need: str) -> str:
+    if need == "decide":
+        return say("A viewer reads this forecast: logging a decision is for its deciders and its owner.",
+                   "Un lecteur lit cette prévision : noter une décision revient à ses décideurs et à son "
+                   "propriétaire.")
+    return say(f"Only the owner of this forecast can do this (you are its {role}).",
+               "Seul le propriétaire de cette prévision peut le faire (vous en êtes "
+               f"{'décideur' if role == FORECAST_DECIDER else 'lecteur'}).")
+
+
+def fc_load(forecast_id: str, request: Request | None, *, write: bool = False,
+            need: str | None = None) -> dict[str, Any]:
+    """The forecast, for a key that may do what `need` asks (`read`, `decide` or `own`; `own`
+    when `write`): 404 for a key it is not shared with, as if it did not exist, 403 for a
+    member whose role does not allow it. The row carries the caller's role (`_role`)."""
+    need = need or ("own" if write else "read")
     with engine.connect() as c:
         row = c.execute(text("SELECT * FROM forecasts WHERE id = :id"), {"id": forecast_id}).mappings().first()
-    caller = caller_of(request)
-    if row is None or (caller.kind != "master" and row["owner_user_id"] != caller.user_id):
+    row = dict(row) if row is not None else None
+    role = fc_role(caller_of(request), row)
+    if row is None or role is None:
         raise HTTPException(status_code=404, detail=say("Forecast not found", "Prévision introuvable"))
+    if role not in FORECAST_NEEDS[need]:
+        raise HTTPException(status_code=403, detail=fc_role_refusal(role, need))
     if request is not None and fc_holds_service_data(row):
-        fc_log_access(forecast_id, request, "write" if write else "read")
-    return dict(row)
+        fc_log_access(forecast_id, request, "read" if need == "read" else "write")
+    row["_role"] = role
+    return row
 
 
 def fc_holds_service_data(row: dict) -> bool:
@@ -637,6 +688,10 @@ def fc_make_run(forecast_id: str, day: date, triggered_by: str, *, fetch: bool =
                "changes": fc_dumps(changes)}).scalar()
     if rid is None:
         return {"state": "existing", "run_day": day.isoformat()}
+    if any(ch.get("kind") == "level_changed" for ch in changes):
+        # Whoever asked for it hears of a level that changed (api/forecast_sharing.py); never raises.
+        from .forecast_sharing import fc_notify_levels
+        fc_notify_levels(forecast_id, int(rid))
     if fc_holds_service_data(forecast):
         fc_log_access(forecast_id, None, "run", detail={"run_id": int(rid), "run_day": day.isoformat(),
                                                          "by": triggered_by})
@@ -706,8 +761,10 @@ def fc_backtest_due(forecast_id: str) -> bool:
     return datetime.now(timezone.utc) - last >= timedelta(days=FORECAST_BACKTEST_EVERY_DAYS)
 
 
-def fc_daily(forecast_id: str, day: date, triggered_by: str) -> dict[str, Any]:
-    """The schedule's day of one forecast: its run, then its scores when they are a week old."""
+def fc_daily(forecast_id: str, day: date, triggered_by: str, *, backtest: bool = True) -> dict[str, Any]:
+    """The schedule's day of one forecast: what changed in its evidence, its run, then (unless
+    `backtest` is False, the schedule making them after every forecast's run) its scores when
+    they are a week old."""
     try:
         proposed = fc_propose_changes(forecast_id)
     except Exception as e:                                   # noqa: BLE001 - the run goes on
@@ -715,9 +772,28 @@ def fc_daily(forecast_id: str, day: date, triggered_by: str) -> dict[str, Any]:
         proposed = {}
     out = {"run": fc_make_run(forecast_id, day, triggered_by),
            "proposed": {q: v for q, v in proposed.items() if v is not None}}
-    if fc_backtest_due(forecast_id):
+    if backtest and fc_backtest_due(forecast_id):
         out["backtest"] = fc_make_backtest(forecast_id, triggered_by, day=day)
     return out
+
+
+def fc_scores_key(forecast_id: str) -> str:
+    """The key of a forecast's scores in `scheduled_job_run`: a record of their own, beside
+    the day's run, so the scores of one forecast never hold back another's run."""
+    return f"{forecast_id}:scores"
+
+
+def fc_daily_scores(forecast_id: str, day: date, triggered_by: str) -> dict[str, Any]:
+    """The scores of one forecast, made by the schedule after every forecast's run of the day."""
+    return {"backtest": fc_make_backtest(forecast_id, triggered_by, day=day)}
+
+
+def fc_scores_outcome(result: dict) -> dict:
+    """The record of one forecast's scores made by the schedule. Pure."""
+    bt = (result if isinstance(result, dict) else {}).get("backtest") or {}
+    state = "done" if bt.get("state") == "done" else "partial"
+    return {"state": state, "error": None if state == "done" else f"scores {bt.get('state')}",
+            "detail": {"kind": "scores", "backtest": bt or None}}
 
 
 def fc_job_outcome(result: dict) -> dict:
@@ -807,6 +883,8 @@ def fc_view(row: dict, *, full: bool = False) -> dict[str, Any]:
            "data_agreement_signed": bool(settings.get("data_agreement_signed")),
            "services_confirmed": bool(settings.get("services_confirmed")),
            "created_at": fc_iso(row.get("created_at")), "updated_at": fc_iso(row.get("updated_at"))}
+    if row.get("_role"):
+        out["my_role"] = row["_role"]
     if full:
         out["feeds"] = [{k: spec.get(k) for k in ("key", "connector", "params", "columns", "label", "lag_days")}
                         for spec in fc_json(row.get("feeds")) or []]
@@ -824,23 +902,28 @@ def list_forecast_templates() -> dict[str, Any]:
 
 @app.get("/forecasts")
 def list_forecasts(request: Request = None, include_archived: bool = False) -> dict[str, Any]:
-    """The forecasts of this key (every one for the master key), each with its last run."""
+    """The forecasts of this key (every one for the master key): those it made and those shared
+    with it, each with its last run and the key's role in it."""
     caller = caller_of(request)
-    cond, params = ("TRUE", {}) if caller.kind == "master" else ("f.owner_user_id = :uid", {"uid": caller.user_id})
+    master = caller.kind == "master"
+    params = {"uid": caller.user_id or ""}
+    cond = "TRUE" if master else "(f.owner_user_id = :uid OR m.role IS NOT NULL)"
     if not include_archived:
         cond += " AND f.status <> 'archived'"
     with engine.connect() as c:
         rows = c.execute(text(f"""
-            SELECT f.*, r.id AS run_id, r.run_day, r.made_at, r.triggered_by, r.state AS run_state,
-                   r.level, r.services AS run_services, r.changes
+            SELECT f.*, m.role AS member_role, r.id AS run_id, r.run_day, r.made_at, r.triggered_by,
+                   r.state AS run_state, r.level, r.services AS run_services, r.changes
               FROM forecasts f
+              LEFT JOIN forecast_members m ON m.forecast_id = f.id AND m.user_id = :uid
               LEFT JOIN LATERAL (SELECT * FROM forecast_runs x WHERE x.forecast_id = f.id
                                   ORDER BY x.run_day DESC LIMIT 1) r ON TRUE
              WHERE {cond} ORDER BY f.created_at
         """), params).mappings().all()
     out = []
     for r in rows:
-        item = fc_view(dict(r))
+        own = master or (caller.user_id and r["owner_user_id"] == caller.user_id)
+        item = fc_view({**dict(r), "_role": FORECAST_OWNER if own else r["member_role"]})
         item["last_run"] = (fc_run_summary({"id": r["run_id"], "run_day": r["run_day"], "made_at": r["made_at"],
                                             "triggered_by": r["triggered_by"], "state": r["run_state"],
                                             "level": r["level"], "services": r["run_services"],
@@ -911,9 +994,9 @@ def get_forecast(forecast_id: str, request: Request = None) -> dict[str, Any]:
         """), {"id": forecast_id}).mappings().first()
         work = c.execute(text("""
             SELECT id, run_day, triggered_by, state, started_at, finished_at, error, detail
-              FROM scheduled_job_run WHERE job = :job AND scenario_id = :id
+              FROM scheduled_job_run WHERE job = :job AND scenario_id IN (:id, :scores)
              ORDER BY started_at DESC, id DESC LIMIT 5
-        """), {"job": FORECAST_JOB, "id": forecast_id}).mappings().all()
+        """), {"job": FORECAST_JOB, "id": forecast_id, "scores": fc_scores_key(forecast_id)}).mappings().all()
     out["last_run"] = fc_run_summary(last) if last is not None else None
     out["last_backtest"] = fc_backtest_summary(fc_latest_backtest(forecast_id))
     out["busy"] = fc_busy(forecast_id)
@@ -1287,7 +1370,7 @@ def list_forecast_decisions(forecast_id: str, request: Request = None, limit: in
 def add_forecast_decision(forecast_id: str, body: ForecastDecisionIn, request: Request = None) -> dict[str, Any]:
     """Record what was done about a service's alert, tied to a run (the last one by default)
     and to the levels that run gave. An entry is never changed: a correction is a new entry."""
-    fc_load(forecast_id, request, write=True)
+    fc_load(forecast_id, request, need="decide")
     action = (body.action or "").strip().lower()
     if action not in FORECAST_DECISION_ACTIONS:
         raise HTTPException(status_code=422, detail=say(

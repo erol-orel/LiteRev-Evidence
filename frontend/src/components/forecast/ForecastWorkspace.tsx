@@ -1,7 +1,9 @@
 // The forecast workspace (forecast phase F2), behind the preview `forecast`: one forecast at a
 // time, opening on Today, the screen the person on duty reads, with Season, Decisions, Data,
-// Model and Setup beside it. `OperationsPage` is its light front door for the services (#ops):
-// Today, Season and Decisions only, for a phone, without the review vocabulary.
+// Model, Setup and Sharing beside it. `OperationsPage` is its light front door for the services
+// (#ops): Today, Season, Decisions and Sharing, for a phone, without the review vocabulary;
+// it opens for any key a forecast is shared with (api/forecast_sharing.py). What a key may do
+// is its role in the forecast: its owner everything, a decider logs decisions, a viewer reads.
 import { useState } from "react";
 import { Play } from "lucide-react";
 import { useCanWrite } from "../../lib/access";
@@ -16,14 +18,21 @@ import { EvidenceScreen } from "./EvidenceScreen";
 import { ModelScreen } from "./ModelScreen";
 import { SeasonScreen } from "./SeasonScreen";
 import { SetupScreen } from "./SetupScreen";
+import { SharingScreen } from "./SharingScreen";
 import { TodayScreen } from "./TodayScreen";
 
-
-
-export function ForecastScreens({ id, tabs, compact = false }: { id: string; tabs: readonly ForecastTab[]; compact?: boolean }) {
+export function ForecastScreens({ id, tabs, compact = false, onGone }: { id: string; tabs: readonly ForecastTab[];
+  compact?: boolean;
+  /** After this key left the forecast: it no longer exists for it. */
+  onGone?: () => void }) {
   const T = useFT();
-  const canWrite = useCanWrite();
+  const canAct = useCanWrite();
   const { detail, run, error, reload } = useForecast(id);
+  const role = detail?.my_role ?? "owner";
+  // The owner changes the forecast; a decider logs decisions; anyone who opens it may ask for
+  // the emails of its levels, and a member may leave.
+  const canWrite = canAct && role === "owner";
+  const canDecide = canAct && (role === "owner" || role === "decider");
   const [tab, setTab] = useState<ForecastTab>("today");
   const runNow = useAction(async () => { await startForecastRun(id); await reload(); });
   const today = genevaToday();
@@ -36,6 +45,11 @@ export function ForecastScreens({ id, tabs, compact = false }: { id: string; tab
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="mr-auto text-lg font-semibold text-white/90">{detail.name}</h2>
         <span className="rounded border border-white/15 px-2 py-0.5 text-[11px] text-white/70">{T(`status.${detail.status}`)}</span>
+        {role !== "owner" && (
+          <span className="rounded border border-white/15 px-2 py-0.5 text-[11px] text-muted" data-testid="forecast-role">
+            {T(`share.role.${role}`)}
+          </span>
+        )}
         {detail.busy && <span className="text-[11px] text-amber-300">{T("busy", { kind: T(`work.${detail.busy.kind}`) })}</span>}
         {canWrite && !madeToday && !compact && (
           <button type="button" onClick={() => void runNow.run()} disabled={runNow.busy || !!detail.busy}
@@ -60,11 +74,15 @@ export function ForecastScreens({ id, tabs, compact = false }: { id: string; tab
       </nav>
       {tab === "today" && <TodayScreen run={run} compact={compact} />}
       {tab === "season" && <SeasonScreen forecastId={id} services={services} />}
-      {tab === "decisions" && <DecisionsScreen forecastId={id} run={run} canWrite={canWrite} />}
+      {tab === "decisions" && <DecisionsScreen forecastId={id} run={run} canWrite={canDecide} />}
       {tab === "evidence" && <EvidenceScreen forecastId={id} canWrite={canWrite} />}
       {tab === "data" && <DataScreen forecastId={id} canWrite={canWrite} onWork={() => void reload()} />}
       {tab === "model" && <ModelScreen forecast={detail} canWrite={canWrite} onWork={() => void reload()} />}
       {tab === "setup" && <SetupScreen forecast={detail} canWrite={canWrite} onSaved={() => void reload()} />}
+      {tab === "sharing" && (
+        <SharingScreen forecastId={id} forecastName={detail.name} canWrite={canAct}
+          onLeft={() => (onGone ? onGone() : globalThis.location?.reload())} />
+      )}
     </div>
   );
 }
@@ -106,7 +124,7 @@ export function ForecastWorkspace() {
           <ActionError error={create.error} />
         </div>
       )}
-      {id && <ForecastScreens key={id} id={id} tabs={WORKBENCH_TABS} />}
+      {id && <ForecastScreens key={id} id={id} tabs={WORKBENCH_TABS} onGone={() => { setPicked(null); reload(); }} />}
     </div>
   );
 }

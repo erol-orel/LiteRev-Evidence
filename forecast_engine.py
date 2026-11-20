@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Iterable
 
-ENGINE_VERSION = "1"
+ENGINE_VERSION = "2"
 #: The quantiles of every forecast. The 10th and 90th make the 80% interval, the 25th and
 #: 75th the 50% one; the 90th is "the high end" the alerts and the coverage read.
 QUANTILES: tuple[float, ...] = (0.1, 0.25, 0.5, 0.75, 0.9)
@@ -42,7 +42,14 @@ CANDIDATE_BOOSTED = "boosted_quantiles"
 CANDIDATE_BOOSTED_TARGET_ONLY = "boosted_quantiles_target_only"
 CANDIDATE_PERSISTENCE = "persistence"
 CANDIDATE_BASELINE = "seasonal_baseline"
-CANDIDATES = (CANDIDATE_BOOSTED, CANDIDATE_BOOSTED_TARGET_ONLY, CANDIDATE_PERSISTENCE, CANDIDATE_BASELINE)
+#: The boosted quantiles and the seasonal baseline averaged quantile by quantile (engine 2, 20
+#: November 2026): the model's reading of this season, held to the timing of the seasons
+#: before. On Geneva's five past seasons it gave the consultations for influenza-like illness
+#: their lowest interval score and a better covered high end; it did not warn of the onset
+#: earlier (no blend tried did: three weeks out the model's high end crosses too early).
+CANDIDATE_ENSEMBLE = "ensemble"
+CANDIDATES = (CANDIDATE_BOOSTED, CANDIDATE_BOOSTED_TARGET_ONLY, CANDIDATE_PERSISTENCE, CANDIDATE_ENSEMBLE,
+              CANDIDATE_BASELINE)
 #: The seasons a baseline and the history thresholds read back.
 BASELINE_SEASONS = 5
 #: Percentiles of past in-season values where "strained" and "critical" begin, when the
@@ -377,8 +384,8 @@ class Fitted:
         self.rows = 0
         self.models: dict[float, Any] = {}
         self.residuals: dict[int, list[float]] = {}
-        if candidate in (CANDIDATE_BOOSTED, CANDIDATE_BOOSTED_TARGET_ONLY):
-            self._fit_boosted(candidate == CANDIDATE_BOOSTED, stride)
+        if candidate in (CANDIDATE_BOOSTED, CANDIDATE_BOOSTED_TARGET_ONLY, CANDIDATE_ENSEMBLE):
+            self._fit_boosted(candidate != CANDIDATE_BOOSTED_TARGET_ONLY, stride)
         elif candidate == CANDIDATE_PERSISTENCE:
             self._fit_persistence()
 
@@ -423,7 +430,21 @@ class Fitted:
             x = np.asarray([features(self.setup, origin, h, self.with_exogenous) for h in steps], dtype=float)
             cols = [self.models[q].predict(x) for q in QUANTILES]
             by_step = [[base + float(c[k]) for c in cols] for k in range(len(steps))]
-        return [{q: max(0.0, math.expm1(v)) for q, v in zip(QUANTILES, sorted(qs), strict=False)} for qs in by_step]
+        path = [{q: max(0.0, math.expm1(v)) for q, v in zip(QUANTILES, sorted(qs), strict=False)} for qs in by_step]
+        if self.candidate == CANDIDATE_ENSEMBLE:
+            path = [ensemble_point(p, b) for p, b in zip(path, baseline_path(self.setup, origin), strict=False)]
+        return path
+
+
+def ensemble_point(model: dict[float, float], baseline: dict[float, float] | None,
+                   weight: float = 0.5) -> dict[float, float]:
+    """One period of the ensemble: each quantile the weighted mean of the model's and the
+    seasonal baseline's (quantile averaging); the model's alone where the baseline has too few
+    seasons. Pure."""
+    if not baseline:
+        return dict(model)
+    vals = sorted(weight * model[q] + (1 - weight) * baseline[q] for q in QUANTILES)
+    return dict(zip(QUANTILES, vals, strict=False))
 
 
 def seasonal_baseline(series: Series, target_day: date, seasons: int = BASELINE_SEASONS
@@ -496,8 +517,8 @@ def forecast_service(setup: Setup, candidate: str = CANDIDATE_BOOSTED, *,
                      for k in range(max(0, last - tail + 1), last + 1)],
         "model": {"candidate": fitted_with, "asked": candidate, "trained_rows": rows,
                   "trained_from": t.dates[0].isoformat(), "trained_to": t.dates[last].isoformat(),
-                  "features": feature_names(setup, fitted_with == CANDIDATE_BOOSTED)
-                  if fitted_with in (CANDIDATE_BOOSTED, CANDIDATE_BOOSTED_TARGET_ONLY) else [],
+                  "features": feature_names(setup, fitted_with != CANDIDATE_BOOSTED_TARGET_ONLY)
+                  if fitted_with in (CANDIDATE_BOOSTED, CANDIDATE_BOOSTED_TARGET_ONLY, CANDIDATE_ENSEMBLE) else [],
                   "n_steps": setup.n_steps, "horizon_days": setup.horizon_days,
                   "target_lag_days": setup.target_lag_days, "exo_lags": dict(setup.exo_lags),
                   "quantiles": list(QUANTILES), "engine": ENGINE_VERSION},

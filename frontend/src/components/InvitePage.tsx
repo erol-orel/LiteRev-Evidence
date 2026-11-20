@@ -14,11 +14,17 @@ import { useAction } from "../lib/useAction";
 import { ActionError } from "./ActionError";
 
 /** Where the review opens once the invitation is accepted: the app with `?scenario=`, the
- *  invitation out of the address. */
-function openReview(scenarioId: string): void {
+ *  invitation out of the address. A forecast's (`lrf_`, api/forecast_sharing.py) opens on the
+ *  services' front door, `#ops=<id>`. */
+function openJoined(r: Pick<InvitationAccepted, "kind" | "scenario_id" | "forecast_id">): void {
   const loc = globalThis.location;
   if (!loc) return;
-  loc.replace(`${loc.pathname}?scenario=${encodeURIComponent(scenarioId)}`);
+  if (r.kind === "forecast" && r.forecast_id) {
+    loc.replace(`${loc.pathname}#ops=${encodeURIComponent(r.forecast_id)}`);
+    loc.reload();
+    return;
+  }
+  loc.replace(`${loc.pathname}?scenario=${encodeURIComponent(r.scenario_id ?? "")}`);
 }
 
 export function InvitePage({ token, hasKey }: {
@@ -49,17 +55,19 @@ export function InvitePage({ token, hasKey }: {
     if (r.key) {
       setDone(r);                                   // the key, shown once, before anything else
     } else {
-      openReview(r.scenario_id);
+      openJoined(r);
     }
   });
 
-  const roleName = (r: string) => t(`members.role.${r}`);
+  const forecast = preview?.kind === "forecast" || token.startsWith("lrf_");
+  const roleName = (r: string) => t(forecast ? `forecast.share.role.${r}` : `members.role.${r}`);
+  const roleHint = (r: string) => t(forecast ? `forecast.share.roleHint.${r}` : `members.roleHint.${r}`);
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-[rgb(var(--surface))] px-4">
       <div className="w-full max-w-md space-y-4 rounded-2xl border border-white/10 bg-white/5 p-6" data-testid="invite-page">
         <h1 className="flex items-center gap-2 text-lg font-semibold text-white">
-          <Users size={18} /> {t("invite.title")}
+          <Users size={18} /> {t(forecast ? "invite.titleForecast" : "invite.title")}
         </h1>
 
         {loadError && <p role="alert" className="text-sm text-rose-300">{loadError}</p>}
@@ -77,7 +85,7 @@ export function InvitePage({ token, hasKey }: {
                 .replace("{name}", preview.scenario_name)
                 .replace("{role}", roleName(preview.role))}
             </p>
-            <p className="text-xs leading-5 text-white/60">{t(`members.roleHint.${preview.role}`)}</p>
+            <p className="text-xs leading-5 text-white/60">{roleHint(preview.role)}</p>
             {preview.expires_at && (
               <p className="text-xs text-muted">
                 {t("invite.until").replace("{date}", formatDate(preview.expires_at, lang, DATE))}
@@ -92,7 +100,7 @@ export function InvitePage({ token, hasKey }: {
                       onChange={(e) => setName(e.target.value)}
                       className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white" />
                   </label>
-                  <p className="text-[11px] leading-4 text-muted">{t("invite.nameNote")}</p>
+                  <p className="text-[11px] leading-4 text-muted">{t(forecast ? "invite.nameNoteForecast" : "invite.nameNote")}</p>
                 </>
               ) : (
                 <p className="flex items-center gap-1.5 text-xs text-white/70">
@@ -132,9 +140,9 @@ export function InvitePage({ token, hasKey }: {
               {t("accessKey.remember")}
             </label>
             <button type="button"
-              onClick={() => { setApiKey(done.key ?? "", remember); openReview(done.scenario_id); }}
+              onClick={() => { setApiKey(done.key ?? "", remember); openJoined(done); }}
               className="w-full rounded-lg bg-brand-500 px-3 py-2 text-sm font-medium text-onsolid">
-              {t("invite.open")}
+              {t(done.kind === "forecast" ? "invite.openForecast" : "invite.open")}
             </button>
           </div>
         )}

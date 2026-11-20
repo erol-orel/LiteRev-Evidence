@@ -3709,7 +3709,10 @@ def _ensure_forecast_tables() -> None:
     own counts (each request, upload, run that reads them, deletion). `forecast_decisions`: the
     decision log, what was done about an alert (acknowledged, staff,
     beds, escalated, nothing) and by whom, each entry tied to the run it answered and the
-    levels that run gave."""
+    levels that run gave. `forecast_members` and `forecast_invitations`: who shares a forecast
+    (viewer or decider) and the links that invite them, each token kept as its SHA-256 only.
+    `forecast_subscriptions`: the addresses that asked for an email when a level changes, and
+    `forecast_notifications`: each email sent, failed or not sent, one per run and address."""
     _exec_ddl_isolated([
         """
             CREATE TABLE IF NOT EXISTS forecasts (
@@ -3858,6 +3861,60 @@ def _ensure_forecast_tables() -> None:
         """,
         "CREATE INDEX IF NOT EXISTS ix_forecast_data_access_forecast "
         "ON forecast_data_access (forecast_id, at DESC)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_members (
+                forecast_id  VARCHAR(40) NOT NULL,
+                user_id      VARCHAR(40) NOT NULL,
+                role         VARCHAR(12) NOT NULL,
+                added_by     VARCHAR(40),
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (forecast_id, user_id)
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_members_user ON forecast_members (user_id)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_invitations (
+                id           BIGSERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                token_hash   CHAR(64) NOT NULL UNIQUE,
+                role         VARCHAR(12) NOT NULL,
+                label        VARCHAR(120),
+                created_by   VARCHAR(40),
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at   TIMESTAMPTZ NOT NULL,
+                accepted_by  VARCHAR(40),
+                accepted_at  TIMESTAMPTZ,
+                revoked_at   TIMESTAMPTZ
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_invitations_forecast ON forecast_invitations (forecast_id)",
+        """
+            CREATE TABLE IF NOT EXISTS forecast_subscriptions (
+                id           SERIAL PRIMARY KEY,
+                forecast_id  VARCHAR(40) NOT NULL,
+                email        VARCHAR(255) NOT NULL,
+                lang         VARCHAR(2) NOT NULL DEFAULT 'en',
+                actor        VARCHAR(40),
+                is_active    BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_sent_at TIMESTAMPTZ,
+                UNIQUE (forecast_id, email)
+            )
+        """,
+        """
+            CREATE TABLE IF NOT EXISTS forecast_notifications (
+                id              BIGSERIAL PRIMARY KEY,
+                forecast_id     VARCHAR(40) NOT NULL,
+                run_id          BIGINT NOT NULL,
+                subscription_id INTEGER NOT NULL,
+                state           VARCHAR(16) NOT NULL DEFAULT 'sending',
+                error           TEXT,
+                at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (run_id, subscription_id)
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_forecast_notifications_forecast "
+        "ON forecast_notifications (forecast_id, at DESC)",
     ], "_ensure_forecast_tables")
 
 
