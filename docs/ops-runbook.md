@@ -2490,8 +2490,11 @@ template"), and LiteRev fills it (`api/extraction_templates.py`):
    yet" reads every relevant paper (above the threshold, or included by hand, never the
    excluded), one call each (call kind `template_extraction`, priced before the click), from its
    full text when it has one, else its abstract, once its full-text outcome is settled (the read
-   once rule). A paper whose answer cannot be read is charged one attempt, given up after three
-   ("Try the given-up papers again"). A transient failure (the provider, the budget) costs no
+   once rule). The run first looks for the full texts its papers wait for (network only, no
+   model call; the panel shows "Fetching the full texts first"), then reads them in the same
+   run; a trial looks only for as many as it needs, and a resume by the worker only for those
+   whose last error is old enough to ask again. A paper whose answer cannot be read is charged
+   one attempt, given up after three ("Try the given-up papers again"). A transient failure (the provider, the budget) costs no
    attempt: the run pauses, and the background worker starts a run someone asked for again by
    itself (`resume_requested_template_runs`, at most every `TEMPLATE_RESUME_EVERY_S`), until
    every paper is read, given up or has nothing to read; a trial never becomes a full run.

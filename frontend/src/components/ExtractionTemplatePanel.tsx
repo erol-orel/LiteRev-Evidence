@@ -295,7 +295,9 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
           {running && job ? (
             <div className="flex flex-wrap items-center gap-2 text-white/80">
               <Loader2 size={12} className="animate-spin" />
-              {T("running").replace("{done}", String(job.done + job.failed)).replace("{total}", String(job.total))}
+              {job.phase === "fulltext"
+                ? T("fetching").replace("{done}", String(job.fulltext_done ?? 0)).replace("{total}", String(job.fulltext_total ?? 0))
+                : T("running").replace("{done}", String(job.done + job.failed)).replace("{total}", String(job.total))}
               {mayWrite && (
                 <button type="button" onClick={() => void stop.run()} disabled={stop.busy}
                   className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 hover:bg-white/10">
@@ -333,6 +335,9 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
                   </button>
                 )}
                 {changed && <span className="text-amber-300">{T("saveFirst")}</span>}
+                {c.waiting_fulltext > 0 && (
+                  <p className="basis-full text-white/60">{T("waitingNote").replace("{n}", String(c.waiting_fulltext))}</p>
+                )}
               </div>
             )
           )}

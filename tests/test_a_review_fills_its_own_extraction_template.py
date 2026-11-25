@@ -14,7 +14,8 @@ What this file pins:
   capped, the columns outside the template dropped);
 - the whole flow on a real Postgres with the model stubbed: upload, every relevant paper read
   once (never the excluded or the one under the threshold; the one waiting for its full text
-  waits), a trial on one paper that leaves no request behind, a corrected instruction that makes
+  has it looked for first, network only, and waits while its outcome is not settled), a trial on
+  one paper that leaves no request behind, a corrected instruction that makes
   the papers read `stale` and a re-read only when asked, the reviewers' own workbook given back
   filled with LiteRev's evidence and papers sheets, a value shaped like a formula kept as text,
   the request resumed by the worker, and the template removed with its papers.
@@ -303,6 +304,29 @@ def client():
     return app_client()
 
 
+@pytest.fixture(autouse=True)
+def fulltexts(monkeypatch):
+    """The network stubbed: the full texts a run looks for before reading are recorded, and
+    settled only when a test says so (`settle`: the outcome written on each paper asked)."""
+    asked: list[list[int]] = []
+    state = {"settle": None}
+
+    def fake(scenario_id, ids, progress):
+        asked.append(list(ids))
+        if progress:
+            progress(len(ids), len(ids), 0)
+        if state["settle"]:
+            from api.core import engine
+            from sqlalchemy import text
+            with engine.begin() as c:
+                c.execute(text("UPDATE literature_document SET fulltext_outcome = :o, fulltext_checked_at = NOW() "
+                               "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"o": state["settle"], "ids": list(ids)})
+        return {"total": len(ids), "fetched": 0, "failed": len(ids), "errors": 0, "passes": 1}
+
+    monkeypatch.setattr(T, "_settle_template_fulltexts", fake)
+    return types.SimpleNamespace(asked=asked, state=state)
+
+
 @pytest.fixture()
 def model(monkeypatch):
     """The model stubbed: it answers from the paper it is given, and counts its calls."""
@@ -343,7 +367,7 @@ def _upload(client):
                                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")})
 
 
-def test_a_template_is_uploaded_filled_from_every_relevant_paper_and_given_back(client, seeded, model):
+def test_a_template_is_uploaded_filled_from_every_relevant_paper_and_given_back(client, seeded, model, fulltexts):
     up = _upload(client)
     assert up.status_code == 200, up.text
     body = up.json()
@@ -359,10 +383,14 @@ def test_a_template_is_uploaded_filled_from_every_relevant_paper_and_given_back(
     _wait()
     assert len(model) == 1
     assert T.active_template(SID)["run_requested_at"] is None
+    assert fulltexts.asked == [], "a trial that has papers to read looks for no full text"
     # Every relevant paper: the two others, never the excluded nor the one under the threshold;
-    # the one waiting for its full text waits, and keeps the request open.
+    # the one waiting for its full text has it looked for first, and while its outcome is not
+    # settled it waits, and keeps the request open.
     assert client.post(f"/user-scenarios/{SID}/extraction-template/run", headers=KEY).status_code == 200
     _wait()
+    assert fulltexts.asked == [[9806]]
+    assert T._template_job_view(SID)["fulltext"]["total"] == 1
     assert len(model) == 3
     st = client.get(f"/user-scenarios/{SID}/extraction-template", headers=KEY).json()
     assert st["counts"]["done"] == 3 and st["counts"]["waiting_fulltext"] == 1
@@ -408,12 +436,22 @@ def test_a_template_is_uploaded_filled_from_every_relevant_paper_and_given_back(
     assert len(model) == 6
     assert client.get(f"/user-scenarios/{SID}/extraction-template", headers=KEY).json()["counts"]["done"] == 3
 
-    # The paper waiting for its full text is read by the worker once its outcome is settled.
+    # The worker resumes the request for a paper still waiting only when its full text may be
+    # asked again: not while its last error is recent (the same outage every cycle).
     with seeded.cursor() as cur:
-        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found' WHERE id = 9806")
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'error', fulltext_errors = 1, "
+                    "fulltext_checked_at = NOW() WHERE id = 9806")
+    T._last_resume.clear()
+    assert T.resume_requested_template_runs()["started"] == 0
+    # Its error old enough: the worker asks again, and the paper is read once its outcome is settled.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() - interval '30 days' WHERE id = 9806")
+    asked = len(fulltexts.asked)
+    fulltexts.state["settle"] = "not_found"
     T._last_resume.clear()
     assert T.resume_requested_template_runs()["started"] == 1
     _wait()
+    assert fulltexts.asked[asked:] == [[9806]]
     assert len(model) == 7
     assert T.active_template(SID)["run_requested_at"] is None, "nothing left: the request is settled"
 
@@ -423,6 +461,26 @@ def test_a_template_is_uploaded_filled_from_every_relevant_paper_and_given_back(
     with seeded.cursor() as cur:
         cur.execute("SELECT count(*) FROM template_extractions WHERE template_id = %s", (tid,))
         assert cur.fetchone()[0] == 0
+
+
+def test_a_run_looks_for_the_full_texts_it_waits_for_then_reads_them(client, seeded, model, fulltexts):
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = NULL WHERE id = ANY(%s)",
+                    ([9801, 9802, 9803, 9806],))
+    assert _upload(client).json()["counts"]["waiting_fulltext"] == 4
+    fulltexts.state["settle"] = "not_found"
+    # A trial on two papers, none of them readable yet: it looks for two full texts, not four.
+    assert client.post(f"/user-scenarios/{SID}/extraction-template/run?max_articles=2", headers=KEY).status_code == 200
+    _wait()
+    assert fulltexts.asked == [[9801, 9802]] and len(model) == 2
+    # The whole review: the two others looked for, then read in the same run; nothing is left.
+    assert client.post(f"/user-scenarios/{SID}/extraction-template/run", headers=KEY).status_code == 200
+    _wait()
+    assert fulltexts.asked[1:] == [[9803, 9806]] and len(model) == 4
+    st = client.get(f"/user-scenarios/{SID}/extraction-template", headers=KEY).json()
+    assert st["counts"]["done"] == 4 and st["counts"]["waiting_fulltext"] == 0
+    assert st["job"]["phase"] == "extraction" and st["job"]["fulltext_total"] == 2
+    assert T.active_template(SID)["run_requested_at"] is None
 
 
 def test_a_failed_paper_is_charged_and_given_up_after_three(client, seeded, monkeypatch):
