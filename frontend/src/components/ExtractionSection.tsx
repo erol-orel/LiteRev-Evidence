@@ -6,6 +6,7 @@ import {
 import { currentLang, useI18n } from "../i18n/LanguageProvider";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { CodebookPanel } from "./CodebookPanel";
+import { ExtractionTemplatePanel } from "./ExtractionTemplatePanel";
 import { GeographyPanel } from "./GeographyPanel";
 import { ObservationPanel } from "./ObservationPanel";
 import { PooledPanel } from "./PooledPanel";
@@ -271,6 +272,8 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           <p className="text-xs text-white/50 mt-0.5">{T("subtitle")}</p>
         </div>
       </div>
+      {/* The review's own Excel template, filled beside the standard extraction. */}
+      <ExtractionTemplatePanel scenarioId={scenarioId} />
 
       {/* Stats */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">

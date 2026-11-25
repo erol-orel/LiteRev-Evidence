@@ -7159,7 +7159,8 @@ export async function acceptInvitation(token: string, opts: { name?: string; wit
 /** The kinds of paid call the interface prices (api/costs.py, `CALL_KINDS`). */
 export type CallKind =
   | "extraction" | "epi_parameters" | "concepts" | "cluster_summary" | "brief" | "actions"
-  | "variables" | "assistant" | "search_strategy" | "scoring_question" | "codebook_read" | "pico";
+  | "variables" | "assistant" | "search_strategy" | "scoring_question" | "codebook_read" | "pico"
+  | "template_extraction";
 
 export interface CallPrice {
   /** One call, in dollars; null when the model's price is unknown. */

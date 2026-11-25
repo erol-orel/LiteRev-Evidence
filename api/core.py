@@ -467,6 +467,9 @@ EXPENSIVE_PATHS = {
     # chaque morceau de texte intégral du sous-ensemble pertinent, des secondes de base par
     # appel anonyme.
     "/scenarios/{scenario_id}/epidemic-parameters/candidates",
+    # The reviewers' own extraction workbook filled again at each download: every relevant
+    # paper's rows and quotes written by openpyxl into their file.
+    "/user-scenarios/{scenario_id}/extraction-template/export",
 }
 
 def _compile_expensive_patterns(paths: set[str]) -> list[re.Pattern]:

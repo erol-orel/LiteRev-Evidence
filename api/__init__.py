@@ -86,6 +86,9 @@ MODULES = (
     "extraction_report",
     # What the papers report, item by item, as files: reads extraction and extraction_report.
     "extraction_items",
+    # A review's own Excel extraction template, filled per paper with quotes, and the
+    # reviewers' workbook given back filled; reads extraction's text and checks at import.
+    "extraction_templates",
     # Le registre des variables d'intérêt lit tous les précédents (codebook, extraction,
     # géographie, devis, clusters, pooling) : il vient donc en dernier, et peut les
     # importer au niveau du module.

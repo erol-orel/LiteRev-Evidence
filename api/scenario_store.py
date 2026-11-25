@@ -1597,6 +1597,8 @@ SCENARIO_CHILD_TABLES = (
     # it (api/forecasts.py): without the review, the question waits for another.
     "forecast_questions",
     "forecast_question_versions",
+    # The review's own extraction template; the papers read with it go with it (ON DELETE CASCADE).
+    "extraction_templates",
 )
 
 
@@ -1691,6 +1693,9 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     # A forecast is tied to the review it chose, not to a copy of it (api/forecasts.py).
     "forecast_questions": "never",
     "forecast_question_versions": "never",
+    # The original's extraction template and the papers read with it: the copy uploads its own
+    # template (its file is the original's file, filled for the original's papers).
+    "extraction_templates": "never",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,

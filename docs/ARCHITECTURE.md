@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  73,000 lines of Python in the `api` package, 64 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 307 routes (one per method and path of `main.app.routes`),
+  73,000 lines of Python in the `api` package, 65 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 315 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -400,7 +400,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 63 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 65 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -430,6 +430,7 @@ erDiagram
 > | `double_blind_suggested` | `api/double_blind.py` |
 > | `duplicate_pair_decision` | `api/schema_boot.py` |
 > | `extraction_review` | `api/extraction_review.py` |
+> | `extraction_templates` | `api/schema_boot.py` |
 > | `forecast_backtests` | `api/schema_boot.py` |
 > | `forecast_data_access` | `api/schema_boot.py` |
 > | `forecast_decisions` | `api/schema_boot.py` |
@@ -473,6 +474,7 @@ erDiagram
 > | `situation_report_scenarios` | `api/schema_boot.py` |
 > | `source_fetch_cursor` | `api/schema_boot.py` |
 > | `source_query_cache` | `api/schema_boot.py` |
+> | `template_extractions` | `api/schema_boot.py` |
 > | `user_scenario_folders` | `api/scenarios.py` |
 > | `user_scenarios` | `api/scenarios.py` |
 
@@ -656,6 +658,7 @@ for the scripts, tools and tests.
 | `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity |
 | `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
 | `extraction_items` | what the papers report, item by item, as files: the papers that report an item of the extraction view's cards, or not, with their values (`/extraction/coverage/export`) |
+| `extraction_templates` | a review's own Excel extraction template (runbook section 32): the workbook uploaded (`extraction_templates`), read without a model (the header row, an instruction under it or in its comment or an instructions sheet, the drop-down lists, the record columns filled from the article), corrected by the reviewer before anything is paid; one call per relevant paper, every value with its quote checked against the paper, cached per template and paper (`template_extractions`), a run carried to its end by the background worker; the reviewers' own file given back filled, with LiteRev's evidence and papers sheets |
 | `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
 | `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
 | `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |
