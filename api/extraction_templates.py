@@ -952,7 +952,57 @@ def _to_read(papers: list[dict], include_stale: bool) -> list[dict]:
     return [p for p in papers if p["_state"] in want]
 
 
-def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: bool) -> None:
+def _settle_template_fulltexts(scenario_id: str, ids: list[int], progress) -> dict[str, int]:
+    """`pipeline.settle_waiting_fulltexts` for these papers (network only, no paid call); its own
+    name so that the tests stub the network."""
+    from .pipeline import settle_waiting_fulltexts  # lazy: pipeline imports this module's neighbours
+    return settle_waiting_fulltexts(scenario_id, ids=ids, progress=progress)
+
+
+def _due_fulltext_ids(scenario_id: str, ids: list[int]) -> list[int]:
+    """Of these papers waiting for their full text, those a background pass may ask again now:
+    never looked for, or their last error old enough for a new one to count
+    (`pipeline.rows_waiting_for_fulltext`, `due_only`, the rule of the background follow-up)."""
+    if not ids:
+        return []
+    from .pipeline import rows_waiting_for_fulltext  # lazy, as above
+    return [int(r["id"]) for r in rows_waiting_for_fulltext(scenario_id, ids=ids, due_only=True)]
+
+
+def _fetch_template_fulltexts(scenario_id: str, papers: list[dict], max_articles: int,
+                              due_only: bool) -> dict[str, int]:
+    """Before reading: download the full text of the papers waiting for theirs, until each
+    outcome is settled, so that each is read ONCE, in this run, from its text or from its
+    abstract. Without it a review whose full texts were never looked for kept most of its papers
+    waiting, and the run read only the rest (on production, 824 of 1,080 waited). A trial fetches
+    only what it needs to reach its count; a background resume (`due_only`) only the papers whose
+    last error is old enough to ask again, never the same outage every cycle. Network only, no
+    paid call; never blocks the run."""
+    empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
+    ids = [int(p["id"]) for p in papers if p["_state"] == "waiting_fulltext"]
+    if max_articles > 0:
+        ids = ids[:max(0, max_articles - sum(1 for p in papers if p["_state"] == "pending"))]
+    try:
+        if due_only:
+            ids = _due_fulltext_ids(scenario_id, ids)
+        if not ids:
+            return empty
+
+        def _progress(done: int, total: int, _failed: int) -> None:
+            with _template_jobs_lock:
+                _template_jobs[scenario_id].update({"fulltext_done": done, "fulltext_total": total})
+        with _template_jobs_lock:
+            _template_jobs[scenario_id].update({"phase": "fulltext", "fulltext_done": 0, "fulltext_total": len(ids)})
+        return _settle_template_fulltexts(scenario_id, ids, _progress)
+    except Exception as e:                                   # noqa: BLE001 - the run reads what it can
+        logger.warning(f"template extraction {scenario_id}: full texts before the run: {redact_keys(e)}")
+        return {**empty, "errors": 1}
+    finally:
+        with _template_jobs_lock:
+            _template_jobs[scenario_id]["phase"] = "extraction"
+
+
+def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: bool, resume: bool = False) -> None:
     watch = ProviderWatch(cooldown=_openai_pause_reason)
     try:
         t = active_template(scenario_id)
@@ -960,7 +1010,13 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
             return
         spec, sha = t["spec"], t["spec_sha"]
         system = template_prompt(spec)
-        rows = _to_read(_papers(scenario_id, t), include_stale)
+        papers = _papers(scenario_id, t)
+        fetched = _fetch_template_fulltexts(scenario_id, papers, max_articles, due_only=resume)
+        with _template_jobs_lock:
+            _template_jobs[scenario_id]["fulltext"] = fetched
+        if fetched.get("total"):
+            papers = _papers(scenario_id, t)
+        rows = _to_read(papers, include_stale)
         if max_articles > 0:
             rows = rows[:max_articles]
         with _template_jobs_lock:
@@ -1034,7 +1090,7 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
 
 
 def start_run(scenario_id: str, *, max_articles: int = 0, include_stale: bool = False, retry_given_up: bool = False,
-              by: str | None = None, persist: bool = True) -> dict[str, Any]:
+              by: str | None = None, persist: bool = True, resume: bool = False) -> dict[str, Any]:
     t = active_template(scenario_id)
     if t is None:
         raise HTTPException(status_code=404, detail=say("This review has no extraction template yet.",
@@ -1050,6 +1106,7 @@ def start_run(scenario_id: str, *, max_articles: int = 0, include_stale: bool = 
         _template_jobs[scenario_id] = {"running": True, "template_id": int(t["id"]), "max_articles": max_articles,
                               "include_stale": include_stale, "started_at": datetime.now(timezone.utc).isoformat(),
                               "finished_at": None, "paused": None, "stopped": None, "error": None, "cancel": False,
+                              "phase": "extraction", "fulltext_done": 0, "fulltext_total": 0,
                               **{k: 0 for k in _TEMPLATE_JOB_COUNTS}}
     with engine.begin() as c:
         if retry_given_up:
@@ -1060,7 +1117,7 @@ def start_run(scenario_id: str, *, max_articles: int = 0, include_stale: bool = 
                 UPDATE extraction_templates SET run_requested_at = NOW(), run_requested_by = :by,
                        run_max_articles = :m, run_include_stale = :st WHERE id = :t
             """), {"t": int(t["id"]), "by": by, "m": int(max_articles), "st": bool(include_stale)})
-    threading.Thread(target=_run, args=(scenario_id, int(t["id"]), int(max_articles), bool(include_stale)),
+    threading.Thread(target=_run, args=(scenario_id, int(t["id"]), int(max_articles), bool(include_stale), bool(resume)),
                      daemon=True, name=f"template-extraction-{scenario_id}").start()
     return status(scenario_id, fresh=True)
 
@@ -1068,7 +1125,8 @@ def start_run(scenario_id: str, *, max_articles: int = 0, include_stale: bool = 
 def resume_requested_template_runs() -> dict[str, int]:
     """The runs someone asked for that stopped before the end (a restart, a budget pause, papers
     that were waiting for their full text): started again by the background worker, at most once
-    every TEMPLATE_RESUME_EVERY_S per review, while the calls are not paused. Never raises."""
+    every TEMPLATE_RESUME_EVERY_S per review, while the calls are not paused, when a paper is left
+    to read or a full text awaited may be asked again (`_due_fulltext_ids`). Never raises."""
     started = 0
     try:
         if _openai_pause_reason():
@@ -1083,11 +1141,13 @@ def resume_requested_template_runs() -> dict[str, int]:
             t = active_template(sid)
             if t is None:
                 continue
-            left = _to_read(_papers(sid, t), bool(t.get("run_include_stale")))
-            if not left:
+            papers = _papers(sid, t)
+            left = _to_read(papers, bool(t.get("run_include_stale")))
+            if not left and not _due_fulltext_ids(sid, [int(p["id"]) for p in papers
+                                                        if p["_state"] == "waiting_fulltext"]):
                 continue
             _last_resume[sid] = now
-            start_run(sid, max_articles=0, include_stale=bool(t.get("run_include_stale")), persist=False)
+            start_run(sid, max_articles=0, include_stale=bool(t.get("run_include_stale")), persist=False, resume=True)
             started += 1
     except Exception as e:                                   # noqa: BLE001 - never blocking
         logger.warning(f"resume_requested_template_runs: {redact_keys(e)}")

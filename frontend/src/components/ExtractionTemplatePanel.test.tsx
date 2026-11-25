@@ -77,12 +77,13 @@ describe("the review's own extraction template", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Try on 5 papers" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Try on 5 papers" }));
     await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/run?max_articles=5"))).toBe(true));
-    expect(screen.getByRole("button", { name: "Fill from the 10 papers not read yet" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fill from the 12 papers not read yet" })).toBeTruthy();
+    expect(screen.getByText(/2 of these papers wait for their full text: the run looks for it first/)).toBeTruthy();
   });
 
   it("counts the papers a run reads", () => {
-    expect(papersToRead(STATUS.counts)).toBe(10);
-    expect(papersToRead({ ...STATUS.counts!, stale: 3 }, true)).toBe(13);
+    expect(papersToRead(STATUS.counts)).toBe(12);
+    expect(papersToRead({ ...STATUS.counts!, stale: 3 }, true)).toBe(15);
     expect(papersToRead(null)).toBe(0);
   });
 });

@@ -62,6 +62,10 @@ export interface TemplateJob {
   transient: number;
   skipped: number;
   max_articles: number;
+  /** "fulltext" while the run first fetches the full texts its papers wait for. */
+  phase?: "fulltext" | "extraction";
+  fulltext_done?: number;
+  fulltext_total?: number;
   paused: string | null;
   stopped: string | null;
   error: string | null;
@@ -150,5 +154,6 @@ export const templateExportUrl = (sid: string) => `${base(sid)}/export`;
  *  earlier version of it read. Pure. */
 export function papersToRead(c: TemplateCounts | null, includeStale = false): number {
   if (!c) return 0;
-  return c.pending + (includeStale ? c.stale : 0);
+  // A paper waiting for its full text is read in the same run: the run fetches the text first.
+  return c.pending + c.waiting_fulltext + (includeStale ? c.stale : 0);
 }
