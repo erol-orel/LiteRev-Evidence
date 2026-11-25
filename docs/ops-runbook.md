@@ -2463,3 +2463,60 @@ owner. A member removed, or whose key is revoked, receives nothing more.
 **Storage.** The weekly feeds change once a week and keep one version a week; the weather
 changes every day (about 40 KB compressed a day). A run is a few dozen kilobytes. Nothing of
 it is pruned: the runs are the record of what was forecast.
+
+## 32. A review's own Excel extraction template (25 November 2026)
+
+**What it is.** The structured extraction (`api/extraction.py`) fills ONE template,
+the T2.4 / T4.5 One Health workbook. A review of another question (mental health, risk
+communication, health-care capacity, exposure and transmission...) has its own Excel extraction
+template, one per search. Its owner uploads it in the Extraction step ("Upload extraction
+template"), and LiteRev fills it (`api/extraction_templates.py`):
+
+1. **Read without a model.** Every visible sheet that holds a table is a sheet to fill: its row of
+   column names (under a title, if there is one), then for each column what the workbook already
+   says of it: an instruction in the row under the names (when that row is followed by an empty
+   one), in the name's comment, or in an instructions sheet (a column naming the variables, one
+   explaining them); the values of its drop-down list (a list typed in the validation, or a range
+   of another sheet, hidden or not, or a defined name); a number or date validation; "(Y/N)" in
+   its name. Columns named ID, author, author and year, year, title, journal, DOI, PMID,
+   reference or link are filled from the article's record, never by the model. A sheet named like
+   an instructions sheet (instructions, readme, codebook, lists, dropdown...) is offered left out.
+   A hidden sheet is never filled. At most 12 sheets, 80 columns a sheet, 200 columns filled by the
+   model, 5 MB. `.xls` and `.csv` are refused with a sentence: save as `.xlsx`.
+2. **Checked by the reviewer before anything is paid** (`PATCH`): a sheet left out or included,
+   one row per paper or one row per finding (at most 15 per paper), and for each column what
+   fills it (the paper, the record, nothing) and the instruction the model gets.
+3. **Tried, then run.** "Try on 5 papers" reads the first five; "Fill from the N papers not read
+   yet" reads every relevant paper (above the threshold, or included by hand, never the
+   excluded), one call each (call kind `template_extraction`, priced before the click), from its
+   full text when it has one, else its abstract, once its full-text outcome is settled (the read
+   once rule). A paper whose answer cannot be read is charged one attempt, given up after three
+   ("Try the given-up papers again"). A transient failure (the provider, the budget) costs no
+   attempt: the run pauses, and the background worker starts a run someone asked for again by
+   itself (`resume_requested_template_runs`, at most every `TEMPLATE_RESUME_EVERY_S`), until
+   every paper is read, given up or has nothing to read; a trial never becomes a full run.
+4. **Every value has its quote**, checked against the paper (`quote_found`), and whether it is
+   one of the column's allowed values. Correcting an instruction makes the papers already read
+   `stale`: they keep their rows, and are read again only on "Read again the N papers read with an
+   earlier version" (priced).
+5. **Downloaded** (`GET .../extraction-template/export`): the reviewers' OWN file (its formats,
+   drop-downs and other sheets kept), the rows written under their names from the first empty
+   row (an example row they left is never overwritten), plus two sheets: "LiteRev evidence"
+   (each value with its quote, where in the paper, whether the quote was found and whether the
+   value is an allowed one) and "LiteRev papers" (every relevant paper and what became of it, so
+   the file says out of how many papers its rows are). A value read from a paper is always
+   written as text, never as a formula.
+
+One template per review: uploading another replaces it, and the papers read with the old one go
+with it. The tables are `extraction_templates` (the file as uploaded, what was read of it, the run
+asked for) and `template_extractions` (per paper: its rows, the version of the template it was
+read with, its attempts and error). A copied review does not take the template.
+
+**On the server** (read-only):
+
+```sql
+SELECT t.scenario_id, t.name, t.run_requested_at, count(e.*) FILTER (WHERE e.state = 'done') AS read,
+       count(e.*) FILTER (WHERE e.state = 'failed') AS failed
+  FROM extraction_templates t LEFT JOIN template_extractions e ON e.template_id = t.id
+ GROUP BY t.id ORDER BY t.id;
+```

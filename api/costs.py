@@ -68,6 +68,8 @@ CALL_KINDS: dict[str, dict[str, Any]] = {
     # A partner's codebook document read into the strict table.
     "codebook_read": {"role": "bulk", "purposes": ("read_annex:chat",),
                       "typical": (8000, 1500)},
+    # One article read into a review's own Excel extraction template (api/extraction_templates.py).
+    "template_extraction": {"role": "bulk", "purposes": ("template_extraction:chat",), "typical": (11000, 2500)},
     # One article's PICO.
     "pico": {"role": "bulk", "purposes": ("pipeline_pico:chat", "extract_pico_batch:chat", "_enrichment_cycle:chat"),
              "typical": (2000, 250)},

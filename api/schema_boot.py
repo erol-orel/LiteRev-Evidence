@@ -2126,6 +2126,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["extractions_resumed"] = int(resume_requested_extractions().get("started") or 0)
     except Exception as _ree:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG reprise des extractions demandées: {_ree}")
+    # A review's own extraction template, filled to its end the same way (api/extraction_templates.py).
+    try:
+        from .extraction_templates import resume_requested_template_runs  # lazy, as above
+        _did["template_runs_resumed"] = int(resume_requested_template_runs().get("started") or 0)
+    except Exception as _rtr:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des modèles d'extraction demandés: {_rtr}")
     # The concept annotation someone asked for, carried to its end the same way.
     try:
         from .knowledge_graph import resume_requested_concept_passes  # lazy, as above
@@ -3918,6 +3924,58 @@ def _ensure_forecast_tables() -> None:
     ], "_ensure_forecast_tables")
 
 
+def _ensure_extraction_template_tables() -> None:
+    """A review's own extraction template (api/extraction_templates.py).
+
+    `extraction_templates`: the Excel template a review uploaded (one per review), its file as
+    uploaded (`file`, filled again at each download), what was read of it as the reviewer
+    corrected it (`spec`) and the fingerprint of what the model is asked (`spec_sha`), and the
+    run someone asked for and that the background worker carries to its end
+    (`run_requested_at`). `template_extractions`: each relevant paper read with it, its rows per
+    sheet with the quote of every value, and with which version of the template it was read
+    (`spec_sha`); removed with the template."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS extraction_templates (
+                id                SERIAL PRIMARY KEY,
+                scenario_id       VARCHAR(100) NOT NULL UNIQUE,
+                name              VARCHAR(200) NOT NULL,
+                filename          VARCHAR(255),
+                file              BYTEA NOT NULL,
+                spec              JSONB NOT NULL,
+                spec_sha          VARCHAR(32) NOT NULL,
+                created_by        VARCHAR(40),
+                created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                run_requested_at  TIMESTAMPTZ,
+                run_requested_by  VARCHAR(40),
+                run_max_articles  INTEGER NOT NULL DEFAULT 0,
+                run_include_stale BOOLEAN NOT NULL DEFAULT FALSE,
+                run_finished_at   TIMESTAMPTZ
+            )
+        """,
+        """
+            CREATE TABLE IF NOT EXISTS template_extractions (
+                template_id    INTEGER NOT NULL REFERENCES extraction_templates(id) ON DELETE CASCADE,
+                document_id    BIGINT NOT NULL,
+                state          VARCHAR(12) NOT NULL,
+                spec_sha       VARCHAR(32),
+                attempts       INTEGER NOT NULL DEFAULT 0,
+                error          TEXT,
+                rows           JSONB,
+                source         VARCHAR(16),
+                chars_read     INTEGER,
+                truncated      BOOLEAN,
+                model          VARCHAR(80),
+                n_values       INTEGER,
+                n_quotes_found INTEGER,
+                extracted_at   TIMESTAMPTZ,
+                PRIMARY KEY (template_id, document_id)
+            )
+        """,
+    ], "_ensure_extraction_template_tables")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Le DDL de démarrage, dans l'ordre
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3955,6 +4013,7 @@ STARTUP_SCHEMA = (
     _ensure_neighbours_tables,
     _ensure_scheduled_job_tables,
     _ensure_forecast_tables,
+    _ensure_extraction_template_tables,
 )
 
 
