@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
 from datetime import date, timedelta
 
 import pytest
@@ -831,7 +832,9 @@ def test_a_level_that_changed_is_emailed_levels_only(client, feeds, monkeypatch,
     assert "- Lab-confirmed influenza cases, canton of Geneva : niveau actuel, normal → tendu" in mail["text"]
     run = client.get(f"/forecasts/{fid}/runs/2026-11-17", headers=KEY).json()
     observed = run["services"]["flu_cases"]["last_observed"]["value"]
-    assert str(int(observed)) not in mail["text"].split("--")[0].replace("2026-11-17", ""), "a level, never a count"
+    # The body without its link (the forecast's id is random hex, and can hold any figure) and its date.
+    body = re.sub(r"https?://\S+", "", mail["text"].split("--")[0]).replace("2026-11-17", "")
+    assert str(int(observed)) not in body, "a level, never a count"
     assert f"#ops={fid}" in mail["text"] and mail["headers"]["List-Unsubscribe"].startswith("<http")
     # Once per run and address.
     assert FS.fc_notify_levels(fid, rid)["sent"] == 0 and len(sent) == 1

@@ -237,7 +237,7 @@ def test_the_prompt_names_each_column_and_its_rules():
     assert 'C: "Country" allowed values: Italy | Switzerland | Other. Instruction: Country where' in p
     assert 'G: "Prevalence (%)" [number]' in p
     assert '"Study ID"' not in p and "Instructions" not in p, "record columns and left-out sheets are not asked"
-    assert "—" not in p
+    assert chr(0x2014) not in p
 
 
 def test_the_answer_is_read_against_the_template_and_the_paper():
@@ -323,7 +323,7 @@ def model(monkeypatch):
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
 
     fake = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
-    monkeypatch.setattr(T, "_llm_client", lambda: fake)
+    monkeypatch.setattr(T, "_template_llm_client", lambda: fake)
     return calls
 
 
@@ -430,7 +430,7 @@ def test_a_failed_paper_is_charged_and_given_up_after_three(client, seeded, monk
         msg = types.SimpleNamespace(content="not json")
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
     fake = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
-    monkeypatch.setattr(T, "_llm_client", lambda: fake)
+    monkeypatch.setattr(T, "_template_llm_client", lambda: fake)
     assert _upload(client).status_code == 200
     for _ in range(3):
         client.post(f"/user-scenarios/{SID}/extraction-template/run", headers=KEY)
@@ -452,7 +452,7 @@ def test_an_answer_cut_is_asked_shorter_once_then_given_up(client, seeded, monke
         msg = types.SimpleNamespace(content='{"sheets": {}}')
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="length" if cut else "stop")])
     fake = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
-    monkeypatch.setattr(T, "_llm_client", lambda: fake)
+    monkeypatch.setattr(T, "_template_llm_client", lambda: fake)
     monkeypatch.setattr(T, "extraction_workers", lambda: 1)
     assert _upload(client).status_code == 200
     client.post(f"/user-scenarios/{SID}/extraction-template/run?max_articles=1", headers=KEY)

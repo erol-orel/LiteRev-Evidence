@@ -80,14 +80,16 @@ TEMPLATE_MAX_DESCRIPTION = 600
 TEMPLATE_MAX_ROWS_PER_PAPER = 15
 _QUOTE_CHARS = 300
 _VALUE_CHARS = 2000
-_MAX_ATTEMPTS = 3
-_MAX_TOKENS = _env_int("TEMPLATE_EXTRACTION_MAX_TOKENS", 24000, 2000)
+#: The character the house rule forbids (CLAUDE.md), written by its code point.
+_TEMPLATE_EM_DASH = chr(0x2014)
+_TEMPLATE_MAX_ATTEMPTS = 3
+_TEMPLATE_MAX_TOKENS = _env_int("TEMPLATE_EXTRACTION_MAX_TOKENS", 24000, 2000)
 #: When a paper's answer is cut at the ceiling, it is asked once more for a shorter one: at most
 #: this many rows per sheet of several rows, and shorter quotes.
 _CONDENSED_ROWS = 5
 _CONDENSED_QUOTE_CHARS = 120
-_LLM_TIMEOUT_S = 600.0
-_RATE_LIMIT_RETRIES = 2
+_TEMPLATE_LLM_TIMEOUT_S = 600.0
+_TEMPLATE_RATE_LIMIT_RETRIES = 2
 #: A run someone asked for and that stopped (a restart, a budget pause) is started again by the
 #: background worker at most this often.
 TEMPLATE_RESUME_EVERY_S = _env_int("TEMPLATE_RESUME_EVERY_S", 900, 60)
@@ -124,7 +126,7 @@ _INFO_SHEET_WORDS = {"instruction", "instructions", "readme", "guide", "guidance
 _INFO_SHEET_PHRASES = ("read me", "code book", "drop down")
 
 
-def fold(s: Any) -> str:
+def template_fold(s: Any) -> str:
     """A header as words: lower case, no accents, punctuation as spaces. Pure."""
     t = unicodedata.normalize("NFKD", str(s or ""))
     t = "".join(c for c in t if not unicodedata.combining(c)).lower()
@@ -133,7 +135,7 @@ def fold(s: Any) -> str:
 
 def record_role(header: str) -> str | None:
     """The article's record a column asks for, from its header alone, or None. Pure."""
-    h = fold(header)
+    h = template_fold(header)
     for role, names in _RECORD_HEADERS.items():
         if h in names:
             return role
@@ -149,7 +151,7 @@ def _cell_text(v: Any) -> str:
 
 
 def _is_info_sheet(title: str) -> bool:
-    t = fold(title)
+    t = template_fold(title)
     return bool(set(t.split()) & _INFO_SHEET_WORDS) or any(p in t for p in _INFO_SHEET_PHRASES)
 
 
@@ -352,12 +354,12 @@ def _dictionary(wb, headers_by_sheet: dict[str, set[str]]) -> tuple[dict[tuple[s
         hr = _header_row(ws, max_col)
         if hr is None:
             continue
-        heads = [fold(_cell_text(cells.get((hr, c)))) for c in range(1, max_col + 1)]
+        heads = [template_fold(_cell_text(cells.get((hr, c)))) for c in range(1, max_col + 1)]
         others = set().union(*(h for t, h in headers_by_sheet.items() if t != ws.title)) if headers_by_sheet else set()
         rows = sorted({r for r, _ in cells if r > hr})
         best, best_hits = None, 0
         for c in range(1, max_col + 1):
-            vals = [fold(_cell_text(cells.get((r, c)))) for r in rows if cells.get((r, c)) not in (None, "")]
+            vals = [template_fold(_cell_text(cells.get((r, c)))) for r in rows if cells.get((r, c)) not in (None, "")]
             hits = sum(1 for v in vals if v in others)
             if heads[c - 1] in _NAME_HEADERS:
                 hits += 1000                                 # named so: the name column
@@ -372,9 +374,9 @@ def _dictionary(wb, headers_by_sheet: dict[str, set[str]]) -> tuple[dict[tuple[s
         dict_sheets.add(ws.title)
 
         def section_of(label: str) -> str:
-            lab = fold(label)
+            lab = template_fold(label)
             for title in headers_by_sheet:
-                t = fold(title)
+                t = template_fold(title)
                 if t and lab and (t.startswith(lab) or lab.startswith(t)):
                     return title
             return ""
@@ -389,7 +391,7 @@ def _dictionary(wb, headers_by_sheet: dict[str, set[str]]) -> tuple[dict[tuple[s
                     continue
                 h = heads[c - 1]
                 if "type" in h:
-                    kind = _DICT_TYPES.get(fold(v)) or ("doi" if fold(v) == "doi" else None)
+                    kind = _DICT_TYPES.get(template_fold(v)) or ("doi" if template_fold(v) == "doi" else None)
                     parts.append(f"Type: {v}")
                 elif "note" in h:
                     parts.append(f"Note: {v}")
@@ -401,8 +403,8 @@ def _dictionary(wb, headers_by_sheet: dict[str, set[str]]) -> tuple[dict[tuple[s
             if not name or not parts:
                 continue
             entry = {"text": ". ".join(p.rstrip(". ") for p in parts)[:TEMPLATE_MAX_DESCRIPTION], "type": kind}
-            out.setdefault((section, fold(name)), entry)
-            out.setdefault(("", fold(name)), entry)
+            out.setdefault((section, template_fold(name)), entry)
+            out.setdefault(("", template_fold(name)), entry)
     return out, dict_sheets
 
 
@@ -469,7 +471,7 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
         if ws.sheet_state == "visible" and ws.max_column:
             hr0 = _header_row(ws, min(ws.max_column, 300))
             if hr0:
-                heads_of[ws.title] = {fold(v) for v in _row_values(ws, hr0, min(ws.max_column, 300)) if v}
+                heads_of[ws.title] = {template_fold(v) for v in _row_values(ws, hr0, min(ws.max_column, 300)) if v}
     guide, dict_sheets = _dictionary(wb, heads_of)
     sheets: list[dict[str, Any]] = []
     n_fields = 0
@@ -490,7 +492,7 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
         fields = []
         for c in cols:
             header = headers[c - 1]
-            label = f"{groups[c]}: {header}" if c in groups and fold(groups[c]) != fold(header) else header
+            label = f"{groups[c]}: {header}" if c in groups and template_fold(groups[c]) != template_fold(header) else header
             role = record_role(header)
             spec = valid.get(c, {})
             ftype = spec.get("type") or "text"
@@ -507,8 +509,8 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
             cell = ws.cell(row=hr, column=c)
             if cell.comment is not None and _clean_comment(cell.comment.text):
                 notes.append(_clean_comment(cell.comment.text))
-            g = (guide.get((ws.title, fold(header))) or guide.get(("", fold(header)))
-                 or guide.get(("", fold(label))))
+            g = (guide.get((ws.title, template_fold(header))) or guide.get(("", template_fold(header)))
+                 or guide.get(("", template_fold(label))))
             if g:
                 if g["text"] not in notes:
                     notes.insert(0, g["text"])
@@ -589,7 +591,7 @@ def spec_sha(spec: dict) -> str:
 # The prompt and the answer
 # ─────────────────────────────────────────────────────────────────────────────
 
-def sheet_key(i: int) -> str:
+def template_sheet_key(i: int) -> str:
     return f"S{i + 1}"
 
 
@@ -603,7 +605,7 @@ def template_prompt(spec: dict) -> str:
         if not fields:
             continue
         many = sh.get("rows_per_paper") == "many"
-        lines = [f'Sheet {sheet_key(i)} "{sh["name"]}": '
+        lines = [f'Sheet {template_sheet_key(i)} "{sh["name"]}": '
                  + (f"ONE ROW PER FINDING (at most {TEMPLATE_MAX_ROWS_PER_PAPER})" if many else "ONE ROW")]
         for f in fields:
             line = f'  {f["col"]}: "{f.get("label") or f["header"]}"'
@@ -648,16 +650,16 @@ def _scalar(v: Any) -> Any:
     s = _cell_text(v)
     if not s or s.lower() in ("null", "none", "n/a", "not reported", "nr"):
         return None
-    return s.replace("—", ", ")[:_VALUE_CHARS]
+    return s.replace(_TEMPLATE_EM_DASH, ", ")[:_VALUE_CHARS]
 
 
 def _match_option(value: Any, options: list[str]) -> tuple[Any, bool]:
     """The allowed value the answer names (case and accents ignored), and whether it is one."""
     if value is None or not options:
         return value, True
-    v = fold(value)
+    v = template_fold(value)
     for o in options:
-        if fold(o) == v:
+        if template_fold(o) == v:
             return o, True
     return value, False
 
@@ -676,7 +678,7 @@ def parse_answer(raw: Any, spec: dict, source_text: str) -> dict[str, Any]:
         fields = {f["col"]: f for f in sh.get("fields") or [] if f.get("role") == "extract"}
         if not fields:
             continue
-        rows = got.get(sheet_key(i))
+        rows = got.get(template_sheet_key(i))
         if rows is None:
             rows = got.get(sh["name"])
         if isinstance(rows, dict):
@@ -703,7 +705,7 @@ def parse_answer(raw: Any, spec: dict, source_text: str) -> dict[str, Any]:
                 n_off += int(not on_list)
             if cells:
                 kept.append(cells)
-        out[sheet_key(i)] = kept
+        out[template_sheet_key(i)] = kept
     return {"sheets": out, "n_values": n_values, "n_quotes_found": n_verified, "n_off_list": n_off}
 
 
@@ -711,7 +713,7 @@ def parse_answer(raw: Any, spec: dict, source_text: str) -> dict[str, Any]:
 # Storage
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _iso(v: Any) -> str | None:
+def _template_iso(v: Any) -> str | None:
     if v is None:
         return None
     if isinstance(v, datetime):
@@ -747,10 +749,10 @@ def _template_view(t: dict | None) -> dict[str, Any] | None:
         return None
     spec = t["spec"]
     return {"id": int(t["id"]), "name": t["name"], "filename": t["filename"], "spec": spec,
-            "spec_sha": t["spec_sha"], "created_at": _iso(t["created_at"]), "updated_at": _iso(t["updated_at"]),
+            "spec_sha": t["spec_sha"], "created_at": _template_iso(t["created_at"]), "updated_at": _template_iso(t["updated_at"]),
             "created_by_name": t.get("created_by_name"),
             "fields_to_extract": len(extract_fields(spec)),
-            "run_requested_at": _iso(t.get("run_requested_at")), "run_finished_at": _iso(t.get("run_finished_at"))}
+            "run_requested_at": _template_iso(t.get("run_requested_at")), "run_finished_at": _template_iso(t.get("run_finished_at"))}
 
 
 def _refuse_while_running(scenario_id: str) -> None:
@@ -786,7 +788,7 @@ def article_state(row: dict, ext: dict | None, sha: str) -> str:
         return "done" if ext.get("spec_sha") == sha else "stale"
     if not _has_text(row):
         return "nothing_to_read"
-    if ext and int(ext.get("attempts") or 0) >= _MAX_ATTEMPTS:
+    if ext and int(ext.get("attempts") or 0) >= _TEMPLATE_MAX_ATTEMPTS:
         return "given_up"
     if _waits_for_fulltext(row):
         return "waiting_fulltext"
@@ -814,7 +816,7 @@ def _papers(scenario_id: str, t: dict) -> list[dict]:
     return rows
 
 
-def _counts(papers: list[dict]) -> dict[str, int]:
+def _template_counts(papers: list[dict]) -> dict[str, int]:
     out = {s: 0 for s in ARTICLE_STATES}
     for p in papers:
         out[p["_state"]] += 1
@@ -826,12 +828,12 @@ def _counts(papers: list[dict]) -> dict[str, int]:
 # One paper, one call
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _llm_client():
+def _template_llm_client():
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="template_extraction", max_retries=0)
+    return _OAI(timeout=_TEMPLATE_LLM_TIMEOUT_S, purpose="template_extraction", max_retries=0)
 
 
-def _sleep(s: float) -> None:
+def _template_sleep(s: float) -> None:
     time.sleep(s)
 
 
@@ -850,11 +852,11 @@ def fill_paper(client, row: dict, spec: dict, system: str, info: dict) -> dict[s
     one more call asking for a shorter one (`condensed`). Raises on any other failure."""
     model = _model("bulk")
     payload = {"text_is": info["source"], "text": info["text"]}
-    ceiling = [min(_MAX_TOKENS, _FALLBACK_MAX_TOKENS) if model in _CEILING_REFUSED else _MAX_TOKENS]
+    ceiling = [min(_TEMPLATE_MAX_TOKENS, _FALLBACK_MAX_TOKENS) if model in _CEILING_REFUSED else _TEMPLATE_MAX_TOKENS]
 
     def ask(system_prompt: str):
         def create(max_tokens: int):
-            for attempt in range(_RATE_LIMIT_RETRIES + 1):
+            for attempt in range(_TEMPLATE_RATE_LIMIT_RETRIES + 1):
                 try:
                     return client.chat.completions.create(
                         model=model,
@@ -862,9 +864,9 @@ def fill_paper(client, row: dict, spec: dict, system: str, info: dict) -> dict[s
                                   {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                         temperature=0, seed=42, max_tokens=max_tokens, response_format={"type": "json_object"})
                 except Exception as e:
-                    if attempt >= _RATE_LIMIT_RETRIES or not _is_rate_limit(e):
+                    if attempt >= _TEMPLATE_RATE_LIMIT_RETRIES or not _is_rate_limit(e):
                         raise
-                    _sleep(_retry_after_s(e))
+                    _template_sleep(_retry_after_s(e))
         try:
             return create(ceiling[0])
         except Exception as e:
@@ -895,21 +897,21 @@ def fill_paper(client, row: dict, spec: dict, system: str, info: dict) -> dict[s
 # ─────────────────────────────────────────────────────────────────────────────
 # The run
 # ─────────────────────────────────────────────────────────────────────────────
-_jobs_lock = threading.Lock()
-_jobs: dict[str, dict[str, Any]] = {}
-register_job_registry("template_extraction", _jobs, lock=_jobs_lock)
-_JOB_COUNTS = ("total", "done", "failed", "transient", "skipped")
+_template_jobs_lock = threading.Lock()
+_template_jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("template_extraction", _template_jobs, lock=_template_jobs_lock)
+_TEMPLATE_JOB_COUNTS = ("total", "done", "failed", "transient", "skipped")
 _last_resume: dict[str, float] = {}
 
 
 def _job_running(scenario_id: str) -> bool:
-    with _jobs_lock:
-        return bool((_jobs.get(scenario_id) or {}).get("running"))
+    with _template_jobs_lock:
+        return bool((_template_jobs.get(scenario_id) or {}).get("running"))
 
 
-def _job_view(scenario_id: str) -> dict[str, Any] | None:
-    with _jobs_lock:
-        job = _jobs.get(scenario_id)
+def _template_job_view(scenario_id: str) -> dict[str, Any] | None:
+    with _template_jobs_lock:
+        job = _template_jobs.get(scenario_id)
         return dict(job) if job else None
 
 
@@ -942,7 +944,7 @@ def _charge(template_id: int, doc_id: int, sha: str, error: str, spend_all: bool
                 attempts = CASE WHEN :all THEN GREATEST(COALESCE(template_extractions.attempts, 0), :max)
                                 ELSE COALESCE(template_extractions.attempts, 0) + 1 END, error = EXCLUDED.error,
                 state = CASE WHEN template_extractions.state = 'done' THEN 'done' ELSE 'failed' END
-        """), {"t": template_id, "d": doc_id, "sha": sha, "e": error[:500], "all": bool(spend_all), "max": _MAX_ATTEMPTS})
+        """), {"t": template_id, "d": doc_id, "sha": sha, "e": error[:500], "all": bool(spend_all), "max": _TEMPLATE_MAX_ATTEMPTS})
 
 
 def _to_read(papers: list[dict], include_stale: bool) -> list[dict]:
@@ -961,17 +963,17 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
         rows = _to_read(_papers(scenario_id, t), include_stale)
         if max_articles > 0:
             rows = rows[:max_articles]
-        with _jobs_lock:
-            _jobs[scenario_id]["total"] = len(rows)
-        client = _llm_client() if rows else None
+        with _template_jobs_lock:
+            _template_jobs[scenario_id]["total"] = len(rows)
+        client = _template_llm_client() if rows else None
 
         def count(k: str) -> None:
-            with _jobs_lock:
-                _jobs[scenario_id][k] = int(_jobs[scenario_id].get(k) or 0) + 1
+            with _template_jobs_lock:
+                _template_jobs[scenario_id][k] = int(_template_jobs[scenario_id].get(k) or 0) + 1
 
         def cancelled() -> bool:
-            with _jobs_lock:
-                return bool(_jobs[scenario_id].get("cancel"))
+            with _template_jobs_lock:
+                return bool(_template_jobs[scenario_id].get("cancel"))
 
         def work(row: dict) -> None:
             if watch.stopped() or cancelled():
@@ -1001,8 +1003,8 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
         if rows:
             with ThreadPoolExecutor(max_workers=extraction_workers()) as ex:
                 list(ex.map(work, rows))
-        with _jobs_lock:
-            job = _jobs[scenario_id]
+        with _template_jobs_lock:
+            job = _template_jobs[scenario_id]
             if job.get("cancel"):
                 job["stopped"] = "cancelled"
             if watch.reason:
@@ -1022,13 +1024,13 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
                           {"t": template_id})
     except Exception as e:                                   # noqa: BLE001 - said in the job
         logger.error(f"template extraction {scenario_id}: {redact_keys(e)}", exc_info=True)
-        with _jobs_lock:
-            _jobs[scenario_id]["error"] = redact_keys(f"{type(e).__name__}: {e}")[:300]
+        with _template_jobs_lock:
+            _template_jobs[scenario_id]["error"] = redact_keys(f"{type(e).__name__}: {e}")[:300]
     finally:
         _forget_status(scenario_id)
-        with _jobs_lock:
-            _jobs[scenario_id]["running"] = False
-            _jobs[scenario_id]["finished_at"] = datetime.now(timezone.utc).isoformat()
+        with _template_jobs_lock:
+            _template_jobs[scenario_id]["running"] = False
+            _template_jobs[scenario_id]["finished_at"] = datetime.now(timezone.utc).isoformat()
 
 
 def start_run(scenario_id: str, *, max_articles: int = 0, include_stale: bool = False, retry_given_up: bool = False,
@@ -1041,14 +1043,14 @@ def start_run(scenario_id: str, *, max_articles: int = 0, include_stale: bool = 
         raise _too("No column of this template is filled by the model: give at least one column the role "
                    "'extract'.", "Aucune colonne de ce modèle n'est remplie par le modèle : donnez à au moins "
                    "une colonne le rôle « extraire ».")
-    with _jobs_lock:
-        if (_jobs.get(scenario_id) or {}).get("running"):
+    with _template_jobs_lock:
+        if (_template_jobs.get(scenario_id) or {}).get("running"):
             raise HTTPException(status_code=409, detail=say("The template is already being filled.",
                                                             "Le modèle est déjà en cours de remplissage."))
-        _jobs[scenario_id] = {"running": True, "template_id": int(t["id"]), "max_articles": max_articles,
+        _template_jobs[scenario_id] = {"running": True, "template_id": int(t["id"]), "max_articles": max_articles,
                               "include_stale": include_stale, "started_at": datetime.now(timezone.utc).isoformat(),
                               "finished_at": None, "paused": None, "stopped": None, "error": None, "cancel": False,
-                              **{k: 0 for k in _JOB_COUNTS}}
+                              **{k: 0 for k in _TEMPLATE_JOB_COUNTS}}
     with engine.begin() as c:
         if retry_given_up:
             c.execute(text("UPDATE template_extractions SET attempts = 0 WHERE template_id = :t AND state = 'failed'"),
@@ -1106,7 +1108,7 @@ def _forget_status(scenario_id: str) -> None:
 def status(scenario_id: str, fresh: bool = False) -> dict[str, Any]:
     t = active_template(scenario_id)
     if t is None:
-        return {"scenario_id": scenario_id, "template": None, "counts": None, "job": _job_view(scenario_id)}
+        return {"scenario_id": scenario_id, "template": None, "counts": None, "job": _template_job_view(scenario_id)}
     key = (scenario_id, int(t["id"]), t["spec_sha"])
     hit = _status_cache.get(key)
     if hit and not fresh and time.monotonic() - hit[0] < _STATUS_TTL_S:
@@ -1114,15 +1116,15 @@ def status(scenario_id: str, fresh: bool = False) -> dict[str, Any]:
     else:
         papers = _papers(scenario_id, t)
         _status_cache[key] = (time.monotonic(), papers)
-    return {"scenario_id": scenario_id, "template": _template_view(t), "counts": _counts(papers),
-            "job": _job_view(scenario_id)}
+    return {"scenario_id": scenario_id, "template": _template_view(t), "counts": _template_counts(papers),
+            "job": _template_job_view(scenario_id)}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The filled workbook
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _authors_list(authors: str | None) -> list[str]:
+def _template_authors(authors: str | None) -> list[str]:
     return [a.strip() for a in re.split(r";|\n", authors or "") if a.strip()]
 
 
@@ -1135,9 +1137,9 @@ def record_value(role: str, row: dict, id_prefix: str = ARTICLE_ID_PREFIX) -> An
     if r == "first_author":
         return first or None
     if r == "authors":
-        return "; ".join(_authors_list(row.get("authors"))) or None
+        return "; ".join(_template_authors(row.get("authors"))) or None
     if r == "author_year":
-        many = len(_authors_list(row.get("authors"))) > 1
+        many = len(_template_authors(row.get("authors"))) > 1
         name = f"{first} et al." if first and many else first
         return f"{name} ({row['year']})" if name and row.get("year") else (name or None)
     if r == "year":
@@ -1153,7 +1155,7 @@ def record_value(role: str, row: dict, id_prefix: str = ARTICLE_ID_PREFIX) -> An
     if r == "url":
         return row.get("url") or (f"https://doi.org/{row['doi']}" if row.get("doi") else None)
     if r == "reference":
-        parts = [", ".join(_authors_list(row.get("authors"))[:6]) + (" et al." if len(_authors_list(row.get("authors"))) > 6 else ""),
+        parts = [", ".join(_template_authors(row.get("authors"))[:6]) + (" et al." if len(_template_authors(row.get("authors"))) > 6 else ""),
                  f"({row['year']})" if row.get("year") else "", row.get("title") or "",
                  row.get("journal") or "", f"doi:{row['doi']}" if row.get("doi") else ""]
         return ". ".join(p.strip() for p in parts if p and p.strip()) or None
@@ -1208,7 +1210,7 @@ def build_filled_workbook(t: dict, papers: list[dict]) -> bytes:
         last_written = 0
         for p in read:
             rec = {**p, **recs.get(int(p["id"]), {})}
-            rows = ((p["_ext"].get("rows") or {}).get(sheet_key(i))) or []
+            rows = ((p["_ext"].get("rows") or {}).get(template_sheet_key(i))) or []
             if not rows and sh.get("rows_per_paper") != "many":
                 rows = [{}]                                  # one row per paper, even when it reports none
             for cells in rows:
@@ -1230,7 +1232,7 @@ def build_filled_workbook(t: dict, papers: list[dict]) -> bytes:
     _put_rows(ev, 1, [["Sheet", "Row", "Article ID", "Column", "Value", "Quote", "Quote found in the paper (Y/N)",
                        "Where in the paper", "One of the allowed values (N when not)", "Read from"], *evidence])
     st = wb.create_sheet(_free_title(wb, "LiteRev papers"))
-    counts = _counts(papers)
+    counts = _template_counts(papers)
     lines: list[list[Any]] = [
         [f"{counts['relevant']} relevant papers in this review; {counts['done']} read with this version of the "
          f"template, {counts['stale']} with an earlier one, {counts['pending']} not read yet, "
@@ -1426,9 +1428,9 @@ def run_extraction_template(scenario_id: str, request: Request = None, max_artic
 def stop_extraction_template(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Stop the run: no further call, those in flight end. The request is withdrawn too."""
     _get_user_scenario_or_404(scenario_id)
-    with _jobs_lock:
-        if scenario_id in _jobs and _jobs[scenario_id].get("running"):
-            _jobs[scenario_id]["cancel"] = True
+    with _template_jobs_lock:
+        if scenario_id in _template_jobs and _template_jobs[scenario_id].get("running"):
+            _template_jobs[scenario_id]["cancel"] = True
     with engine.begin() as c:
         c.execute(text("UPDATE extraction_templates SET run_requested_at = NULL WHERE scenario_id = :s"),
                   {"s": scenario_id})
