@@ -57,8 +57,9 @@ from sqlalchemy import text
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, actor_name_sql, actor_of, app, engine,
                    logger, redact_keys, register_job_registry, require_api_key, say)
 from .exports import ARTICLE_ID_PREFIX, article_ref
-from .extraction import (_MIN_ABSTRACT_CHARS, _article_text_info, _first_author, _fulltext_fetched_here,
-                         _is_rate_limit, _relevant_rows, _retry_after_s, extraction_workers, quote_in_text)
+from .extraction import (_CEILING_REFUSED, _FALLBACK_MAX_TOKENS, _MIN_ABSTRACT_CHARS, _article_text_info,
+                         _first_author, _fulltext_fetched_here, _is_rate_limit, _refuses_ceiling, _relevant_rows,
+                         _retry_after_s, extraction_workers, quote_in_text)
 from .pico_map import ARTICLES_ARE_DATA
 from .scenario_store import _get_user_scenario_or_404
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
@@ -80,7 +81,11 @@ TEMPLATE_MAX_ROWS_PER_PAPER = 15
 _QUOTE_CHARS = 300
 _VALUE_CHARS = 2000
 _MAX_ATTEMPTS = 3
-_MAX_TOKENS = _env_int("TEMPLATE_EXTRACTION_MAX_TOKENS", 16000, 2000)
+_MAX_TOKENS = _env_int("TEMPLATE_EXTRACTION_MAX_TOKENS", 24000, 2000)
+#: When a paper's answer is cut at the ceiling, it is asked once more for a shorter one: at most
+#: this many rows per sheet of several rows, and shorter quotes.
+_CONDENSED_ROWS = 5
+_CONDENSED_QUOTE_CHARS = 120
 _LLM_TIMEOUT_S = 600.0
 _RATE_LIMIT_RETRIES = 2
 #: A run someone asked for and that stopped (a restart, a budget pause) is started again by the
@@ -314,31 +319,103 @@ def _validations(wb, ws, header_row: int) -> dict[int, dict[str, Any]]:
     return out
 
 
-def _instruction_sheets(wb) -> dict[str, str]:
-    """A codebook written as a sheet (a column naming the variables, one explaining them):
-    {folded variable name: its explanation}."""
-    out: dict[str, str] = {}
+_NAME_HEADERS = {"variable", "variables", "field", "fields", "column", "columns", "item", "items",
+                 "variable name", "field name", "column name", "name"}
+_DICT_TYPES = {"number": "number", "numeric": "number", "integer": "number", "decimal": "number",
+               "percentage": "number", "percent": "number", "proportion": "number", "date": "date"}
+
+
+def _sheet_cells(ws) -> dict[tuple[int, int], Any]:
+    """The cells a sheet holds a value in, {(row, column): value}, read without creating any
+    (a sheet formatted down to row 1,048,576 holds a few hundred)."""
+    cells = getattr(ws, "_cells", None)
+    if isinstance(cells, dict):
+        return {k: c.value for k, c in cells.items() if c.value not in (None, "")}
+    return {(c.row, c.column): c.value for row in ws.iter_rows() for c in row if c.value not in (None, "")}
+
+
+def _dictionary(wb, headers_by_sheet: dict[str, set[str]]) -> tuple[dict[tuple[str, str], dict], set[str]]:
+    """The instructions a workbook writes about its own columns, in a sheet of their own: one
+    column naming the columns of the other sheets ("ID", "Value_hum"...), the others describing
+    them (a description, a type, notes), in sections named after the sheets they describe
+    ("HUMAN_COV", "ENV_COV"). Returns ({(sheet or "", folded column name): {"text", "type"}}, the
+    titles of the sheets that are such dictionaries)."""
+    out: dict[tuple[str, str], dict] = {}
+    dict_sheets: set[str] = set()
     for ws in wb.worksheets:
-        max_col = min(ws.max_column or 0, 30)
-        hr = _header_row(ws, max_col) if max_col else None
+        if ws.sheet_state != "visible":
+            continue
+        cells = _sheet_cells(ws)
+        if not cells:
+            continue
+        max_col = min(max(c for _, c in cells), 12)
+        hr = _header_row(ws, max_col)
         if hr is None:
             continue
-        heads = [fold(v) for v in _row_values(ws, hr, max_col)]
-        name_col = next((i for i, h in enumerate(heads) if h in ("variable", "variables", "field", "fields",
-                                                                  "column", "columns", "item", "items",
-                                                                  "variable name", "field name", "column name")),
-                        None)
-        expl_col = next((i for i, h in enumerate(heads)
-                         if any(w in h for w in ("definition", "description", "instruction", "explanation",
-                                                 "how to", "guidance", "meaning", "notes", "coding"))), None)
-        if name_col is None or expl_col is None:
+        heads = [fold(_cell_text(cells.get((hr, c)))) for c in range(1, max_col + 1)]
+        others = set().union(*(h for t, h in headers_by_sheet.items() if t != ws.title)) if headers_by_sheet else set()
+        rows = sorted({r for r, _ in cells if r > hr})
+        best, best_hits = None, 0
+        for c in range(1, max_col + 1):
+            vals = [fold(_cell_text(cells.get((r, c)))) for r in rows if cells.get((r, c)) not in (None, "")]
+            hits = sum(1 for v in vals if v in others)
+            if heads[c - 1] in _NAME_HEADERS:
+                hits += 1000                                 # named so: the name column
+            if vals and hits > best_hits and (hits >= 1000 or (hits >= 3 and hits >= 0.3 * len(vals))):
+                best, best_hits = c, hits
+        if best is None:
             continue
-        for r in range(hr + 1, min(ws.max_row or 0, hr + 500) + 1):
-            name = _cell_text(ws.cell(row=r, column=name_col + 1).value)
-            expl = _cell_text(ws.cell(row=r, column=expl_col + 1).value)
-            if name and expl:
-                out.setdefault(fold(name), expl[:TEMPLATE_MAX_DESCRIPTION])
-    return out
+        explain = [c for c in range(1, max_col + 1) if c != best and heads[c - 1]
+                   and not any(w in heads[c - 1] for w in ("short", "code", "abbrev", "acronym"))]
+        if not explain:
+            continue
+        dict_sheets.add(ws.title)
+
+        def section_of(label: str) -> str:
+            lab = fold(label)
+            for title in headers_by_sheet:
+                t = fold(title)
+                if t and lab and (t.startswith(lab) or lab.startswith(t)):
+                    return title
+            return ""
+
+        section = section_of(_cell_text(cells.get((hr, best))))
+        for r in rows:
+            name = _cell_text(cells.get((r, best)))
+            parts, kind = [], None
+            for c in explain:
+                v = _cell_text(cells.get((r, c)))
+                if not v:
+                    continue
+                h = heads[c - 1]
+                if "type" in h:
+                    kind = _DICT_TYPES.get(fold(v)) or ("doi" if fold(v) == "doi" else None)
+                    parts.append(f"Type: {v}")
+                elif "note" in h:
+                    parts.append(f"Note: {v}")
+                else:
+                    parts.append(v)
+            if name and not parts:
+                section = section_of(name) or section      # a section's title ("HUMAN_COV")
+                continue
+            if not name or not parts:
+                continue
+            entry = {"text": ". ".join(p.rstrip(". ") for p in parts)[:TEMPLATE_MAX_DESCRIPTION], "type": kind}
+            out.setdefault((section, fold(name)), entry)
+            out.setdefault(("", fold(name)), entry)
+    return out, dict_sheets
+
+
+def _clean_comment(text_: str) -> str:
+    """A cell comment as its author wrote it: Excel's notice on a threaded comment and its
+    "Author:" line taken off."""
+    t = text_ or ""
+    if "[Threaded comment]" in t and "Comment:" in t:
+        t = t.split("Comment:", 1)[1].split("Replies:", 1)[0]
+    lines = [ln.strip() for ln in t.strip().splitlines() if ln.strip()]
+    if len(lines) > 1 and lines[0].endswith(":") and len(lines[0]) <= 40:
+        lines = lines[1:]
+    return " ".join(lines)
 
 
 def _description_row(ws, header_row: int, cols: list[int]) -> bool:
@@ -355,14 +432,30 @@ def _description_row(ws, header_row: int, cols: list[int]) -> bool:
     return not any(after) and sum(len(v) for v in filled) / len(filled) >= 8
 
 
+def _occupied_rows(ws, start: int, cols: list[int]) -> set[int]:
+    """The rows at or after `start` where a column of the table holds something already."""
+    wanted = set(cols)
+    return {r for (r, c) in _sheet_cells(ws) if r >= start and c in wanted}
+
+
 def _first_free_row(ws, start: int, cols: list[int]) -> int:
-    """The first row at or after `start` below which every column of the table is empty:
-    rows already written in the template (an example) are never overwritten."""
-    last = start - 1
-    for r in range(start, min(ws.max_row or 0, 20000) + 1):
-        if any(ws.cell(row=r, column=c).value not in (None, "") for c in cols):
-            last = r
-    return last + 1
+    """The first row at or after `start` where every column of the table is empty."""
+    taken = _occupied_rows(ws, start, cols)
+    r = start
+    while r in taken:
+        r += 1
+    return r
+
+
+def _free_rows(ws, start: int, cols: list[int]):
+    """The rows to write, from `start` down, skipping every row already holding something (an
+    example row, a stray cell far below): what the reviewers wrote is never overwritten."""
+    taken = _occupied_rows(ws, start, cols)
+    r = start
+    while True:
+        if r not in taken:
+            yield r
+        r += 1
 
 
 def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
@@ -371,7 +464,13 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
     a file that is not one. Pure but for reading the bytes."""
     from openpyxl.utils import get_column_letter
     wb = _load_workbook(data, filename)
-    guide = _instruction_sheets(wb)
+    heads_of: dict[str, set[str]] = {}
+    for ws in wb.worksheets:
+        if ws.sheet_state == "visible" and ws.max_column:
+            hr0 = _header_row(ws, min(ws.max_column, 300))
+            if hr0:
+                heads_of[ws.title] = {fold(v) for v in _row_values(ws, hr0, min(ws.max_column, 300)) if v}
+    guide, dict_sheets = _dictionary(wb, heads_of)
     sheets: list[dict[str, Any]] = []
     n_fields = 0
     for ws in wb.worksheets:
@@ -396,7 +495,9 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
             spec = valid.get(c, {})
             ftype = spec.get("type") or "text"
             options = list(spec.get("options") or [])
-            if not options and re.search(r"\(\s*y\s*/\s*n\s*\)|\byes\s*/\s*no\b", header, re.I):
+            if not options and re.search(r"\(\s*y\s*/\s*n\s*\)", header, re.I):
+                ftype, options = "choice", ["Y", "N"]
+            elif not options and re.search(r"\byes\s*/\s*no\b", header, re.I):
                 ftype, options = "choice", ["Yes", "No"]
             notes = []
             if desc_row:
@@ -404,20 +505,26 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
                 if below:
                     notes.append(below)
             cell = ws.cell(row=hr, column=c)
-            if cell.comment is not None and _cell_text(cell.comment.text):
-                notes.append(_cell_text(cell.comment.text))
-            g = guide.get(fold(header)) or guide.get(fold(label))
-            if g and g not in notes:
-                notes.append(g)
+            if cell.comment is not None and _clean_comment(cell.comment.text):
+                notes.append(_clean_comment(cell.comment.text))
+            g = (guide.get((ws.title, fold(header))) or guide.get(("", fold(header)))
+                 or guide.get(("", fold(label))))
+            if g:
+                if g["text"] not in notes:
+                    notes.insert(0, g["text"])
+                if g.get("type") in ("number", "date") and ftype == "text":
+                    ftype = g["type"]
+                if g.get("type") == "doi" and role == "reference":
+                    role = "doi"                             # their "reference" is the DOI
             fields.append({
                 "col": get_column_letter(c), "header": header, "label": label,
                 "role": f"record:{role}" if role else "extract",
                 "type": ftype if ftype in TEMPLATE_TYPES else "text",
                 "options": [o[:120] for o in options][:TEMPLATE_MAX_OPTIONS],
-                "description": " ".join(notes)[:TEMPLATE_MAX_DESCRIPTION] or None,
+                "description": ". ".join(n.rstrip(" .") for n in notes)[:TEMPLATE_MAX_DESCRIPTION] or None,
             })
         first_data = hr + (2 if desc_row else 1)
-        info = _is_info_sheet(ws.title)
+        info = _is_info_sheet(ws.title) or ws.title in dict_sheets
         sheets.append({"name": ws.title, "include": not info, "rows_per_paper": "one", "header_row": hr,
                        "first_data_row": _first_free_row(ws, first_data, cols), "fields": fields,
                        **({"info": True} if info else {})})
@@ -425,6 +532,7 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
             n_fields += sum(1 for f in fields if f["role"] == "extract")
         if len(sheets) >= TEMPLATE_MAX_SHEETS:
             break
+    _children_take_many_rows(sheets)
     if not any(sh["include"] for sh in sheets):
         raise _too("No sheet of this workbook holds a table: LiteRev looks for a row of column names "
                    "(at least two) in the first rows of each visible sheet.",
@@ -434,6 +542,24 @@ def parse_template(data: bytes, filename: str | None = None) -> dict[str, Any]:
         raise _too(f"This template asks for {n_fields} columns; LiteRev fills at most {TEMPLATE_MAX_FIELDS} per paper.",
                    f"Ce modèle demande {n_fields} colonnes ; LiteRev en remplit au plus {TEMPLATE_MAX_FIELDS} par article.")
     return {"sheets": sheets}
+
+
+_DESCRIBES_A_PAPER = {"record:first_author", "record:authors", "record:author_year", "record:year", "record:title",
+                      "record:reference", "record:doi", "record:journal", "record:pmid"}
+
+
+def _children_take_many_rows(sheets: list[dict]) -> None:
+    """A workbook with a sheet that describes each paper (its ID, author, year, reference) and
+    other sheets that carry only the paper's ID (one row per covariate, per outcome...): those
+    other sheets hold several rows per paper. Changes `sheets` in place."""
+    def roles(sh):
+        return {f["role"] for f in sh["fields"]}
+    ref = [sh for sh in sheets if sh["include"] and "record:id" in roles(sh) and roles(sh) & _DESCRIBES_A_PAPER]
+    if not ref:
+        return
+    for sh in sheets:
+        if sh["include"] and sh not in ref and "record:id" in roles(sh) and not roles(sh) & _DESCRIBES_A_PAPER:
+            sh["rows_per_paper"] = "many"
 
 
 def extract_fields(spec: dict) -> list[tuple[int, dict, dict]]:
@@ -709,27 +835,60 @@ def _sleep(s: float) -> None:
     time.sleep(s)
 
 
+class TemplateAnswerCut(Exception):
+    """A paper's answer was cut at the ceiling twice, the second time asked shorter."""
+
+
+def _condensed_rule() -> str:
+    return ("\n\nTHE FIRST ANSWER FOR THIS PAPER WAS CUT OFF: it holds more than one answer can carry. "
+            f"Give at most {_CONDENSED_ROWS} rows for each sheet of one row per finding (the most informative "
+            f"first), and keep each quote under {_CONDENSED_QUOTE_CHARS} characters.")
+
+
 def fill_paper(client, row: dict, spec: dict, system: str, info: dict) -> dict[str, Any]:
-    """One model call for one paper, parsed and checked. Raises on any failure."""
+    """One model call for one paper, parsed and checked; when its answer is cut at the ceiling,
+    one more call asking for a shorter one (`condensed`). Raises on any other failure."""
     model = _model("bulk")
     payload = {"text_is": info["source"], "text": info["text"]}
-    resp = None
-    for attempt in range(_RATE_LIMIT_RETRIES + 1):
+    ceiling = [min(_MAX_TOKENS, _FALLBACK_MAX_TOKENS) if model in _CEILING_REFUSED else _MAX_TOKENS]
+
+    def ask(system_prompt: str):
+        def create(max_tokens: int):
+            for attempt in range(_RATE_LIMIT_RETRIES + 1):
+                try:
+                    return client.chat.completions.create(
+                        model=model,
+                        messages=[{"role": "system", "content": system_prompt},
+                                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                        temperature=0, seed=42, max_tokens=max_tokens, response_format={"type": "json_object"})
+                except Exception as e:
+                    if attempt >= _RATE_LIMIT_RETRIES or not _is_rate_limit(e):
+                        raise
+                    _sleep(_retry_after_s(e))
         try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "system", "content": system},
-                          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-                temperature=0, seed=42, max_tokens=_MAX_TOKENS, response_format={"type": "json_object"})
-            break
+            return create(ceiling[0])
         except Exception as e:
-            if attempt >= _RATE_LIMIT_RETRIES or not _is_rate_limit(e):
+            # A model whose answers cannot be that long: asked again at the extraction's smaller
+            # ceiling, in the same attempt, and remembered for the next papers.
+            if ceiling[0] <= _FALLBACK_MAX_TOKENS or not _refuses_ceiling(e):
                 raise
-            _sleep(_retry_after_s(e))
-    content = _json_content(resp, f"template extraction {row.get('id')}")
+            _CEILING_REFUSED[model] = ceiling[0]
+            ceiling[0] = _FALLBACK_MAX_TOKENS
+            return create(ceiling[0])
+
+    condensed = False
+    try:
+        content = _json_content(ask(system), f"template extraction {row.get('id')}")
+    except LLMTruncated:
+        condensed = True
+        try:
+            content = _json_content(ask(system + _condensed_rule()), f"template extraction {row.get('id')} (condensed)")
+        except LLMTruncated:
+            raise TemplateAnswerCut(f"the answer was cut at {ceiling[0]} tokens twice, the second time asked "
+                                    "shorter: leave out columns, or give fewer sheets one row per finding") from None
     parsed = parse_answer(json.loads(content), spec, info["text"])
     parsed.update({"model": model, "source": info["source"], "truncated": bool(info.get("truncated")),
-                   "chars_read": info.get("chars_read")})
+                   "chars_read": info.get("chars_read"), "condensed": condensed})
     return parsed
 
 
@@ -772,15 +931,18 @@ def _save(template_id: int, doc_id: int, sha: str, result: dict) -> None:
                "nq": int(result.get("n_quotes_found") or 0)})
 
 
-def _charge(template_id: int, doc_id: int, sha: str, error: str) -> None:
+def _charge(template_id: int, doc_id: int, sha: str, error: str, spend_all: bool = False) -> None:
+    """One attempt charged to a paper; `spend_all` all of them at once (an answer cut twice is
+    cut the same way again: asking a third time would pay for the same cut)."""
     with engine.begin() as c:
         c.execute(text("""
             INSERT INTO template_extractions (template_id, document_id, state, spec_sha, attempts, error)
-            VALUES (:t, :d, 'failed', :sha, 1, :e)
+            VALUES (:t, :d, 'failed', :sha, CASE WHEN :all THEN :max ELSE 1 END, :e)
             ON CONFLICT (template_id, document_id) DO UPDATE SET
-                attempts = COALESCE(template_extractions.attempts, 0) + 1, error = EXCLUDED.error,
+                attempts = CASE WHEN :all THEN GREATEST(COALESCE(template_extractions.attempts, 0), :max)
+                                ELSE COALESCE(template_extractions.attempts, 0) + 1 END, error = EXCLUDED.error,
                 state = CASE WHEN template_extractions.state = 'done' THEN 'done' ELSE 'failed' END
-        """), {"t": template_id, "d": doc_id, "sha": sha, "e": error[:500]})
+        """), {"t": template_id, "d": doc_id, "sha": sha, "e": error[:500], "all": bool(spend_all), "max": _MAX_ATTEMPTS})
 
 
 def _to_read(papers: list[dict], include_stale: bool) -> list[dict]:
@@ -823,7 +985,7 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
                 _save(template_id, int(row["id"]), sha, result)
                 count("done")
             except Exception as e:                           # noqa: BLE001 - one paper never stops the run
-                if is_transient_llm_error(e) and not isinstance(e, LLMTruncated):
+                if is_transient_llm_error(e) and not isinstance(e, (LLMTruncated, TemplateAnswerCut)):
                     watch.failure(e)
                     _pause_after_llm_error(e)
                     count("transient")
@@ -831,9 +993,8 @@ def _run(scenario_id: str, template_id: int, max_articles: int, include_stale: b
                                    "(transient: no attempt charged)")
                     return
                 watch.success()
-                why = ("the answer was longer than the ceiling: fewer columns, or one row per finding for "
-                       "fewer sheets" if isinstance(e, LLMTruncated) else f"{type(e).__name__}: {e}")
-                _charge(template_id, int(row["id"]), sha, redact_keys(why))
+                why = str(e) if isinstance(e, TemplateAnswerCut) else f"{type(e).__name__}: {e}"
+                _charge(template_id, int(row["id"]), sha, redact_keys(why), spend_all=isinstance(e, TemplateAnswerCut))
                 count("failed")
                 logger.warning(f"template extraction {scenario_id} article {row.get('id')}: {redact_keys(e)}")
 
@@ -1042,7 +1203,9 @@ def build_filled_workbook(t: dict, papers: list[dict]) -> bytes:
         ws = wb[sh["name"]]
         fields = sh.get("fields") or []
         cols = [column_index_from_string(f["col"]) for f in fields]
-        r = _first_free_row(ws, int(sh.get("first_data_row") or 2), cols)
+        free = _free_rows(ws, int(sh.get("header_row") or 1) + 1, cols)
+        r = next(free)
+        last_written = 0
         for p in read:
             rec = {**p, **recs.get(int(p["id"]), {})}
             rows = ((p["_ext"].get("rows") or {}).get(sheet_key(i))) or []
@@ -1060,7 +1223,9 @@ def build_filled_workbook(t: dict, papers: list[dict]) -> bytes:
                                          "Y" if cell.get("quote_found") else "N", cell.get("where"),
                                          "" if cell.get("on_list", True) else "N",
                                          "full text" if p["_ext"].get("source") == "fulltext" else "abstract"])
-                r += 1
+                last_written = r
+                r = next(free)
+        _stretch_filter(ws, last_written)
     ev = wb.create_sheet(_free_title(wb, "LiteRev evidence"))
     _put_rows(ev, 1, [["Sheet", "Row", "Article ID", "Column", "Value", "Quote", "Quote found in the paper (Y/N)",
                        "Where in the paper", "One of the allowed values (N when not)", "Read from"], *evidence])
@@ -1081,6 +1246,22 @@ def build_filled_workbook(t: dict, papers: list[dict]) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _stretch_filter(ws, last_row: int) -> None:
+    """The sheet's filter reaches the last row written: rows under its old end would not be
+    filtered or sorted with the others."""
+    from openpyxl.utils.cell import range_boundaries
+    ref = getattr(ws.auto_filter, "ref", None)
+    if not ref or not last_row:
+        return
+    try:
+        min_col, min_row, max_col, max_row = range_boundaries(ref)
+    except ValueError:
+        return
+    if last_row > max_row:
+        from openpyxl.utils import get_column_letter
+        ws.auto_filter.ref = f"{get_column_letter(min_col)}{min_row}:{get_column_letter(max_col)}{last_row}"
 
 
 def _put_rows(ws, first: int, lines: list[list[Any]]) -> None:

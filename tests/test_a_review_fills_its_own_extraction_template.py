@@ -82,6 +82,80 @@ def template_bytes() -> bytes:
     return buf.getvalue()
 
 
+def ref_template_bytes() -> bytes:
+    """A workbook shaped like the partners' One Health templates: a dictionary sheet describing
+    the columns of the others, in sections; a REF sheet of one row per paper whose "reference" is
+    a DOI; covariate sheets carrying only the paper's ID; a threaded comment; a stray cell far
+    below a table; a filter that stops at row 20."""
+    from openpyxl import Workbook
+    from openpyxl.comments import Comment
+    wb = Workbook()
+    notes = wb.active
+    notes.title = "NOTES_how to fill in"
+    for row in (["REF_sheet", "Short name", "description of the content", "type of variable", "notes"],
+                ["ID", "ID", "Paper identifier", "Text", "reviewer initials and a number"],
+                ["reference", "ref", "DOI of the article", "DOI", "DOI or web link"],
+                ["Number of cases", "cases", "", "Number", ""],
+                [None], ["HUMAN_COV"],
+                ["ID", "", "Paper identifier", "Text", "can be repeated"],
+                ["COVARIATE_hum", "cov_hum", "name of the covariate from the paper", "Text", ""],
+                ["Value_hum", "val_hum", "value of the covariate (proportion, OR...)", "Number", "unit of measure"]):
+        notes.append(row)
+    ref = wb.create_sheet("REF")
+    ref.append(["ID", "first author name", "reference", "year of publication", "Number of cases",
+                "Mathematical model (Y/N)", "Model type"])
+    ref["G1"].comment = Comment("[Threaded comment]\n\nYour version of Excel allows you to read this threaded "
+                                "comment; however, any edits to it will get removed.\n\nComment:\n    "
+                                "statistical or mechanistic (SIR)", "ISS")
+    hum = wb.create_sheet("HUMAN_COV_EXP")
+    hum.append(["ID", "DISEASE", "COVARIATE_hum", "Value_hum", "SEX"])
+    hum.auto_filter.ref = "A1:E20"
+    hum["E5000"] = "v"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_a_template_with_a_dictionary_sheet_and_covariate_sheets_is_read_as_its_authors_mean_it():
+    spec = T.parse_template(ref_template_bytes(), "EXP.xlsx")
+    assert [(s["name"], s["include"], s["rows_per_paper"]) for s in spec["sheets"]] == [
+        ("NOTES_how to fill in", False, "one"), ("REF", True, "one"), ("HUMAN_COV_EXP", True, "many")], \
+        "the dictionary is left out; a sheet with only the paper's ID holds one row per covariate"
+    assert _field(spec, "REF", "C")["role"] == "record:doi", "their reference is a DOI, as the dictionary says"
+    assert _field(spec, "REF", "E")["type"] == "number" and _field(spec, "REF", "E")["role"] == "extract"
+    assert _field(spec, "REF", "F")["options"] == ["Y", "N"]
+    assert _field(spec, "REF", "G")["description"] == "statistical or mechanistic (SIR)", "Excel's notice taken off"
+    value = _field(spec, "HUMAN_COV_EXP", "D")
+    assert value["type"] == "number" and value["description"].startswith("value of the covariate")
+    assert "Note: unit of measure" in value["description"]
+    assert _field(spec, "HUMAN_COV_EXP", "A")["description"].endswith("can be repeated"), "the section's own entry"
+
+
+def test_rows_are_written_around_what_the_sheet_holds_and_the_filter_follows():
+    from openpyxl import load_workbook
+    spec = T.parse_template(ref_template_bytes(), "EXP.xlsx")
+    papers = []
+    for i in range(30):
+        papers.append({"id": 100 + i, "title": "t", "year": 2024, "authors": "Rossi M", "_state": "done",
+                       "_ext": {"source": "abstract", "rows": {"S2": [{"E": {"value": 3, "quote": "q",
+                                                                              "quote_found": True}}],
+                                                               "S3": [{"C": {"value": "age", "quote": "q",
+                                                                             "quote_found": True}}]}}})
+    t = {"file": ref_template_bytes(), "filename": "EXP.xlsx", "spec": spec}
+    import api.extraction_templates as TT
+    original = TT._record_rows
+    TT._record_rows = lambda ids: {i: {"id": i, "doi": f"10.1/{i}", "authors": "Rossi M", "year": 2024} for i in ids}
+    try:
+        wb = load_workbook(io.BytesIO(T.build_filled_workbook(t, papers)))
+    finally:
+        TT._record_rows = original
+    hum = wb["HUMAN_COV_EXP"]
+    assert hum["A2"].value == "LR100" and hum["C2"].value == "age" and hum["A31"].value == "LR129"
+    assert hum["E5000"].value == "v", "a cell far below the table is never overwritten"
+    assert hum.auto_filter.ref == "A1:E31", "the filter reaches the last row written"
+    assert wb["REF"]["C2"].value == "10.1/100" and wb["REF"]["E2"].value == 3
+
+
 def _field(spec, sheet, col):
     sh = next(s for s in spec["sheets"] if s["name"] == sheet)
     return next(f for f in sh["fields"] if f["col"] == col)
@@ -367,6 +441,30 @@ def test_a_failed_paper_is_charged_and_given_up_after_three(client, seeded, monk
     assert rows["papers"][0]["error"].startswith("JSONDecodeError")
     client.post(f"/user-scenarios/{SID}/extraction-template/run?retry_given_up=true", headers=KEY)
     _wait()
+
+
+def test_an_answer_cut_is_asked_shorter_once_then_given_up(client, seeded, monkeypatch):
+    asked: list[str] = []
+
+    def create(**kw):
+        asked.append(kw["messages"][0]["content"])
+        cut = len(asked) % 2 == 1 or len(asked) > 2              # the first cut, the second whole; then always cut
+        msg = types.SimpleNamespace(content='{"sheets": {}}')
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="length" if cut else "stop")])
+    fake = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+    monkeypatch.setattr(T, "_llm_client", lambda: fake)
+    monkeypatch.setattr(T, "extraction_workers", lambda: 1)
+    assert _upload(client).status_code == 200
+    client.post(f"/user-scenarios/{SID}/extraction-template/run?max_articles=1", headers=KEY)
+    _wait()
+    assert len(asked) == 2 and "WAS CUT OFF" in asked[1] and "WAS CUT OFF" not in asked[0]
+    papers = client.get(f"/user-scenarios/{SID}/extraction-template/papers?state=done", headers=KEY).json()
+    assert papers["total"] == 1
+    client.post(f"/user-scenarios/{SID}/extraction-template/run?max_articles=1", headers=KEY)
+    _wait()
+    assert len(asked) == 4, "cut, then cut again asked shorter"
+    c = client.get(f"/user-scenarios/{SID}/extraction-template", headers=KEY).json()["counts"]
+    assert c["given_up"] == 1, "an answer cut twice is given up at once: a third call would pay the same cut"
 
 
 def test_the_template_routes_refuse_what_they_do_not_know(client, seeded, model):
