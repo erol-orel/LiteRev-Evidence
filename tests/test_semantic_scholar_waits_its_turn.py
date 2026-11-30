@@ -74,7 +74,7 @@ def test_the_full_text_lookup_waits_its_turn(paced, monkeypatch):
     from api import pipeline as P
     calls: list[tuple[str, dict]] = []
 
-    def fake_get(url, params=None, timeout=20, headers=None):
+    def fake_get(url, params=None, timeout=20, headers=None, **_kw):
         calls.append((str(url), dict(headers or {})))
         return None
     patch_app(monkeypatch, "_ft_get", fake_get)

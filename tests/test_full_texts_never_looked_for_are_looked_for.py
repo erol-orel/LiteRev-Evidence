@@ -76,12 +76,19 @@ def seeded(db_conn, monkeypatch):
         _clean(cur)
 
 
+class _Asked(list):
+    """The papers a pass asked for, in order, and the workers of each download."""
+    workers: list
+
+
 @pytest.fixture()
 def network(monkeypatch):
     """The download stubbed: the papers asked are recorded, and ours get their outcome (none found)."""
-    asked: list[int] = []
+    asked = _Asked()
+    asked.workers = []
 
-    def fake(rows, progress=None, retry_recent=False):
+    def fake(rows, progress=None, retry_recent=False, workers=None):
+        asked.workers.append(workers)
         ids = [int(r["id"]) for r in rows]
         asked.extend(ids)
         mine = [i for i in ids if i in PAPERS]
@@ -108,6 +115,8 @@ def test_the_relevant_papers_never_looked_for_are_looked_for(seeded, network):
     mine = sorted(i for i in network if i in PAPERS)
     assert mine == [9701, 9705], "relevant and never looked for, in a review whose pipeline runs and is idle"
     assert got["asked"] >= 2 and got["started"] == 0
+    assert network.workers == [P.FULLTEXT_BACKFILL_WORKERS] == [10], "one download for every review, ten at once"
+    assert P.FULLTEXT_BACKFILL_PER_PASS == 500
     # Looked for once: the next pass has nothing of ours left.
     network.clear()
     P.backfill_never_looked_fulltexts(force=True, wait=True)

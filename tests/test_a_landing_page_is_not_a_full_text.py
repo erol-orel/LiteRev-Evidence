@@ -319,7 +319,7 @@ def _cascade(monkeypatch, links: dict, answers=None) -> list:
     read: list = []
     answers = answers or {}
 
-    def _get(url, params=None, timeout=20, headers=None):
+    def _get(url, params=None, timeout=20, headers=None, **_kw):
         for key, ans in answers.items():
             if key in str(url):
                 return ans

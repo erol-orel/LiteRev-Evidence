@@ -87,7 +87,7 @@ def test_the_full_text_download_sends_the_semantic_scholar_and_openalex_keys(mon
     monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "s2-test-key-0123456789")
     calls: list[tuple[str, dict, dict]] = []
 
-    def fake_get(url, params=None, timeout=20, headers=None):
+    def fake_get(url, params=None, timeout=20, headers=None, **_kw):
         calls.append((str(url), dict(params or {}), dict(headers or {})))
         return None
 
