@@ -301,8 +301,23 @@ export function scheduledSummary(today: Record<string, number> | null | undefine
     .join(" · ");
 }
 
+/** An external source the background worker watches (CORE): its state, since when, its own words. */
+export interface WatchedSource {
+  source: string;
+  state: "up" | "limited" | "down" | "no_key";
+  since: string | null;
+  checked_at: string | null;
+  last_ok_at: string | null;
+  last_http: number | null;
+  last_said: string | null;
+  last_ms: number | null;
+  alerted_at: string | null;
+}
+
 export interface MonitorPayload {
   generated_at: string;
+  /** Absent from a server before 30 November 2026. */
+  sources?: WatchedSource[];
   /** Absent from a server before delivery 1. */
   scheduled?: ScheduledOverview;
   spend: MonitorSpend;

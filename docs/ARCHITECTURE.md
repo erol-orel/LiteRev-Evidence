@@ -400,7 +400,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 65 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 66 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -473,6 +473,7 @@ erDiagram
 > | `situation_report` | `api/schema_boot.py` |
 > | `situation_report_scenarios` | `api/schema_boot.py` |
 > | `source_fetch_cursor` | `api/schema_boot.py` |
+> | `source_health` | `api/schema_boot.py` |
 > | `source_query_cache` | `api/schema_boot.py` |
 > | `template_extractions` | `api/schema_boot.py` |
 > | `user_scenario_folders` | `api/scenarios.py` |
@@ -609,7 +610,7 @@ for the scripts, tools and tests.
 | `schema_boot` | the startup DDL (`STARTUP_SCHEMA`, every table and column a request reads), the performance indexes, `startup_event` (run by the app's lifespan) and the background enrichment worker |
 | `system` | `/health`, `/llm-usage`, `/llm-selftest` |
 | `search` | Boolean parsing and SQL, lexical matching, multi-facet corpus membership, PRISMA identification figures, duplicate SQL, search strategy, scoring question and facet preview, `FEDERATION_SOURCES` |
-| `sources` | live fetchers and parsers of the literature sources, federated search, the live panel, `_ingest_doc_direct`, `/sources/health`, `/search/limits`, `openalex_params` |
+| `sources` | live fetchers and parsers of the literature sources, federated search, the live panel, `_ingest_doc_direct`, `/sources/health`, `/search/limits`, `openalex_params`, CORE watched by the worker (`watch_core`, table `source_health`, an email when it is down for hours) |
 | `corpus` | corpus and full-text statistics, the year bounds of the library (`/corpus/year-bounds`), maintenance, embed-pending, deduplication status |
 | `fulltext_check` | is a downloaded text the paper: the checks run before any text is stored, and the relabelling of the landing pages stored before (`/admin/fulltext/flag-refused`) |
 | `enrichment` | batch PICO / metadata / full-text enrichment, the main-finding pass, and their status |

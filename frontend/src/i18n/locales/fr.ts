@@ -141,6 +141,14 @@ export const fr = {
       threads: "{n} threads",
       commit: "Version {commit}",
     },
+    sources: {
+      title: "Sources surveillées",
+      state: { up: "répond", limited: "le budget de notre clé est épuisé", down: "ne répond pas", no_key: "pas de clé : non interrogée" },
+      since: "depuis {when}",
+      checked: "vérifiée {when}",
+      lastOk: "dernière réponse {when}",
+      emailed: "propriétaire averti par email {when}",
+    },
     scheduled: {
       title: "Tâches du jour",
       off: "Le planning ne tourne pas sur ce serveur (le worker de fond ou le planning est éteint) : rien ne part de lui-même.",

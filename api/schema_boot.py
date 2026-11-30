@@ -2082,6 +2082,16 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
     except Exception as _sje:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG tâches du jour: {_sje}")
 
+    # ── 0 quater. CORE, WATCHED ───────────────────────────────────────────────
+    # One cheap search an hour (CORE_WATCH_EVERY_S), with or without an OpenAI key: its state in
+    # `source_health`, and the owner told by email of an outage that lasts and of its end
+    # (api/sources.py, `watch_core`).
+    try:
+        from .sources import watch_core  # lazy: sources is loaded after this module
+        _did["core_watch"] = (watch_core() or {}).get("state")
+    except Exception as _cwe:                     # noqa: BLE001 - never blocking
+        logger.warning(f"BG CORE watch: {_cwe}")
+
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         _did["pico"] = "no_openai_key"
@@ -3983,6 +3993,28 @@ def _ensure_extraction_template_tables() -> None:
     ], "_ensure_extraction_template_tables")
 
 
+def _ensure_source_health_table() -> None:
+    """What the background worker last saw of an external source it watches (api/sources.py,
+    `watch_core`): one row per source, its state (`up`, `down`, `no_key`) and since when, its
+    last check and last answer, the source's own words when it refused (CORE: "Azure search
+    failed with status code: 503"), and whether the owner was told of the outage under way."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS source_health (
+                source          VARCHAR(40) PRIMARY KEY,
+                state           VARCHAR(16) NOT NULL,
+                since           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                checked_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_ok_at      TIMESTAMPTZ,
+                last_http       INTEGER,
+                last_said       TEXT,
+                last_ms         INTEGER,
+                alerted_at      TIMESTAMPTZ
+            )
+        """,
+    ], "_ensure_source_health_table")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Le DDL de démarrage, dans l'ordre
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4021,6 +4053,7 @@ STARTUP_SCHEMA = (
     _ensure_scheduled_job_tables,
     _ensure_forecast_tables,
     _ensure_extraction_template_tables,
+    _ensure_source_health_table,
 )
 
 

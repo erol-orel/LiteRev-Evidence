@@ -85,6 +85,12 @@ and the interface says how many articles they draw.
   `redact_keys` (`api/core.py`) before it is logged or stored. Without the key, OpenAlex
   draws on a small daily budget shared by the server's IP address and answers 429
   "Insufficient budget" once it is spent, until midnight UTC.
+- `CORE_API_KEY` (CORE, the search source and the full-text step) is written into the canonical
+  file by the deploy job from the GitHub environment "production" (secret `CORE_API_KEY` or
+  `CORE_KEY`), and was copied there once from `/opt/literev-api/secrets.env`, where it lived
+  alone. CORE is watched: `GET /sources/health` and the owner's monitor say its state in its own
+  words, and `SOURCES_WATCH_EMAIL` (a variable of that environment) is emailed when it has been
+  down for hours. Runbook, "CORE, once and for all".
 - `ADMIN_API_KEY` (the owner's live monitor and limits, opened in the app with `#admin`) is
   a secret of the GitHub environment "production", written by the deploy job the same way;
   unset or shorter than 32 characters, `/admin/monitor` and `/admin/limits` answer 404. A limit changed
