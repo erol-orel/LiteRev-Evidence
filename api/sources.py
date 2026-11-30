@@ -1658,6 +1658,150 @@ def search_limits() -> dict[str, Any]:
     }
 
 
+# ── CORE, watched (30 November 2026) ─────────────────────────────────────────
+# CORE failed for months in ways nobody saw until a search or a backfill came out thin:
+# timeouts, 429s, and from November HTTP 500 to every request ("Azure search failed with
+# status code: 503", its search backend out of capacity, even for the example of its own
+# documentation). Nothing on our side makes CORE answer; what we can do is know at once,
+# in its own words, and never let it slow or hold anything (api/pipeline.py: the breaker of the
+# full-text step, one try in a search while it is down). The background worker makes one cheap
+# search an hour with the server's key, keeps CORE's state in `source_health`, and emails
+# SOURCES_WATCH_EMAIL when an outage has lasted CORE_WATCH_ALERT_AFTER_H hours, then when CORE
+# is back. /sources/health and the owner's monitor show it.
+
+#: The pause between two checks of CORE, in seconds, and the hours an outage lasts before the
+#: owner is told by email.
+CORE_WATCH_EVERY_S = int(os.getenv("CORE_WATCH_EVERY_S", "0") or 0) or 3600
+CORE_WATCH_ALERT_AFTER_H = float(os.getenv("CORE_WATCH_ALERT_AFTER_H", "0") or 0) or 6.0
+#: The search a check makes: one word, one record, the cheapest call CORE has (one token).
+CORE_WATCH_QUERY = "influenza"
+CORE_SEARCH_URL = "https://api.core.ac.uk/v3/search/works"
+#: up: it answered; limited: our key's budget is spent (429); down: no answer, or a refusal
+#: that is CORE's (5xx); no_key: CORE_API_KEY is not set, CORE is not queried at all.
+SOURCE_STATES = ("up", "limited", "down", "no_key")
+_core_watch_last = [0.0]
+
+
+def probe_core(timeout: float = 15.0) -> dict[str, Any]:
+    """One search on CORE with the server's key: its state (SOURCE_STATES), status, time and
+    what CORE said (its hit count, or its own error text, the key masked). Never raises."""
+    import time as _t
+    import requests as _req
+    key = (os.getenv("CORE_API_KEY") or "").strip()
+    if not key:
+        return {"state": "no_key", "http": None, "ms": None, "said": "CORE_API_KEY is not set: CORE is not queried"}
+    t0 = _t.monotonic()
+    try:
+        r = _req.get(CORE_SEARCH_URL, params={"q": CORE_WATCH_QUERY, "limit": 1},
+                     headers={"Authorization": f"Bearer {key}", "User-Agent": "LiteRev-Evidence/1.0"}, timeout=timeout)
+    except Exception as e:                                   # noqa: BLE001 - a silence is a state
+        return {"state": "down", "http": None, "ms": round((_t.monotonic() - t0) * 1000),
+                "said": redact_keys(f"{type(e).__name__}: {e}")[:200]}
+    ms = round((_t.monotonic() - t0) * 1000)
+    if r.status_code == 200:
+        try:
+            hits = (r.json() or {}).get("totalHits")
+        except ValueError:
+            hits = None
+        return {"state": "up", "http": 200, "ms": ms, "said": f"{hits} records for {CORE_WATCH_QUERY!r}"}
+    from .pipeline import core_error_text  # lazy: pipeline is loaded after this module
+    return {"state": "limited" if r.status_code == 429 else "down", "http": r.status_code, "ms": ms,
+            "said": core_error_text(r)}
+
+
+def _core_paused_now() -> bool:
+    from .pipeline import core_paused  # lazy: pipeline is loaded after this module
+    return core_paused()
+
+
+def source_health_rows() -> list[dict[str, Any]]:
+    """What the worker last saw of each watched source, for /sources/health and the monitor."""
+    try:
+        with engine.connect() as c:
+            rows = c.execute(text("SELECT source, state, since, checked_at, last_ok_at, last_http, last_said, "
+                                  "last_ms, alerted_at FROM source_health ORDER BY source")).mappings().all()
+    except Exception as e:                                   # noqa: BLE001 - before the table exists
+        logger.warning(f"source_health: {e}")
+        return []
+    iso = (lambda v: v.isoformat() if v is not None else None)
+    return [{**dict(r), **{k: iso(r[k]) for k in ("since", "checked_at", "last_ok_at", "alerted_at")}} for r in rows]
+
+
+def _core_watch_mail(kind: str, row: dict[str, Any]) -> bool:
+    """The owner told of CORE's outage (`kind` "down") or of its end ("up"), at
+    SOURCES_WATCH_EMAIL, when it and SMTP_HOST are set. True when sent."""
+    to = (os.getenv("SOURCES_WATCH_EMAIL") or "").strip()
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    if not to or not host:
+        return False
+    from .alerts import _send_email_smtp  # lazy: alerts is loaded after this module
+    if kind == "down":
+        subject = "LiteRev: CORE has not answered for hours"
+        body = (f"CORE has not answered LiteRev since {row['since']} (last check {row['checked_at']}).\n\n"
+                f"What CORE said: {row.get('last_said') or 'nothing (no answer)'}\n\n"
+                "LiteRev goes on without it: searches try CORE once and name it as failed on their PRISMA card, "
+                "and the full-text step does not wait for it. Nothing to do on our side; if it lasts, CORE's "
+                "support is theteam@core.science. Another email will say when CORE answers again.")
+    else:
+        subject = "LiteRev: CORE answers again"
+        body = (f"CORE answers LiteRev again (since {row['since']}). The searches made during the outage did not "
+                "read CORE: run them again from their card if CORE's records matter to them.")
+    html = "".join(f"<p>{line}</p>" for line in body.split("\n\n"))
+    try:
+        _send_email_smtp(host, os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASS", ""), to, subject, html, body)
+        return True
+    except Exception as e:                                   # noqa: BLE001 - logged, tried again next check
+        logger.warning(f"CORE watch: the email could not be sent: {redact_keys(e)}")
+        return False
+
+
+def watch_core(force: bool = False, probe=None) -> dict[str, Any]:
+    """One check of CORE by the background worker, at most once every CORE_WATCH_EVERY_S
+    (`force`: the tests; `probe`: a stand-in for `probe_core`). Writes its state to
+    `source_health`, keeps since when it holds, and tells the owner once of an outage that has
+    lasted CORE_WATCH_ALERT_AFTER_H hours, then once of its end. Never raises."""
+    import time as _t
+    from datetime import datetime as _dt, timezone as _tz
+    if not force and _t.monotonic() - _core_watch_last[0] < CORE_WATCH_EVERY_S and _core_watch_last[0]:
+        return {}
+    _core_watch_last[0] = _t.monotonic()
+    try:
+        p = (probe or probe_core)()
+        now = _dt.now(_tz.utc)
+        with engine.connect() as c:
+            old = c.execute(text("SELECT state, since, alerted_at FROM source_health WHERE source = 'core'")).mappings().first()
+        state = p["state"]
+        since = old["since"] if old and old["state"] == state else now
+        alerted_at = old["alerted_at"] if old else None
+        row = {"state": state, "since": since.isoformat(), "checked_at": now.isoformat(), "last_said": p.get("said")}
+        mailed = None
+        if state == "down" and alerted_at is None and (now - since).total_seconds() >= CORE_WATCH_ALERT_AFTER_H * 3600:
+            if _core_watch_mail("down", row):
+                alerted_at, mailed = now, "down"
+        elif state == "up" and alerted_at is not None:
+            if _core_watch_mail("up", row):
+                mailed = "up"
+            alerted_at = None
+        with engine.begin() as c:
+            c.execute(text("""
+                INSERT INTO source_health (source, state, since, checked_at, last_ok_at, last_http, last_said, last_ms,
+                                           alerted_at)
+                VALUES ('core', :st, :since, :now, :ok_at, :http, :said, :ms, :alerted)
+                ON CONFLICT (source) DO UPDATE SET state = EXCLUDED.state, since = EXCLUDED.since,
+                    checked_at = EXCLUDED.checked_at,
+                    last_ok_at = COALESCE(EXCLUDED.last_ok_at, source_health.last_ok_at),
+                    last_http = EXCLUDED.last_http, last_said = EXCLUDED.last_said, last_ms = EXCLUDED.last_ms,
+                    alerted_at = EXCLUDED.alerted_at
+            """), {"st": state, "since": since, "now": now, "ok_at": now if state == "up" else None, "http": p.get("http"),
+                   "said": (p.get("said") or "")[:500], "ms": p.get("ms"), "alerted": alerted_at})
+        if old is None or old["state"] != state:
+            logger.info(f"CORE watch: {state} ({p.get('said')})")
+        return {"state": state, "mailed": mailed}
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"CORE watch: {redact_keys(e)}")
+        return {}
+
+
 @app.get("/sources/health")
 def sources_health(query: str = Query("cardiac arrest", max_length=300),
                    timeout: int = Query(12, ge=1, le=30), raw: bool = False,
@@ -1797,8 +1941,19 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
     results.sort(key=lambda r: r["source"])
     # Les fetchers de la fédération que ce diagnostic NE sonde PAS. Les nommer dans la
     # réponse évite de lire « 6 joignables sur 6 » comme « toute la fédération est saine ».
-    not_probed = [s for s in ("Semantic Scholar", "DOAJ", "ClinicalTrials.gov", "CORE", "arXiv")
-                  if not (raw and s == "DOAJ")]
+    # CORE, probed with the server's key (one token): its own error text is relayed, the key
+    # masked and bounded, because it is what tells CORE's outage ("Azure search failed with
+    # status code: 503") from a query it refused.
+    # Without its key CORE is not queried at all, by the search either: not probed, and
+    # `config.core_api_key` says why.
+    _core = probe_core(timeout=float(timeout))
+    if _core["state"] != "no_key":
+        results.append({"source": "CORE", "ok": _core["state"] == "up", "http": _core["http"],
+                        "latency_ms": _core["ms"], "count": None,
+                        "error": None if _core["state"] == "up" else f"{_core['state']}: {_core['said']}"})
+        results.sort(key=lambda r: r["source"])
+    not_probed = [s for s in ("Semantic Scholar", "DOAJ", "ClinicalTrials.gov", "arXiv")
+                  + (("CORE",) if _core["state"] == "no_key" else ()) if not (raw and s == "DOAJ")]
     return {
         "query": query,
         "checked_at": _dtm.now(_tz.utc).isoformat(),
@@ -1814,6 +1969,10 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
             f"{len(results)} sondes ; sources de la recherche non testées par cet endpoint : "
             f"{', '.join(not_probed) or 'aucune'}."
         ),
+        # What the background worker saw of the sources it watches, hour after hour
+        # (`watch_core`), and whether the full-text step leaves CORE out at this moment.
+        "watched": source_health_rows(),
+        "core_left_out_of_full_texts": _core_paused_now(),
         "config": {
             "ncbi_api_key": bool(os.getenv("NCBI_API_KEY")),
             "openai_api_key": bool(os.getenv("OPENAI_API_KEY")),

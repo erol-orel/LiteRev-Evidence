@@ -37,6 +37,7 @@ import {
   type MonitorProcess,
   type ScheduledOverview,
   type SettingValue,
+  type WatchedSource,
 } from "../lib/adminMonitor";
 import { isAdminPause, pauseReasonText } from "../lib/llmPause";
 import { LimitsSection, SettingRow } from "./AdminLimits";
@@ -119,6 +120,31 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
 /** The jobs the API runs once a day by itself (the living review, the model monitor, the alert
  *  digests): each job's hour, today's runs, its last and next run, and the recent failures.
  *  Times in Geneva, the schedule's zone. */
+/** The sources the worker watches: CORE's state, since when, and what it last said. */
+export function WatchedSources({ rows }: { rows: WatchedSource[] }) {
+  const { t, lang } = useI18n();
+  const W = (k: string) => t(`admin.sources.${k}`);
+  const when = (iso: string | null) => (iso ? `${formatDay(iso, lang)} ${formatClock(iso, lang)}` : "-");
+  const tone = (state: string) => (state === "up" ? "text-emerald-300" : state === "limited" ? "text-amber-300" : "text-rose-300");
+  return (
+    <ul className="space-y-1.5 text-[11px]" data-testid="admin-sources">
+      {rows.map((r) => (
+        <li key={r.source}>
+          <span className="font-semibold uppercase text-white/90">{r.source}</span>{" "}
+          <span className={tone(r.state)}>{W(`state.${r.state}`)}</span>{" "}
+          <span className="text-muted">{W("since").replace("{when}", when(r.since))}</span>
+          <span className="text-muted"> · {W("checked").replace("{when}", when(r.checked_at))}</span>
+          {r.state !== "up" && r.last_ok_at && (
+            <span className="text-muted"> · {W("lastOk").replace("{when}", when(r.last_ok_at))}</span>
+          )}
+          {r.alerted_at && <span className="text-muted"> · {W("emailed").replace("{when}", when(r.alerted_at))}</span>}
+          {r.last_said && <p className="break-words text-white/70">{r.last_said}</p>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function ScheduledJobs({ s }: { s: ScheduledOverview }) {
   const { t, lang } = useI18n();
   const S = (k: string) => t(`admin.scheduled.${k}`);
@@ -647,6 +673,12 @@ export function AdminMonitor() {
           {data?.scheduled && (
             <Section title={A("scheduled.title")}>
               <ScheduledJobs s={data.scheduled} />
+            </Section>
+          )}
+
+          {data?.sources && data.sources.length > 0 && (
+            <Section title={A("sources.title")}>
+              <WatchedSources rows={data.sources} />
             </Section>
           )}
 

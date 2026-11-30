@@ -599,7 +599,7 @@ env audit (names and fingerprints only):
 |---|---|
 | `/etc/literev-api.env` | `DB_URL`, `OPENAI_API_KEY`, `WRITE_API_KEY`, `CDS_API_KEY`, `COHERE_API_KEY`, `NCBI_API_KEY`, `RELIEFWEB_APPNAME`, `LIVE_MAX_PER_SOURCE` and `POPULATE_FEDERATION_BUDGET` (moved there by the deploy of #353), and `SEMANTIC_SCHOLAR_API_KEY` and `OPENALEX_API_KEY` once the deploy finds them |
 | `/opt/literev-api/.env` | `OPEN_API_KEY` (an OpenAI key under a misspelt name, read by nothing) |
-| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` and the mail settings |
+| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings, which the API still reads from here only: do not delete this file before they are moved too |
 
 GitHub holds the keys that reach the server through a workflow:
 
@@ -1305,9 +1305,48 @@ answer leave CORE out for `CORE_BREAKER_PAUSE_S` (900 s), then it is asked again
 closes it. Its log line: `CORE's API did not answer N calls in a row: the full-text step leaves
 it out for 15 min`. A paper CORE could not be asked about keeps `core_api:paused` among its
 reasons, an unanswered one: it waits and is asked again (two spaced errors settle it), never
-read from its abstract on CORE's silence. The search's CORE source is not affected. To see what
-CORE answers the key: a probe with the key read from `/opt/literev-api/secrets.env`, status and
-time only.
+read from its abstract on CORE's silence. To see what CORE answers: `GET /sources/health` (below).
+
+**CORE, once and for all (30 November 2026).** CORE failed for months in ways nobody saw until a
+search or a backfill came out thin. What was found, looking everywhere:
+
+- *CORE's outage is CORE's.* From November its API answered HTTP 500 to every request, with our
+  key or without, even the example of its own documentation; its body says why: `Azure search
+  failed with status code: 503 ... Reduce the rate of requests, or adjust the number of
+  replicas/partitions`, its search backend out of capacity. Nothing we send causes it and no code
+  of ours makes CORE answer. A 500 can also be a query CORE's backend refused (`... status
+  code: 400`): the source's error now carries CORE's own words (`core_error_text`), so the two read
+  apart on the PRISMA card. Support: theteam@core.science; a lost key is restored from
+  core.ac.uk/services/api.
+- *CORE's retry time was never read.* It names an instant in `X-RateLimit-Retry-After`
+  ("2026-11-30T12:49:42+0000"), not seconds in `Retry-After`: every refusal was waited out by a
+  guess. `retry_after_seconds` reads all three forms, for every source.
+- *A CORE 429 was taken for an anonymous one* (`wait_out_rate_limit` without `keyed`): it waited
+  2, 4, 6 s and its message said "a key would raise it" although the call carried the key. Keyed
+  now, waited as CORE says.
+- *Paging past 10,000.* The per-source cap is 20,000 records; CORE pages by `offset` up to 10,000
+  a query only, so a strategy with more hits ended the whole source in `error` after 10,000
+  records read. Capped at `CORE_OFFSET_MAX`; the total CORE announced says what was left.
+- *The budget.* A registered key has 1,000 tokens a day (5,000 for academic use), a search 3 to 5,
+  a DOI lookup 1 or 2: a full-text backfill asking CORE for every paper would spend the
+  searches' day. Below `CORE_FULLTEXT_RESERVE` (0.5) of CORE's window, the full-text step leaves
+  CORE out until the instant CORE names (`_core_budget_note`).
+- *While CORE is left out*, its silence no longer holds a paper with a DOI that every other
+  service answered for (`core_silence_ignored`): it is settled, read from its full text found
+  elsewhere or from its abstract, instead of waiting six hours and only in reviews that had run
+  an extraction. A CORE record, or a paper without a DOI, still waits: only CORE holds its text.
+  A search tries CORE once while it is known down, instead of a minute of retries.
+- *The key lived in the wrong file.* `CORE_API_KEY` was only in `/opt/literev-api/secrets.env`,
+  read last and described above as stale copies: a cleanup would have switched CORE off without
+  a word (the source `skipped: no_api_key`). The deploy job copies it once to the canonical file,
+  and writes it from the GitHub environment "production" (secret `CORE_API_KEY` or `CORE_KEY`)
+  when one is set there.
+- *Nobody watched it.* `/sources/health` did not probe CORE. It now does, with CORE's own words,
+  and the background worker checks CORE once an hour (`sources.watch_core`, one token): its
+  state (`up`, `limited`, `down`, `no_key`) and since when in the table `source_health`, shown by
+  `/sources/health` (`watched`) and the owner's monitor (`sources`). An outage that lasts
+  `CORE_WATCH_ALERT_AFTER_H` (6) hours is emailed once to `SOURCES_WATCH_EMAIL` (a variable of the
+  GitHub environment "production", written by the deploy; needs `SMTP_HOST`), and its end once.
 
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run

@@ -245,6 +245,16 @@ jobs:
           O1_OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           O2_OPENALEX_KEY: ${{ secrets.OPENALEX_KEY }}
           O3_OPENALEX_API_KEY_VAR: ${{ vars.OPENALEX_API_KEY }}
+          # CORE's key (the search source and the full-text step): it lived only in
+          # /opt/literev-api/secrets.env, a file of stale copies the API reads last, where a
+          # cleanup would have switched CORE off without a word. Moved to the canonical file
+          # once (below); set here, a new or restored key reaches the server with the deploy.
+          R1_CORE_API_KEY: ${{ secrets.CORE_API_KEY }}
+          R2_CORE_KEY: ${{ secrets.CORE_KEY }}
+          R3_CORE_API_KEY_VAR: ${{ vars.CORE_API_KEY }}
+          # Who is told by email when CORE has been down for hours, and when it is back
+          # (api/sources.py, `watch_core`): an address, kept as a variable.
+          W1_SOURCES_WATCH_EMAIL_VAR: ${{ vars.SOURCES_WATCH_EMAIL }}
           # The owner's admin key (the live monitor of the OpenAI spend and the limits, opened
           # with #admin): a secret only, never a variable, which anyone with access reads in
           # clear. Unset, the admin routes answer 404.
@@ -278,14 +288,16 @@ jobs:
           pick ADMIN_API_KEY A1_ADMIN_API_KEY A2_ADMIN_KEY
           pick ANTHROPIC_API_KEY N1_ANTHROPIC_API_KEY N2_CLAUDE_API_KEY
           pick OPENAI_API_KEY P1_LITEREV_OPENAI_API_KEY
+          pick CORE_API_KEY R1_CORE_API_KEY R2_CORE_KEY R3_CORE_API_KEY_VAR
+          pick SOURCES_WATCH_EMAIL W1_SOURCES_WATCH_EMAIL_VAR
           {
-            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL; do
               if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}"; fi
             done
             cat <<'REMOTE'
           set -e
           f=/etc/literev-api.env
-          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL; do
             if [ -z "${!name:-}" ]; then echo "$name: no secret in this environment, server line left as it is"; continue; fi
             tmp=$(mktemp)
             grep -v "^${name}=" "$f" > "$tmp" || true
@@ -294,6 +306,12 @@ jobs:
             rm -f "$tmp"
             echo "$name: written to $f"
           done
+          # CORE's key lived only in secrets.env, read last by the API and described as stale
+          # copies: copied once to the canonical file, value unchanged, when that file has none.
+          if ! grep -q "^CORE_API_KEY=" "$f" && grep -q "^CORE_API_KEY=" /opt/literev-api/secrets.env 2>/dev/null; then
+            grep -m1 "^CORE_API_KEY=" /opt/literev-api/secrets.env >> "$f"
+            echo "CORE_API_KEY: copied from /opt/literev-api/secrets.env to $f"
+          fi
           # Two settings lived only in the repository's .env, where the env audit called
           # them "scattered": in force, from a file nobody looks in. They move to the
           # canonical file once, values unchanged.

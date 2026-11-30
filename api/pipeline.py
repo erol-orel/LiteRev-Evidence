@@ -236,6 +236,40 @@ def retry_after_wait(value, default: float = 10.0, cap: float | None = None) -> 
     return max(0.0, min(_s, _cap))
 
 
+def retry_after_seconds(headers, now: Any = None) -> float | None:
+    """How long a refusing service asks to wait, in seconds, from its response headers:
+    `Retry-After` as seconds or as an HTTP date, or CORE's `X-RateLimit-Retry-After`, an
+    instant ("2026-11-30T12:49:42+0000", on its 429s and on its 500s alike). None when none of
+    them says, or says it unreadably. A moment already passed is 0. CORE's header was never
+    read: each of its refusals was waited out by a guess. Pure."""
+    from datetime import datetime, timezone
+    from email.utils import parsedate_to_datetime
+    h = {str(k).lower(): v for k, v in (headers or {}).items()} if hasattr(headers, "items") else {}
+    t = now or datetime.now(timezone.utc)
+    raw = str(h.get("retry-after") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(raw)
+                return max(0.0, (when - t).total_seconds())
+            except (TypeError, ValueError, IndexError):
+                pass
+    raw = str(h.get("x-ratelimit-retry-after") or "").strip()
+    if raw:
+        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+            try:
+                return max(0.0, (datetime.strptime(raw, fmt) - t).total_seconds())
+            except ValueError:
+                continue
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return None
+
+
 #: Les liens source-union s'écrivent par LOTS, en une instruction : jusqu'à LINK_FLUSH_EVERY
 #: liens, ou dès que LINK_FLUSH_INTERVAL_S s'est écoulé depuis le dernier lot, et à la fin
 #: de chaque source. Chaque notice booléenne-native ouvrait sa propre transaction sous le
@@ -375,7 +409,7 @@ def _ft_get(url, params=None, timeout=20, headers=None, *, attempts: int = 3, wa
             if _r.status_code == 429:
                 if not wait_on_429:
                     return _r
-                _time.sleep(retry_after_wait((getattr(_r, "headers", None) or {}).get("Retry-After")))
+                _time.sleep(retry_after_wait(retry_after_seconds(getattr(_r, "headers", None))))
                 continue
             return _r
         except Exception as _fe:
@@ -757,6 +791,14 @@ _CORE_API = "https://api.core.ac.uk/v3"
 # `unanswered` (`core_api:paused`): it waits and is asked again, never read from its abstract
 # on CORE's silence (the read once rule).
 
+#: The records CORE's search pages through by `offset`, per query (its documentation: "limited
+#: to 10,000 items").
+CORE_OFFSET_MAX = 10_000
+#: The share of CORE's budget (`X-RateLimit-Limit` for its current window) the full-text step
+#: leaves to the searches: below it, CORE is left out of the full-text step until the moment
+#: CORE names (`X-RateLimit-Retry-After`). A registered key has 1,000 tokens a day, a DOI
+#: lookup costs one or two, and a backfill of 4,000 papers would spend the searches' day.
+CORE_FULLTEXT_RESERVE = float(os.getenv("CORE_FULLTEXT_RESERVE", "0") or 0) or 0.5
 #: The timeout of one call to CORE's API in the full-text step, in seconds.
 CORE_FULLTEXT_TIMEOUT_S = float(os.getenv("CORE_FULLTEXT_TIMEOUT_S", "0") or 0) or 10.0
 #: Calls in a row without an answer (none, a 429, a 5xx) after which CORE is left out.
@@ -796,11 +838,69 @@ def _core_note(answered: bool, now: float | None = None) -> None:
                            f"leaves it out for {int(CORE_BREAKER_PAUSE_S // 60)} min")
 
 
+def core_error_text(resp) -> str:
+    """What CORE said of a refused call: its status and the `message` of its JSON body, the
+    key masked, at most 200 characters ("HTTP 500: Azure search failed with status code: 503.
+    ..."). Pure but for the body it reads."""
+    code = int(getattr(resp, "status_code", 0) or 0)
+    said = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            said = str(body.get("message") or body.get("error") or "")
+    except Exception:                                        # noqa: BLE001 - a body that is not JSON
+        said = str(getattr(resp, "text", "") or "")
+    said = " ".join(said.split())
+    return redact_keys(f"HTTP {code}" + (f": {said}" if said else ""))[:200]
+
+
+def core_silence_ignored(unanswered: list[str], row) -> bool:
+    """Whether a paper's outcome is settled although CORE did not answer for it: only while
+    CORE is left out (its breaker open, `core_paused`), only when CORE is the one service that
+    did not answer, and only for a paper with a DOI that is not one of CORE's own records (a
+    CORE record often has no DOI, and only CORE holds its text). CORE answered HTTP 500 to
+    everything for weeks in November 2026 ("Azure search failed with status code: 503": its
+    search backend out of capacity), and every paper not found elsewhere waited on it, asked
+    again six hours later, and only in reviews that had run an extraction. The price: a paper
+    whose only open copy is in CORE is read from its abstract."""
+    if not unanswered or not all(str(u).startswith("core_api:") for u in unanswered):
+        return False
+    get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
+    if not (get("doi") or "").strip() or str(get("external_id") or "").startswith("core:"):
+        return False
+    return core_paused()
+
+
+def _core_budget_note(resp, now: float | None = None) -> None:
+    """CORE's budget as its answer states it: below CORE_FULLTEXT_RESERVE of its window, the
+    full-text step leaves CORE out until the moment CORE names (or CORE_BREAKER_PAUSE_S), so
+    that the searches keep the rest. Headers it does not send change nothing."""
+    import time as _t
+    h = {str(k).lower(): v for k, v in (getattr(resp, "headers", None) or {}).items()}
+    try:
+        limit, remaining = int(h.get("x-ratelimit-limit")), int(h.get("x-ratelimit-remaining"))
+    except (TypeError, ValueError):
+        return
+    if limit <= 0 or remaining >= CORE_FULLTEXT_RESERVE * limit:
+        return
+    t = _t.monotonic() if now is None else now
+    wait = retry_after_seconds(h)
+    until = t + max(60.0, wait if wait is not None else CORE_BREAKER_PAUSE_S)
+    with _core_breaker_lock:
+        if until > float(_core_breaker["paused_until"]):
+            _core_breaker["paused_until"] = until
+            logger.info(f"CORE's budget at {remaining} of {limit}: the full-text step leaves the rest to the "
+                        f"searches for {int((until - t) // 60)} min")
+
+
 def _core_get(url, params=None, headers=None):
-    """One call to CORE's API for the full-text step (the breaker above): None while CORE is
-    left out, otherwise `_ft_get` with a short timeout, one retry and no wait on a 429."""
+    """One call to CORE's API for the full-text step (the breaker above): `_ft_get` with a short
+    timeout, one retry and no wait on a 429; its answer, or its silence, noted, and its budget
+    read (`_core_budget_note`)."""
     r = _ft_get(url, params=params, timeout=CORE_FULLTEXT_TIMEOUT_S, headers=headers, attempts=2, wait_on_429=False)
     _core_note(not _ft_unanswered(r))
+    if r is not None:
+        _core_budget_note(r)
     return r
 
 
@@ -1242,6 +1342,11 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
                 ok, why = False, "0_chunks"
         else:
             _unanswered = fulltext_unanswered(_fail)
+            if core_silence_ignored(_unanswered, row):
+                # CORE is down (its breaker open): its silence does not hold a paper every
+                # other service answered for.
+                _fail.append("core_api:down_not_waited_for")
+                _unanswered = []
             _get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
             logger.info(f"Fulltext {'unanswered' if _unanswered else 'refused' if _refusals else 'unavailable'} "
                         f"doc {row['id']} (ext_id={_get('external_id') or ''}, doi={_get('doi') or ''}): "
@@ -2281,10 +2386,7 @@ class FederationRun:
             raise RuntimeError(f"{source} : 429 après {len(_waits) + 1 if keyed else RATE_LIMIT_ATTEMPTS} "
                                "tentatives " + ("malgré la clé d'API (limite de débit de la source)" if keyed
                                                 else "(limite de débit ; une clé d'API la relèverait)"))
-        try:
-            _after = float((getattr(resp, "headers", None) or {}).get("Retry-After") or 0)
-        except (TypeError, ValueError):
-            _after = 0.0
+        _after = retry_after_seconds(getattr(resp, "headers", None)) or 0.0
         _delay = (max(_after, _waits[attempt]) if keyed
                   else min(max(_after, 2.0 * (attempt + 1)), RATE_LIMIT_MAX_SLEEP_S))
         _delay = min(_delay, max(0.0, self.deadline - _time.time()))
@@ -2292,7 +2394,8 @@ class FederationRun:
             raise RuntimeError(f"{source} : 429 et budget de fédération épuisé")
         _time.sleep(_delay)
 
-    def with_retries(self, send, source: str, retry_429: bool = True, min_wait: float = 0.0):
+    def with_retries(self, send, source: str, retry_429: bool = True, min_wait: float = 0.0,
+                     attempts: int | None = None):
         """Une requête de page, réessayée sur délai dépassé, erreur de connexion, 5xx (et
         429 si `retry_429`), FETCH_RETRY_ATTEMPTS fois au plus (cf. sa note en tête du
         module). Rend la dernière réponse, que l'appelant juge comme avant (son
@@ -2302,7 +2405,8 @@ class FederationRun:
         (arXiv, 3 s). Semantic Scholar et CORE gardent leur propre attente des 429
         (`wait_out_rate_limit`) : `retry_429=False`."""
         resp, last_exc = None, None
-        for attempt in range(max(1, int(FETCH_RETRY_ATTEMPTS))):
+        _attempts = max(1, int(attempts or FETCH_RETRY_ATTEMPTS))
+        for attempt in range(_attempts):
             resp = None
             try:
                 resp = send()
@@ -2312,7 +2416,7 @@ class FederationRun:
                 _code = int(getattr(resp, "status_code", 200) or 200)
                 if not (_code >= 500 or (retry_429 and _code == 429)):
                     return resp
-            if attempt + 1 >= max(1, int(FETCH_RETRY_ATTEMPTS)):
+            if attempt + 1 >= _attempts:
                 break
             _backoff = FETCH_RETRY_BACKOFF_S
             _wait = max(float(min_wait), float(_backoff[min(attempt, len(_backoff) - 1)]))
@@ -2321,10 +2425,7 @@ class FederationRun:
             # réponse rendue.
             _said = resp if resp is not None else getattr(last_exc, "response", None)
             if _said is not None:
-                try:
-                    _after = float((getattr(_said, "headers", None) or {}).get("Retry-After") or 0)
-                except (TypeError, ValueError):
-                    _after = 0.0
+                _after = retry_after_seconds(getattr(_said, "headers", None)) or 0.0
                 _wait = max(_wait, min(_after, FETCH_RETRY_AFTER_CAP_S))
             # Le temps qui reste au budget, comme `wait_out_rate_limit` le mesure : une
             # attente qui le dépasserait n'a pas lieu, et la source finit sur la dernière
@@ -3216,24 +3317,36 @@ def _fetch_core(run: FederationRun) -> tuple[str, int]:
             # des centaines de milliers (« workplace » ET « influenza », 478 986, mesuré le
             # 6 novembre 2026). Ce qu'un petit morceau ne prend pas revient aux suivants.
             _left = run.cap_strategy - _total[0]
-            _part_end = _core_offset + max(0, -(-_left // (len(_core_queries) - _i)))
+            # CORE pages by `offset` up to CORE_OFFSET_MAX records a query, no further (its
+            # documentation; `scroll` costs more of its budget): the 10,001st asked for made the
+            # whole source an `error` after 10,000 records read. The total CORE announced
+            # (`note_total`) says what was left.
+            _part_end = min(_core_offset + max(0, -(-_left // (len(_core_queries) - _i))), CORE_OFFSET_MAX)
             while _core_offset < min(run.cap_strategy, _part_end):
                 if run.budget_exhausted():
                     break
                 _bulk = min(100, min(run.cap_strategy, _part_end) - _core_offset)
                 # Dans le corps JSON d'un POST, qu'aucune limite d'URL ne concerne.
+                # CORE known to be down (the full-text step's breaker, `core_paused`): one try,
+                # not a minute of retries that hold the whole search behind the slowest source.
                 _r = run.with_retries(lambda _cq=_cq, _bulk=_bulk, _core_offset=_core_offset: _requests.post(
                     "https://api.core.ac.uk/v3/search/works",
                     headers={"Authorization": f"Bearer {_core_key}"},
                     json={"q": _cq, "limit": _bulk, "offset": _core_offset},
                     timeout=25,
-                ), "CORE", retry_429=False)
+                ), "CORE", retry_429=False, attempts=1 if core_paused() else None)
+                _core_note(not _ft_unanswered(_r))
                 if _r.status_code == 429:
-                    run.wait_out_rate_limit(_r, _429, "CORE")
+                    # The call carries the server's key: a 429 is CORE's limit for that key,
+                    # waited out as CORE says (`X-RateLimit-Retry-After`).
+                    run.wait_out_rate_limit(_r, _429, "CORE", keyed=True)
                     _429 += 1
                     continue
                 _429 = 0                      # cette page est passée
-                _r.raise_for_status()
+                if _r.status_code >= 400:
+                    # CORE's own words, not a bare status: "Azure search failed with status
+                    # code: 503" is CORE's backend out of capacity, a 400 says what it refused.
+                    raise RuntimeError(f"CORE answered {core_error_text(_r)}")
                 _payload = _r.json()
                 if not q.core_parts:
                     run.note_total("core", _payload.get("totalHits"))

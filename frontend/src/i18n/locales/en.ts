@@ -143,6 +143,14 @@ export const en: Translations = {
       threads: "{n} threads",
       commit: "Version {commit}",
     },
+    sources: {
+      title: "Sources watched",
+      state: { up: "answers", limited: "our key's budget is spent", down: "does not answer", no_key: "no key: not queried" },
+      since: "since {when}",
+      checked: "checked {when}",
+      lastOk: "last answer {when}",
+      emailed: "owner emailed {when}",
+    },
     scheduled: {
       title: "Daily jobs",
       off: "The schedule does not run on this server (the background worker or the schedule is off): nothing runs by itself.",

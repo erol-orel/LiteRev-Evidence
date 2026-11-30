@@ -581,6 +581,11 @@ def _system() -> dict[str, Any]:
             "db_pool": stats.get("db_pool"), "commit": deployed_commit(), "pid": os.getpid()}
 
 
+def _watched_sources() -> list[dict[str, Any]]:
+    from .sources import source_health_rows  # lazy: sources is loaded after this module
+    return source_health_rows()
+
+
 def monitor_payload() -> dict[str, Any]:
     """The whole monitor, served from the cache for `MONITOR_CACHE_S` seconds."""
     with _monitor_lock:
@@ -591,7 +596,9 @@ def monitor_payload() -> dict[str, Any]:
                "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system(),
                # The jobs the API runs once a day (living review, digests, model monitor): the
                # last run of each, the next, today's by state, and the recent failures.
-               "scheduled": _scheduled_overview()}
+               "scheduled": _scheduled_overview(),
+               # The external sources the worker watches (CORE): state, since when, its own words.
+               "sources": _watched_sources()}
     with _monitor_lock:
         _monitor_cache.update(at=time.monotonic(), payload=payload)
     return payload
