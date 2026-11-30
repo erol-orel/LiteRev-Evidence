@@ -169,7 +169,7 @@ def _services(monkeypatch, answer) -> list:
     nothing answered (a timeout, a reset, three 429s). Returns the URLs asked."""
     asked: list = []
 
-    def _get(url, params=None, timeout=20, headers=None):
+    def _get(url, params=None, timeout=20, headers=None, **_kw):
         asked.append(str(url))
         return answer(str(url))
 

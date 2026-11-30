@@ -458,6 +458,20 @@ def patch_app(monkeypatch, name: str, value) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _core_breaker_starts_closed():
+    """Each test starts with CORE's breaker closed (`api.pipeline._core_breaker`): it is
+    process-wide, and the silences a test's stubs give CORE would leave it out of the tests after."""
+    try:
+        from api import pipeline
+    except Exception:                                        # pragma: no cover - no fastapi
+        yield
+        return
+    pipeline.core_breaker_reset()
+    yield
+    pipeline.core_breaker_reset()
+
+
+@pytest.fixture(autouse=True)
 def _no_read_cache_carried_over():
     """Each test starts with the per-scenario read caches of WP-18 empty: the assistant's
     digests (`api.digest`) and the parameter candidates (`api.variables`). Keyed on the state

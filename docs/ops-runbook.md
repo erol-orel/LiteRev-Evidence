@@ -1292,6 +1292,20 @@ and never dated (`fulltext_checked_at` empty), only in reviews whose pipeline's 
 no extraction. A review that waits for its threshold joins once the threshold is chosen. Its log
 line: `fulltext backfill: N papers of R reviews looked for, F texts stored; L left`.
 
+**CORE does not hold the full-text step (30 November 2026).** With the search's key, CORE's API
+answered HTTP 500 to every request (a DOI search, a work by its id) and 429 once its budget of 150
+was spent; `_ft_get` waited out each 429 ten seconds at a time, three times per paper, behind a
+30 s timeout, and the backfill above read about one paper a minute. CORE is now asked through
+`_core_get`: a `CORE_FULLTEXT_TIMEOUT_S` (10 s) timeout, one retry, no wait on a 429, and a
+breaker shared by the download's workers: `CORE_BREAKER_FAILS` (3) calls in a row without an
+answer leave CORE out for `CORE_BREAKER_PAUSE_S` (900 s), then it is asked again once; an answer
+closes it. Its log line: `CORE's API did not answer N calls in a row: the full-text step leaves
+it out for 15 min`. A paper CORE could not be asked about keeps `core_api:paused` among its
+reasons, an unanswered one: it waits and is asked again (two spaced errors settle it), never
+read from its abstract on CORE's silence. The search's CORE source is not affected. To see what
+CORE answers the key: a probe with the key read from `/opt/literev-api/secrets.env`, status and
+time only.
+
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
 holds it, it is STILL in the scenario's relevant subset at the threshold in force, it STILL

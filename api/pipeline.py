@@ -361,17 +361,20 @@ def _unpaywall_email() -> str:
     return os.getenv("UNPAYWALL_EMAIL", "literev@gesica.ch")
 
 
-def _ft_get(url, params=None, timeout=20, headers=None):
-    """Un appel GET de l'étape texte intégral : trois tentatives ; un 429 attend ce que
-    `Retry-After` demande, borné à FETCH_RETRY_AFTER_CAP_S (`retry_after_wait`) ; None
-    quand rien n'a répondu."""
+def _ft_get(url, params=None, timeout=20, headers=None, *, attempts: int = 3, wait_on_429: bool = True):
+    """Un appel GET de l'étape texte intégral : `attempts` tentatives (trois) ; un 429 attend
+    ce que `Retry-After` demande, borné à FETCH_RETRY_AFTER_CAP_S (`retry_after_wait`), ou
+    est rendu aussitôt (`wait_on_429` faux : CORE, `_core_get`) ; None quand rien n'a
+    répondu."""
     import time as _time
     import requests as _requests
-    for _att in range(3):
+    for _att in range(max(1, int(attempts))):
         try:
             _r = _requests.get(url, params=params, timeout=timeout,
                                headers={"User-Agent": "LiteRev-Evidence/1.0", **(headers or {})})
             if _r.status_code == 429:
+                if not wait_on_429:
+                    return _r
                 _time.sleep(retry_after_wait((getattr(_r, "headers", None) or {}).get("Retry-After")))
                 continue
             return _r
@@ -398,8 +401,9 @@ def _ft_failure(service: str, r) -> str:
     return f"{service}:no_answer" if r is None else f"{service}:http_{getattr(r, 'status_code', 0)}"
 
 
-#: Les raisons d'un service qui n'a pas répondu (`_ft_failure` d'un appel `_ft_unanswered`).
-_FT_UNANSWERED_RE = re.compile(r":(?:no_answer|http_(?:429|5\d\d))$")
+#: Les raisons d'un service qui n'a pas répondu (`_ft_failure` d'un appel `_ft_unanswered`,
+#: et CORE laissé de côté par son disjoncteur, `core_api:paused`).
+_FT_UNANSWERED_RE = re.compile(r":(?:no_answer|paused|http_(?:429|5\d\d))$")
 
 
 def fulltext_unanswered(reasons) -> list[str]:
@@ -742,6 +746,64 @@ _CORE_DOWNLOAD_RE = re.compile(r"^https?://core\.ac\.uk/download/", re.I)
 _CORE_API = "https://api.core.ac.uk/v3"
 
 
+# ── CORE's API does not hold the full-text step (30 November 2026) ─────────────────
+# With the search's key, CORE's API answered HTTP 500 to every request (a DOI search, a work by
+# its id), and 429 once its budget of 150 was spent; `_ft_get` waited out each 429 ten seconds
+# at a time, three times per paper, with a 30 s timeout behind each try. The backfill of the
+# full texts never looked for read about one paper a minute. CORE is now asked with a short
+# timeout, one retry, no wait on a 429, and a breaker shared by the download's workers: after
+# CORE_BREAKER_FAILS calls in a row without an answer, CORE is left out for
+# CORE_BREAKER_PAUSE_S, then asked again once. A paper CORE could not be asked about is still
+# `unanswered` (`core_api:paused`): it waits and is asked again, never read from its abstract
+# on CORE's silence (the read once rule).
+
+#: The timeout of one call to CORE's API in the full-text step, in seconds.
+CORE_FULLTEXT_TIMEOUT_S = float(os.getenv("CORE_FULLTEXT_TIMEOUT_S", "0") or 0) or 10.0
+#: Calls in a row without an answer (none, a 429, a 5xx) after which CORE is left out.
+CORE_BREAKER_FAILS = int(os.getenv("CORE_BREAKER_FAILS", "0") or 0) or 3
+#: How long CORE is left out, in seconds; then it is asked again once.
+CORE_BREAKER_PAUSE_S = float(os.getenv("CORE_BREAKER_PAUSE_S", "0") or 0) or 900.0
+_core_breaker = {"fails": 0, "paused_until": 0.0}
+_core_breaker_lock = threading.Lock()
+
+
+def core_breaker_reset() -> None:
+    with _core_breaker_lock:
+        _core_breaker.update({"fails": 0, "paused_until": 0.0})
+
+
+def core_paused(now: float | None = None) -> bool:
+    """Is CORE left out of the full-text step at this instant?"""
+    import time as _t
+    with _core_breaker_lock:
+        return (_t.monotonic() if now is None else now) < float(_core_breaker["paused_until"])
+
+
+def _core_note(answered: bool, now: float | None = None) -> None:
+    """One call to CORE's API: an answer closes the breaker, a call without one counts, and
+    CORE_BREAKER_FAILS of them in a row leave CORE out for CORE_BREAKER_PAUSE_S. After the
+    pause the count stays reached: one more silence leaves it out again."""
+    import time as _t
+    t = _t.monotonic() if now is None else now
+    with _core_breaker_lock:
+        if answered:
+            _core_breaker.update({"fails": 0, "paused_until": 0.0})
+            return
+        _core_breaker["fails"] = int(_core_breaker["fails"]) + 1
+        if _core_breaker["fails"] >= CORE_BREAKER_FAILS and t >= float(_core_breaker["paused_until"]):
+            _core_breaker["paused_until"] = t + CORE_BREAKER_PAUSE_S
+            logger.warning(f"CORE's API did not answer {_core_breaker['fails']} calls in a row: the full-text step "
+                           f"leaves it out for {int(CORE_BREAKER_PAUSE_S // 60)} min")
+
+
+def _core_get(url, params=None, headers=None):
+    """One call to CORE's API for the full-text step (the breaker above): None while CORE is
+    left out, otherwise `_ft_get` with a short timeout, one retry and no wait on a 429."""
+    r = _ft_get(url, params=params, timeout=CORE_FULLTEXT_TIMEOUT_S, headers=headers, attempts=2, wait_on_429=False)
+    _core_note(not _ft_unanswered(r))
+    return r
+
+
 def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
     """Le texte que CORE a déjà extrait de sa copie en dépôt (`fullText`), lu par son API avec
     la clé de la recherche : par son identifiant pour une notice venue de CORE, sinon par le DOI,
@@ -751,13 +813,14 @@ def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
         return None, "core_api:no_key"
     headers = {"Authorization": f"Bearer {key}"}
     cid = ext_id[5:] if ext_id.startswith("core:") else ""
-    if cid.isdigit():
-        r = _ft_get(f"{_CORE_API}/works/{cid}", headers=headers, timeout=30)
-    elif doi:
-        r = _ft_get(f"{_CORE_API}/search/works", params={"q": f'doi:"{doi}"', "limit": 3},
-                    headers=headers, timeout=30)
-    else:
+    if not cid.isdigit() and not doi:
         return None, "core_api:no_identifier"
+    if core_paused():
+        return None, "core_api:paused"
+    if cid.isdigit():
+        r = _core_get(f"{_CORE_API}/works/{cid}", headers=headers)
+    else:
+        r = _core_get(f"{_CORE_API}/search/works", params={"q": f'doi:"{doi}"', "limit": 3}, headers=headers)
     if r is None or r.status_code != 200:
         return None, _ft_failure("core_api", r)
     try:

@@ -26,7 +26,7 @@ TEXT = "Highly pathogenic avian influenza in poultry workers. " * 40
 def calls(monkeypatch):
     seen: dict[str, list] = {"get": [], "pdf": []}
 
-    def fake_get(url, params=None, timeout=20, headers=None):
+    def fake_get(url, params=None, timeout=20, headers=None, **_kw):
         seen["get"].append((str(url), dict(params or {}), dict(headers or {})))
         return None
 
@@ -53,7 +53,7 @@ def _core_answers(monkeypatch, calls, answers):
     """CORE's API answering `answers` (the end of a URL -> its JSON body); everything else None."""
     monkeypatch.setenv("CORE_API_KEY", "core-test-key-0123456789")
 
-    def fake_get(url, params=None, timeout=20, headers=None):
+    def fake_get(url, params=None, timeout=20, headers=None, **_kw):
         calls["get"].append((str(url), dict(params or {}), dict(headers or {})))
         return next((_Answer(body) for end, body in answers.items() if str(url).endswith(end)), None)
     patch_app(monkeypatch, "_ft_get", fake_get)
