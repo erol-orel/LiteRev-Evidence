@@ -73,11 +73,19 @@ export interface TemplateJob {
   finished_at: string | null;
 }
 
+/** What a new version of the review's file kept of the earlier one (the upload's answer). */
+export interface TemplateReplaced {
+  corrections_carried: number;
+  papers_kept: number;
+  columns_gone: number;
+}
+
 export interface TemplateStatus {
   scenario_id: string;
   template: ExtractionTemplate | null;
   counts: TemplateCounts | null;
   job: TemplateJob | null;
+  replaced?: TemplateReplaced;
 }
 
 export interface TemplateCell {
@@ -152,6 +160,11 @@ export const templateExportUrl = (sid: string) => `${base(sid)}/export`;
 
 /** The papers a run would read: those never read with this template, plus, when asked, those an
  *  earlier version of it read. Pure. */
+/** Allowed values typed as "a | b | c": each one trimmed, the empty ones left out. */
+export function parseOptions(text: string): string[] {
+  return text.split("|").map((o) => o.trim()).filter(Boolean);
+}
+
 export function papersToRead(c: TemplateCounts | null, includeStale = false): number {
   if (!c) return 0;
   // A paper waiting for its full text is read in the same run: the run fetches the text first.

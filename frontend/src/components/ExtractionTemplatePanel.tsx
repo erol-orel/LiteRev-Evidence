@@ -12,9 +12,10 @@ import type {
 } from "../lib/extractionTemplate";
 import {
   deleteExtractionTemplate, editExtractionTemplate, fetchTemplatePapers, fetchTemplateStatus, PAPER_STATES,
-  papersToRead, runExtractionTemplate, stopExtractionTemplate, TEMPLATE_ROLES, templateExportUrl,
+  papersToRead, parseOptions, runExtractionTemplate, stopExtractionTemplate, TEMPLATE_ROLES, templateExportUrl,
   uploadExtractionTemplate,
 } from "../lib/extractionTemplate";
+import type { TemplateReplaced } from "../lib/extractionTemplate";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { pollJob } from "../lib/poll";
 import { useAction } from "../lib/useAction";
@@ -25,7 +26,8 @@ import { KeyedDownloadLink } from "./KeyedDownloadLink";
 /** How many papers the trial reads. */
 const TRIAL = 5;
 
-type FieldDraft = { role?: TemplateRole; description?: string };
+/** `optionsText`: the allowed values as typed ("a | b"), sent as a list. */
+type FieldDraft = { role?: TemplateRole; description?: string; optionsText?: string };
 type SheetDraft = { include?: boolean; rows_per_paper?: "one" | "many"; fields: Record<string, FieldDraft> };
 
 function draftEdit(drafts: Record<string, SheetDraft>): TemplateEdit {
@@ -34,7 +36,9 @@ function draftEdit(drafts: Record<string, SheetDraft>): TemplateEdit {
       name,
       ...(d.include !== undefined ? { include: d.include } : {}),
       ...(d.rows_per_paper ? { rows_per_paper: d.rows_per_paper } : {}),
-      fields: Object.entries(d.fields).map(([col, f]) => ({ col, ...f })),
+      fields: Object.entries(d.fields).map(([col, { optionsText, ...f }]) => ({
+        col, ...f, ...(optionsText !== undefined ? { options: parseOptions(optionsText) } : {}),
+      })),
     })),
   };
 }
@@ -63,8 +67,11 @@ function FieldRow({ f, draft, mayWrite, onChange }: { f: TemplateField; draft: F
             onChange={(e) => onChange({ ...draft, description: e.target.value })}
             className="w-full min-w-[12rem] rounded border border-white/15 bg-white/5 px-1.5 py-0.5 text-white placeholder:text-muted" />
         ) : <span className="text-muted">-</span>}
-        {f.options.length > 0 && role === "extract" && (
-          <p className="mt-0.5 text-[10px] text-muted">{T("allowed").replace("{values}", f.options.join(" | "))}</p>
+        {role === "extract" && (
+          <input type="text" value={draft?.optionsText ?? f.options.join(" | ")} disabled={!mayWrite} maxLength={4000}
+            aria-label={T("allowedOf").replace("{col}", f.label)} placeholder={T("allowedPlaceholder")}
+            onChange={(e) => onChange({ ...draft, optionsText: e.target.value })}
+            className="mt-1 w-full min-w-[12rem] rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[11px] text-white/85 placeholder:text-muted" />
         )}
       </td>
     </tr>
@@ -196,8 +203,13 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
     fetchTemplatePapers(scenarioId, { state: paperState, limit: 20 }).then(setPapers, () => setPapers(null));
   }, [scenarioId, template, paperState, st?.counts?.done, st?.counts?.given_up]);
 
+  const [replaced, setReplaced] = React.useState<TemplateReplaced | null>(null);
   const upload = useAction(async (file: File) => {
-    setSt(await uploadExtractionTemplate(scenarioId, file));
+    const read = (st?.counts?.done ?? 0) + (st?.counts?.stale ?? 0);
+    if (st?.template && read > 0 && !window.confirm(T("replaceConfirm").replace("{n}", String(read)))) return;
+    const next = await uploadExtractionTemplate(scenarioId, file);
+    setSt(next);
+    setReplaced(next.replaced ?? null);
     setDrafts({});
   });
   const save = useAction(async () => {
@@ -212,6 +224,7 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
     if (!window.confirm(T("removeConfirm"))) return;
     await deleteExtractionTemplate(scenarioId);
     setDrafts({});
+    setReplaced(null);
     await load();
   });
   const changed = Object.keys(drafts).length > 0;
@@ -240,6 +253,13 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
       <p className="text-white/70">{T("intro")}</p>
       {error && <p className="text-rose-300">{error}</p>}
       <ActionError error={upload.error} className="block" />
+      {replaced && (
+        <p className="text-white/80" data-testid="template-replaced">
+          {T("replacedKept").replace("{kept}", String(replaced.papers_kept))
+            .replace("{carried}", String(replaced.corrections_carried))}
+          {replaced.columns_gone > 0 && <> {T("replacedGone").replace("{n}", String(replaced.columns_gone))}</>}
+        </p>
+      )}
 
       {!template && st && (
         <div className="flex flex-wrap items-center gap-2">{picker}<span className="text-muted">{T("formats")}</span></div>

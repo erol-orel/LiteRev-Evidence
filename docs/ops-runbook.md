@@ -1277,6 +1277,21 @@ upload) is read as the abstract, and offering it paid for the same abstract at e
 `EXTRACTION_VERSION` or a text cut under a smaller `EXTRACTION_MAX_CHARS` still re-reads, as
 before: those are deliberate operator changes.
 
+**The full texts never looked for (30 November 2026).** The full-text step runs inside a full
+pipeline, on the relevant subset of that moment: a paper that becomes relevant afterwards (a
+threshold chosen later, scores recomputed, a search that links papers already in the database, an
+inclusion by hand) was never looked for, and every extraction waited for it or read its abstract
+only. On 30 November, 50,067 relevant papers of 35 reviews had never been looked for: 45,545 in 9
+reviews whose pipeline waits for a chosen threshold (left to it), 4,482 in 26 reviews whose
+pipeline runs, 4,459 of them already in the database when that pipeline last ran. The background
+worker now looks for them (`pipeline.backfill_never_looked_fulltexts`): up to
+`FULLTEXT_BACKFILL_PER_PASS` (100) papers per pass, shared among the reviews, one pass every
+`FULLTEXT_BACKFILL_EVERY_S` (900 s), in a thread of its own; only relevant papers with no outcome
+and never dated (`fulltext_checked_at` empty), only in reviews whose pipeline's steps may run
+(`pipeline_enrich_gate`) and whose pipeline is not running. Network only, no paid call: it starts
+no extraction. A review that waits for its threshold joins once the threshold is chosen. Its log
+line: `fulltext backfill: N papers of R reviews looked for, F texts stored; L left`.
+
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
 holds it, it is STILL in the scenario's relevant subset at the threshold in force, it STILL
@@ -2485,15 +2500,16 @@ template"), and LiteRev fills it (`api/extraction_templates.py`):
    model, 5 MB. `.xls` and `.csv` are refused with a sentence: save as `.xlsx`.
 2. **Checked by the reviewer before anything is paid** (`PATCH`): a sheet left out or included,
    one row per paper or one row per finding (at most 15 per paper), and for each column what
-   fills it (the paper, the record, nothing) and the instruction the model gets.
+   fills it (the paper, the record, nothing), the instruction the model gets and its allowed
+   values (typed as `a | b | c`; values make the column a choice, none make it text again).
 3. **Tried, then run.** "Try on 5 papers" reads the first five; "Fill from the N papers not read
    yet" reads every relevant paper (above the threshold, or included by hand, never the
    excluded), one call each (call kind `template_extraction`, priced before the click), from its
    full text when it has one, else its abstract, once its full-text outcome is settled (the read
    once rule). The run first looks for the full texts its papers wait for (network only, no
-   model call; the panel shows "Fetching the full texts first"), then reads them in the same
-   run; a trial looks only for as many as it needs, and a resume by the worker only for those
-   whose last error is old enough to ask again. A paper whose answer cannot be read is charged
+   model call; the panel shows "Fetching the full texts first"), by batches of 25 so that Stop
+   is heard between two, then reads them in the same run; a trial looks only for as many as it
+   needs, and a resume by the worker only for those whose last error is old enough to ask again. A paper whose answer cannot be read is charged
    one attempt, given up after three ("Try the given-up papers again"). A transient failure (the provider, the budget) costs no
    attempt: the run pauses, and the background worker starts a run someone asked for again by
    itself (`resume_requested_template_runs`, at most every `TEMPLATE_RESUME_EVERY_S`), until
@@ -2510,8 +2526,16 @@ template"), and LiteRev fills it (`api/extraction_templates.py`):
    the file says out of how many papers its rows are). A value read from a paper is always
    written as text, never as a formula.
 
-One template per review: uploading another replaces it, and the papers read with the old one go
-with it. The tables are `extraction_templates` (the file as uploaded, what was read of it, the run
+One template per review. Uploading a new version of the file keeps what was paid for (30 November
+2026; it deleted the papers read until then): the corrections made in LiteRev carry over where the
+new file does not change them (`carry_corrections`: what the reviewer changed from the earlier
+file's reading, sheets by name, columns by header), and every paper read keeps its values in the
+sheets and columns the new file keeps, same sheet name, same header, wherever they moved
+(`remap_readings`); a renamed or removed column's values are left out. Papers the new version asks
+something else of are `stale`, read again only on request. A request to fill the template is
+dropped: the reviewer checks the new reading before anything is paid. The panel asks before
+replacing a template that has papers read, then says what was kept (`replaced` in the answer).
+"Remove" still removes the template and its papers. The tables are `extraction_templates` (the file as uploaded, what was read of it, the run
 asked for) and `template_extractions` (per paper: its rows, the version of the template it was
 read with, its attempts and error). A copied review does not take the template.
 

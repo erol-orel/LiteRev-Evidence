@@ -2116,6 +2116,13 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         follow_up_fulltext_errors()
     except Exception as _fue:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG relance des textes intégraux en erreur: {_fue}")
+    # The relevant papers whose full text no step has looked for (they became relevant after the
+    # review's pipeline ran): a few per pass, in a thread of its own (FULLTEXT_BACKFILL_EVERY_S).
+    try:
+        from .pipeline import backfill_never_looked_fulltexts  # lazy, as above
+        _did["fulltext_backfill"] = int(backfill_never_looked_fulltexts().get("started") or 0)
+    except Exception as _fbe:                     # noqa: BLE001 - never blocking
+        logger.warning(f"BG full texts never looked for: {_fbe}")
 
     # ── 1 ter. LES EXTRACTIONS DEMANDÉES ET PAS FINIES ────────────────────────
     # Un clic « Extraire » est mené à son terme : un passage arrêté par le plafond, le
