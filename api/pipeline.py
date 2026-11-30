@@ -1388,6 +1388,139 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
     return out
 
 
+# ── The full texts never looked for ──────────────────────────────────────────
+# The full-text step runs inside a full pipeline, on the relevant subset of that moment. A paper
+# that becomes relevant afterwards (a threshold chosen later, scores recomputed, a search that
+# links papers already in the database, an inclusion by hand) was never looked for: on
+# 30 November 2026, 4,482 relevant papers of 26 reviews whose pipeline runs, 4,459 of them
+# already in the database when that pipeline last ran. Every extraction waited for them (the read
+# once rule), or read them from their abstract only. The background worker now looks for them,
+# network only, a few at a time, in the reviews whose pipeline's steps may run
+# (`pipeline_enrich_gate`); a review that waits for its threshold is left to it, and joins once
+# the threshold is chosen.
+
+#: Papers looked for per pass, and the pause between two passes.
+FULLTEXT_BACKFILL_PER_PASS = int(os.getenv("FULLTEXT_BACKFILL_PER_PASS", "0") or 0) or 100
+FULLTEXT_BACKFILL_EVERY_S = int(os.getenv("FULLTEXT_BACKFILL_EVERY_S", "0") or 0) or 900
+_backfill_state = {"last": 0.0, "running": False}
+_backfill_lock = threading.Lock()
+
+
+def fulltext_backfill_shares(waiting: dict[str, int], budget: int) -> dict[str, int]:
+    """How many never-looked-for papers each review gets in one pass: the budget shared evenly,
+    what a review does not need going to the others, never more than it has. Pure."""
+    out = {sid: 0 for sid in waiting}
+    left = max(0, int(budget))
+    open_ = sorted(sid for sid, n in waiting.items() if n > 0)
+    while left > 0 and open_:
+        share = max(1, left // len(open_))
+        nxt = []
+        for sid in open_:
+            take = min(share, waiting[sid] - out[sid], left)
+            out[sid] += take
+            left -= take
+            if out[sid] < waiting[sid]:
+                nxt.append(sid)
+            if left <= 0:
+                break
+        open_ = nxt
+    return {sid: n for sid, n in out.items() if n > 0}
+
+
+def _never_looked_rows(scenario_id: str, limit: int | None = None) -> list[dict]:
+    """The relevant papers of a review whose full text no step has looked for yet, oldest id
+    first."""
+    lim = " LIMIT :lim" if limit is not None else ""
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(text(f"""
+            SELECT {FULLTEXT_ROW_COLUMNS}
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE ld.project_context = 'literev'
+              AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
+              AND NOT ({fulltext_settled_sql('ld')})
+              AND ld.fulltext_checked_at IS NULL
+            ORDER BY ld.id{lim}
+        """), {"sid": scenario_id, "lim": int(limit or 0)}).mappings().fetchall()]
+
+
+def _count_never_looked(scenario_id: str) -> int:
+    with engine.connect() as conn:
+        return int(conn.execute(text(f"""
+            SELECT COUNT(*) FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE ld.project_context = 'literev'
+              AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
+              AND NOT ({fulltext_settled_sql('ld')})
+              AND ld.fulltext_checked_at IS NULL
+        """), {"sid": scenario_id}).scalar() or 0)
+
+
+def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> dict[str, int]:
+    """One pass of the background worker: the full text of up to FULLTEXT_BACKFILL_PER_PASS
+    relevant papers never looked for, shared among the reviews whose pipeline's steps may run and
+    whose pipeline is not running (its own step looks for them), in a thread of its own so the
+    worker's cycle goes on. At most once every FULLTEXT_BACKFILL_EVERY_S (`force`: the tests;
+    `wait`: the pass runs in the caller). Network only, no paid call; never raises. Returns what
+    the pass asked for, or `started` when it runs in its thread."""
+    import time as _t
+    out = {"reviews": 0, "asked": 0, "fetched": 0, "started": 0}
+    with _backfill_lock:
+        if _backfill_state["running"]:
+            return out
+        if not force and _t.time() - _backfill_state["last"] < FULLTEXT_BACKFILL_EVERY_S:
+            return out
+        _backfill_state["last"] = _t.time()
+        _backfill_state["running"] = True
+
+    def _pass() -> dict[str, int]:
+        res = {"reviews": 0, "asked": 0, "fetched": 0}
+        try:
+            scope = pipeline_enrich_scope()
+            with engine.connect() as conn:
+                sids = [str(x) for x in conn.execute(text("SELECT id FROM user_scenarios ORDER BY id")).scalars()]
+            waiting: dict[str, int] = {}
+            for sid in sids:
+                with _pipeline_jobs_lock:
+                    if _pipeline_job_active(_user_scenario_pipeline_jobs.get(sid)):
+                        continue
+                try:
+                    gate = pipeline_enrich_gate(sid, scope)
+                    if gate.get("waits") or gate.get("unranked"):
+                        continue
+                    n = _count_never_looked(sid)
+                except Exception as e:                       # noqa: BLE001 - one review never stops the pass
+                    logger.warning(f"fulltext backfill {sid}: {e}")
+                    continue
+                if n:
+                    waiting[sid] = n
+            for sid, take in fulltext_backfill_shares(waiting, FULLTEXT_BACKFILL_PER_PASS).items():
+                try:
+                    rows = _never_looked_rows(sid, take)
+                    if not rows:
+                        continue
+                    got = download_fulltext(rows)
+                    res["reviews"] += 1
+                    res["asked"] += len(rows)
+                    res["fetched"] += int(got.get("fetched") or 0)
+                except Exception as e:                       # noqa: BLE001
+                    logger.warning(f"fulltext backfill {sid}: {e}")
+            if res["asked"]:
+                logger.info(f"fulltext backfill: {res['asked']} papers of {res['reviews']} reviews looked for, "
+                            f"{res['fetched']} texts stored; {sum(waiting.values()) - res['asked']} left")
+        except Exception as e:                               # noqa: BLE001 - never blocking
+            logger.warning(f"fulltext backfill: {e}")
+        finally:
+            with _backfill_lock:
+                _backfill_state["running"] = False
+        return res
+
+    if wait:
+        return {**out, **_pass()}
+    threading.Thread(target=_pass, daemon=True, name="fulltext-backfill").start()
+    return {**out, "started": 1}
+
+
 #: La migration qui donne une issue aux tentatives datées avant que l'issue soit écrite.
 FULLTEXT_LEGACY_OUTCOME_MIGRATION = "fulltext_legacy_outcome_v1"
 

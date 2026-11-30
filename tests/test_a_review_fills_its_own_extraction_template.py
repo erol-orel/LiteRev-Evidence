@@ -40,7 +40,9 @@ PAPER = ("Cross-sectional survey in Italy. Among 240 nurses of three hospitals, 
          "improved knowledge of protective measures. Leaflets given to visitors changed no behaviour.")
 
 
-def template_bytes() -> bytes:
+def template_bytes(outcome: str = "Outcome", risk_communication_first: bool = False) -> bytes:
+    """`outcome`: the header of column E (a new version of the file renames it);
+    `risk_communication_first`: the new version moves that sheet before the other."""
     from openpyxl import Workbook
     from openpyxl.comments import Comment
     from openpyxl.worksheet.datavalidation import DataValidation
@@ -48,7 +50,7 @@ def template_bytes() -> bytes:
     ws = wb.active
     ws.title = "Mental health"
     ws["A1"] = "Mental health outcomes: extraction form"
-    headers = ["Study ID", "Author, year", "Country", "Population", "Outcome", "Measurement tool",
+    headers = ["Study ID", "Author, year", "Country", "Population", outcome, "Measurement tool",
                "Prevalence (%)", "Risk of bias"]
     for i, h in enumerate(headers, 1):
         ws.cell(row=2, column=i, value=h)
@@ -78,6 +80,8 @@ def template_bytes() -> bytes:
     ins = wb.create_sheet("Instructions")
     ins.append(["Variable", "Definition"])
     ins.append(["Effect", "Change in knowledge or behaviour after the message"])
+    if risk_communication_first:
+        wb.move_sheet("Risk communication", offset=-wb.sheetnames.index("Risk communication"))
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -523,6 +527,123 @@ def test_an_answer_cut_is_asked_shorter_once_then_given_up(client, seeded, monke
     assert len(asked) == 4, "cut, then cut again asked shorter"
     c = client.get(f"/user-scenarios/{SID}/extraction-template", headers=KEY).json()["counts"]
     assert c["given_up"] == 1, "an answer cut twice is given up at once: a third call would pay the same cut"
+
+
+# ── A new version of the file keeps what was paid for ───────────────────────
+
+def _spec(*sheets):
+    return {"sheets": [{"name": n, "include": True, "rows_per_paper": rpp, "header_row": 1, "first_data_row": 2,
+                        "fields": [{"col": c, "header": h, "label": h, "role": r, "type": "text", "options": [],
+                                    "description": d} for c, h, r, d in fields]}
+                       for n, rpp, fields in sheets]}
+
+
+def test_a_new_version_of_the_file_keeps_the_corrections_it_does_not_change():
+    base = _spec(("REF", "one", [("A", "ID", "record:id", None), ("B", "Country", "extract", None),
+                                 ("C", "Cases", "extract", "As reported"), ("D", "Notes", "extract", None)]))
+    ours = json.loads(json.dumps(base))
+    ours["sheets"][0]["rows_per_paper"] = "many"
+    f = {x["col"]: x for x in ours["sheets"][0]["fields"]}
+    f["B"]["description"] = "Country of the study"           # an instruction added in LiteRev
+    f["C"]["description"] = "Confirmed cases only"           # changed in LiteRev, and in the new file
+    f["D"]["role"] = "skip"                                   # left empty in LiteRev
+    f["B"]["options"], f["B"]["type"] = ["Italy", "Other"], "choice"
+    # The new file: Country moved from B to C, Cases' instruction rewritten, a column added.
+    theirs = _spec(("REF", "one", [("A", "ID", "record:id", None), ("B", "Year", "extract", None),
+                                   ("C", "country", "extract", None), ("D", "Cases", "extract", "Cases by week"),
+                                   ("E", "Notes", "extract", None)]))
+    got, carried = T.carry_corrections(base, ours, theirs)
+    g = {x["col"]: x for x in got["sheets"][0]["fields"]}
+    assert got["sheets"][0]["rows_per_paper"] == "many"
+    assert g["C"]["description"] == "Country of the study" and g["C"]["options"] == ["Italy", "Other"]
+    assert g["C"]["type"] == "choice"
+    assert g["D"]["description"] == "Cases by week", "what the new file changes wins"
+    assert g["E"]["role"] == "skip" and g["B"]["role"] == "extract"
+    assert carried == 5
+    assert T.carry_corrections(None, ours, theirs) == (theirs, 0), "no earlier reading, nothing carried"
+
+
+def test_the_papers_read_move_with_their_sheets_and_columns():
+    old = _spec(("Mental health", "one", [("A", "Study ID", "record:id", None), ("C", "Country", "extract", None),
+                                          ("E", "Outcome", "extract", None)]),
+                ("Risk communication", "many", [("C", "Channel", "extract", None)]))
+    new = _spec(("Risk communication", "many", [("D", "Channel", "extract", None)]),
+                ("Mental health", "one", [("A", "Study ID", "record:id", None), ("C", "Country", "extract", None),
+                                          ("E", "Main outcome", "extract", None)]))
+    m = T.remap_readings(old, new)
+    assert m == {"S1": ("S2", {"C": "C"}), "S2": ("S1", {"C": "D"})}
+    cell = {"value": "Italy", "quote": "in Italy", "quote_found": True}
+    rows = {"S1": [{"C": cell, "E": {"value": "Depression", "quote_found": False}}],
+            "S2": [{"C": {"value": "SMS", "quote_found": True}}, {"C": {"value": "Leaflets", "quote_found": False}}]}
+    moved, n_values, n_found = T.remap_rows(rows, m)
+    assert moved == {"S2": [{"C": cell}], "S1": [{"D": {"value": "SMS", "quote_found": True}},
+                                                 {"D": {"value": "Leaflets", "quote_found": False}}]}
+    assert (n_values, n_found) == (3, 2)
+    assert T._columns_gone(old, m) == 1, "Outcome is not in the new file"
+
+
+def test_allowed_values_typed_in_litrev_make_a_choice():
+    spec = _spec(("REF", "one", [("B", "Sex", "extract", None)]))
+    edit = T.TemplateEdit(sheets=[T.TemplateSheetEdit(name="REF", fields=[
+        T.TemplateFieldEdit(col="B", options=["Male", " Female ", "", "Both"])])])
+    got = T.apply_edit(spec, edit)["sheets"][0]["fields"][0]
+    assert got["options"] == ["Male", "Female", "Both"] and got["type"] == "choice"
+    edit.sheets[0].fields[0].options = []
+    spec2 = T.apply_edit({"sheets": [{**spec["sheets"][0], "fields": [got]}]}, edit)
+    assert spec2["sheets"][0]["fields"][0]["type"] == "text", "no values left, a choice is text again"
+
+
+def test_a_new_version_of_the_file_keeps_the_papers_read(client, seeded, model):
+    assert _upload(client).status_code == 200
+    r = client.patch(f"/user-scenarios/{SID}/extraction-template", headers=KEY,
+                     json={"sheets": [{"name": "Risk communication", "rows_per_paper": "many"},
+                                      {"name": "Mental health", "fields": [{"col": "G", "description": "In %"}]}]})
+    assert r.status_code == 200, r.text
+    client.post(f"/user-scenarios/{SID}/extraction-template/run", headers=KEY)
+    _wait()
+    assert len(model) == 3
+    sha = T.active_template(SID)["spec_sha"]
+    assert T.active_template(SID)["run_requested_at"] is not None, "a paper waits: the request stays"
+    # The same file again: the corrections carry over, the papers read stay read, nothing to pay.
+    again = client.post(f"/user-scenarios/{SID}/extraction-template", headers=KEY,
+                        files={"file": ("ISS mental health.xlsx", template_bytes())}).json()
+    assert again["replaced"] == {"corrections_carried": 2, "papers_kept": 3, "columns_gone": 0}
+    assert again["counts"]["done"] == 3 and again["counts"]["stale"] == 0
+    assert T.active_template(SID)["spec_sha"] == sha
+    assert T.active_template(SID)["run_requested_at"] is None, "the reviewer checks a new reading first"
+    # A version that renames a column and moves a sheet: the values follow their sheet, the
+    # renamed column's are left out, and the papers are read with an earlier version.
+    v2 = client.post(f"/user-scenarios/{SID}/extraction-template", headers=KEY,
+                     files={"file": ("ISS mental health v2.xlsx",
+                                     template_bytes(outcome="Main outcome", risk_communication_first=True))}).json()
+    assert v2["replaced"] == {"corrections_carried": 2, "papers_kept": 3, "columns_gone": 1}
+    assert v2["counts"]["stale"] == 3 and v2["counts"]["done"] == 0
+    assert [sh["name"] for sh in v2["template"]["spec"]["sheets"]][:2] == ["Risk communication", "Mental health"]
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(client.get(f"/user-scenarios/{SID}/extraction-template/export", headers=KEY).content))
+    ws = wb["Mental health"]
+    assert ws["E2"].value == "Main outcome" and ws["C4"].value == "Italy" and ws["E4"].value is None
+    assert [wb["Risk communication"].cell(row=r, column=3).value for r in (3, 4)] == ["Text messages", "Leaflets"]
+    assert len(model) == 3, "nothing was read again"
+
+
+def test_stop_is_heard_between_two_batches_of_full_texts(client, seeded, model, fulltexts, monkeypatch):
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = NULL WHERE id = ANY(%s)",
+                    ([9801, 9802, 9803, 9806],))
+    assert _upload(client).status_code == 200
+    monkeypatch.setattr(T, "TEMPLATE_FULLTEXT_BATCH", 1)
+    looked = T._settle_template_fulltexts
+
+    def stop_after_one(sid, ids, progress):
+        out = looked(sid, ids, progress)
+        with T._template_jobs_lock:
+            T._template_jobs[sid]["cancel"] = True       # Stop, clicked while the texts are looked for
+        return out
+    monkeypatch.setattr(T, "_settle_template_fulltexts", stop_after_one)
+    client.post(f"/user-scenarios/{SID}/extraction-template/run", headers=KEY)
+    _wait()
+    assert fulltexts.asked == [[9801]] and len(model) == 0
 
 
 def test_the_template_routes_refuse_what_they_do_not_know(client, seeded, model):

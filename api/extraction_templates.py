@@ -952,6 +952,10 @@ def _to_read(papers: list[dict], include_stale: bool) -> list[dict]:
     return [p for p in papers if p["_state"] in want]
 
 
+#: The full texts looked for between two checks of the Stop button.
+TEMPLATE_FULLTEXT_BATCH = 25
+
+
 def _settle_template_fulltexts(scenario_id: str, ids: list[int], progress) -> dict[str, int]:
     """`pipeline.settle_waiting_fulltexts` for these papers (network only, no paid call); its own
     name so that the tests stub the network."""
@@ -976,8 +980,9 @@ def _fetch_template_fulltexts(scenario_id: str, papers: list[dict], max_articles
     abstract. Without it a review whose full texts were never looked for kept most of its papers
     waiting, and the run read only the rest (on production, 824 of 1,080 waited). A trial fetches
     only what it needs to reach its count; a background resume (`due_only`) only the papers whose
-    last error is old enough to ask again, never the same outage every cycle. Network only, no
-    paid call; never blocks the run."""
+    last error is old enough to ask again, never the same outage every cycle. Looked for by
+    batches of TEMPLATE_FULLTEXT_BATCH, Stop heard between two. Network only, no paid call; never
+    blocks the run."""
     empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
     ids = [int(p["id"]) for p in papers if p["_state"] == "waiting_fulltext"]
     if max_articles > 0:
@@ -988,12 +993,25 @@ def _fetch_template_fulltexts(scenario_id: str, papers: list[dict], max_articles
         if not ids:
             return empty
 
-        def _progress(done: int, total: int, _failed: int) -> None:
-            with _template_jobs_lock:
-                _template_jobs[scenario_id].update({"fulltext_done": done, "fulltext_total": total})
         with _template_jobs_lock:
             _template_jobs[scenario_id].update({"phase": "fulltext", "fulltext_done": 0, "fulltext_total": len(ids)})
-        return _settle_template_fulltexts(scenario_id, ids, _progress)
+        out = dict(empty)
+        for k in range(0, len(ids), TEMPLATE_FULLTEXT_BATCH):
+            with _template_jobs_lock:
+                if _template_jobs[scenario_id].get("cancel"):
+                    break
+            batch = ids[k:k + TEMPLATE_FULLTEXT_BATCH]
+
+            def _progress(done: int, _total: int, _failed: int, _before: int = k) -> None:
+                with _template_jobs_lock:
+                    _template_jobs[scenario_id]["fulltext_done"] = _before + done
+            res = _settle_template_fulltexts(scenario_id, batch, _progress)
+            for key in ("total", "fetched", "failed", "passes"):
+                out[key] += int(res.get(key) or 0)
+            out["errors"] = int(res.get("errors") or 0)
+            with _template_jobs_lock:
+                _template_jobs[scenario_id]["fulltext_done"] = k + len(batch)
+        return out
     except Exception as e:                                   # noqa: BLE001 - the run reads what it can
         logger.warning(f"template extraction {scenario_id}: full texts before the run: {redact_keys(e)}")
         return {**empty, "errors": 1}
@@ -1364,6 +1382,120 @@ class TemplateEdit(BaseModel):
     sheets: list[TemplateSheetEdit] | None = None
 
 
+def _header_key(h: Any) -> str:
+    return " ".join(str(h or "").split()).casefold()
+
+
+def _match_fields(old_sheet: dict, new_sheet: dict) -> dict[str, str]:
+    """Old column letter -> new column letter for the columns of the same header (case and spaces
+    aside), a header used twice matched in order: a column moved in the new file keeps its own.
+    Pure."""
+    pool: dict[str, list[str]] = {}
+    for f in new_sheet.get("fields") or []:
+        pool.setdefault(_header_key(f.get("header")), []).append(f["col"])
+    out = {}
+    for f in old_sheet.get("fields") or []:
+        q = pool.get(_header_key(f.get("header")))
+        if q:
+            out[f["col"]] = q.pop(0)
+    return out
+
+
+def _same_value(a: Any, b: Any) -> bool:
+    return (a or None) == (b or None)
+
+
+_CARRIED_SHEET = ("include", "rows_per_paper")
+_CARRIED_FIELD = ("role", "description", "type", "options")
+
+
+def carry_corrections(base: dict | None, ours: dict, theirs: dict) -> tuple[dict, int]:
+    """The reading of a new version of the file (`theirs`) with the corrections the reviewer made
+    to the reading of the earlier one (`ours`, against `base`, that file read again): a sheet's
+    inclusion or rows per paper, a column's role, instruction, type or allowed values that the
+    reviewer changed, and that the new file does not change either, keeps the reviewer's value.
+    What the new file changes wins. Sheets by name, columns by header. Pure; returns the spec and
+    how many values were carried."""
+    out = json.loads(json.dumps(theirs))
+    if not base:
+        return out, 0
+    b_sheets = {sh["name"]: sh for sh in base.get("sheets") or []}
+    o_sheets = {sh["name"]: sh for sh in ours.get("sheets") or []}
+    carried = 0
+    for sh in out.get("sheets") or []:
+        b, o = b_sheets.get(sh["name"]), o_sheets.get(sh["name"])
+        if not b or not o:
+            continue
+        for attr in _CARRIED_SHEET:
+            if o.get(attr) != b.get(attr) and sh.get(attr) == b.get(attr):
+                sh[attr] = o.get(attr)
+                carried += 1
+        b_by = {f["col"]: f for f in b.get("fields") or []}
+        o_by = {f["col"]: f for f in o.get("fields") or []}
+        n_by = {f["col"]: f for f in sh.get("fields") or []}
+        for bcol, ncol in _match_fields(b, sh).items():
+            bf, of, nf = b_by[bcol], o_by.get(bcol), n_by[ncol]
+            if of is None:
+                continue
+            for attr in _CARRIED_FIELD:
+                if not _same_value(of.get(attr), bf.get(attr)) and _same_value(nf.get(attr), bf.get(attr)):
+                    nf[attr] = of.get(attr)
+                    carried += 1
+    if len(extract_fields(out)) > TEMPLATE_MAX_FIELDS:
+        return json.loads(json.dumps(theirs)), 0
+    return out, carried
+
+
+def remap_readings(old_spec: dict, new_spec: dict) -> dict[str, tuple[str, dict[str, str]]]:
+    """Where a paper's reading under the earlier version of the template goes in the new one:
+    old sheet key -> (new sheet key, {old column -> new column}), for the sheets of the same name
+    and the columns of the same header that the model still fills. Pure."""
+    new_index = {sh["name"]: j for j, sh in enumerate(new_spec.get("sheets") or [])}
+    out: dict[str, tuple[str, dict[str, str]]] = {}
+    for i, sh in enumerate(old_spec.get("sheets") or []):
+        j = new_index.get(sh["name"])
+        if j is None:
+            continue
+        nsh = new_spec["sheets"][j]
+        roles = {f["col"]: f.get("role") for f in nsh.get("fields") or []}
+        cols = {o: n for o, n in _match_fields(sh, nsh).items() if roles.get(n) == "extract"}
+        if cols:
+            out[template_sheet_key(i)] = (template_sheet_key(j), cols)
+    return out
+
+
+def remap_rows(rows: dict | None, mapping: dict[str, tuple[str, dict[str, str]]]) -> tuple[dict, int, int]:
+    """A paper's rows moved to the new version of the template (`remap_readings`): the columns it
+    no longer has are left out. Pure; returns the rows, how many values, how many quotes found."""
+    out: dict[str, list[dict]] = {}
+    n_values = n_found = 0
+    for key, sheet_rows in (rows or {}).items():
+        m = mapping.get(key)
+        if not m:
+            continue
+        new_key, cols = m
+        kept = []
+        for cells in sheet_rows or []:
+            moved = {cols[c]: v for c, v in (cells or {}).items() if c in cols}
+            if moved:
+                kept.append(moved)
+                n_values += len(moved)
+                n_found += sum(1 for v in moved.values() if isinstance(v, dict) and v.get("quote_found"))
+        if kept:
+            out[new_key] = kept
+    return out, n_values, n_found
+
+
+def _columns_gone(old_spec: dict, mapping: dict[str, tuple[str, dict[str, str]]]) -> int:
+    """The columns the model filled in the earlier version that the new one no longer has. Pure."""
+    gone = 0
+    for i, _sh, f in extract_fields(old_spec):
+        m = mapping.get(template_sheet_key(i))
+        if not m or f["col"] not in m[1]:
+            gone += 1
+    return gone
+
+
 def apply_edit(spec: dict, edit: TemplateEdit) -> dict:
     """The spec with the reviewer's corrections: per sheet, left out or not and one row or
     several per paper; per column, its role, instruction, type and allowed values. Pure but
@@ -1399,6 +1531,12 @@ def apply_edit(spec: dict, edit: TemplateEdit) -> dict:
                 f["type"] = fe.type
             if fe.options is not None:
                 f["options"] = [" ".join(o.split())[:120] for o in fe.options if o and o.strip()][:TEMPLATE_MAX_OPTIONS]
+                if fe.type is None:
+                    # Allowed values make a choice; none left, a choice is text again.
+                    if f["options"] and f.get("type") == "text":
+                        f["type"] = "choice"
+                    elif not f["options"] and f.get("type") == "choice":
+                        f["type"] = "text"
     if len(extract_fields(spec)) > TEMPLATE_MAX_FIELDS:
         raise _too(f"At most {TEMPLATE_MAX_FIELDS} columns are filled by the model.",
                    f"Au plus {TEMPLATE_MAX_FIELDS} colonnes sont remplies par le modèle.")
@@ -1417,24 +1555,62 @@ def get_extraction_template(scenario_id: str) -> dict[str, Any]:
 async def upload_extraction_template(scenario_id: str, request: Request = None, file: UploadFile = File(...),
                                      _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Upload the review's Excel extraction template: what LiteRev understood of it comes back
-    for the reviewer to check. It replaces the review's template, and with it the papers read
-    with the one before (409 while a run fills it)."""
+    for the reviewer to check (409 while a run fills it).
+
+    A new version of the review's file keeps what was paid for: the corrections made to the
+    earlier one carry over where the new file does not change them (`carry_corrections`), and
+    every paper read keeps its values in the sheets and columns the new file keeps, same sheet
+    name, same header (`remap_readings`). When the new version asks something else of a paper,
+    those papers are `stale`, read again only on request. A request to fill it is dropped: the
+    reviewer checks the new reading before anything is paid. `replaced` says what was kept."""
     _get_user_scenario_or_404(scenario_id)
     _refuse_while_running(scenario_id)
     data = await file.read(TEMPLATE_MAX_BYTES + 1)
     spec = parse_template(data, file.filename)
     name = re.sub(r"\.(xlsx|xlsm)$", "", (file.filename or "Extraction template").strip(), flags=re.I)[:200]
+    old = active_template(scenario_id, with_file=True)
+    replaced = None
+    if old is not None:
+        try:
+            base = parse_template(bytes(old["file"]), old.get("filename") or "template.xlsx")
+        except HTTPException:
+            base = None
+        spec, carried = carry_corrections(base, old["spec"], spec)
+        mapping = remap_readings(old["spec"], spec)
+        replaced = {"corrections_carried": carried, "papers_kept": 0,
+                    "columns_gone": _columns_gone(old["spec"], mapping)}
+    params = {"s": scenario_id, "n": name or "Extraction template", "f": (file.filename or "template.xlsx")[:255],
+              "b": data, "spec": json.dumps(spec, ensure_ascii=False), "sha": spec_sha(spec), "by": actor_of(request)}
     with engine.begin() as c:
-        c.execute(text("DELETE FROM extraction_templates WHERE scenario_id = :s"), {"s": scenario_id})
-        c.execute(text("""
-            INSERT INTO extraction_templates (scenario_id, name, filename, file, spec, spec_sha, created_by)
-            VALUES (:s, :n, :f, :b, CAST(:spec AS jsonb), :sha, :by)
-        """), {"s": scenario_id, "n": name or "Extraction template", "f": (file.filename or "template.xlsx")[:255],
-               "b": data, "spec": json.dumps(spec, ensure_ascii=False), "sha": spec_sha(spec),
-               "by": actor_of(request)})
+        if old is None:
+            c.execute(text("""
+                INSERT INTO extraction_templates (scenario_id, name, filename, file, spec, spec_sha, created_by)
+                VALUES (:s, :n, :f, :b, CAST(:spec AS jsonb), :sha, :by)
+            """), params)
+        else:
+            c.execute(text("""
+                UPDATE extraction_templates SET name = :n, filename = :f, file = :b, spec = CAST(:spec AS jsonb),
+                       spec_sha = :sha, created_by = :by, created_at = NOW(), updated_at = NOW(),
+                       run_requested_at = NULL, run_requested_by = NULL
+                 WHERE id = :id
+            """), {**params, "id": int(old["id"])})
+            done = c.execute(text("SELECT document_id, rows FROM template_extractions "
+                                  "WHERE template_id = :t AND state = 'done'"), {"t": int(old["id"])}).mappings().all()
+            for r in done:
+                rows, n_values, n_found = remap_rows(_json(r["rows"]), mapping)
+                c.execute(text("""
+                    UPDATE template_extractions SET rows = CAST(:rows AS jsonb), n_values = :nv, n_quotes_found = :nq
+                     WHERE template_id = :t AND document_id = :d
+                """), {"rows": json.dumps(rows, ensure_ascii=False), "nv": n_values, "nq": n_found,
+                       "t": int(old["id"]), "d": int(r["document_id"])})
+            replaced["papers_kept"] = len(done)
     logger.info(f"extraction template uploaded for {scenario_id}: {len(spec['sheets'])} sheets, "
-                f"{len(extract_fields(spec))} columns to extract")
-    return status(scenario_id, fresh=True)
+                f"{len(extract_fields(spec))} columns to extract"
+                + (f"; replaced: {replaced}" if replaced else ""))
+    out = status(scenario_id, fresh=True)
+    if replaced is not None:
+        out["replaced"] = replaced
+    return out
 
 
 @app.patch("/user-scenarios/{scenario_id}/extraction-template")
