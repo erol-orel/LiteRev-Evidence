@@ -1458,13 +1458,18 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
 # 30 November 2026, 4,482 relevant papers of 26 reviews whose pipeline runs, 4,459 of them
 # already in the database when that pipeline last ran. Every extraction waited for them (the read
 # once rule), or read them from their abstract only. The background worker now looks for them,
-# network only, a few at a time, in the reviews whose pipeline's steps may run
+# with no model call (a text found is embedded, as every full text is), in the reviews whose
+# pipeline's steps may run
 # (`pipeline_enrich_gate`); a review that waits for its threshold is left to it, and joins once
 # the threshold is chosen.
 
-#: Papers looked for per pass, and the pause between two passes.
-FULLTEXT_BACKFILL_PER_PASS = int(os.getenv("FULLTEXT_BACKFILL_PER_PASS", "0") or 0) or 100
+#: Papers looked for per pass, the pause between the starts of two passes (a pass that runs
+#: longer is followed by the next as soon as it ends), and the downloads of a pass at once.
+#: 500 and 10 since 30 November 2026: 100 papers a pass with the step's 5 workers took about an
+#: hour each while CORE held every paper, and 4,183 papers were left.
+FULLTEXT_BACKFILL_PER_PASS = int(os.getenv("FULLTEXT_BACKFILL_PER_PASS", "0") or 0) or 500
 FULLTEXT_BACKFILL_EVERY_S = int(os.getenv("FULLTEXT_BACKFILL_EVERY_S", "0") or 0) or 900
+FULLTEXT_BACKFILL_WORKERS = int(os.getenv("FULLTEXT_BACKFILL_WORKERS", "0") or 0) or 10
 _backfill_state = {"last": 0.0, "running": False}
 _backfill_lock = threading.Lock()
 
@@ -1522,10 +1527,11 @@ def _count_never_looked(scenario_id: str) -> int:
 def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> dict[str, int]:
     """One pass of the background worker: the full text of up to FULLTEXT_BACKFILL_PER_PASS
     relevant papers never looked for, shared among the reviews whose pipeline's steps may run and
-    whose pipeline is not running (its own step looks for them), in a thread of its own so the
-    worker's cycle goes on. At most once every FULLTEXT_BACKFILL_EVERY_S (`force`: the tests;
-    `wait`: the pass runs in the caller). Network only, no paid call; never raises. Returns what
-    the pass asked for, or `started` when it runs in its thread."""
+    whose pipeline is not running (its own step looks for them), FULLTEXT_BACKFILL_WORKERS at
+    once, in a thread of its own so the worker's cycle goes on. At most once every
+    FULLTEXT_BACKFILL_EVERY_S (`force`: the tests; `wait`: the pass runs in the caller). No model
+    call: a text found is embedded, as every full text is. Never raises. Returns what the pass
+    asked for, or `started` when it runs in its thread."""
     import time as _t
     out = {"reviews": 0, "asked": 0, "fetched": 0, "started": 0}
     with _backfill_lock:
@@ -1557,17 +1563,23 @@ def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> 
                     continue
                 if n:
                     waiting[sid] = n
+            # Every review's share in one download, so that the workers stay busy across them; a
+            # paper relevant to two reviews is looked for once.
+            batch: dict[int, dict] = {}
             for sid, take in fulltext_backfill_shares(waiting, FULLTEXT_BACKFILL_PER_PASS).items():
                 try:
                     rows = _never_looked_rows(sid, take)
-                    if not rows:
-                        continue
-                    got = download_fulltext(rows)
-                    res["reviews"] += 1
-                    res["asked"] += len(rows)
-                    res["fetched"] += int(got.get("fetched") or 0)
                 except Exception as e:                       # noqa: BLE001
                     logger.warning(f"fulltext backfill {sid}: {e}")
+                    continue
+                if rows:
+                    res["reviews"] += 1
+                    for r in rows:
+                        batch.setdefault(int(r["id"]), r)
+            if batch:
+                got = download_fulltext(list(batch.values()), workers=FULLTEXT_BACKFILL_WORKERS)
+                res["asked"] = len(batch)
+                res["fetched"] = int(got.get("fetched") or 0)
             if res["asked"]:
                 logger.info(f"fulltext backfill: {res['asked']} papers of {res['reviews']} reviews looked for, "
                             f"{res['fetched']} texts stored; {sum(waiting.values()) - res['asked']} left")
@@ -1632,7 +1644,8 @@ def classify_legacy_fulltext_outcomes(conn) -> str:
     return detail
 
 
-def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False) -> dict[str, int]:
+def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False,
+                      workers: int | None = None) -> dict[str, int]:
     """Télécharge le texte intégral en accès ouvert de ces articles, en parallèle, et le
     range en chunks (embeddés si une clé OpenAI est réglée). `progress(done, total,
     failed)` est appelé au fil de l'eau. Chaque tentative écrit son issue
@@ -1665,7 +1678,7 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
     lock = threading.Lock()
     if not todo:
         return {**_empty, "total": total, "skipped_recent": skipped}
-    with ThreadPoolExecutor(max_workers=FULLTEXT_WORKERS) as executor:
+    with ThreadPoolExecutor(max_workers=max(1, int(workers or FULLTEXT_WORKERS))) as executor:
         futures = [executor.submit(_fetch_and_store_fulltext, row, emb_client) for row in todo]
         for future in as_completed(futures):
             try:

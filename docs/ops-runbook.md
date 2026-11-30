@@ -1285,11 +1285,14 @@ only. On 30 November, 50,067 relevant papers of 35 reviews had never been looked
 reviews whose pipeline waits for a chosen threshold (left to it), 4,482 in 26 reviews whose
 pipeline runs, 4,459 of them already in the database when that pipeline last ran. The background
 worker now looks for them (`pipeline.backfill_never_looked_fulltexts`): up to
-`FULLTEXT_BACKFILL_PER_PASS` (100) papers per pass, shared among the reviews, one pass every
-`FULLTEXT_BACKFILL_EVERY_S` (900 s), in a thread of its own; only relevant papers with no outcome
-and never dated (`fulltext_checked_at` empty), only in reviews whose pipeline's steps may run
-(`pipeline_enrich_gate`) and whose pipeline is not running. Network only, no paid call: it starts
-no extraction. A review that waits for its threshold joins once the threshold is chosen. Its log
+`FULLTEXT_BACKFILL_PER_PASS` (500) papers per pass, shared among the reviews and downloaded
+together, `FULLTEXT_BACKFILL_WORKERS` (10) at once, one pass every `FULLTEXT_BACKFILL_EVERY_S`
+(900 s) or as soon as a longer one ends, in a thread of its own; only relevant papers with no
+outcome and never dated (`fulltext_checked_at` empty), only in reviews whose pipeline's steps may
+run (`pipeline_enrich_gate`) and whose pipeline is not running. No model call: a text found is
+embedded, as every full text is (a few cents for the whole backfill), and it starts no
+extraction. Its first two passes (100 papers each, 5 workers, before the CORE fix below) took
+about an hour each and stored a text for 24 and 29 of them. A review that waits for its threshold joins once the threshold is chosen. Its log
 line: `fulltext backfill: N papers of R reviews looked for, F texts stored; L left`.
 
 **CORE does not hold the full-text step (30 November 2026).** With the search's key, CORE's API

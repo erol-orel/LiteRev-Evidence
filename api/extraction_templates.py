@@ -957,8 +957,8 @@ TEMPLATE_FULLTEXT_BATCH = 25
 
 
 def _settle_template_fulltexts(scenario_id: str, ids: list[int], progress) -> dict[str, int]:
-    """`pipeline.settle_waiting_fulltexts` for these papers (network only, no paid call); its own
-    name so that the tests stub the network."""
+    """`pipeline.settle_waiting_fulltexts` for these papers (no model reads them; a text found is
+    embedded, as every full text is); its own name so that the tests stub the network."""
     from .pipeline import settle_waiting_fulltexts  # lazy: pipeline imports this module's neighbours
     return settle_waiting_fulltexts(scenario_id, ids=ids, progress=progress)
 
@@ -981,8 +981,8 @@ def _fetch_template_fulltexts(scenario_id: str, papers: list[dict], max_articles
     waiting, and the run read only the rest (on production, 824 of 1,080 waited). A trial fetches
     only what it needs to reach its count; a background resume (`due_only`) only the papers whose
     last error is old enough to ask again, never the same outage every cycle. Looked for by
-    batches of TEMPLATE_FULLTEXT_BATCH, Stop heard between two. Network only, no paid call; never
-    blocks the run."""
+    batches of TEMPLATE_FULLTEXT_BATCH, Stop heard between two. No model reads them (a text found
+    is embedded, as every full text is); never blocks the run."""
     empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
     ids = [int(p["id"]) for p in papers if p["_state"] == "waiting_fulltext"]
     if max_articles > 0:
