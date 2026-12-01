@@ -1,11 +1,11 @@
 # ── API web ──────────────────────────────────────────────────────────────────
-fastapi>=0.100.0
-uvicorn>=0.22.0
-pydantic>=2.0.0
-python-multipart>=0.0.6
+fastapi>=0.162.5
+uvicorn>=0.54.0
+pydantic>=2.14.4
+python-multipart>=0.0.32
 # ── Base de données ──────────────────────────────────────────────────────────
-sqlalchemy>=2.0.0
-psycopg>=3.3.6
+sqlalchemy>=2.0.58
+psycopg>=3.3.9
 # ── Clients externes / LLM ───────────────────────────────────────────────────
 requests>=2.31.0
 # The floor is not decorative. `chat.completions.create` in this SDK takes named
@@ -15,33 +15,33 @@ requests>=2.31.0
 # `pip install -r requirements.txt`, and pip leaves an already-satisfied requirement
 # alone, so `>=1.0.0` would have kept whatever version the server happened to install
 # first. 1.99 is comfortably past both parameters.
-openai>=1.99.0
+openai>=2.54.0
 # Claude, when the admin panel's LLM_PROVIDER hands it the chat calls. Imported only by
 # claude_provider.py, inside its functions: the API boots, and every OpenAI path works, without
 # it. The floor is the release tested here: the first line to send API version 2026-10-21 (which
 # refuses temperature, top_p and top_k, and the adapter sends none), with `fallbacks: "default"`,
 # `output_config` (effort and format), `cache_control` and `transform_schema`. It requires Python
 # 3.10 or later, the server's version (docs/INFRASTRUCTURE.md, and the version CI tests with).
-anthropic>=2.3.0
+anthropic>=2.14.0
 tiktoken>=0.14.0
 # ── Données & ML ─────────────────────────────────────────────────────────────
 numpy>=1.24.0
 scikit-learn>=1.2.0
 # One thread per forecast's training and scores (api/forecasts.py): the API's other work keeps the rest.
-threadpoolctl>=3.1.0
+threadpoolctl>=3.8.0
 scipy>=1.10.0
 pandas>=2.0.0
 openpyxl>=3.1.0
-umap-learn>=0.5.4
-hdbscan>=0.8.33
-prophet>=1.1.5
-lightgbm>=4.0.0
+umap-learn>=0.6.0
+hdbscan>=0.8.44
+prophet>=1.5.0
+lightgbm>=4.7.0
 xgboost>=2.0.0
-statsmodels>=0.14.0
+statsmodels>=0.15.0
 optuna>=3.4.0
-joblib>=1.3.0
+joblib>=1.6.0
 # ── Génération PDF (Evidence Brief) ──────────────────────────────────────────
-reportlab>=5.1.0
+reportlab>=5.1.2
 # The PNG of the PRISMA 2020 diagram (api/review.py, prisma_png), drawn with its object API.
 # Nothing new on the server: prophet already installs it, at the version constraints.txt pins.
 # Imported inside the function: without it, the PNG answers 501 and the SVG and Word remain.
@@ -53,6 +53,6 @@ pypdf>=4.0.0
 cdsapi>=0.6.1
 # ── Migrations ───────────────────────────────────────────────────────────────
 # deploy.sh and the server command run `alembic upgrade` (alembic/env.py).
-alembic>=1.12.0
+alembic>=1.20.1
 # Each line here is imported by the code it serves, or says why not:
 # tests/test_requirements_are_used.py.
