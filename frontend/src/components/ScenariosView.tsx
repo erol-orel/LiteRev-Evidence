@@ -460,6 +460,26 @@ export function ScenariosView({
           ) : null;
         })()}
 
+        {/* Le fournisseur d'IA a refusé des étapes payantes (crédit, quota, panne) : le pipeline
+            reprend de lui-même à l'étape coupée dès qu'il répond, sans repayer ce qui est fait.
+            Coupé par un redémarrage : il reprend une minute plus tard, de même. Lu dans le
+            statut suivi pendant cette session, sinon dans la liste. */}
+        {(() => {
+          const live = pipelineStatuses[scenario.id];
+          const waiting = live
+            ? (live.overall_status === 'done' && live.waiting_provider === true)
+            : scenario.pipeline_waiting_provider === true;
+          const step = (live ? live.resume_from : scenario.pipeline_resume_from) ?? "";
+          if (waiting) {
+            return <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineWaitingProvider").replace("{step}", step)}</div>;
+          }
+          if (live && live.overall_status === 'starting' && (live.resume_why === 'restart' || live.resume_why === 'crash')) {
+            const from = live.resumed_from && live.resumed_from !== 'end' ? live.resumed_from : "";
+            return <div className="mt-2 pl-12 text-[11px] text-muted">{t(from ? "scenarios.pipelineResuming" : "scenarios.pipelineResumingEnd").replace("{step}", from)}</div>;
+          }
+          return null;
+        })()}
+
         {/* Coupé par un redémarrage du serveur et non relancé (scénario existant : seuls les
             scénarios neufs le sont) : la carte le dit, et « Tout recalculer » le relance. Lu
             dans le statut suivi pendant cette session (une page restée ouverte pendant le

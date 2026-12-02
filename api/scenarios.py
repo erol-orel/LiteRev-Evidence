@@ -171,6 +171,15 @@ def _ensure_user_scenarios_table() -> None:
             # fin (une recherche relancée, dont la transaction de liens finit après la sienne)
             # est ainsi un mouvement que le passage n'a pas lu (revue de l'intégration de WP-08).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_read_at TIMESTAMP",
+            # The record of the last pass (pipeline._run_user_scenario_full_pipeline): its steps
+            # and what it read, written at each of its steps. A resume reads it after a restart,
+            # when the job in memory has gone with the process (scenario_store.resume_point).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_pass JSONB",
+            # The resume a pass owes ({from, why, at, fruitless}), or NULL: cut by a restart
+            # (`restart`, written at shutdown) or by the AI provider (`provider`, written at its
+            # end), it resumes by itself from that step (schema_boot._relaunch_orphans,
+            # schema_boot.resume_cut_pipelines). Cleared by the next pass and by every launch.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_resume JSONB",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
@@ -725,7 +734,21 @@ def _user_scenario_card(
         # frein du panneau d'administration (reprise quand il est relâché). La carte le dit.
         "pipeline_budget_paused_by": ((row.get("pipeline_budget_paused_by") or "ceiling")
                                       if row.get("pipeline_budget_paused_at") else None),
+        # The AI provider refused paid steps of its last pass (credit, quota, outage): it resumes
+        # by itself from `pipeline_resume_from` once the provider answers again
+        # (schema_boot.resume_cut_pipelines). Read by the list only (null elsewhere).
+        **_provider_wait_fields(row),
     }
+
+
+def _provider_wait_fields(row: dict) -> dict[str, Any]:
+    """`pipeline_waiting_provider` and `pipeline_resume_from` of a card, from the resume its last
+    pass owes (`pipeline_resume`) when the provider cut it and it is not running. Pure."""
+    mark = row.get("pipeline_resume")
+    waiting = (isinstance(mark, dict) and mark.get("why") == "provider"
+               and row.get("pipeline_status") not in ("running", "starting"))
+    return {"pipeline_waiting_provider": bool(waiting),
+            "pipeline_resume_from": mark.get("from") if waiting else None}
 
 
 def _iso_or_none(value: Any) -> str | None:
@@ -926,7 +949,7 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
                 us.pinned, us.folder_id, us.duplicated_from, us.created_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step,
                 us.pipeline_budget_paused_at, us.pipeline_budget_paused_by, us.populate_interrupted_at,
-                {budget_resume_sql('us')} AS budget_resumes_alone,
+                {budget_resume_sql('us')} AS budget_resumes_alone, us.pipeline_resume,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
                 us.sub_queries, us.combinator,
@@ -1426,6 +1449,7 @@ SCENARIO_ROW_COPY: dict[str, str] = {
     "pipeline_budget_paused_at": "default", "pipeline_budget_paused_by": "default",
     "pipeline_budget_resumes_alone": "default", "populate_interrupted_at": "default",
     "pipeline_done_at": "default", "pipeline_done_sha": "default", "pipeline_done_read_at": "default",
+    "pipeline_pass": "default", "pipeline_resume": "default",
     # A person's address for the original's alerts.
     "owner_email": "default",
     # LEGACY: the flags and title of the built-in catalogue, removed on 7 November 2026. No
@@ -2513,7 +2537,7 @@ def _stored_run_state(scenario_id: str) -> dict | None:
                 SELECT populate_status, pipeline_status, pipeline_step, pipeline_progress,
                        pipeline_started_at, pipeline_done_at, pipeline_lang, article_count,
                        pipeline_budget_paused_at, pipeline_budget_paused_by,
-                       {budget_resume_sql()} AS budget_resumes_alone,
+                       {budget_resume_sql()} AS budget_resumes_alone, pipeline_resume,
                        populate_interrupted_at, prisma_identification, filters
                 FROM user_scenarios WHERE id = :sid
             """), {"sid": scenario_id, "new_hours": relaunch_new_scenario_hours()}).mappings().first()
@@ -2580,6 +2604,10 @@ def pipeline_status_from_row(row: dict | None) -> dict[str, Any]:
     if row.get("pipeline_budget_paused_at") is not None:
         out["waiting_budget"] = "auto" if row.get("budget_resumes_alone") else "manual"
         out["waiting_for"] = row.get("pipeline_budget_paused_by") or "ceiling"
+    _wait = _provider_wait_fields(row)
+    if _wait["pipeline_waiting_provider"]:
+        out["waiting_provider"] = True
+        out["resume_from"] = _wait["pipeline_resume_from"]
     return out
 
 
@@ -2690,7 +2718,8 @@ def _pipeline_awaits_its_extraction(scenario_id: str, query: str | None, lang: s
 
 
 def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOURCE,
-                          lang: str | None = None, only_if_changed: bool = False) -> str:
+                          lang: str | None = None, only_if_changed: bool = False,
+                          resume: dict | None = None) -> str:
     """Démarre le pipeline COMPLET d'enrichissement en arrière-plan (un seul à la fois
     par scénario). Renvoie 'started' | 'already_running' | 'no_query' | 'up_to_date'.
     Partagé par l'endpoint POST /pipeline, l'auto-déclenchement à l'ÉPINGLAGE (« scénario
@@ -2708,7 +2737,11 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     nature, et produit ses sorties, sur un corpus qui n'a pas bougé (audit A4-22), et
     aussi quand ce dernier pipeline a fini ses étapes et que seule son extraction tourne
     encore, sur ce même état (`_pipeline_awaits_its_extraction`). Un POST /pipeline
-    explicite relance toujours."""
+    explicite relance toujours.
+
+    `resume` (schema_boot.resume_cut_pipelines): the pass resumes the one the provider cut, from
+    its first unfinished step (`pipeline._run_user_scenario_full_pipeline`). Every launch clears
+    the resume a pass owed (`pipeline_resume`): this pass is the one that goes on."""
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
     import threading
     try:
@@ -2740,6 +2773,7 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
             "started_at": _now, "heartbeat": _now,
             "steps": pending_steps(),
             "lang": _norm_lang(lang) or "fr",
+            **({"resumed_from": resume.get("from") or "end", "resume_why": resume.get("why")} if resume else {}),
         }
     # Persister l'état « démarre » et la langue : un redémarrage du serveur relance le
     # pipeline interrompu dans la même langue (schema_boot.startup_event), si le scénario
@@ -2761,12 +2795,24 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
                             "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL"), {"sid": scenario_id})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"pipeline_budget_paused_at {scenario_id}: {_e}")
+    # Ce lancement est aussi la reprise qu'un passage devait (un redémarrage, un refus du
+    # fournisseur) : la marque s'efface, et la fin de ce passage posera la sienne s'il le faut.
+    # Le relevé du passage d'avant aussi, sauf pour une reprise, qui l'emporte avec elle : un
+    # redémarrage avant le premier pas de celui-ci ne reprendrait pas ce passage-là, fini.
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET pipeline_resume = NULL"
+                            + ("" if resume else ", pipeline_pass = NULL") + " WHERE id = :sid"),
+                       {"sid": scenario_id})
+    except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+        logger.warning(f"pipeline_resume {scenario_id}: {_e}")
     # Le pipeline refait la recherche (son étape 1) : une recherche interrompue par un
     # redémarrage l'est par lui.
     _clear_populate_interrupted(scenario_id)
     threading.Thread(
         target=_run_user_scenario_full_pipeline,
         args=(scenario_id, query, row.get("filters") or {}, max_results, _norm_lang(lang) or "fr"),
+        kwargs={"resume": resume} if resume else {},
         daemon=True,
     ).start()
     return "started"

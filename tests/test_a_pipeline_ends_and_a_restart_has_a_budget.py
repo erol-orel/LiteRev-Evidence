@@ -175,9 +175,9 @@ def test_a_relaunched_pipeline_still_says_it_was_relaunched_once_it_runs(scenari
     monkeypatch.setattr(P, "_run_user_scenario_populate", lambda *a, **k: 0)
     ran: list = []
 
-    def _run_now(oid, query, filters, lang):
+    def _run_now(oid, query, filters, lang, resume=None, delay_s=0.0):
         ran.append(oid)
-        P._run_user_scenario_full_pipeline(oid, query, filters, lang=lang)
+        P._run_user_scenario_full_pipeline(oid, query, filters, lang=lang, resume=resume)
     monkeypatch.setattr(SB, "_start_pipeline_thread", _run_now)
     monkeypatch.setattr(SB, "_start_populate_job", lambda *a, **k: None)
     with scenario.cursor() as cur:

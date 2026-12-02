@@ -290,6 +290,114 @@ def pending_steps() -> dict[str, dict[str, str]]:
     return {k: {"status": "pending"} for k in STEP_ORDER}
 
 
+# ── The resume of a pipeline (2 December 2026) ──────────────────────────────
+# A pipeline a restart cut, or whose paid steps the AI provider refused (its credit or quota
+# spent, its key refused, an outage), resumes by itself: after a restart a minute later, after
+# a refusal once the provider answers again. It picks up from the first step the pass left
+# unfinished, and never pays again for what that pass did: the steps whose work is incremental
+# (the search, the embeddings, the scores, the full texts, the PICO, the metadata) run again
+# and find nothing left to do, and the others, finished before that step, are taken over from
+# the pass (`RESUME_CARRIED_STEPS`). Before that day a pipeline a deploy cut was left
+# "interrupted" unless its scenario was new, and one the provider stopped ended as finished,
+# its paid steps undone, until someone relaunched it from its card and paid again for all of it.
+
+#: The steps a resumed pass takes over from the pass it resumes, when they finished there before
+#: the step it resumes from: their work is redone in full each time it runs (a clustering, a
+#: concept map, a brief, a spec, the actions), or carries on by itself (the extraction, whose
+#: request survives a restart: api/extraction.py). The other steps run again and only do what is
+#: missing, which costs nothing when nothing is.
+RESUME_CARRIED_STEPS = ("extraction", "clustering", "knowledge_graph", "evidence", "variables", "actions")
+
+#: The steps whose cut by the provider leaves the pass to be resumed. Not the search (no model),
+#: the cross-encoder (a Cohere hiccup leaves some articles without a second score, and they are
+#: kept: resuming from it would pay again for every step after it) nor the full texts (no model).
+_RESUMABLE_CUT_STEPS = tuple(s for s in STEP_ORDER if s not in ("ingest", "cross_encoder", "fulltext"))
+
+#: The fields of a step record that carry why it stopped before its end.
+_STOP_FIELDS = ("paused", "stopped")
+_REASON_FIELDS = ("reason", "error")
+#: Words of a refusal by the provider in an error or a skip reason: its quota, its credit, its
+#: spend limit, a call refused (by the provider, the master switch or the quota breaker), an
+#: outage counted by a `ProviderWatch` ("4 failures in a row").
+_REFUSAL_WORDS = ("quota", "credit", "spend limit", "calls refused", "failures in a row", "billing")
+
+
+def step_cut_by_provider(step: str, record: Any) -> str | None:
+    """Why the provider cut this step of a pass before its end, or None: a pause or a stop it
+    reports (`paused`, `stopped`: the reason of the `ProviderWatch` that stopped it), or an error
+    or a skip whose words are a refusal. Never the daily ceiling's nor the brake's
+    (`llm_usage.is_hold_reason`): a pass they held waits on its own mark
+    (`pipeline_budget_paused_at`) and its own relaunch rules. Pure."""
+    if step not in _RESUMABLE_CUT_STEPS or not isinstance(record, dict):
+        return None
+    import llm_usage as _lu                                  # lazy: a top-level module
+    for key in _STOP_FIELDS + _REASON_FIELDS:
+        value = record.get(key)
+        if not isinstance(value, str) or not value.strip() or _lu.is_hold_reason(value):
+            continue
+        if key in _STOP_FIELDS and value != "disabled":
+            return value
+        if any(w in value.lower() for w in _REFUSAL_WORDS):
+            return value
+    return None
+
+
+def _unfinished(step: str, record: Any) -> bool:
+    """The pass left this step unfinished: never reached, or running when it was cut. The
+    extraction left running in the background is not: its request carries it (pure)."""
+    if not isinstance(record, dict):
+        return True
+    if record.get("status") not in ("pending", "running"):
+        return False
+    return not (step == "extraction" and record.get("still_running"))
+
+
+def resume_point(steps: Any, current_step: str | None = None) -> str | None:
+    """The step a resumed pass starts from: the first of STEP_ORDER the pass left unfinished
+    or the provider cut (`step_cut_by_provider`), or None when it finished them all (a pass cut
+    while it wrote its end). Without a step map (a pass of the code before the resume), the step
+    the base names (`pipeline_step`), else the first. Pure."""
+    if not isinstance(steps, dict) or not steps:
+        return current_step if current_step in STEP_ORDER else STEP_ORDER[0]
+    for step in STEP_ORDER:
+        record = steps.get(step)
+        if _unfinished(step, record) or step_cut_by_provider(step, record):
+            return step
+    return None
+
+
+def first_provider_cut(steps: Any) -> str | None:
+    """The first step of STEP_ORDER the provider cut in this pass, or None. Pure."""
+    if not isinstance(steps, dict):
+        return None
+    return next((s for s in STEP_ORDER if step_cut_by_provider(s, steps.get(s))), None)
+
+
+def provider_resume_mark(cut: str, resume: Any, at: str) -> dict:
+    """The mark a pass the provider cut at `cut` leaves (`user_scenarios.pipeline_resume`): the
+    step its resume starts from, why, when (`at`, ISO), and how many resumes in a row the
+    provider cut again without the pass getting further (`fruitless`), which lengthens the wait
+    before the next one (schema_boot.provider_resume_due). Pure."""
+    fruitless = 0
+    if isinstance(resume, dict) and resume.get("why") == "provider":
+        before = resume.get("from")
+        if before in STEP_ORDER and cut in STEP_ORDER and STEP_ORDER.index(cut) <= STEP_ORDER.index(before):
+            fruitless = int(resume.get("fruitless") or 0) + 1
+    return {"from": cut, "why": "provider", "at": at, "fruitless": fruitless}
+
+
+def carried_steps(steps: Any, resume_from: str | None) -> dict[str, dict]:
+    """The step records a resumed pass takes over (`RESUME_CARRIED_STEPS`): those that finished,
+    done or in error, before `resume_from` (all of them when it is None). A skipped step is not
+    taken over: it is decided again (a threshold chosen since lets it run). Pure."""
+    if not isinstance(steps, dict):
+        return {}
+    limit = STEP_ORDER.index(resume_from) if resume_from in STEP_ORDER else len(STEP_ORDER)
+    return {s: dict(steps[s]) for s in RESUME_CARRIED_STEPS
+            if STEP_ORDER.index(s) < limit and isinstance(steps.get(s), dict)
+            and steps[s].get("status") in ("done", "error")}
+
+
 #: Les types de morceau qui portent un TEXTE INTÉGRAL : ce que l'ingestion du texte écrit
 #: (`fulltext_section`) et ce que les anciens chemins écrivaient (`full_text`).
 FULLTEXT_CHUNK_TYPES = ("fulltext_section", "full_text")

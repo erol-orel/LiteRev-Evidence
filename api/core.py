@@ -320,10 +320,15 @@ async def lifespan(_app):
     `@app.on_event("startup")`, the hook FastAPI deprecates in favour of this one (audit
     A4-08). The tables, columns and indexes a request reads are not created here but when
     `main` imports the `api` modules, before the server even binds, so a request never
-    creates one (WP-17). Read lazily: `schema_boot` is loaded after this module."""
-    from .schema_boot import startup_event  # lazy: schema_boot is loaded after this module
+    creates one (WP-17). Read lazily: `schema_boot` is loaded after this module.
+
+    At its shutdown (a deploy, a restart of the service), after its last request: the pipelines
+    still running are marked as cut by a restart, so the next start resumes them from their
+    step without counting them as a process that died (`mark_pipelines_cut_by_shutdown`)."""
+    from .schema_boot import mark_pipelines_cut_by_shutdown, startup_event  # lazy: loaded after this module
     startup_event()
     yield
+    mark_pipelines_cut_by_shutdown()
 
 
 app = FastAPI(title="LiteRev API", version="0.4.0", lifespan=lifespan)

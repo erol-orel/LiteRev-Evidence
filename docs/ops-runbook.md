@@ -541,22 +541,25 @@ Then:
   searches or the preflight with `--lang`;
 - **after a restart** the API warms HDBSCAN by itself in the background
   (`WARM_ON_STARTUP=1`; UMAP runs in a process of its own and compiles there, about 12 s
-  at each clustering, section 7a′) and relaunches the searches and
-  pipelines the restart interrupted (`RESUME_ON_STARTUP=1`) of NEW scenarios only:
+  at each clustering, section 7a′) and resumes the pipelines the restart cut
+  (`RESUME_ON_STARTUP=1`, section 33): a minute after the start, from the first step their
+  pass left unfinished, whatever the scenario's age, its card saying so meanwhile. A
+  search alone (no pipeline over it) is relaunched for NEW scenarios only:
   never through a full pipeline (`pipeline_done_at` empty) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago, within `PIPELINE_RESTART_BUDGET` (3)
-  relaunches (section 27). An existing scenario's interrupted pipeline or search is not relaunched:
-  it is marked interrupted (a pipeline: `pipeline_status` failed and `pipeline_step`
-  interrupted; a search: `populate_status` error and `populate_interrupted_at`, cleared by
+  relaunches (section 27). An existing scenario's interrupted search is not relaunched:
+  it is marked interrupted (`populate_status` error and `populate_interrupted_at`, cleared by
   the next search or pipeline), leaves `/activity`, its card says so, and "Rebuild
-  everything" on the card runs it again. On the deploy that adds `pipeline_done_at`, a
+  everything" on the card runs it again; a search its pipeline was running is run again by the
+  pipeline's resume. On the deploy that adds `pipeline_done_at`, a
   one-time backfill dates it for every scenario whose pipeline status is done or that holds
   an LLM brief, recommended actions or variables, and, for one older than 48 hours, a
   clustering or an evidence portrait (the search and the Evidence tab write those before
   any pipeline). The log has one `Startup:` line per decision
-  ("scénario neuf ... relancé" or "scénario existant ... non relancé"). A scenario
-  presented after a deploy that was mid-pipeline must be relaunched by hand; the
-  preflight still warns when the API restarted recently. Every search runs the full pipeline once its
+  ("scénario neuf ... relancé", "scénario existant ... non relancé", or "... reprise à
+  l'étape X dans 60 s"). A scenario presented after a deploy that was mid-pipeline finishes
+  on its own, from where it stopped; the preflight still warns when the API restarted
+  recently. Every search runs the full pipeline once its
   corpus is scored (`AUTO_PIPELINE_AFTER_SEARCH=1`); set it to 0 for a day of many
   throw-away searches if the OpenAI bill matters more than ready tabs;
 - **prefer pre-built scenarios** in the session; a live search can take up to the
@@ -2114,8 +2117,11 @@ block passes with
 | `pipeline_budget_paused_at` | a date | a pipeline whose paid steps the ceiling or the brake refused, waiting | section 4, section 10a |
 | ReliefWeb's quota | calls a day (1,000) | the situation reports, counted in `reliefweb_quota` | `reliefweb_source.QUOTA_CALLS_PER_DAY` |
 
-**The restart budget.** At startup the API relaunches the interrupted search or pipeline of a NEW
-scenario only (section 9). Each relaunch adds one to `user_scenarios.pipeline_restarts`; at
+**The restart budget.** At startup the API resumes every pipeline a restart cut, and relaunches
+the interrupted search of a NEW scenario only (sections 9 and 33). A pipeline the API's own
+shutdown marked (`pipeline_resume`, `why` restart: a deploy, a `systemctl restart`) is not
+counted: a stop the process saw coming is not a death. Any other relaunch (the process died:
+an out-of-memory kill, a crash) adds one to `user_scenarios.pipeline_restarts`; at
 `PIPELINE_RESTART_BUDGET` (3, a constant of `api/scenarios.py`, not a setting) the scenario is
 marked failed instead, and the log says `déjà relancé N fois (budget 3)`: a pipeline that died
 the same way at every deploy used to restart for ever (audit A4-05). A pipeline that ends `done`
@@ -2240,8 +2246,9 @@ of `document_search`).
 and `ENRICHMENT_WORKER_ON_STARTUP=0` in `/etc/literev-api.env` kept the two growing workers from
 starting with the API; they were put back to 1 once the disk had room (copies of the file
 before each change: `/root/literev-api.env.before-*`). Two searches were cut at their full-text step
-by the outage; a restart marks such runs interrupted (or relaunches those of a scenario created
-less than 48 hours ago): relaunch the others from their card.
+by the outage; a restart marked such runs interrupted (or relaunched those of a scenario created
+less than 48 hours ago): the others had to be relaunched from their card. Since 2 December 2026
+a pipeline resumes on its own (section 33); a search alone of an existing scenario still does not.
 
 **What to watch.** The app server cannot see the database server's disk. Read it in the Hetzner
 console (the server's Graphs, Disk), or compare the database size with the disk:
@@ -2603,3 +2610,53 @@ SELECT t.scenario_id, t.name, t.run_requested_at, count(e.*) FILTER (WHERE e.sta
   FROM extraction_templates t LEFT JOIN template_extractions e ON e.template_id = t.id
  GROUP BY t.id ORDER BY t.id;
 ```
+
+## 33. A cut pipeline resumes by itself, where it stopped (2 December 2026)
+
+On 1 December 2026 OpenAI's credit ran out at 21:23 UTC: two reviews created that evening ended
+"done" with 1,509 papers unread, and only a click on their card would have finished them, paying
+again for every step they had done. A deploy cut every pipeline in flight, and only a new
+scenario's was relaunched: merges waited for an idle moment while ISS ran pipelines all day.
+
+**What a pass keeps.** Each pass writes its record in `user_scenarios.pipeline_pass` at every
+step: the state of each step, the fingerprint of what it read at its start (`sha_at_start`:
+question, threshold, language, nature) and the date its incremental reads start from
+(`read_from`). A new pass clears it; a resumed pass carries it on.
+
+**Two cuts, one resume.** `user_scenarios.pipeline_resume` holds what a resume needs:
+`{"from": step, "why": "restart" | "provider", "at": date, "fruitless": n}`.
+
+- *A restart.* The API's shutdown (the lifespan's end, `mark_pipelines_cut_by_shutdown`) marks
+  every running pipeline `why` restart. At the next start (`RESUME_ON_STARTUP=1`) each pipeline
+  left running resumes 60 s later (`PIPELINE_RESUME_AFTER_RESTART_S`) from the first step its pass
+  left unfinished, whatever the scenario's age. A marked one is not counted against
+  `PIPELINE_RESTART_BUDGET`; one without the mark (the process died) is, as before (section 27).
+  The card says the pipeline resumes by itself at step X in about a minute while it waits.
+- *The provider.* A pass whose paid step the provider refused (its credit, quota or key, an
+  outage: a step `paused` or `stopped` by such a reason, or ending in error or skipped with
+  it) is not finished: it ends with the mark `why` provider, no `pipeline_done_at` and no
+  fingerprint, and its card says it stopped at step X and will resume on its own. The ceiling
+  and the brake are not such cuts: they keep their own hold (`pipeline_budget_paused_at`,
+  section 4). The background worker (`resume_cut_pipelines`, at most once a minute) resumes it
+  from that step as soon as a chat call was answered after the cut (`llm_usage`, the embeddings
+  left out), or else after 30 minutes (`PIPELINE_RESUME_WAIT_S`), doubled at each resume the
+  provider cut again at the same step (`fruitless`), up to 6 hours. Nothing while the
+  provider's pause, the ceiling or the brake refuses calls. The mark is cleared before the
+  launch, so a pass resumes once; a click on "Rebuild everything" clears it too.
+
+**What a resumed pass pays.** The incremental steps (embeddings, scoring, full texts, PICO,
+metadata) run again and find nothing left but what the cut left. The
+others (extraction, clustering, knowledge graph, brief, variables, actions) that the pass
+finished before the step it resumes from are taken over, marked `taken_over` in the steps,
+never paid again: unless the fingerprint changed since the pass started (a new threshold, a
+new question), and then every step runs. The pipeline's own extraction records its request
+(`scenario_settings.extraction_request`, `"by": "pipeline"`), so it survives a restart on its
+own like a reviewer's; a request someone made stands as asked, and a pass the ceiling holds
+that will not resume by itself drops the pipeline's request, as before.
+
+**Reading it on the server.**
+`SELECT id, pipeline_status, pipeline_step, pipeline_resume FROM user_scenarios WHERE pipeline_resume IS NOT NULL;`
+lists the pipelines waiting to resume; the log has one `Startup:` line per pipeline resumed
+after a restart ("reprise à l'étape X dans 60 s") and a `cut by the provider at X, which
+answers again` line per resume after an outage. `tests/test_a_cut_pipeline_resumes_where_it_stopped.py`
+pins all of this.
