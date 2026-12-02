@@ -602,7 +602,7 @@ env audit (names and fingerprints only):
 |---|---|
 | `/etc/literev-api.env` | `DB_URL`, `OPENAI_API_KEY`, `WRITE_API_KEY`, `CDS_API_KEY`, `COHERE_API_KEY`, `NCBI_API_KEY`, `RELIEFWEB_APPNAME`, `LIVE_MAX_PER_SOURCE` and `POPULATE_FEDERATION_BUDGET` (moved there by the deploy of #353), and `SEMANTIC_SCHOLAR_API_KEY` and `OPENALEX_API_KEY` once the deploy finds them |
 | `/opt/literev-api/.env` | `OPEN_API_KEY` (an OpenAI key under a misspelt name, read by nothing) |
-| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings, which the API still reads from here only: do not delete this file before they are moved too |
+| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings (copied there too since 2 December 2026; `SMTP_PASS` is now a secret of the GitHub environment "production", written by the deploy): kept as it is, nothing reads from it any more that the canonical file does not hold |
 
 GitHub holds the keys that reach the server through a workflow:
 
@@ -1350,6 +1350,18 @@ search or a backfill came out thin. What was found, looking everywhere:
   `/sources/health` (`watched`) and the owner's monitor (`sources`). An outage that lasts
   `CORE_WATCH_ALERT_AFTER_H` (6) hours is emailed once to `SOURCES_WATCH_EMAIL` (a variable of the
   GitHub environment "production", written by the deploy; needs `SMTP_HOST`), and its end once.
+
+**The AI providers' credit, watched (2 December 2026).** On 1 December at 22:23 the OpenAI credit
+ran out ("You have no credits remaining"): embeddings, extraction, PICO and briefs were refused,
+and the owner learned it the next day. A refusal for want of credit is now recorded per provider
+(`core._PROVIDER_CREDIT_REFUSED_AT`, set where the pause is set), and the worker reads it once a
+minute without calling anyone (`sources.watch_providers`): refused after its last answered call
+(`llm_usage`) is `no_credit`, kept across a restart until a call is answered again. Its row in
+`source_health` (`openai`, and `anthropic` when a chat role is on Claude) shows in `/sources/health`
+and in the owner's monitor; `SOURCES_WATCH_EMAIL` is emailed once `PROVIDER_WATCH_ALERT_AFTER_MIN`
+(10) minutes into the refusal, then once the provider answers again. Adding credit is enough: the
+extraction requests and the background reading resume by themselves; a pipeline cut by the outage
+ends with its paid steps undone and is relaunched from its card.
 
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run

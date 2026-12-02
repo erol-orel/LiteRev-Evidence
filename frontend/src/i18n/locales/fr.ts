@@ -143,7 +143,7 @@ export const fr = {
     },
     sources: {
       title: "Sources surveillées",
-      state: { up: "répond", limited: "le budget de notre clé est épuisé", down: "ne répond pas", no_key: "pas de clé : non interrogée" },
+      state: { up: "répond", limited: "le budget de notre clé est épuisé", down: "ne répond pas", no_key: "pas de clé : non interrogée", no_credit: "refuse ses appels faute de crédit" },
       since: "depuis {when}",
       checked: "vérifiée {when}",
       lastOk: "dernière réponse {when}",

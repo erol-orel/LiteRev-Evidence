@@ -2333,6 +2333,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["core_watch"] = (watch_core() or {}).get("state")
     except Exception as _cwe:                     # noqa: BLE001 - never blocking
         logger.warning(f"BG CORE watch: {_cwe}")
+    # The AI providers' credit, read once a minute without calling them (`watch_providers`).
+    try:
+        from .sources import watch_providers  # lazy, as above
+        watch_providers()
+    except Exception as _pwe:                     # noqa: BLE001 - never blocking
+        logger.warning(f"BG provider watch: {_pwe}")
 
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
@@ -4243,7 +4249,8 @@ def _ensure_extraction_template_tables() -> None:
 
 def _ensure_source_health_table() -> None:
     """What the background worker last saw of an external source it watches (api/sources.py,
-    `watch_core`): one row per source, its state (`up`, `down`, `no_key`) and since when, its
+    `watch_core`, `watch_providers`): one row per source, its state (`up`, `limited`, `down`,
+    `no_key`, and `no_credit` for an AI provider) and since when, its
     last check and last answer, the source's own words when it refused (CORE: "Azure search
     failed with status code: 503"), and whether the owner was told of the outage under way."""
     _exec_ddl_isolated([
