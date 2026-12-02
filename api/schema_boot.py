@@ -5,6 +5,7 @@ tools and tests.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -1464,13 +1465,27 @@ def background_pico_sql() -> str:
     """
 
 
-def _start_pipeline_thread(oid: str, query: str, filters: dict, lang: str) -> None:
-    """Le fil d'un pipeline relancé au démarrage : une couture que les tests remplacent."""
+#: How long after the start a pipeline a restart cut resumes: the claims the process before held
+#: are released meanwhile (extraction.release_claims_of_this_host), and the server has answered
+#: its first requests.
+PIPELINE_RESUME_AFTER_RESTART_S = 60
+
+
+def _start_pipeline_thread(oid: str, query: str, filters: dict, lang: str, resume: dict | None = None,
+                           delay_s: float = 0.0) -> None:
+    """Le fil d'un pipeline relancé au démarrage : une couture que les tests remplacent.
+    `resume` : le passage qu'il reprend (pipeline._run_user_scenario_full_pipeline) ; `delay_s` :
+    l'attente avant de le lancer (PIPELINE_RESUME_AFTER_RESTART_S)."""
     import threading as _startup_threading
+    import time as _startup_time
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
-    _startup_threading.Thread(target=_run_user_scenario_full_pipeline, args=(oid, query, filters),
-                              kwargs={"lang": lang},        # même langue qu'avant l'interruption
-                              daemon=True).start()
+
+    def _run() -> None:
+        if delay_s > 0:
+            _startup_time.sleep(delay_s)
+        _run_user_scenario_full_pipeline(oid, query, filters, lang=lang,  # même langue qu'avant l'interruption
+                                         **({"resume": resume} if resume else {}))
+    _startup_threading.Thread(target=_run, daemon=True, name=f"pipeline-resume-{oid}").start()
 
 
 def _start_populate_job(*args, **kwargs):
@@ -1663,28 +1678,53 @@ def _leave_interrupted(scenario_id: str, what: str, lang: str | None = None) -> 
                    f"→ non relancé, marqué interrompu ; à relancer depuis le scénario.")
 
 
-def _relaunch_orphans(only: str | None = None) -> None:
-    """Relance ce que le redémarrage a interrompu, pour les scénarios NEUFS, avec un budget.
+def _search_cut_under_its_pipeline(scenario_id: str) -> None:
+    """The search of a scenario whose pipeline a restart cut at its first step, the search: read
+    `error`, without the mark of an interrupted search, since the pipeline that resumes runs it
+    again (its first step reads the corpus as not built). Never blocking."""
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET populate_status = 'error', updated_at = NOW() "
+                            "WHERE id = :sid AND populate_status = 'running'"), {"sid": scenario_id})
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Startup: recherche coupée sous son pipeline {scenario_id}: {_e}")
 
-    Tout pipeline marqué 'running' ou 'starting' et toute recherche 'running' au démarrage
-    sont forcément morts (le fil a disparu avec le processus). Ceux d'un scénario neuf (cf.
-    `new_scenario_sql` : aucun pipeline complet fini, créé il y a moins de
-    RELAUNCH_NEW_SCENARIO_HOURS heures) sont relancés en arrière-plan, mais
-    PIPELINE_RESTART_BUDGET fois au plus : un pipeline qui mourait de la même façon à chaque
-    fois repartait à chaque déploiement, pour toujours (audit A4-05). Ceux d'un scénario
-    existant ne sont PAS relancés (décision du 29 octobre 2026) : marqués interrompus
-    (`_leave_interrupted`), ils sortent de GET /activity et se relancent depuis le scénario.
-    Une ligne de journal par décision. `only` restreint à un scénario (tests)."""
+
+def _relaunch_orphans(only: str | None = None) -> None:
+    """Reprend ce que le redémarrage a interrompu.
+
+    Tout pipeline marqué 'running' ou 'starting' au démarrage est forcément mort (le fil a
+    disparu avec le processus). Depuis le 2 décembre 2026, il REPREND, quel que soit l'âge du
+    scénario, PIPELINE_RESUME_AFTER_RESTART_S secondes plus tard, à la première étape que son
+    passage a laissée inachevée (`scenario_store.resume_point`, lu dans le relevé du passage,
+    `pipeline_pass`), sans repayer ce que ce passage a fait : les étapes incrémentales ne
+    trouvent rien à refaire, les autres sont reprises telles quelles
+    (`scenario_store.carried_steps`). La décision du 29 octobre 2026 (« ne pas relancer les
+    pipelines des scénarios existants ») tenait au coût d'un pipeline relancé en entier à
+    chaque déploiement ; une reprise ne paie que ce qui restait à faire du travail demandé.
+
+    Le budget de relances (PIPELINE_RESTART_BUDGET, audit A4-05) ne compte que les morts que
+    l'arrêt de l'API n'a pas marquées (`mark_pipelines_cut_by_shutdown`, `why` = `restart`) :
+    un processus tué en route (mémoire, signal) peut mourir à la même étape à chaque fois ; un
+    déploiement, non, et une journée de déploiements ne doit pas faire abandonner un pipeline
+    qui avance.
+
+    Les recherches orphelines (populate 'running') : celles d'un scénario NEUF sont relancées
+    (le pipeline complet enchaîne ensuite) ; celles d'un scénario existant sont marquées
+    interrompues, sauf quand son pipeline, coupé à sa recherche, reprend : il la refait.
+    RESUME_ON_STARTUP=0 : rien ne reprend, les recherches marquées 'error', les pipelines
+    interrompus. Une ligne de journal par décision. `only`
+    restreint à un scénario (tests)."""
     from .scenarios import (LIVE_MAX_PER_SOURCE, PIPELINE_RESTART_BUDGET, _pipeline_jobs_lock,
                             _user_scenario_pipeline_jobs)  # lazy: scenarios is loaded after this module
-    from .scenario_store import pending_steps
+    from .scenario_store import pending_steps, resume_point
     import time as _t
     _only_sql = " AND id = :only" if only else ""
     _params: dict = {"new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
     with engine.connect() as _startup_conn:
         _orphan_rows = _startup_conn.execute(text(f"""
             SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts,
-                   {new_scenario_sql()} AS is_new
+                   {new_scenario_sql()} AS is_new, pipeline_step, pipeline_pass, pipeline_resume
             FROM user_scenarios
             WHERE pipeline_status IN ('running', 'starting'){_only_sql}
         """), _params).mappings().fetchall()
@@ -1695,16 +1735,32 @@ def _relaunch_orphans(only: str | None = None) -> None:
             WHERE populate_status = 'running'{_only_sql}
         """), _params).mappings().fetchall()
 
+    def _steps_of(row) -> dict | None:
+        _pass = row.get("pipeline_pass")
+        return _pass.get("steps") if isinstance(_pass, dict) else None
+
+    # Where each cut pipeline resumes: its search step included, it runs the search again.
+    _resume_from = {r["id"]: resume_point(_steps_of(r), r.get("pipeline_step")) for r in _orphan_rows}
+
     # Recherches orphelines (populate 'running' au moment du redémarrage). Celles d'un
     # scénario NEUF sont RELANCÉES, même requête et même langue, plutôt que passées à
     # 'error' - la page de recherche qui les attendait retrouve un job en cours, et le
     # pipeline complet enchaîne ensuite comme après toute recherche. Celles d'un scénario
-    # existant sont marquées interrompues. RESUME_ON_STARTUP=0 : toutes marquées 'error'.
+    # existant sont marquées interrompues, sauf sous un pipeline repris à sa recherche.
     _relaunched_pop: set[str] = set()
     if _pop_orphan_rows:
         if _startup_flag("RESUME_ON_STARTUP"):
             for _po in _pop_orphan_rows:
                 if not _po["is_new"]:
+                    if _po["id"] in _resume_from and _resume_from[_po["id"]] == "ingest":
+                        _search_cut_under_its_pipeline(_po["id"])
+                        logger.warning(f"Startup: recherche {_po['id']} (scénario existant) coupée sous son "
+                                       f"pipeline → refaite par le pipeline qui reprend.")
+                        continue
+                    if _po["id"] in _resume_from:
+                        # The pipeline resumes past its search: the search alone is cut.
+                        _mark_search_interrupted(_po["id"], _po.get("pipeline_lang"))
+                        continue
                     _leave_interrupted(_po["id"], "recherche", _po.get("pipeline_lang"))
                     _relaunched_pop.add(_po["id"])            # ni relancée, ni reprise en pipeline
                     continue
@@ -1732,20 +1788,26 @@ def _relaunch_orphans(only: str | None = None) -> None:
                 """), _params)
             logger.warning(f"Startup: {len(_pop_orphan_rows)} populate(s) orphelin(s) reinitialisé(s) à 'error'.")
 
-    # Relancer automatiquement les pipelines interrompus des scénarios NEUFS (sauf ceux dont
-    # la recherche vient d'être relancée : le pipeline enchaînera à la fin de celle-ci, ou
-    # d'être marquée interrompue : le pipeline l'a été avec elle).
+    # Reprendre les pipelines interrompus (sauf ceux dont la recherche vient d'être relancée :
+    # le pipeline enchaînera à la fin de celle-ci, ou marquée interrompue avec lui).
     _orphan_rows = [r for r in _orphan_rows if r["id"] not in _relaunched_pop]
     if not _orphan_rows:
         return
-    logger.warning(f"Startup: {len(_orphan_rows)} pipeline(s) interrompu(s) détecté(s) - "
-                   f"relance en arrière-plan de ceux des scénarios neufs seulement.")
+    logger.warning(f"Startup: {len(_orphan_rows)} pipeline(s) interrompu(s) détecté(s) - reprise en "
+                   f"arrière-plan dans {PIPELINE_RESUME_AFTER_RESTART_S} s, à leur première étape inachevée.")
     for _orphan in _orphan_rows:
         _oid = _orphan["id"]
         _oquery = _orphan["query"] or ""
         _ofilters = _orphan["filters"] or {}
-        if not _orphan["is_new"]:
+        if not _startup_flag("RESUME_ON_STARTUP"):
+            # Off (the tests, the smoke test, the demo video): nothing resumes, every cut
+            # pipeline is marked interrupted, to relaunch from its card.
             _leave_interrupted(_oid, "pipeline", _orphan.get("pipeline_lang"))
+            try:
+                with engine.begin() as _c:
+                    _c.execute(text("UPDATE user_scenarios SET pipeline_resume = NULL WHERE id = :sid"), {"sid": _oid})
+            except Exception as _e_off:                      # noqa: BLE001 - jamais bloquant
+                logger.warning(f"Startup: marque de reprise {_oid}: {_e_off}")
             continue
         if not _oquery:
             # Pas de requête → on ne peut pas relancer, marquer failed
@@ -1754,31 +1816,96 @@ def _relaunch_orphans(only: str | None = None) -> None:
                     UPDATE user_scenarios
                     SET pipeline_status = 'failed',
                         pipeline_step   = NULL,
+                        pipeline_resume = NULL,
                         updated_at      = NOW()
                     WHERE id = :sid
                 """), {"sid": _oid})
             logger.warning(f"Startup: pipeline {_oid} sans requête → marqué 'failed'.")
             continue
-        if int(_orphan["restarts"]) >= PIPELINE_RESTART_BUDGET:
+        _mark = _orphan.get("pipeline_resume") if isinstance(_orphan.get("pipeline_resume"), dict) else {}
+        _graceful = _mark.get("why") == "restart"
+        if not _graceful and int(_orphan["restarts"]) >= PIPELINE_RESTART_BUDGET:
             _give_up_orphan(_oid, int(_orphan["restarts"]), "pipeline", _orphan.get("pipeline_lang"))
             continue
-        _n = _count_restart(_oid)
-        # Initialiser le job en mémoire
+        _n = int(_orphan["restarts"]) if _graceful else _count_restart(_oid)
+        _from = _resume_from.get(_oid)
+        _resume = {"from": _from, "why": "restart" if _graceful else "crash",
+                   "pass": _orphan.get("pipeline_pass") if isinstance(_orphan.get("pipeline_pass"), dict) else None,
+                   "fruitless": 0}
+        # Le marquage de l'arrêt est consommé : la reprise est lancée ici.
+        try:
+            with engine.begin() as _c:
+                _c.execute(text("UPDATE user_scenarios SET pipeline_resume = NULL WHERE id = :sid"), {"sid": _oid})
+        except Exception as _e_mark:                         # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Startup: marque de reprise {_oid}: {_e_mark}")
+        # Initialiser le job en mémoire : il « démarre », et dit qu'il reprend, d'où.
         _olang = (_orphan.get("pipeline_lang") or "fr").lower()
         _now = _t.time()
         with _pipeline_jobs_lock:
             _user_scenario_pipeline_jobs[_oid] = {
                 "overall_status": "starting",
-                "current_step": "ingest",
+                "current_step": _from or "done",
                 "auto_restarted": True,
                 "restarts": _n,
+                "resumed_from": _from or "end",
+                "resume_why": _resume["why"],
+                "resumes_in_s": PIPELINE_RESUME_AFTER_RESTART_S,
                 "started_at": _now, "heartbeat": _now,
                 "lang": _olang,
                 "steps": pending_steps(),
             }
-        _start_pipeline_thread(_oid, _oquery, _ofilters, _olang)
-        logger.warning(f"Startup: pipeline {_oid} (scénario neuf) relancé automatiquement "
-                       f"({_n}/{PIPELINE_RESTART_BUDGET}, query={_oquery[:60]!r}).")
+        _start_pipeline_thread(_oid, _oquery, _ofilters, _olang, resume=_resume,
+                               delay_s=PIPELINE_RESUME_AFTER_RESTART_S)
+        logger.warning(f"Startup: pipeline {_oid} ({'scénario neuf' if _orphan['is_new'] else 'scénario existant'}) "
+                       f"coupé par {'le redémarrage' if _graceful else 'la mort du processus'} → reprise à "
+                       f"l'étape {_from or 'de fin'} dans {PIPELINE_RESUME_AFTER_RESTART_S} s "
+                       f"({'arrêt propre, hors budget' if _graceful else f'{_n}/{PIPELINE_RESTART_BUDGET}'}, "
+                       f"query={_oquery[:60]!r}).")
+
+
+def _mark_search_interrupted(scenario_id: str, lang: str | None = None) -> None:
+    """The search alone of an existing scenario, cut while its pipeline went on past its own
+    search step (a search run again from the search page during a pipeline): marked interrupted
+    as any search of an existing scenario (`populate_interrupted_at`), the pipeline untouched,
+    since it resumes. Never blocking."""
+    from .scenarios import _populate_jobs_lock, _user_scenario_populate_jobs  # lazy, as above
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET populate_status = 'error', populate_interrupted_at = NOW(), "
+                            "updated_at = NOW() WHERE id = :sid AND populate_status = 'running'"),
+                       {"sid": scenario_id})
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Startup: recherche interrompue {scenario_id}: {_e}")
+        return
+    _why = interrupted_message(lang)
+    with _populate_jobs_lock:
+        _user_scenario_populate_jobs[scenario_id] = {"status": "error", "interrupted": True, "error": _why}
+    logger.warning(f"Startup: recherche {scenario_id} (scénario existant) interrompue par le redémarrage "
+                   f"→ non relancée ; son pipeline reprend.")
+
+
+#: Why the API stopped, written at its shutdown on the pipelines it cut: `restart`, a stop the
+#: process saw coming (a deploy, a restart of the service), which the budget of relaunches does
+#: not count (`_relaunch_orphans`).
+def mark_pipelines_cut_by_shutdown() -> int:
+    """At the API's shutdown (the `lifespan` of api/core.py, after its last request): every
+    pipeline still running is marked as cut by a restart (`pipeline_resume`, `why` = `restart`),
+    so the next start resumes it without counting it against the budget of relaunches, which is
+    there for a process that dies on its own. Its passes' threads may still end in the seconds
+    left: an end writes its own mark over this one. Never raises; returns how many."""
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        with engine.begin() as _c:
+            n = _c.execute(text(
+                "UPDATE user_scenarios SET pipeline_resume = CAST(:m AS jsonb) "
+                "WHERE pipeline_status IN ('running', 'starting')"),
+                {"m": json.dumps({"why": "restart", "at": _dt.now(_tz.utc).isoformat()})}).rowcount or 0
+        if n:
+            logger.warning(f"Shutdown: {n} pipeline(s) en cours marqué(s) pour reprendre au démarrage.")
+        return int(n)
+    except Exception as _e:                                  # noqa: BLE001 - never blocks the shutdown
+        logger.warning(f"Shutdown: pipelines en cours non marqués ({_e}) ; le démarrage les comptera.")
+        return 0
 
 
 # ─── Pipelines arrêtés par le plafond quotidien de dépense ───────────────────────────
@@ -1930,6 +2057,121 @@ def relaunch_unranked_pipelines(now: float | None = None) -> list[str]:
         status = _start_full_pipeline(r["id"], r.get("pipeline_lang"))
         logger.warning(f"Pipeline {r['id']} (scénario neuf) allé au bout sans un article scoré, "
                        f"embeddings de nouveau permis → relancé ({status}).")
+        started.append(r["id"])
+    return started
+
+
+# ─── Pipelines que le fournisseur d'IA a coupés (crédit, quota, panne) ───────────────
+#: The wait before a pipeline the provider cut resumes when nothing shows it answers again (no
+#: chat call answered since the cut), doubled at each resume it cut again at the same step, up to
+#: PIPELINE_RESUME_MAX_WAIT_S. A chat call answered since the cut resumes it at once.
+PIPELINE_RESUME_WAIT_S = 1800
+PIPELINE_RESUME_MAX_WAIT_S = 6 * 3600
+#: How often the background worker looks for them (its cycle is 30 s).
+PIPELINE_RESUME_EVERY_S = 60
+_resume_looked_at = [0.0]
+
+
+def _when(value):
+    """An ISO date of a mark, aware (UTC when it names no zone), or None. Pure."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = _dt.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=_tz.utc)
+
+
+def provider_resume_due(mark: dict, now, last_answered=None) -> bool:
+    """Is the pipeline the provider cut (`mark`, its `pipeline_resume`) due to resume? Yes once a
+    chat call was answered after the cut (`last_answered`, the latest such answer): the provider
+    answers again. Otherwise once PIPELINE_RESUME_WAIT_S has passed since the cut, doubled per
+    fruitless resume (`fruitless`) up to PIPELINE_RESUME_MAX_WAIT_S: a provider nobody else
+    calls is tried again now and then, and a refused call costs nothing. Pure."""
+    from datetime import timedelta as _td
+    at = _when((mark or {}).get("at"))
+    if at is None:
+        return True
+    if last_answered is not None and last_answered > at:
+        return True
+    fruitless = max(0, int((mark or {}).get("fruitless") or 0))
+    wait = min(PIPELINE_RESUME_WAIT_S * (2 ** min(fruitless, 16)), PIPELINE_RESUME_MAX_WAIT_S)
+    return now >= at + _td(seconds=wait)
+
+
+def _last_chat_answer():
+    """When the provider last answered a chat call (`llm_usage`, the embeddings left out: they
+    stay on OpenAI whatever answers the chat roles), or None. Never raises."""
+    try:
+        with engine.connect() as _c:
+            return _c.execute(text(f"SELECT MAX(ts) FROM llm_usage WHERE ts > NOW() - interval '7 days' "
+                                   f"AND NOT {_llm_usage.embedding_row_sql()}"),
+                              _llm_usage.EMBEDDING_ROW_PARAMS).scalar()
+    except Exception as _e:                                  # noqa: BLE001 - then the wait decides
+        logger.debug(f"resume_cut_pipelines: last answer unreadable ({type(_e).__name__})")
+        return None
+
+
+def _start_resumed_pipeline(scenario_id: str, lang: str | None, resume: dict) -> str:
+    """Le lanceur de l'application pour une reprise (`_launch_full_pipeline(resume=...)`, un
+    seul pipeline par scénario) : une couture que les tests remplacent."""
+    from .scenarios import _launch_full_pipeline  # lazy: scenarios is loaded after this module
+    return _launch_full_pipeline(scenario_id, lang=lang, resume=resume)
+
+
+def resume_cut_pipelines(now=None, only: str | None = None, force: bool = False) -> list[str]:
+    """Resume the pipelines whose paid steps the AI provider refused (its credit or quota spent,
+    its key refused, an outage), from the first step it cut, once it answers again
+    (`provider_resume_due`), whatever the scenario's age: the pass ends with the mark
+    (`pipeline_resume`, `why` = `provider`, pipeline._persist_pipeline_end). On 1 December 2026
+    OpenAI's credit ran out at 21:23 UTC: two reviews created that evening ended "done" with
+    1,509 papers unread, and nothing but a click on their card would have finished them.
+
+    Nothing while calls are paused or refused (the provider's pause, the switch, the ceiling,
+    the brake), without reading the base, and at most once per PIPELINE_RESUME_EVERY_S
+    (`force`: the tests). The mark is cleared BEFORE the launch, so a pass is resumed once; a
+    resumed pass the provider cuts again marks itself again, with one more fruitless resume when
+    it got no further. Called at each cycle of the background worker. Returns the scenarios
+    resumed."""
+    import time as _t
+    from datetime import datetime as _dt, timezone as _tz
+    if not force and _t.time() - _resume_looked_at[0] < PIPELINE_RESUME_EVERY_S:
+        return []
+    _resume_looked_at[0] = _t.time()
+    if _openai_pause_reason() is not None or not _llm_usage.calls_allowed():
+        return []
+    now = now or _dt.now(_tz.utc)
+    _only_sql = " AND id = :only" if only else ""
+    with engine.connect() as _c:
+        rows = _c.execute(text(f"""
+            SELECT id, pipeline_lang, pipeline_resume, pipeline_pass
+            FROM user_scenarios
+            WHERE pipeline_resume IS NOT NULL AND pipeline_resume->>'why' = 'provider'
+              AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
+              AND COALESCE(populate_status, '') <> 'running'{_only_sql}
+            ORDER BY pipeline_resume->>'at'
+        """), {"only": only} if only else {}).mappings().fetchall()
+    if not rows:
+        return []
+    last = _last_chat_answer()
+    started: list[str] = []
+    for r in rows:
+        mark = r["pipeline_resume"] if isinstance(r["pipeline_resume"], dict) else {}
+        if not provider_resume_due(mark, now, last):
+            continue
+        with engine.begin() as _c:
+            claimed = _c.execute(text(
+                "UPDATE user_scenarios SET pipeline_resume = NULL "
+                "WHERE id = :sid AND pipeline_resume IS NOT NULL RETURNING id"), {"sid": r["id"]}).first()
+        if not claimed:
+            continue
+        resume = {"from": mark.get("from"), "why": "provider", "fruitless": int(mark.get("fruitless") or 0),
+                  "pass": r["pipeline_pass"] if isinstance(r["pipeline_pass"], dict) else None}
+        status = _start_resumed_pipeline(r["id"], r.get("pipeline_lang"), resume)
+        logger.warning(f"Pipeline {r['id']}: cut by the provider at {mark.get('from')}, which answers again "
+                       f"→ resumed from that step ({status}).")
         started.append(r["id"])
     return started
 
@@ -2121,6 +2363,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["relaunched_unranked"] = len(relaunch_unranked_pipelines() or [])
     except Exception as _upe:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG relance des pipelines sans score: {_upe}")
+    # Et ceux que le fournisseur d'IA a coupés (crédit, quota, panne), dès qu'il répond de
+    # nouveau, à l'étape coupée, sans repayer ce qui est fait.
+    try:
+        _did["resumed_after_provider"] = len(resume_cut_pipelines() or [])
+    except Exception as _rpe:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des pipelines coupés par le fournisseur: {_rpe}")
 
     # ── 1 bis. LES TEXTES INTÉGRAUX EN ATTENTE SUR UNE ERREUR ─────────────────
     # Une erreur ne compte qu'espacée de la précédente : après une panne, l'article

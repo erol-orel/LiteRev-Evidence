@@ -1971,15 +1971,20 @@ def _store_request(scenario_id: str, rec: dict | None) -> None:
 def _record_request(scenario_id: str, request: dict, mode: str, stop: str | None = None,
                     reason: str | None = None) -> dict:
     """Write the request and the outcome of its start. `mode`: `new` (someone asked: a fresh
-    record, no resume counted, a request that had given up starts over) or `resume` (the
-    worker started it again: one more resume when a run did start). `stop`: None for a run
+    record, no resume counted, a request that had given up starts over), `resume` (the
+    worker started it again: one more resume when a run did start) or `pipeline` (the
+    pipeline's extraction step: a request of its own, `by` the pipeline, unless the scenario
+    has one already, which stands as it is, what it asks included). `stop`: None for a run
     started or queued on the one running, else why none could start (the ceiling, the brake,
     an outage, a stale scoring question)."""
-    rec = (_load_request(scenario_id) if mode == "resume" else None) or {"requested_at": _now_utc().isoformat()}
-    resumes = int(rec.get("resumes") or 0) if mode == "resume" else 0
+    before = _load_request(scenario_id) if mode in ("resume", "pipeline") else None
+    rec = before or {"requested_at": _now_utc().isoformat(), **({"by": "pipeline"} if mode == "pipeline" else {})}
+    resumes = int(rec.get("resumes") or 0) if mode in ("resume", "pipeline") else 0
     if mode == "resume" and stop is None:
         resumes += 1
-    rec.update({"req": {k: request.get(k) for k in _REQUEST_KEYS}, "resumes": resumes, "stop": stop,
+    if not (mode == "pipeline" and before):
+        rec["req"] = {k: request.get(k) for k in _REQUEST_KEYS}
+    rec.update({"resumes": resumes, "stop": stop,
                 "reason": str(reason)[:300] if reason else None, "gave_up": False,
                 "resume_at": _resume_at(stop, resumes)})
     _store_request(scenario_id, rec)
@@ -2032,6 +2037,23 @@ def _settle_request(scenario_id: str, done: int) -> None:
                     + ("gave up resuming by itself" if gave_up else f"resumes at {rec['resume_at'] or 'the next look'}"))
     except Exception as e:                                   # noqa: BLE001 - the run is over
         logger.warning(f"extraction {scenario_id}: request not settled ({e})")
+
+
+def drop_pipeline_request(scenario_id: str) -> bool:
+    """The request the pipeline's extraction step recorded (`by` the pipeline), dropped: the
+    pass the daily ceiling or the brake held will not resume by itself (an existing scenario,
+    schema_boot.budget_resume_sql), and its extraction waits with it for someone to relaunch it,
+    as before the pipeline recorded one. A request someone made stays. True when one was dropped.
+    Never raises."""
+    try:
+        rec = _load_request(scenario_id)
+        if isinstance(rec, dict) and rec.get("by") == "pipeline":
+            _store_request(scenario_id, None)
+            logger.info(f"extraction {scenario_id}: the pipeline's request dropped, its pass waits to be relaunched")
+            return True
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"extraction {scenario_id}: the pipeline's request not dropped ({e})")
+    return False
 
 
 def request_view(rec: dict | None) -> dict | None:
@@ -2127,11 +2149,13 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     started while no call could be made (the master switch, the day's budget, the quota
     circuit breaker): `paused`, with the reason.
 
-    `persist` (`new` from the button, `resume` from the background worker): the request is
-    written on the scenario and carried to its end (`_record_request`, `_settle_request`,
-    `resume_requested_extractions`), even when no call can be made now: `paused` or
-    `scores_stale` then also carry `request`, which says when it starts by itself. The
-    pipeline does not persist its step: its own relaunch rules apply to it.
+    `persist` (`new` from the button, `resume` from the background worker, `pipeline` from the
+    pipeline's extraction step): the request is written on the scenario and carried to its end
+    (`_record_request`, `_settle_request`, `resume_requested_extractions`), even when no call
+    can be made now: `paused` or `scores_stale` then also carry `request`, which says when it
+    starts by itself. The pipeline's step recorded none until 2 December 2026, and a deploy that
+    cut it left the articles it had not read until someone clicked; the pass that the ceiling
+    or the brake holds and that will not resume by itself drops it (`drop_pipeline_request`).
 
     `only_ids`: read these articles and no other (`_run_rows`). The background follow-up of
     the full-text errors passes the ones its fetch settled: it starts a run nobody clicked, so
@@ -2159,7 +2183,7 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
                "new_variables": bool(new_variables), "reread_fulltext": bool(reread_fulltext),
                "fetch_first": bool(fetch_first),
                "only_ids": sorted({int(i) for i in only_ids}) if only_ids is not None else None}
-    keep = persist in ("new", "resume") and _persistable(request)
+    keep = persist in ("new", "resume", "pipeline") and _persistable(request)
     probe = ProviderWatch(cooldown=_openai_pause_reason)
     if probe.preflight("extraction"):
         out: dict[str, Any] = {"status": "paused", "reason": probe.reason}
