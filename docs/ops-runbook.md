@@ -1348,6 +1348,18 @@ search or a backfill came out thin. What was found, looking everywhere:
   `CORE_WATCH_ALERT_AFTER_H` (6) hours is emailed once to `SOURCES_WATCH_EMAIL` (a variable of the
   GitHub environment "production", written by the deploy; needs `SMTP_HOST`), and its end once.
 
+**The AI providers' credit, watched (2 December 2026).** On 1 December at 22:23 the OpenAI credit
+ran out ("You have no credits remaining"): embeddings, extraction, PICO and briefs were refused,
+and the owner learned it the next day. A refusal for want of credit is now recorded per provider
+(`core._PROVIDER_CREDIT_REFUSED_AT`, set where the pause is set), and the worker reads it once a
+minute without calling anyone (`sources.watch_providers`): refused after its last answered call
+(`llm_usage`) is `no_credit`, kept across a restart until a call is answered again. Its row in
+`source_health` (`openai`, and `anthropic` when a chat role is on Claude) shows in `/sources/health`
+and in the owner's monitor; `SOURCES_WATCH_EMAIL` is emailed once `PROVIDER_WATCH_ALERT_AFTER_MIN`
+(10) minutes into the refusal, then once the provider answers again. Adding credit is enough: the
+extraction requests and the background reading resume by themselves; a pipeline cut by the outage
+ends with its paid steps undone and is relaunched from its card.
+
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
 holds it, it is STILL in the scenario's relevant subset at the threshold in force, it STILL

@@ -1720,6 +1720,11 @@ _OPENAI_COOLDOWN_REASON: list = [(0.0, None)]
 #: quotidien (le coût, les tokens) pause les seuls rôles de chat (`llm_usage.CHAT_ROLES`),
 #: jusqu'à sa remise à zéro : l'embedding n'y est jamais soumis.
 _OPENAI_ROLE_PAUSE: dict = {}
+#: When each AI provider last refused a call for want of credit (OpenAI's `insufficient_quota`,
+#: Claude's credit spent): provider -> epoch seconds. Read by the background watch of the
+#: providers (api/sources.py, `watch_providers`), which tells the owner by email: on 1 December
+#: 2026 the OpenAI credit ran out at 22:23 and nobody knew until the next day.
+_PROVIDER_CREDIT_REFUSED_AT: dict = {}
 
 
 def _is_openai_quota_error(exc: object) -> bool:
@@ -2023,12 +2028,14 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
         # quota, with its own reason (the monitor shows it), and never a silent switch of the
         # calls to the other provider. On the roles Claude answers only: the common pause also
         # held the OpenAI embeddings, and the "Force index" button then blamed OpenAI's quota.
+        _PROVIDER_CREDIT_REFUSED_AT["anthropic"] = time.time()
         _pause_claude_roles(_CREDIT_PAUSE_S, str(exc)[:300])
     elif isinstance(exc, LLMProviderError) and exc.provider == "anthropic" and is_key_llm_error(exc):
         # The Anthropic key refused: every Claude call is refused the same way, no OpenAI call is.
         _pause_claude_roles(OPENAI_SHORT_COOLDOWN_S,
                             f"calls refused by the provider (configuration): {str(exc)[:200]}")
     elif _is_openai_quota_error(exc):
+        _PROVIDER_CREDIT_REFUSED_AT["openai"] = time.time()
         _pause_openai_account()
     elif isinstance(exc, LLMCallBlocked):
         _resumes_at = getattr(exc, "resumes_at", None)

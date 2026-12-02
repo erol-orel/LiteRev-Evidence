@@ -90,7 +90,7 @@ and the interface says how many articles they draw.
   `CORE_KEY`), and was copied there once from `/opt/literev-api/secrets.env`, where it lived
   alone. CORE is watched: `GET /sources/health` and the owner's monitor say its state in its own
   words, and `SOURCES_WATCH_EMAIL` (a variable of that environment) is emailed when it has been
-  down for hours. Runbook, "CORE, once and for all".
+  down for hours, and when an AI provider (OpenAI, Claude) refuses its calls for want of credit. Runbook, "CORE, once and for all".
 - `ADMIN_API_KEY` (the owner's live monitor and limits, opened in the app with `#admin`) is
   a secret of the GitHub environment "production", written by the deploy job the same way;
   unset or shorter than 32 characters, `/admin/monitor` and `/admin/limits` answer 404. A limit changed

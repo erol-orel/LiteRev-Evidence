@@ -145,7 +145,7 @@ export const en: Translations = {
     },
     sources: {
       title: "Sources watched",
-      state: { up: "answers", limited: "our key's budget is spent", down: "does not answer", no_key: "no key: not queried" },
+      state: { up: "answers", limited: "our key's budget is spent", down: "does not answer", no_key: "no key: not queried", no_credit: "refuses its calls for lack of credit" },
       since: "since {when}",
       checked: "checked {when}",
       lastOk: "last answer {when}",
