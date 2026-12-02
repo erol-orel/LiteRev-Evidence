@@ -365,3 +365,15 @@ def test_the_deploy_installs_cores_key_and_moves_it_out_of_the_stale_file():
     assert re.search(r"^\s*pick CORE_API_KEY R1_CORE_API_KEY R2_CORE_KEY R3_CORE_API_KEY_VAR\s*$", step, re.M)
     assert 'grep -m1 "^CORE_API_KEY=" /opt/literev-api/secrets.env >> "$f"' in step
     assert "W1_SOURCES_WATCH_EMAIL_VAR: ${{ vars.SOURCES_WATCH_EMAIL }}" in step
+
+
+def test_the_deploy_installs_the_mail_password_from_a_secret_and_moves_the_mail_settings():
+    import pathlib
+    import re
+    text = (pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+    step = text[text.index("- name: Install the API keys kept in this environment"):text.index("- name: Deploy via SSH")]
+    assert "M1_SMTP_PASS: ${{ secrets.SMTP_PASS }}" in step and "vars.SMTP_PASS" not in step
+    assert re.search(r"^\s*pick SMTP_PASS M1_SMTP_PASS M2_SMTP_PASSWORD\s*$", step, re.M)
+    assert "for name in SMTP_HOST SMTP_USER SMTP_PASS SMTP_PORT SMTP_SECURITY; do" in step
+    # Written before the settings are copied: a password from the environment wins.
+    assert step.index('echo "$name: written to $f"') < step.index("for name in SMTP_HOST SMTP_USER")
