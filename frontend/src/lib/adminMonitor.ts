@@ -301,10 +301,11 @@ export function scheduledSummary(today: Record<string, number> | null | undefine
     .join(" · ");
 }
 
-/** An external source the background worker watches (CORE): its state, since when, its own words. */
+/** An external source the background worker watches (CORE, and the AI providers' credit): its
+ *  state, since when, its own words. */
 export interface WatchedSource {
   source: string;
-  state: "up" | "limited" | "down" | "no_key";
+  state: "up" | "limited" | "down" | "no_key" | "no_credit";
   since: string | null;
   checked_at: string | null;
   last_ok_at: string | null;
