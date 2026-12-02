@@ -599,7 +599,7 @@ env audit (names and fingerprints only):
 |---|---|
 | `/etc/literev-api.env` | `DB_URL`, `OPENAI_API_KEY`, `WRITE_API_KEY`, `CDS_API_KEY`, `COHERE_API_KEY`, `NCBI_API_KEY`, `RELIEFWEB_APPNAME`, `LIVE_MAX_PER_SOURCE` and `POPULATE_FEDERATION_BUDGET` (moved there by the deploy of #353), and `SEMANTIC_SCHOLAR_API_KEY` and `OPENALEX_API_KEY` once the deploy finds them |
 | `/opt/literev-api/.env` | `OPEN_API_KEY` (an OpenAI key under a misspelt name, read by nothing) |
-| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings, which the API still reads from here only: do not delete this file before they are moved too |
+| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings (copied there too since 2 December 2026; `SMTP_PASS` is now a secret of the GitHub environment "production", written by the deploy): kept as it is, nothing reads from it any more that the canonical file does not hold |
 
 GitHub holds the keys that reach the server through a workflow:
 
