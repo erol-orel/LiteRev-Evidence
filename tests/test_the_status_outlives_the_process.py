@@ -76,11 +76,31 @@ def test_an_unranked_search_stays_unranked(scenario):
     assert SC.get_user_scenario_populate_status(SID)["status"] == "unranked"
 
 
-def test_a_run_cut_by_a_restart_says_so_after_its_job_is_forgotten(scenario):
-    """The startup marks an existing scenario's runs interrupted and leaves a job saying so;
-    once that job is forgotten (`prune_finished_jobs`), the row still says it."""
+def test_a_search_cut_by_a_restart_says_so_after_its_job_is_forgotten(scenario, monkeypatch):
+    """The startup marks an existing scenario's search alone interrupted and leaves a job saying
+    so; once that job is forgotten (`prune_finished_jobs`), the row still says it."""
+    monkeypatch.setattr(SB, "_start_pipeline_thread", lambda *a, **k: pytest.fail("no pipeline was cut"))
+    monkeypatch.setattr(SB, "_start_populate_job", lambda *a, **k: pytest.fail("not a new scenario"))
+    monkeypatch.setenv("RESUME_ON_STARTUP", "1")
     _set(scenario, "created_at = NOW() - interval '10 days', pipeline_done_at = NOW() - interval '9 days', "
-                   "pipeline_status = 'running', pipeline_step = 'pico', populate_status = 'running'")
+                   "pipeline_status = 'done', pipeline_step = 'done', populate_status = 'running'")
+    SB._relaunch_orphans(only=SID)
+    in_memory = SC.get_user_scenario_populate_status(SID)
+    _forget_jobs()
+    search = SC.get_user_scenario_populate_status(SID)
+    assert search["status"] == "error" and search["interrupted"] is True
+    assert search["error"] == in_memory["error"] == SB.interrupted_message("en")
+    assert SC.get_user_scenario_pipeline_status(SID)["overall_status"] == "done", "its pipeline untouched"
+
+
+def test_a_pipeline_the_start_does_not_resume_says_so_after_its_job_is_forgotten(scenario, monkeypatch):
+    """With RESUME_ON_STARTUP=0 (the tests, the smoke test, the demo video) a cut pipeline is
+    not resumed (tests/test_a_cut_pipeline_resumes_where_it_stopped.py): it is marked
+    interrupted, and the row says so once the job is forgotten."""
+    monkeypatch.setattr(SB, "_start_pipeline_thread", lambda *a, **k: pytest.fail("resumed with the flag off"))
+    monkeypatch.setenv("RESUME_ON_STARTUP", "0")
+    _set(scenario, "created_at = NOW() - interval '10 days', pipeline_done_at = NOW() - interval '9 days', "
+                   "pipeline_status = 'running', pipeline_step = 'pico'")
     SB._relaunch_orphans(only=SID)
     in_memory = SC.get_user_scenario_pipeline_status(SID)
     _forget_jobs()
@@ -88,9 +108,6 @@ def test_a_run_cut_by_a_restart_says_so_after_its_job_is_forgotten(scenario):
     assert pipeline["overall_status"] == "error" and pipeline["interrupted"] is True
     assert pipeline["current_step"] == SB.INTERRUPTED_STEP
     assert pipeline["message"] == in_memory["message"] == SB.interrupted_message("en")
-    search = SC.get_user_scenario_populate_status(SID)
-    assert search["status"] == "error" and search["interrupted"] is True
-    assert search["error"] == SB.interrupted_message("en")
 
 
 def test_a_pipeline_that_waits_for_the_budget_says_what_it_waits_for(scenario):

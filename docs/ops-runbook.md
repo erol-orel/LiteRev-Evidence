@@ -2632,6 +2632,8 @@ question, threshold, language, nature) and the date its incremental reads start 
   left unfinished, whatever the scenario's age. A marked one is not counted against
   `PIPELINE_RESTART_BUDGET`; one without the mark (the process died) is, as before (section 27).
   The card says the pipeline resumes by itself at step X in about a minute while it waits.
+  With `RESUME_ON_STARTUP=0` (the tests, the smoke test, the demo video) nothing resumes:
+  every cut pipeline is marked interrupted, to relaunch from its card.
 - *The provider.* A pass whose paid step the provider refused (its credit, quota or key, an
   outage: a step `paused` or `stopped` by such a reason, or ending in error or skipped with
   it) is not finished: it ends with the mark `why` provider, no `pipeline_done_at` and no

@@ -1712,7 +1712,8 @@ def _relaunch_orphans(only: str | None = None) -> None:
     Les recherches orphelines (populate 'running') : celles d'un scénario NEUF sont relancées
     (le pipeline complet enchaîne ensuite) ; celles d'un scénario existant sont marquées
     interrompues, sauf quand son pipeline, coupé à sa recherche, reprend : il la refait.
-    RESUME_ON_STARTUP=0 : toutes marquées 'error'. Une ligne de journal par décision. `only`
+    RESUME_ON_STARTUP=0 : rien ne reprend, les recherches marquées 'error', les pipelines
+    interrompus. Une ligne de journal par décision. `only`
     restreint à un scénario (tests)."""
     from .scenarios import (LIVE_MAX_PER_SOURCE, PIPELINE_RESTART_BUDGET, _pipeline_jobs_lock,
                             _user_scenario_pipeline_jobs)  # lazy: scenarios is loaded after this module
@@ -1798,6 +1799,16 @@ def _relaunch_orphans(only: str | None = None) -> None:
         _oid = _orphan["id"]
         _oquery = _orphan["query"] or ""
         _ofilters = _orphan["filters"] or {}
+        if not _startup_flag("RESUME_ON_STARTUP"):
+            # Off (the tests, the smoke test, the demo video): nothing resumes, every cut
+            # pipeline is marked interrupted, to relaunch from its card.
+            _leave_interrupted(_oid, "pipeline", _orphan.get("pipeline_lang"))
+            try:
+                with engine.begin() as _c:
+                    _c.execute(text("UPDATE user_scenarios SET pipeline_resume = NULL WHERE id = :sid"), {"sid": _oid})
+            except Exception as _e_off:                      # noqa: BLE001 - jamais bloquant
+                logger.warning(f"Startup: marque de reprise {_oid}: {_e_off}")
+            continue
         if not _oquery:
             # Pas de requête → on ne peut pas relancer, marquer failed
             with engine.begin() as _c:

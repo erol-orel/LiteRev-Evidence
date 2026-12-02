@@ -353,6 +353,7 @@ def test_every_launch_clears_the_resume_owed_and_the_record_of_the_pass_before(s
 
 @pytest.fixture()
 def launches(monkeypatch):
+    monkeypatch.setenv("RESUME_ON_STARTUP", "1")
     started: list = []
     monkeypatch.setattr(SB, "_start_pipeline_thread", lambda *a, **k: started.append((a[0], k)))
     monkeypatch.setattr(SB, "_start_populate_job", lambda *a, **k: started.append((a[0], "search")))
