@@ -91,6 +91,11 @@ and the interface says how many articles they draw.
   alone. CORE is watched: `GET /sources/health` and the owner's monitor say its state in its own
   words, and `SOURCES_WATCH_EMAIL` (a variable of that environment) is emailed when it has been
   down for hours. Runbook, "CORE, once and for all".
+- `SMTP_PASS`, the password of the mailbox LiteRev sends from (digests, forecast levels, CORE's
+  outages), is a secret of the GitHub environment "production" (or `SMTP_PASSWORD`), written by
+  the deploy job the same way; change it there, never over SSH or in a chat. The other mail
+  settings (`SMTP_HOST`, `SMTP_USER`, `SMTP_PORT`, `SMTP_SECURITY`) were copied once from
+  `/opt/literev-api/secrets.env` to the canonical file.
 - `ADMIN_API_KEY` (the owner's live monitor and limits, opened in the app with `#admin`) is
   a secret of the GitHub environment "production", written by the deploy job the same way;
   unset or shorter than 32 characters, `/admin/monitor` and `/admin/limits` answer 404. A limit changed
