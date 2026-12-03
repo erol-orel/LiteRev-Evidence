@@ -267,6 +267,12 @@ export const en: Translations = {
           openai: "OpenAI",
           anthropic: "Claude (Anthropic)",
         },
+        LLM_REASONING_EFFORT_WRITING: {
+          same: "same as the reasoning effort",
+        },
+        LLM_REASONING_EFFORT_EXTRACTION: {
+          same: "same as the reasoning effort",
+        },
       },
       provider: {
         title: "Model of each role",
@@ -318,6 +324,18 @@ export const en: Translations = {
         LLM_REASONING_EFFORT: {
           label: "Reasoning effort",
           effect: "How hard the models are asked to think at every chat call. OpenAI: above none, temperatures are dropped and reasoning tokens are billed. Claude: from low to max it is each role's effort (the bulk role stays without thinking, at high at most), and at none each keeps its own.",
+        },
+        LLM_REASONING_EFFORT_WRITING: {
+          label: "Reasoning effort of the writing",
+          effect: "The effort of the calls that write a scenario's syntheses (the evidence brief, the recommended actions, the variables and model spec): a handful of calls per scenario, against thousands for the passes over its articles. By default it follows the reasoning effort.",
+        },
+        LLM_REASONING_EFFORT_EXTRACTION: {
+          label: "Reasoning effort of the extraction",
+          effect: "The effort of the structured extraction and of a review's own template, for each paper. Measured on 30 papers: at none the table of observations kept two thirds of the rows found in the text at high; on the Flex tier, high costs what none costs at the standard tier. By default it follows the reasoning effort.",
+        },
+        LLM_FLEX_BACKGROUND: {
+          label: "Flex tier for the passes over the articles",
+          effect: "On, the passes over a scenario's articles (structured extraction, templates, PICO, metadata, concepts, parameters, findings) ask OpenAI's Flex tier: the same model and the same answer at half price, slower; refused when OpenAI is busy, the call goes again at the standard tier. Claude has no such tier.",
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Age of a new scenario",

@@ -718,7 +718,8 @@ only: its description and its confirmation say so, and the embeddings are never 
 included), `PICO_AUTOEXTRACT_ENABLED`
 (next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
 16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
-`LLM_REASONING_EFFORT` (next call) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
+`LLM_REASONING_EFFORT` (next call), `LLM_REASONING_EFFORT_WRITING` and
+`LLM_REASONING_EFFORT_EXTRACTION` (next call), `LLM_FLEX_BACKGROUND` (next call, section 34) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
 and the next refusal by the ceiling or the brake: a pipeline already waiting keeps the decision
 written at its refusal, `pipeline_budget_resumes_alone`, so a change relaunches nothing and takes
 back nothing its card promised). The article caps are deliberately not there. Raising the ceiling above
@@ -2674,3 +2675,80 @@ lists the pipelines waiting to resume; the log has one `Startup:` line per pipel
 after a restart ("reprise à l'étape X dans 60 s") and a `cut by the provider at X, which
 answers again` line per resume after an outage. `tests/test_a_cut_pipeline_resumes_where_it_stopped.py`
 pins all of this.
+
+## 34. What the LLM costs on the card, and the passes over the articles at half price (3 December 2026)
+
+**The meter and the card.** OpenAI is paid by automatic top-ups of $10 of credit. Each one is
+charged $10.81 (Swiss VAT, 8.1%) and the card adds its foreign-currency fee: on 2 December 2026
+each top-up cost CHF 9.21 plus a fee of about CHF 0.79, so **CHF 10.00 per $10 of credit**.
+`llm_usage` counts OpenAI's list price in dollars, before VAT and the card's fee, and counts it
+right: the five whole gaps between that day's top-ups held $10.56, $9.73, $9.03, $9.83 and
+$9.81 of metered calls ($48.96 for $50 of credit). Read the meter accordingly: **$1 metered is
+about CHF 1 on the card**. A top-up pays for what was spent before it, so a day's charges do not
+line up with that day's meter (the 01:25 top-up of 2 December paid for the night before, the
+balance having gone negative). Two savings outside the code: a card without a foreign-currency
+fee (or a USD account) removes some 8%, and a VAT number entered in OpenAI's billing settings
+may remove the VAT line, if LiteRev is registered for VAT (ask the accountant first).
+
+**Where the money went.** From 30 October to 3 December 2026 the panel's `LLM_REASONING_EFFORT`
+was `high`, for every call: the structured extraction wrote some 7,000 output tokens per paper,
+most of them reasoning nobody reads, and on 2 December about $32 of the $54 metered went to it.
+On 3 December at 06:39 UTC the panel was set back to `none` (the design baseline, temperature 0
+and seed 42) and the ceiling to $30.
+
+**The writing and the extraction keep their own effort.** `LLM_REASONING_EFFORT_WRITING`
+(panel, next call) is the effort of the three calls that write a scenario's syntheses: the
+evidence brief, the recommended actions, the variables and model spec, a handful of calls per
+scenario. `LLM_REASONING_EFFORT_EXTRACTION` is the effort of the structured extraction and of a
+review's own template, for each paper. `same` (the default of both) follows
+`LLM_REASONING_EFFORT`; any effort set there is sent to those calls alone. The brief's
+`_meta.reasoning_effort` says the effort it was written at, and each extraction now records its
+own (`extraction_json.reasoning_effort`).
+
+**Flex for the passes over the articles.** `LLM_FLEX_BACKGROUND` (panel, on by default): the
+clients built for the passes over a scenario's articles (`MeteredOpenAI(..., background=True)`:
+structured extraction, templates, PICO in the worker and in the pipeline, metadata, concepts,
+parameters, findings) send their OpenAI chat calls with `service_tier="flex"`. OpenAI's price
+page lists Flex for gpt-5.6-luna at $0.10 / $0.60 per million tokens, half the standard
+$0.20 / $1.20: the same model, the same answer, more slowly. Such a call waits up to 600 s
+(`FLEX_MIN_TIMEOUT_S`), never the 90 s of a PICO call. OpenAI refuses it with a 429 when it lacks
+the capacity (not billed): the same call goes at once at the standard tier, and the process
+sends its calls at the standard tier for 5 minutes (`FLEX_COOLDOWN_S`). An exhausted quota is
+not asked again. The writing, the assistant, the scoring and the translations never go at Flex.
+A call served at Flex is recorded as `<model>@flex` and priced at half its model's card
+(`price_detail_of`), so the ceiling, the admin monitor and every sum count what OpenAI bills;
+`LLM_PRICES_JSON` may name `gpt-5.6-luna@flex` to set its price. OpenAI says it will not add
+Flex to new models: a model that refuses the parameter loses it for the process
+(`_create_with_repair`) and its calls are billed and recorded at the standard price. Claude has
+no such tier.
+
+**Measuring what a lower effort costs in quality.** The extraction's accuracy has never been
+measured, at either effort (docs/handoff-extraction.md). `scripts/extraction_effort_ab.py`
+measures the next best thing on the papers themselves: it draws articles extracted at `high`
+(13 November to 3 December 2026), whose prompt and text are still those of today, reads each
+again at the tested effort (`--effort`, default none) and at `high` again (the noise floor: two
+runs at the same effort do not agree perfectly either), stores nothing, and prints the agreement
+with the stored extraction: reference fields, coverage flags, the recall and precision of the
+observation rows, the agreement of their values, and the share of quotes found in the text.
+Counts and rates only (the logs of the server command are public). About $0.50 for 30 articles,
+metered as `extraction_effort_ab`, stopped at `--budget-usd` (1.50).
+
+The first measurement, on 3 December 2026 (30 papers, 19 read from their full text, the same
+sample for every effort, at the standard tier):
+
+| effort | rows | rows whose quote is in the text | numeric values | output tokens per paper | cost per paper |
+|---|---|---|---|---|---|
+| stored (high) | 380 | 335 (88%) | 239 | | |
+| high again | 383 | 361 (94%) | 244 | 5,990 | $0.0085 |
+| medium | 216 | 199 (92%) | 130 | 2,053 | $0.0037 |
+| low | 172 | 164 (95%) | 106 | 1,247 | $0.0028 |
+| none | 285 | 236 (83%) | 193 | 1,522 | $0.0031 |
+
+The reference fields (article type, place, dates, population, model) and the coverage flags
+agree with the stored extraction about as well at none as at high again (73% and 77% of the
+reference fields, 95% and 96% of the flags). The table of observations does not: at none it
+keeps two thirds of the rows whose quote is found in the text, and medium and low keep fewer
+still. The settings applied on 3 December after it: the extraction at high on Flex (half of $0.0085, about what
+none costs at the standard tier), every other pass at none on Flex, the writing at high.
+
+`tests/test_the_passes_over_the_articles_pay_half.py` pins all of this.

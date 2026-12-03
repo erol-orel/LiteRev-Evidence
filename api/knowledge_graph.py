@@ -1507,7 +1507,7 @@ def _extract_concepts_unguarded(scenario_id: str, max_articles: int | None = Non
                                             "charged": 0, "pending": len(todo)}
         logger.warning(f"Concepts {scenario_id}: no call made, {watch.reason}")
         return 0
-    client = _OAI(timeout=120.0)
+    client = _OAI(timeout=120.0, background=True)
     batches = [todo[i:i + _CONCEPT_BATCH] for i in range(0, len(todo), _CONCEPT_BATCH)]
     done = charged = 0
 

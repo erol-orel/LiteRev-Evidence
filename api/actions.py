@@ -17,6 +17,7 @@ from .scenario_store import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
 from .pico_map import json_completion
 from llm_usage import model_for as _model
+from llm_usage import writing_effort as _writing_effort
 
 # ─── ACTIONS RECOMMANDÉES (carte tableau de bord, généralisé aux user scenarios) ─
 _ACTIONS_JOBS: dict[str, dict] = {}
@@ -175,7 +176,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
 
         def _ask(messages):
             return client.chat.completions.create(
-                model=_model("write"), temperature=0.2, max_tokens=700,
+                model=_model("write"), reasoning_effort=_writing_effort(), temperature=0.2, max_tokens=700,
                 response_format={"type": "json_object"},
                 messages=messages,
             )

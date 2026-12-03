@@ -6151,7 +6151,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             if openai_key and not _enrich_waits:
                 from llm_usage import MeteredOpenAI as _OAI, ProviderWatch as _PicoWatch
                 from .enrichment import pico_todo_sql, run_pico_rows
-                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico")
+                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico", background=True)
                 # Le PICO est AFFICHÉ tel quel (onglet PICO, export CSV) : sa PROSE suit
                 # donc la langue de l'interface, comme le reste du pipeline. `study_design`
                 # et `finding_direction` restent en anglais : ce sont des identifiants que
@@ -6224,7 +6224,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 from .enrichment import metadata_one, metadata_system_prompt, metadata_todo_sql
                 # Un délai, comme tous les autres appels : sans lui, une requête pendue
                 # bloquait l'étape, et le pipeline avec elle.
-                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata")
+                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata", background=True)
                 # Le prompt, la sélection et le rédacteur sont ceux du lot /metadata/extract :
                 # l'étape avait les siens, déjà divergents, et sans compteur d'essais un
                 # échec déterministe était repayé à chaque passage (audit A1-07, A5-02).
