@@ -2347,7 +2347,7 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         return _did
     from llm_usage import MeteredOpenAI as _OAI_bg
     from concurrent.futures import ThreadPoolExecutor as _TPE
-    _client = _OAI_bg(api_key=openai_key, timeout=90.0)
+    _client = _OAI_bg(api_key=openai_key, timeout=90.0, purpose="_enrichment_cycle", background=True)
 
     # ── 1. PIPELINES ARRÊTÉS PAR LE PLAFOND (scénarios neufs) ─────────────────
     # Une fois la journée de Genève passée et les appels de nouveau permis ; tant qu'ils

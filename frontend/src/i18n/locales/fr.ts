@@ -265,6 +265,9 @@ export const fr = {
           openai: "OpenAI",
           anthropic: "Claude (Anthropic)",
         },
+        LLM_REASONING_EFFORT_WRITING: {
+          same: "comme l'effort de raisonnement",
+        },
       },
       provider: {
         title: "Modèle de chaque rôle",
@@ -316,6 +319,14 @@ export const fr = {
         LLM_REASONING_EFFORT: {
           label: "Effort de raisonnement",
           effect: "L'effort demandé aux modèles à chaque appel de chat. OpenAI : au-delà de none, les températures tombent et les jetons de raisonnement sont facturés. Claude : de low à max, c'est l'effort de chaque rôle (le rôle bulk reste sans réflexion, à high au plus), et à none chacun garde le sien.",
+        },
+        LLM_REASONING_EFFORT_WRITING: {
+          label: "Effort de raisonnement de la rédaction",
+          effect: "L'effort des appels qui rédigent les synthèses d'un scénario (le brief d'évidence, les actions recommandées, la spécification des variables et du modèle) : une poignée d'appels par scénario, contre des milliers pour les passes sur ses articles. Par défaut, il suit l'effort de raisonnement.",
+        },
+        LLM_FLEX_BACKGROUND: {
+          label: "Palier Flex pour les passes sur les articles",
+          effect: "Activé, les passes sur les articles d'un scénario (extraction structurée, modèles d'extraction, PICO, métadonnées, concepts, paramètres, résultats) demandent le palier Flex d'OpenAI : le même modèle et la même réponse à moitié prix, plus lentement ; refusé quand OpenAI est chargé, l'appel repart au palier standard. Claude n'a pas de tel palier.",
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Âge d'un scénario neuf",

@@ -223,6 +223,10 @@ def _fmt(v: float | None) -> str:
 #: Efforts llm_usage accepts (`llm_usage._REASONING_EFFORTS`), and `default`, which sends none
 #: and lets the API choose. Pinned against llm_usage by the tests.
 REASONING_CHOICES = ("none", "low", "medium", "high", "xhigh", "max", "default")
+#: The writing's own effort (`llm_usage.writing_effort`): `same` follows LLM_REASONING_EFFORT,
+#: anything else is the effort the writing calls send. No `default` here: "send none" is what the
+#: general setting is for.
+WRITING_EFFORT_CHOICES = ("same", "none", "low", "medium", "high", "xhigh", "max")
 
 SETTINGS: dict[str, Setting] = {s.name: s for s in (
     Setting("LLM_DAILY_COST_BUDGET_USD", "usd", 10.0, _env_budget,
@@ -255,6 +259,19 @@ SETTINGS: dict[str, Setting] = {s.name: s for s in (
             "How hard every chat call asks the model to think. Above none, the temperatures are "
             "dropped and the reasoning tokens are billed as output.",
             "next_call", choices=REASONING_CHOICES),
+    Setting("LLM_REASONING_EFFORT_WRITING", "choice", "same",
+            lambda: _env_choice("LLM_REASONING_EFFORT_WRITING", WRITING_EFFORT_CHOICES, "same"),
+            "How hard the writing of a scenario's syntheses (the evidence brief, the recommended "
+            "actions, the variables and model spec) asks the model to think; same follows the "
+            "reasoning effort. A handful of calls per scenario, against thousands for the passes "
+            "over its articles.",
+            "next_call", choices=WRITING_EFFORT_CHOICES),
+    Setting("LLM_FLEX_BACKGROUND", "bool", True, lambda: _env_flag("LLM_FLEX_BACKGROUND", True),
+            "The passes over a scenario's articles (structured extraction, templates, PICO, "
+            "metadata, concepts, parameters, findings) ask OpenAI's Flex tier: the same model and "
+            "the same answer at half price, slower, and refused when OpenAI is busy, when the call "
+            "goes again at the standard tier. Claude has no such tier.",
+            "next_call"),
     Setting("RELAUNCH_NEW_SCENARIO_HOURS", "int", 48, lambda: _env_int("RELAUNCH_NEW_SCENARIO_HOURS", 48, 0),
             "Age under which a scenario is new: only a new scenario's interrupted or ceiling-paused "
             "pipeline is relaunched, at a restart or the next day. A ceiling-paused pipeline's age "

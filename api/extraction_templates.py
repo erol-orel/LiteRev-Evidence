@@ -830,7 +830,8 @@ def _template_counts(papers: list[dict]) -> dict[str, int]:
 
 def _template_llm_client():
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=_TEMPLATE_LLM_TIMEOUT_S, purpose="template_extraction", max_retries=0)
+    return _OAI(timeout=_TEMPLATE_LLM_TIMEOUT_S, purpose="template_extraction", max_retries=0,
+                background=True)
 
 
 def _template_sleep(s: float) -> None:

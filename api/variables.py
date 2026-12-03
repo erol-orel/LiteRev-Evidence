@@ -24,6 +24,7 @@ from .pico_map import CutAnswer, json_completion
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _has_above_threshold_articles
 from llm_usage import LLMTruncated, json_content
 from llm_usage import model_for as _model
+from llm_usage import writing_effort as _writing_effort
 
 # ─── VARIABLES & MODÈLE AUTO-REMPLI DEPUIS PICO ──────────────────────────────
 
@@ -340,7 +341,7 @@ def _epi_llm_client():
     le nom de la passe : construit par un helper, il l'était sous le nom du helper (audit
     A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=120.0, purpose="epidemic_parameters")
+    return _OAI(timeout=120.0, purpose="epidemic_parameters", background=True)
 
 
 def _epi_extract_batch(client, batch: list[dict], disease_hint: str | None) -> list[dict]:
@@ -1545,6 +1546,7 @@ Retourne UNIQUEMENT le JSON valide."""
             def _ask(messages):
                 return client.chat.completions.create(
                     model=_model("write"),
+                    reasoning_effort=_writing_effort(),
                     messages=messages,
                     temperature=0,
                     seed=42,

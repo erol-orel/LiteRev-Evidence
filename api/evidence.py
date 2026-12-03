@@ -20,6 +20,7 @@ from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from .pico_map import json_completion
 from llm_usage import model_for as _model
 from llm_usage import provenance as _provenance
+from llm_usage import writing_effort as _writing_effort
 
 # ─────────────────────────────────────────────────────────────────────────────
 # What a claim is allowed to assert
@@ -1157,11 +1158,15 @@ Retourne UNIQUEMENT le JSON valide."""
         # and the provenance below names what this generation asked for. Each answer is kept:
         # the last one is the text of the brief, and it names the model that served it.
         write_model = _model("write")
+        # The writing's own effort (the panel's LLM_REASONING_EFFORT_WRITING), read once with the
+        # model: the shorter retry is asked at the same one, and the provenance names it.
+        write_effort = _writing_effort()
         answers: list[Any] = []
 
         def _ask(messages):
             answer = client.chat.completions.create(
                 model=write_model,
+                reasoning_effort=write_effort,
                 messages=messages,
                 temperature=0.2,
                 # 3000 coupait le brief EN PLEINE CHAÎNE : les dix-sept champs demandés
@@ -1219,7 +1224,7 @@ Retourne UNIQUEMENT le JSON valide."""
             # in `fallback_from`), its provider, and the effort the request was actually sent
             # at (`llm_usage.provenance`): `model`, `provider`, `reasoning_effort`, and for
             # Claude `thinking`.
-            **_provenance(answers[-1] if answers else None, write_model),
+            **_provenance(answers[-1] if answers else None, write_model, write_effort),
             # Le plafond que le barème des affirmations a appliqué : sans lui, une force
             # « Faible » ne se distingue pas d'un plafonnement par le corpus.
             "grade_ceiling": _ceiling_label,

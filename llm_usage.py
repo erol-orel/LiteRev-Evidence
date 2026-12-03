@@ -272,7 +272,7 @@ def claude_role_of(model: str | None) -> str | None:
     return None
 
 
-def call_settings(model: str | None) -> dict[str, Any]:
+def call_settings(model: str | None, effort: str | None = None) -> dict[str, Any]:
     """How a call of the call sites (none sends an effort of its own) to this model is
     actually sent, for a record that names what produced an answer (the evidence brief's
     `_meta`, the gold standard's extractor): `provider`, `reasoning_effort` and `thinking`.
@@ -282,30 +282,32 @@ def call_settings(model: str | None) -> dict[str, Any]:
     "model-default" for a model it sends no effort; never the panel's reasoning effort, which is
     OpenAI's and does not reach Claude. An OpenAI model: the effort `shape_chat_kwargs` leaves in
     the request, "api-default" when none is sent (the setting `default`, or a model of the old
-    shape, which takes none), and no `thinking`."""
+    shape, which takes none), and no `thinking`. `effort`: the one the call site sent itself
+    (`writing_effort`), "" or None when it sent none."""
     name = str(model or "")
     if is_claude_model(name):
         import claude_provider                       # never imports the SDK
         said = claude_provider.request_settings(name)
         return {"provider": "anthropic", "reasoning_effort": said["effort"] or "model-default",
                 "thinking": said["thinking"]}
-    shaped = shape_chat_kwargs({"model": name})
+    shaped = shape_chat_kwargs({"model": name, **({"reasoning_effort": effort} if effort else {})})
     return {"provider": "openai", "reasoning_effort": shaped.get("reasoning_effort") or "api-default",
             "thinking": None}
 
 
-def provenance(response: Any, requested_model: str) -> dict[str, Any]:
+def provenance(response: Any, requested_model: str, effort: str | None = None) -> dict[str, Any]:
     """Who wrote an answer, and how, for a record people quote (the evidence brief's `_meta` and
     its report): `model`, the model that SERVED it as the answer names it (a Claude refusal
     fallback answers on another model than the one asked for, inside the same call; OpenAI names
     its dated snapshot), else `requested_model`; `provider`; `reasoning_effort`, the effort the
     request was actually sent at (the one `claude_provider` sent, which a fallback model ran too;
     for OpenAI, `call_settings`); for Claude, `thinking`; and `fallback_from`, the model asked for,
-    only when a fallback served the answer."""
+    only when a fallback served the answer. `effort`: the one the call site sent itself, as for
+    `call_settings`."""
     requested = str(requested_model or "")
     said = getattr(response, "model", None)
     served = said.strip() if isinstance(said, str) and said.strip() else requested
-    settings = call_settings(requested)
+    settings = call_settings(requested, effort)
     sent = getattr(response, "sent", None)
     if settings["provider"] == "anthropic" and isinstance(sent, dict):
         settings.update(reasoning_effort=sent.get("effort") or "model-default",
@@ -402,6 +404,21 @@ def reasoning_effort() -> str:
     return "" if chosen == "default" else chosen
 
 
+def writing_effort() -> str:
+    """The effort the writing of a scenario's syntheses sends, or "" to follow
+    `reasoning_effort` (the panel's LLM_REASONING_EFFORT_WRITING at `same`, its default). The
+    writing calls pass it as their `reasoning_effort` (the evidence brief, the recommended
+    actions, the variables and model spec), which `shape_chat_kwargs` and `claude_provider` honor
+    before the panel's general effort.
+
+    The bill of 2 December 2026 (seven $10 top-ups in a day) came from the passes over the
+    articles reasoning at "high": thousands of calls a day, each paying for some 5,000 reasoning
+    tokens. The writing is a handful of calls per scenario, and its text is what a reader quotes,
+    so it can keep its own effort while those passes go back to none."""
+    chosen = runtime_settings.value("LLM_REASONING_EFFORT_WRITING")
+    return "" if chosen in (None, "", "same") else str(chosen)
+
+
 def _env_reasoning_effort() -> str:
     """LLM_REASONING_EFFORT as the server's environment sets it ("" for `default`): the value
     `reasoning_effort` falls back to when the admin panel sets none."""
@@ -438,6 +455,10 @@ def shape_chat_kwargs(kwargs: dict) -> dict:
     Pure, and a copy: the caller's dict is never modified."""
     out = dict(kwargs)
     model = out.get("model") or ""
+    if not out.get("reasoning_effort"):
+        # A call site that passes its own effort may pass "" for "the general one"
+        # (`writing_effort`): never sent as such, the API refuses an empty effort.
+        out.pop("reasoning_effort", None)
     if legacy_request_shape(model):
         return out
     if "max_tokens" in out:
@@ -1319,13 +1340,18 @@ _RE_SNAPSHOT = re.compile(r"^(?P<base>.+?)-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4})$")
 
 
 def price_detail_of(model: str) -> dict[str, float | None]:
-    """The price card of one model name, as the table records it: exact, then without a
-    provider prefix, then a dated snapshot of a model in the table; anything else at
+    """The price card of one model name, as the table records it: exact, then a call served at
+    Flex (`FLEX_SUFFIX`) at FLEX_PRICE_FACTOR of its model's card, then without a provider
+    prefix, then a dated snapshot of a model in the table; anything else at
     `unpriced_price` (its cache rates derived), with one warning per model."""
     cards = price_cards()
     name = (model or "").strip().lower()
     if name in cards:
         return cards[name]
+    if name.endswith(FLEX_SUFFIX) and len(name) > len(FLEX_SUFFIX):
+        # A call OpenAI served at Flex (`billed_model`): the model's own card, at Flex's share.
+        base = price_detail_of(name[:-len(FLEX_SUFFIX)])
+        return {k: (v * FLEX_PRICE_FACTOR if v is not None else None) for k, v in base.items()}
     family = _model_family(name)
     if family in cards:
         return cards[family]
@@ -2149,8 +2175,97 @@ def claude_retry_after_refusal(kwargs: dict, exc: BaseException) -> dict | None:
     return {**kwargs, "model": retry}
 
 
+# ── OpenAI's Flex tier, for the passes over the articles ─────────────────────
+# The bill of 2 December 2026 (seven $10 top-ups in a day) was the passes over the articles:
+# thousands of calls nobody waits for. OpenAI's Flex tier answers them with the same model and
+# the same answer at half the price (its price page, Flex table: gpt-5.6-luna $0.10 / $0.60 per
+# million tokens, against $0.20 / $1.20), more slowly, and refuses them with a 429 ("Resource
+# Unavailable", not billed) when it lacks the capacity. A client made for such a pass says so
+# (`MeteredOpenAI(..., background=True)`); the panel's LLM_FLEX_BACKGROUND turns it off.
+FLEX_TIER = "flex"
+#: A call served at Flex is recorded under its model's name with this suffix, priced at
+#: FLEX_PRICE_FACTOR of the model's card (`price_detail_of`): every sum of the table prices it
+#: right without a column more, and the admin monitor shows what went through Flex.
+FLEX_SUFFIX = "@flex"
+FLEX_PRICE_FACTOR = 0.5
+#: A Flex answer may wait for capacity, and OpenAI advises a longer timeout: never shorter than
+#: the extraction's 600 s, so that the 90 s of a PICO or metadata call do not turn a wait into a
+#: failure.
+FLEX_MIN_TIMEOUT_S = 600.0
+#: After a Flex refusal, this process sends its calls at the standard tier for this long: a
+#: refusal is free but costs a round trip, and capacity does not come back within a second.
+FLEX_COOLDOWN_S = 300.0
+#: When this process last met a Flex refusal (time.monotonic), None if never.
+_flex_refused_at: list[float | None] = [None]
+
+
+def flex_background() -> bool:
+    """The panel's LLM_FLEX_BACKGROUND: whether the passes over the articles ask for Flex."""
+    return bool(runtime_settings.value("LLM_FLEX_BACKGROUND"))
+
+
+def _flex_wanted(kwargs: dict) -> bool:
+    """Whether this chat request, from a client made for a pass over the articles, is sent at
+    Flex: an OpenAI model of the current shape, not streamed, no tier named by the call site,
+    the panel's switch on, and no refusal in the last FLEX_COOLDOWN_S. Never raises."""
+    try:
+        if kwargs.get("stream") or "service_tier" in kwargs:
+            return False
+        model = str(kwargs.get("model") or "")
+        if not model or is_claude_model(model) or legacy_request_shape(model):
+            return False
+        refused = _flex_refused_at[0]
+        if refused is not None and time.monotonic() - refused < FLEX_COOLDOWN_S:
+            return False
+        return flex_background()
+    except Exception:                                        # noqa: BLE001 - the standard tier, in doubt
+        return False
+
+
+def _flex_refusal(exc: BaseException) -> bool:
+    """A 429 to a Flex request that is not an exhausted quota: no capacity at Flex (or a rate
+    limit, which the standard tier then meets as it would have). Refused before any generation,
+    so asking again at the standard tier costs nothing more."""
+    if getattr(exc, "status_code", None) != 429 and not any(
+            c.__name__ == "RateLimitError" for c in type(exc).__mro__):
+        return False
+    said = f"{exc} {getattr(exc, 'code', '') or ''}".lower()
+    return "insufficient_quota" not in said
+
+
+def _create_flex(create, args: tuple, kwargs: dict, timeout: float):
+    """One chat call at Flex, or, refused for capacity, the same call at the standard tier.
+    Returns (response, the request that answered)."""
+    flex = {**kwargs, "service_tier": FLEX_TIER,
+            "timeout": max(_call_timeout(kwargs, timeout), FLEX_MIN_TIMEOUT_S)}
+    try:
+        return _create_with_repair(create, args, flex), flex
+    except Exception as exc:
+        if not _flex_refusal(exc):
+            raise
+        _flex_refused_at[0] = time.monotonic()
+        logger.warning(f"Flex refused a call of {kwargs.get('model')} ({type(exc).__name__}): sent at "
+                       f"the standard tier, and so are this process's calls for {FLEX_COOLDOWN_S:.0f} s")
+    return _create_with_repair(create, args, kwargs), kwargs
+
+
+def billed_model(model: str, resp: Any, request: dict | None = None) -> str:
+    """The name a call is recorded under: `model`, with FLEX_SUFFIX when it was served at Flex.
+    The tier the response names, else the one the request asked for (a request that met no
+    refusal was served at the tier it asked), unless the model refused the parameter and the
+    request went without it (`_REPAIRS`)."""
+    tier = getattr(resp, "service_tier", None)
+    if not isinstance(tier, str) or not tier.strip():
+        tier = (request or {}).get("service_tier")
+        with _REPAIRS_LOCK:
+            if "service_tier" in _REPAIRS.get(_model_family(str(model)), {}):
+                tier = None
+    flex = isinstance(tier, str) and tier.strip().lower() == FLEX_TIER
+    return f"{model}{FLEX_SUFFIX}" if flex and not str(model).endswith(FLEX_SUFFIX) else model
+
+
 def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT_S,
-          max_retries: int | None = None):
+          max_retries: int | None = None, background: bool = False):
     # The work this client was created for: a pass creates its client, then hands it to a pool
     # of workers whose threads have no scope of their own.
     scope = current_ceiling_scope()
@@ -2184,15 +2299,18 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
                 kwargs = again
         else:
             kwargs = _ask_for_stream_usage(kwargs)
-            resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
-                    else create(*args, **kwargs))
+            if kind == "chat" and background and _flex_wanted(kwargs):
+                resp, kwargs = _create_flex(create, args, kwargs, timeout)
+            else:
+                resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
+                        else create(*args, **kwargs))
         try:
             model = kwargs.get("model") or getattr(resp, "model", "") or "unknown"
             if kwargs.get("stream"):
                 # A stream is an iterator, not a response object: its usage comes with its
                 # last chunk, so the wrapper handed back records it when the stream ends.
                 return _MeteredStream(resp, f"{purpose}:{kind}", model, kwargs)
-            record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
+            record(f"{purpose}:{kind}", billed_model(model, resp, kwargs), getattr(resp, "usage", None))
             # A truncated answer, named at the moment it happens. Every call site here is
             # wrapped in `except Exception`, so a completion cut off at the ceiling used to
             # surface as whatever the caller then failed to do with it - a JSONDecodeError
@@ -2218,29 +2336,31 @@ def _warn_if_truncated(resp, purpose: str, model: str, kwargs: dict) -> None:
         "a syntax error.")
 
 
-def instrument(client, purpose: str):
+def instrument(client, purpose: str, background: bool = False):
     """Wrap a live OpenAI client's two spending surfaces in place, then return it. A chat call
     naming a Claude model is answered by `claude_provider`, within the client's timeout and
-    with the client's SDK retries (`_client_max_retries`)."""
+    with the client's SDK retries (`_client_max_retries`). `background`: the client serves a pass
+    over the articles, whose OpenAI chat calls go at Flex (`_flex_wanted`)."""
     timeout = _client_timeout(client)
     retries = _client_max_retries(client)
     for attr, kind in (("chat", "chat"), ("embeddings", "embeddings")):
         try:
             target = client.chat.completions if attr == "chat" else client.embeddings
-            target.create = _wrap(target.create, purpose, kind, timeout, retries)
+            target.create = _wrap(target.create, purpose, kind, timeout, retries, background)
         except Exception as e:                       # SDK shape changed - never fatal
             logger.warning(f"llm_usage could not instrument {attr}: {e}")
     return client
 
 
-def MeteredOpenAI(*args, purpose: str | None = None, **kwargs):
+def MeteredOpenAI(*args, purpose: str | None = None, background: bool = False, **kwargs):
     """Drop-in for `openai.OpenAI` that records what every call spends.
 
     Named like a class because it replaces one at the import site; it is a factory, so
-    the real client (and any future SDK surface) passes through unchanged.
+    the real client (and any future SDK surface) passes through unchanged. `background=True`
+    for a client that serves a pass over the articles: its calls go at Flex (`instrument`).
     """
     from openai import OpenAI
-    return instrument(OpenAI(*args, **kwargs), purpose or _caller_name())
+    return instrument(OpenAI(*args, **kwargs), purpose or _caller_name(), background)
 
 
 async def _acreate_with_repair(create, a: tuple, kw: dict):

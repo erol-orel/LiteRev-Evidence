@@ -43,7 +43,8 @@ class _Recorder:
 def _clean_env(monkeypatch):
     """Every control off/default, and no engine, so nothing here touches a database."""
     for var in ("OPENAI_ENABLED", "LLM_DAILY_TOKEN_BUDGET", "LLM_USAGE_LOGGING",
-                "LLM_REASONING_EFFORT", "LLM_MODEL_BULK", "LLM_MODEL_WRITE",
+                "LLM_REASONING_EFFORT", "LLM_REASONING_EFFORT_WRITING", "LLM_FLEX_BACKGROUND",
+                "LLM_MODEL_BULK", "LLM_MODEL_WRITE",
                 "LLM_MODEL_CHAT", "EMBEDDING_MODEL",
                 # The cost ceiling at its real default (10 dollars), at the default prices,
                 # over the Geneva day: nothing spent, so nothing here is refused.
@@ -294,7 +295,7 @@ def test_the_purpose_names_the_function_that_built_the_client(monkeypatch):
     monkeypatch.setitem(sys.modules, "openai", fake)
 
     seen = {}
-    monkeypatch.setattr(llm_usage, "instrument", lambda c, p: seen.setdefault("purpose", p) or c)
+    monkeypatch.setattr(llm_usage, "instrument", lambda c, p, *a: seen.setdefault("purpose", p) or c)
 
     def _pretend_background_worker():
         return llm_usage.MeteredOpenAI(api_key="x")
@@ -308,7 +309,7 @@ def test_an_explicit_purpose_wins_over_the_stack(monkeypatch):
     fake.OpenAI = lambda **kw: types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "openai", fake)
     seen = {}
-    monkeypatch.setattr(llm_usage, "instrument", lambda c, p: seen.setdefault("purpose", p) or c)
+    monkeypatch.setattr(llm_usage, "instrument", lambda c, p, *a: seen.setdefault("purpose", p) or c)
     llm_usage.MeteredOpenAI(api_key="x", purpose="embed_corpus")
     assert seen["purpose"] == "embed_corpus"
 

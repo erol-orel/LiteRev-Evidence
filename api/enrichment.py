@@ -435,7 +435,7 @@ def extract_pico_batch(
                                                        f"aucun appel : {watch.reason}")}
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch")
+        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch", background=True)
         counts = run_pico_rows(rows, _client, label="PICO batch", watch=watch, progress=progress)
     except Exception as e:
         raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
@@ -521,7 +521,7 @@ def extract_metadata_batch(
     system_prompt = metadata_system_prompt()
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="metadata_batch")
+        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="metadata_batch", background=True)
 
         for row in _tracked(rows, progress):
             outcome = metadata_one(row, _client, system_prompt, label="metadata batch", watch=watch)
@@ -860,7 +860,7 @@ def _findings_client():
     """Le client LLM de la passe, en un seul endroit que les tests remplacent. Mesuré sous le
     nom de la passe, non sous celui de ce helper (audit A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=90.0, purpose="findings")
+    return _OAI(timeout=90.0, purpose="findings", background=True)
 
 
 def _count_finding_attempt(article_id: int) -> None:
