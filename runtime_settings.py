@@ -223,10 +223,11 @@ def _fmt(v: float | None) -> str:
 #: Efforts llm_usage accepts (`llm_usage._REASONING_EFFORTS`), and `default`, which sends none
 #: and lets the API choose. Pinned against llm_usage by the tests.
 REASONING_CHOICES = ("none", "low", "medium", "high", "xhigh", "max", "default")
-#: The writing's own effort (`llm_usage.writing_effort`): `same` follows LLM_REASONING_EFFORT,
-#: anything else is the effort the writing calls send. No `default` here: "send none" is what the
-#: general setting is for.
-WRITING_EFFORT_CHOICES = ("same", "none", "low", "medium", "high", "xhigh", "max")
+#: The efforts of their own that the writing and the extraction may send
+#: (`llm_usage.writing_effort`, `llm_usage.extraction_effort`): `same` follows
+#: LLM_REASONING_EFFORT, anything else is the effort their calls send. No `default` here: "send
+#: none" is what the general setting is for.
+OWN_EFFORT_CHOICES = ("same", "none", "low", "medium", "high", "xhigh", "max")
 
 SETTINGS: dict[str, Setting] = {s.name: s for s in (
     Setting("LLM_DAILY_COST_BUDGET_USD", "usd", 10.0, _env_budget,
@@ -260,12 +261,18 @@ SETTINGS: dict[str, Setting] = {s.name: s for s in (
             "dropped and the reasoning tokens are billed as output.",
             "next_call", choices=REASONING_CHOICES),
     Setting("LLM_REASONING_EFFORT_WRITING", "choice", "same",
-            lambda: _env_choice("LLM_REASONING_EFFORT_WRITING", WRITING_EFFORT_CHOICES, "same"),
+            lambda: _env_choice("LLM_REASONING_EFFORT_WRITING", OWN_EFFORT_CHOICES, "same"),
             "How hard the writing of a scenario's syntheses (the evidence brief, the recommended "
             "actions, the variables and model spec) asks the model to think; same follows the "
             "reasoning effort. A handful of calls per scenario, against thousands for the passes "
             "over its articles.",
-            "next_call", choices=WRITING_EFFORT_CHOICES),
+            "next_call", choices=OWN_EFFORT_CHOICES),
+    Setting("LLM_REASONING_EFFORT_EXTRACTION", "choice", "same",
+            lambda: _env_choice("LLM_REASONING_EFFORT_EXTRACTION", OWN_EFFORT_CHOICES, "same"),
+            "How hard the structured extraction and a review's own template ask the model to think "
+            "for each paper; same follows the reasoning effort. Measured on 3 December 2026 on 30 "
+            "papers: at none the table of observations lost a third of its rows found in the text.",
+            "next_call", choices=OWN_EFFORT_CHOICES),
     Setting("LLM_FLEX_BACKGROUND", "bool", True, lambda: _env_flag("LLM_FLEX_BACKGROUND", True),
             "The passes over a scenario's articles (structured extraction, templates, PICO, "
             "metadata, concepts, parameters, findings) ask OpenAI's Flex tier: the same model and "

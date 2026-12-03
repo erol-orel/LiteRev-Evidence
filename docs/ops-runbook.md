@@ -718,8 +718,8 @@ only: its description and its confirmation say so, and the embeddings are never 
 included), `PICO_AUTOEXTRACT_ENABLED`
 (next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
 16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
-`LLM_REASONING_EFFORT` (next call), `LLM_REASONING_EFFORT_WRITING` (next call),
-`LLM_FLEX_BACKGROUND` (next call, section 34) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
+`LLM_REASONING_EFFORT` (next call), `LLM_REASONING_EFFORT_WRITING` and
+`LLM_REASONING_EFFORT_EXTRACTION` (next call), `LLM_FLEX_BACKGROUND` (next call, section 34) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
 and the next refusal by the ceiling or the brake: a pipeline already waiting keeps the decision
 written at its refusal, `pipeline_budget_resumes_alone`, so a change relaunches nothing and takes
 back nothing its card promised). The article caps are deliberately not there. Raising the ceiling above
@@ -2696,12 +2696,14 @@ most of them reasoning nobody reads, and on 2 December about $32 of the $54 mete
 On 3 December at 06:39 UTC the panel was set back to `none` (the design baseline, temperature 0
 and seed 42) and the ceiling to $30.
 
-**The writing keeps its own effort.** `LLM_REASONING_EFFORT_WRITING` (panel, next call) is the
-effort of the three calls that write a scenario's syntheses: the evidence brief, the recommended
-actions, the variables and model spec. `same` (the default) follows `LLM_REASONING_EFFORT`;
-any effort set there is sent to them alone, a handful of calls per scenario. The brief's
-`_meta.reasoning_effort` says the effort it was written at, and each extraction now records
-its own (`extraction_json.reasoning_effort`).
+**The writing and the extraction keep their own effort.** `LLM_REASONING_EFFORT_WRITING`
+(panel, next call) is the effort of the three calls that write a scenario's syntheses: the
+evidence brief, the recommended actions, the variables and model spec, a handful of calls per
+scenario. `LLM_REASONING_EFFORT_EXTRACTION` is the effort of the structured extraction and of a
+review's own template, for each paper. `same` (the default of both) follows
+`LLM_REASONING_EFFORT`; any effort set there is sent to those calls alone. The brief's
+`_meta.reasoning_effort` says the effort it was written at, and each extraction now records its
+own (`extraction_json.reasoning_effort`).
 
 **Flex for the passes over the articles.** `LLM_FLEX_BACKGROUND` (panel, on by default): the
 clients built for the passes over a scenario's articles (`MeteredOpenAI(..., background=True)`:
@@ -2730,5 +2732,23 @@ with the stored extraction: reference fields, coverage flags, the recall and pre
 observation rows, the agreement of their values, and the share of quotes found in the text.
 Counts and rates only (the logs of the server command are public). About $0.50 for 30 articles,
 metered as `extraction_effort_ab`, stopped at `--budget-usd` (1.50).
+
+The first measurement, on 3 December 2026 (30 papers, 19 read from their full text, the same
+sample for every effort, at the standard tier):
+
+| effort | rows | rows whose quote is in the text | numeric values | output tokens per paper | cost per paper |
+|---|---|---|---|---|---|
+| stored (high) | 380 | 335 (88%) | 239 | | |
+| high again | 383 | 361 (94%) | 244 | 5,990 | $0.0085 |
+| medium | 216 | 199 (92%) | 130 | 2,053 | $0.0037 |
+| low | 172 | 164 (95%) | 106 | 1,247 | $0.0028 |
+| none | 285 | 236 (83%) | 193 | 1,522 | $0.0031 |
+
+The reference fields (article type, place, dates, population, model) and the coverage flags
+agree with the stored extraction about as well at none as at high again (73% and 77% of the
+reference fields, 95% and 96% of the flags). The table of observations does not: at none it
+keeps two thirds of the rows whose quote is found in the text, and medium and low keep fewer
+still. The settings applied on 3 December after it: the extraction at high on Flex (half of $0.0085, about what
+none costs at the standard tier), every other pass at none on Flex, the writing at high.
 
 `tests/test_the_passes_over_the_articles_pay_half.py` pins all of this.

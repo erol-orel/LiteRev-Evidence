@@ -66,6 +66,7 @@ import runtime_settings
 from llm_usage import (LLMCallBlocked, LLMProviderDeclined, LLMProviderError, LLMTruncated, ProviderWatch,
                        budget_resets_at, is_admin_pause_reason, is_cost_ceiling_reason, is_transient_llm_error)
 from llm_usage import call_settings as _call_settings
+from llm_usage import extraction_effort as _extraction_effort
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
@@ -782,6 +783,9 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
     system = system or _EXTRACTION_SYSTEM
     payload = {"disease_of_interest": disease_hint or None, "text_is": source, "text": source_text}
     model = _model("bulk")
+    # The extraction's own effort (the panel's LLM_REASONING_EFFORT_EXTRACTION), read once with
+    # the model: the condensed second call is asked at the same one, and the record names it.
+    effort = _extraction_effort()
     ceiling = [min(_FALLBACK_MAX_TOKENS, _EXTRACTION_MAX_TOKENS) if model in _CEILING_REFUSED
                else _EXTRACTION_MAX_TOKENS]
 
@@ -789,6 +793,7 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
         def create(max_tokens: int):
             return client.chat.completions.create(
                 model=model,
+                reasoning_effort=effort,
                 messages=[{"role": "system", "content": system_prompt},
                           {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 temperature=0, seed=42, max_tokens=max_tokens,
@@ -874,7 +879,7 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
                    "cut_answer": cut_answer, "salvaged": salvaged,
                    **({"duplicates_dropped": raw["n_duplicates"]} if salvaged else {}),
                    "n_chars": len(source_text), "model": model, "max_tokens": ceiling[0],
-                   "prompt_sha": prompt_sha, "reasoning_effort": _effort_of(model),
+                   "prompt_sha": prompt_sha, "reasoning_effort": _effort_of(model, effort),
                    "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
     # How much of the paper that text is, and under which limit: a paper cut under a smaller
     # limit than the current one is read again (`_needs_extraction`).
@@ -884,13 +889,13 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
     return parsed
 
 
-def _effort_of(model: str) -> str | None:
-    """The reasoning effort this extraction was asked at (`llm_usage.call_settings`), kept with
-    the model and the prompt: the effort was "high" from 30 October to 3 December 2026 and "none"
-    before and after, and an answer that cannot say how it was made cannot be compared. None in
-    doubt; never raises."""
+def _effort_of(model: str, effort: str | None = None) -> str | None:
+    """The reasoning effort this extraction was asked at (`llm_usage.call_settings`, with the
+    extraction's own `effort` when it sent one), kept with the model and the prompt: the effort
+    was "high" from 30 October to 3 December 2026, and an answer that cannot say how it was made
+    cannot be compared. None in doubt; never raises."""
     try:
-        return str(_call_settings(model).get("reasoning_effort") or "") or None
+        return str(_call_settings(model, effort).get("reasoning_effort") or "") or None
     except Exception:                                        # noqa: BLE001 - a record, never a failure
         return None
 

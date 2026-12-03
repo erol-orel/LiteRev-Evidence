@@ -30,6 +30,7 @@ MODEL = "gpt-5.6-luna"
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     for var in ("LLM_FLEX_BACKGROUND", "LLM_REASONING_EFFORT", "LLM_REASONING_EFFORT_WRITING",
+                "LLM_REASONING_EFFORT_EXTRACTION",
                 "LLM_USAGE_LOGGING", "LLM_PRICES_JSON", "LLM_DAILY_COST_BUDGET_USD"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(llm_usage, "_engine", None)
@@ -325,10 +326,52 @@ def test_an_extraction_says_the_effort_it_was_made_at(monkeypatch):
     from api import extraction as EX
     monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
     assert EX._effort_of(MODEL) == "none"
+    assert EX._effort_of(MODEL, "high") == "high"
     monkeypatch.setenv("LLM_REASONING_EFFORT", "high")
     assert EX._effort_of(MODEL) == "high"
     src = (ROOT / "api/extraction.py").read_text(encoding="utf-8")
-    assert '"reasoning_effort": _effort_of(model)' in src
+    assert '"reasoning_effort": _effort_of(model, effort),' in src
+
+
+def test_the_extraction_keeps_its_effort_while_the_other_passes_go_to_none(monkeypatch):
+    """Measured on 3 December 2026: at none the observation table lost a third of the rows whose
+    quote is in the text; at high on Flex it costs what none cost at the standard tier."""
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
+    assert llm_usage.extraction_effort() == ""
+    monkeypatch.setenv("LLM_REASONING_EFFORT_EXTRACTION", "high")
+    assert llm_usage.extraction_effort() == "high"
+    assert llm_usage.writing_effort() == ""
+    shaped = llm_usage.shape_chat_kwargs({"model": MODEL, "reasoning_effort": llm_usage.extraction_effort(),
+                                          "temperature": 0, "seed": 42, "max_tokens": 1000})
+    assert shaped["reasoning_effort"] == "high" and "temperature" not in shaped
+
+
+def test_the_extraction_sends_it_on_the_flex_tier(monkeypatch, recorded):
+    """The extraction's client is a pass over the articles: its effort and Flex together."""
+    monkeypatch.setenv("LLM_REASONING_EFFORT_EXTRACTION", "high")
+    from api import extraction as EX
+    sent = []
+
+    def create(**kw):
+        sent.append(kw)
+        return _answer(kw.get("service_tier"))
+    client = _client(create)
+    out = EX.extract_article(client, {"id": 1, "title": "t"}, "text", "abstract", False)
+    assert sent and sent[0]["reasoning_effort"] == "high" and sent[0]["service_tier"] == "flex"
+    assert out["reasoning_effort"] == "high"
+    assert recorded == [("extraction:chat", MODEL + "@flex")]
+
+
+@pytest.mark.parametrize("path,fn", [("api/extraction.py", "extract_article"),
+                                     ("api/extraction_templates.py", "fill_paper")])
+def test_each_extraction_call_sends_the_extraction_effort(path, fn):
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn)
+    src = ast.unparse(func)
+    assert "effort = _extraction_effort()" in src
+    calls = [n for n in ast.walk(func) if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "create"]
+    assert calls and all(any(k.arg == "reasoning_effort" and ast.unparse(k.value) == "effort" for k in c.keywords)
+                         for c in calls)
 
 
 # ── The measurement of what a lower effort costs in quality ───────────────────

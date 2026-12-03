@@ -98,14 +98,14 @@ def test_the_allowlist_is_fixed_and_holds_no_article_cap():
     assert set(RS.SETTINGS) == {
         "LLM_DAILY_COST_BUDGET_USD", "OPENAI_PAUSED", "PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH",
         "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS",
-        "LLM_PROVIDER", "LLM_REASONING_EFFORT_WRITING", "LLM_FLEX_BACKGROUND"}
+        "LLM_PROVIDER", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION", "LLM_FLEX_BACKGROUND"}
     for cap in ("EPI_PARAM_MAX_ARTICLES", "CONCEPT_MAX_ARTICLES", "CONCEPT_GRAPH_MAX_ARTICLES",
                 "EXTRACTION_MAX_ARTICLES", "FINDINGS_MAX_ARTICLES"):
         assert cap not in RS.SETTINGS, cap
     # The efforts are llm_usage's, plus `default` (send none).
     assert RS.REASONING_CHOICES == llm_usage._REASONING_EFFORTS + ("default",)
-    # The writing's: `same` (the general one), then llm_usage's.
-    assert RS.WRITING_EFFORT_CHOICES == ("same",) + llm_usage._REASONING_EFFORTS
+    # The writing's and the extraction's: `same` (the general one), then llm_usage's.
+    assert RS.OWN_EFFORT_CHOICES == ("same",) + llm_usage._REASONING_EFFORTS
     bounds = {n: (s.minimum, s.maximum) for n, s in RS.SETTINGS.items() if s.kind in ("usd", "int")}
     assert bounds == {"LLM_DAILY_COST_BUDGET_USD": (0, 500), "EXTRACTION_WORKERS": (1, 16),
                       "EXTRACTION_MAX_CHARS": (4000, 1000000), "RELAUNCH_NEW_SCENARIO_HOURS": (0, 720)}
@@ -172,6 +172,7 @@ READERS = {
     "RELAUNCH_NEW_SCENARIO_HOURS": lambda: SB.relaunch_new_scenario_hours(),
     "LLM_PROVIDER": lambda: llm_usage.llm_provider(),
     "LLM_REASONING_EFFORT_WRITING": lambda: RS.value("LLM_REASONING_EFFORT_WRITING"),
+    "LLM_REASONING_EFFORT_EXTRACTION": lambda: RS.value("LLM_REASONING_EFFORT_EXTRACTION"),
     "LLM_FLEX_BACKGROUND": lambda: llm_usage.flex_background(),
 }
 #: (code default, environment value as written in the file, its reading, the override)
@@ -186,6 +187,7 @@ CASES = {
     "RELAUNCH_NEW_SCENARIO_HOURS": (48, "100", 100, 12),
     "LLM_PROVIDER": ("openai", "anthropic", "anthropic", "openai"),
     "LLM_REASONING_EFFORT_WRITING": ("same", "high", "high", "medium"),
+    "LLM_REASONING_EFFORT_EXTRACTION": ("same", "low", "low", "high"),
     "LLM_FLEX_BACKGROUND": (True, "off", False, True),
 }
 

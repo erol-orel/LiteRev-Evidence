@@ -63,6 +63,7 @@ from .extraction import (_CEILING_REFUSED, _FALLBACK_MAX_TOKENS, _MIN_ABSTRACT_C
 from .pico_map import ARTICLES_ARE_DATA
 from .scenario_store import _get_user_scenario_or_404
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
+from llm_usage import extraction_effort as _extraction_effort
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
@@ -852,6 +853,8 @@ def fill_paper(client, row: dict, spec: dict, system: str, info: dict) -> dict[s
     """One model call for one paper, parsed and checked; when its answer is cut at the ceiling,
     one more call asking for a shorter one (`condensed`). Raises on any other failure."""
     model = _model("bulk")
+    # The extraction's own effort (LLM_REASONING_EFFORT_EXTRACTION), read once for the paper.
+    effort = _extraction_effort()
     payload = {"text_is": info["source"], "text": info["text"]}
     ceiling = [min(_TEMPLATE_MAX_TOKENS, _FALLBACK_MAX_TOKENS) if model in _CEILING_REFUSED else _TEMPLATE_MAX_TOKENS]
 
@@ -861,6 +864,7 @@ def fill_paper(client, row: dict, spec: dict, system: str, info: dict) -> dict[s
                 try:
                     return client.chat.completions.create(
                         model=model,
+                        reasoning_effort=effort,
                         messages=[{"role": "system", "content": system_prompt},
                                   {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                         temperature=0, seed=42, max_tokens=max_tokens, response_format={"type": "json_object"})

@@ -415,7 +415,24 @@ def writing_effort() -> str:
     articles reasoning at "high": thousands of calls a day, each paying for some 5,000 reasoning
     tokens. The writing is a handful of calls per scenario, and its text is what a reader quotes,
     so it can keep its own effort while those passes go back to none."""
-    chosen = runtime_settings.value("LLM_REASONING_EFFORT_WRITING")
+    return _own_effort("LLM_REASONING_EFFORT_WRITING")
+
+
+def extraction_effort() -> str:
+    """The effort the structured extraction and a review's own template send for each paper, or
+    "" to follow `reasoning_effort` (the panel's LLM_REASONING_EFFORT_EXTRACTION at `same`, its
+    default): `extract_article` and `fill_paper` pass it as their `reasoning_effort`.
+
+    Measured on 3 December 2026 (scripts/extraction_effort_ab.py, 30 papers extracted at "high",
+    read again): at "high" again, 383 observation rows (94% of their quotes found in the text);
+    at none, 285 (83%); at medium 216, at low 172. The rows whose quote is found fall by a third
+    at none, at a third of the price; on the Flex tier, "high" costs what none cost at the
+    standard one."""
+    return _own_effort("LLM_REASONING_EFFORT_EXTRACTION")
+
+
+def _own_effort(name: str) -> str:
+    chosen = runtime_settings.value(name)
     return "" if chosen in (None, "", "same") else str(chosen)
 
 

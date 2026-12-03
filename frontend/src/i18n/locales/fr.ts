@@ -268,6 +268,9 @@ export const fr = {
         LLM_REASONING_EFFORT_WRITING: {
           same: "comme l'effort de raisonnement",
         },
+        LLM_REASONING_EFFORT_EXTRACTION: {
+          same: "comme l'effort de raisonnement",
+        },
       },
       provider: {
         title: "Modèle de chaque rôle",
@@ -323,6 +326,10 @@ export const fr = {
         LLM_REASONING_EFFORT_WRITING: {
           label: "Effort de raisonnement de la rédaction",
           effect: "L'effort des appels qui rédigent les synthèses d'un scénario (le brief d'évidence, les actions recommandées, la spécification des variables et du modèle) : une poignée d'appels par scénario, contre des milliers pour les passes sur ses articles. Par défaut, il suit l'effort de raisonnement.",
+        },
+        LLM_REASONING_EFFORT_EXTRACTION: {
+          label: "Effort de raisonnement de l'extraction",
+          effect: "L'effort de l'extraction structurée et du modèle d'extraction d'une revue, pour chaque article. Mesuré sur 30 articles : à none, le tableau des observations gardait les deux tiers des lignes trouvées dans le texte à high ; au palier Flex, high coûte ce que none coûte au palier standard. Par défaut, il suit l'effort de raisonnement.",
         },
         LLM_FLEX_BACKGROUND: {
           label: "Palier Flex pour les passes sur les articles",

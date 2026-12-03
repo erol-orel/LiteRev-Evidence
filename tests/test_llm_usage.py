@@ -43,7 +43,8 @@ class _Recorder:
 def _clean_env(monkeypatch):
     """Every control off/default, and no engine, so nothing here touches a database."""
     for var in ("OPENAI_ENABLED", "LLM_DAILY_TOKEN_BUDGET", "LLM_USAGE_LOGGING",
-                "LLM_REASONING_EFFORT", "LLM_REASONING_EFFORT_WRITING", "LLM_FLEX_BACKGROUND",
+                "LLM_REASONING_EFFORT", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION",
+                "LLM_FLEX_BACKGROUND",
                 "LLM_MODEL_BULK", "LLM_MODEL_WRITE",
                 "LLM_MODEL_CHAT", "EMBEDDING_MODEL",
                 # The cost ceiling at its real default (10 dollars), at the default prices,
