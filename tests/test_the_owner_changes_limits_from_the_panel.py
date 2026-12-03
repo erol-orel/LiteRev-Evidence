@@ -382,7 +382,9 @@ def paused_scenarios(admin):
 
 
 def _spend_today(conn, usd_of_output: float):
-    """Rows of gpt-5.6-luna output costing `usd_of_output` dollars, a minute ago."""
+    """Rows of gpt-5.6-luna output costing `usd_of_output` dollars, a minute ago: today's only
+    with `day_started_two_hours_ago`, or in the first minute after midnight in Geneva they were
+    yesterday's."""
     tokens = int(round(usd_of_output / 1.20 * 1_000_000))
     with conn.cursor() as cur:
         cur.execute("INSERT INTO llm_usage (ts, purpose, model, prompt_tokens, completion_tokens, total_tokens) "
@@ -390,7 +392,7 @@ def _spend_today(conn, usd_of_output: float):
 
 
 def test_raising_the_ceiling_above_the_spend_lifts_the_refusal_and_relaunches_only_new_scenarios(
-        paused_scenarios, monkeypatch):
+        paused_scenarios, monkeypatch, day_started_two_hours_ago):
     conn = paused_scenarios
     started: list = []
     monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
@@ -424,7 +426,8 @@ def test_raising_the_ceiling_above_the_spend_lifts_the_refusal_and_relaunches_on
         llm_usage.check_allowed("test")
 
 
-def test_a_ceiling_raised_but_still_under_the_spend_lifts_nothing(paused_scenarios, monkeypatch):
+def test_a_ceiling_raised_but_still_under_the_spend_lifts_nothing(paused_scenarios, monkeypatch,
+                                                                  day_started_two_hours_ago):
     started: list = []
     monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
     monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
