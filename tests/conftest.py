@@ -159,6 +159,23 @@ def _no_database_skip():
 
 
 @pytest.fixture()
+def day_started_two_hours_ago(monkeypatch):
+    """The budget day (Geneva time) started two hours ago, whatever the clock says, for a test
+    that writes spend a few minutes back and reads it as today's. Without it such rows belong to
+    yesterday just after midnight in Geneva, and the test fails: seen on 3 November 2026 at
+    23:17 UTC (rows 30 minutes back) and on 2 December 2026 at 23:02 UTC (rows 3 minutes back).
+    `llm_usage.budget_day_start` is what every count of today's spend starts from, the ceiling's,
+    the monitor's and the relaunch's; the reset follows a day later."""
+    from datetime import datetime, timedelta, timezone
+
+    import llm_usage
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    monkeypatch.setattr(llm_usage, "budget_day_start", lambda now=None: start)
+    monkeypatch.setattr(llm_usage, "budget_resets_at", lambda now=None: start + timedelta(days=1))
+    return start
+
+
+@pytest.fixture()
 def db_conn(test_database):
     """Raw psycopg connection to the session's database, or skip the integration tests.
 
