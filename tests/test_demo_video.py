@@ -652,6 +652,27 @@ def test_after_every_deploy_the_site_is_filmed_again_and_plays_it():
     assert "setup-node" not in publish_job and "npm" not in publish_job and "pip" not in publish_job
 
 
+
+def test_stills_film_the_theme_asked_silent_and_keep_the_screens():
+    """By hand, the tour can film the light theme, for stills that sit on a light page, and
+    keep the raw screens of the French interface without paying for a narration. After a
+    deploy the site's video stays dark and narrated."""
+    with open(WORKFLOW, encoding="utf-8") as f:
+        workflow = f.read()
+    dispatch = workflow[workflow.index("workflow_dispatch:"):workflow.index("pull_request:")]
+    assert "theme:" in dispatch and "options: [dark, light]" in dispatch and "default: dark" in dispatch
+    assert "stills:" in dispatch
+    render_job = _job(workflow, "render")
+    assert "DEMO_COLOR_SCHEME: ${{ github.event_name == 'workflow_dispatch' && inputs.theme || 'dark' }}" in render_job
+    assert "STILLS: ${{ github.event_name == 'workflow_dispatch' && inputs.stills && 'true' || 'false' }}" in render_job
+    record_step = render_job[render_job.index("- name: Record and render"):]
+    assert 'langs=(--lang fr --no-narration)' in record_step and 'langs=(--lang en --lang fr)' in record_step
+    upload = render_job[render_job.index("- name: Upload the screens, for stills"):]
+    assert "env.STILLS == 'true'" in upload and "name: demo-screens" in upload and "demo-work/*/frames/" in upload
+    with open(os.path.join(ROOT, "frontend", "playwright.demo.config.ts"), encoding="utf-8") as f:
+        config = f.read()
+    assert 'colorScheme: process.env.DEMO_COLOR_SCHEME === "light" ? "light" : "dark"' in config
+
 SIX = [f"literev-demo-{lang}.{ext}" for lang in ("en", "fr") for ext in ("mp4", "vtt", "jpg")]
 
 
