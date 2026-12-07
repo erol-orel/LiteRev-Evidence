@@ -19,29 +19,39 @@ from .core import (
     _OPENAI_ROLE_PAUSE,
     _env_int,
     _job_is_active,
+    _msg,
     _openai_pause_reason,
+    may_spend,
     _pause_after_llm_error,
     app,
     engine,
     logger,
     redact_keys,
-    require_api_key,
-)
+    register_job_registry,
+    require_api_key, say)
 from .documents import _truncate_to_tokens
 from .scenario_store import (
-    DEFAULT_RERANK_THRESHOLD,
     _get_scenario_rerank_threshold,
     _get_scenario_threshold,
     _get_user_scenario_or_404,
+    corpus_change,
+    date_left_undated,
+    has_abstract,
     has_abstract_sql,
+    in_gate_sql,
     relevance_order_sql,
     relevant_gate_sql,
+    relevant_ids_among,
+    mark_corpus_change,
     mark_corpus_moved,
+    rerank_threshold_view,
     scenario_rerank_threshold_sql,
     scenario_threshold_info,
     scenario_threshold_sql,
     scenario_unscored_count,
+    scorable_text_sql,
     screening_status_sql,
+    title_abstract_cuttable_sql,
     unscored_sql,
 )
 from .search import (
@@ -54,7 +64,6 @@ from .search import (
     _set_scenario_corpus,
     _store_prisma_identification,
 )
-from .gesica import _gesica_title, _get_db_gesica_scenario_or_404
 from .study_design import raw_design_sql as _raw_design
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
@@ -99,8 +108,18 @@ def title_abstract_text(title: str | None, abstract: str | None) -> str:
 def _scorable_text_sql(doc: str = "ld") -> str:
     """Un article a-t-il assez de texte pour porter un chunk `title_abstract`, donc un
     score ? La règle de `_backfill_title_abstract_chunks`, la même ici, pour qu'un article
-    ne soit pas scorable par un chemin et pas par l'autre."""
-    return f"length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30"
+    ne soit pas scorable par un chemin et pas par l'autre : `scenario_store.scorable_text_sql`,
+    que lit aussi la règle du découpeur (`title_abstract_cuttable_sql`)."""
+    return scorable_text_sql(doc)
+
+
+def semantic_scorable_sql(doc: str = "ld") -> str:
+    """Cet article peut-il porter un score de similarité ? Assez de texte (titre et résumé,
+    au moins 30 caractères) pour un chunk `title_abstract`, la règle même du scoring
+    (`_scorable_text_sql`). Le panneau de complétude la lit : il comptait comme un score
+    manquant une notice de dix caractères qu'aucun passage ne peut noter, et la ligne ne
+    pouvait jamais être prête sur un vrai corpus (audit A3-15). Pur."""
+    return _scorable_text_sql(doc)
 
 
 def rerank_scorable_sql(doc: str = "ld") -> str:
@@ -111,8 +130,14 @@ def rerank_scorable_sql(doc: str = "ld") -> str:
     vivait écrite trois fois, dont deux ici, et le contrat de complétude l'ignorait : il
     comptait 9 772 scores manquants sur les quatre revues des partenaires là où 471
     seulement peuvent être posés. Une seule écriture, pour que la sélection du balayage,
-    le compte qu'il annonce et le panneau ne puissent plus se contredire."""
-    return f"{doc}.abstract IS NOT NULL AND length({doc}.abstract) > 30"
+    le compte qu'il annonce et le panneau ne puissent plus se contredire.
+
+    C'est le résumé exploitable de la porte (`has_abstract_sql`, au moins
+    ABSTRACT_MIN_CHARS caractères une fois les espaces ôtés). La règle d'ici en était une
+    autre copie, plus de 30 caractères sans TRIM : un résumé de 30 caractères tout juste
+    était pertinent par son score sans jamais être reclassé, et un résumé trop court
+    rembourré d'espaces était reclassé sans pouvoir être pertinent (audit A7-16)."""
+    return has_abstract_sql(doc)
 
 
 def _fallback_text(row: dict) -> str:
@@ -137,30 +162,10 @@ def _fallback_text(row: dict) -> str:
 SCORE_MAX_ATTEMPTS = _env_int("SCORE_MAX_ATTEMPTS", 3, 1)
 
 
-def _ensure_score_columns() -> None:
-    """Les colonnes de comptage des essais existent-elles ? Elles sont posées au démarrage
-    (api/scenarios.py), mais pas sur une base montée après coup ni sur une table que des
-    tests reconstruisent. Le catalogue est interrogé à chaque fois plutôt que mémorisé :
-    une réponse gardée en mémoire survivait à la reconstruction de la table, et la
-    requête suivante tombait sur une colonne absente. Jamais bloquant."""
-    try:
-        with engine.begin() as _c:
-            have = {r[0] for r in _c.execute(text(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_name = 'article_scenarios' "
-                "AND column_name IN ('score_attempts', 'score_failed_reason')"))}
-            if "score_attempts" not in have:
-                _c.execute(text("ALTER TABLE article_scenarios "
-                                "ADD COLUMN IF NOT EXISTS score_attempts INTEGER DEFAULT 0"))
-            if "score_failed_reason" not in have:
-                _c.execute(text("ALTER TABLE article_scenarios "
-                                "ADD COLUMN IF NOT EXISTS score_failed_reason TEXT"))
-    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
-        logger.warning(f"_ensure_score_columns: {_e}")
-
-
 def _not_given_up_sql(link: str = "asn") -> str:
-    _ensure_score_columns()
+    """L'article a encore des essais. Les colonnes d'essais naissent au démarrage
+    (schema_boot._ensure_scoring_tables) : elles étaient vérifiées au catalogue à chaque
+    appel, deux fois par lot du repli et dans le statut du rerank (audit A3-08). Pur."""
     return f"COALESCE({link}.score_attempts, 0) < {int(SCORE_MAX_ATTEMPTS)}"
 
 
@@ -176,34 +181,9 @@ def _not_given_up_sql(link: str = "asn") -> str:
 # La règle, désormais : on ne recalcule TOUT que si la question a changé depuis le
 # dernier balayage complet ; sinon on ne comble que les manques. Un rescore demandé à la
 # main par un relecteur reste complet, lui : qui clique veut tout refaire.
-#: La même DDL est jouée au démarrage par api/schema_boot.py (liste de démarrage), qui
-#: précède ce module dans l'ordre d'import : la création à la demande ci-dessous n'est
-#: qu'un filet pour une base plus ancienne.
-SCORE_PASS_DDL = (
-    """CREATE TABLE IF NOT EXISTS scenario_score_pass (
-        scenario_id VARCHAR(64) NOT NULL,
-        kind        VARCHAR(16) NOT NULL,
-        query_sha   VARCHAR(40) NOT NULL,
-        updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (scenario_id, kind)
-    )""",
-    # Le vecteur de la question, gardé avec l'empreinte du texte plongé (audit A3-11) :
-    # chaque passage complet replongeait la question, et un vecteur à peine différent
-    # marquait tous les scores « changés » et déplaçait le corpus.
-    "ALTER TABLE scenario_score_pass ADD COLUMN IF NOT EXISTS query_vector TEXT",
-)
-
-
-def _ensure_score_pass_table() -> None:
-    """La table qui retient quelle question a produit les scores. Créée à la demande,
-    jamais bloquante : sans elle, on retombe sur un balayage complet, l'ancien usage."""
-    for _sql in SCORE_PASS_DDL:
-        try:
-            with engine.begin() as _c:
-                _c.execute(text(_sql))
-        except Exception as _e:                              # noqa: BLE001 - jamais bloquant
-            logger.warning(f"_ensure_score_pass_table: {_e}")
-
+#: La table qui retient quelle question a produit les scores (`scenario_score_pass`) naît
+#: au démarrage (schema_boot._ensure_scoring_tables) : elle était recréée ici, à chaque
+#: lecture ou écriture d'un balayage (audit A3-08).
 
 #: La ligne de `scenario_score_pass` qui porte le vecteur de la question (sa `kind`).
 QUERY_VECTOR_KIND = "query_vector"
@@ -420,7 +400,6 @@ def needs_full_score_pass(scenario_id: str, query: str, kind: str) -> bool:
     sinon un relecteur qui réécrit la phrase du scénario laisserait l'empreinte de la
     stratégie en place, et les scores qui répondent à l'ancienne question ne seraient
     jamais refaits."""
-    _ensure_score_pass_table()
     query = scoring_query_text(scenario_id, query)
     try:
         with engine.connect() as _c:
@@ -434,11 +413,19 @@ def needs_full_score_pass(scenario_id: str, query: str, kind: str) -> bool:
     return got != score_query_sha(query)
 
 
-def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
+def note_full_score_pass(scenario_id: str, query: str, kind: str, scored_sha: str | None = None) -> None:
     """Retenir que le corpus a été balayé en entier pour cette question. Elle est résolue
-    comme dans `needs_full_score_pass` : les deux empreintes portent sur le même texte."""
-    _ensure_score_pass_table()
+    comme dans `needs_full_score_pass` : les deux empreintes portent sur le même texte.
+
+    `scored_sha` : l'empreinte du texte que le balayage a RÉELLEMENT comparé aux articles,
+    résolu à son DÉBUT (`scored_query_sha` du rapport de `_run_semantic_rerank_inline` et de
+    `_run_cross_encoder_rerank`). Résolue ici, à la FIN, la question pouvait être celle qu'un
+    relecteur venait d'enregistrer pendant le balayage : la marque `scores_stale` tombait,
+    l'extraction payait le sous-ensemble pertinent de l'ancienne question, et le scénario
+    n'était jamais rescoré sur la nouvelle (`needs_full_score_pass` la disait faite). Tout
+    appelant qui tient le rapport la passe ; sans elle, la question est résolue ici."""
     query = scoring_query_text(scenario_id, query)
+    sha = scored_sha or score_query_sha(query)
     try:
         with engine.begin() as _c:
             _c.execute(text("""
@@ -446,9 +433,59 @@ def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
                 VALUES (:sid, :kind, :sha, NOW())
                 ON CONFLICT (scenario_id, kind)
                 DO UPDATE SET query_sha = EXCLUDED.query_sha, updated_at = NOW()
-            """), {"sid": scenario_id, "kind": kind, "sha": score_query_sha(query)})
+            """), {"sid": scenario_id, "kind": kind, "sha": sha})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"note_full_score_pass {scenario_id}/{kind}: {_e}")
+
+
+def mark_scoring_question(scenario_id: str, query: str) -> bool:
+    """Après qu'une question de scoring est enregistrée : dire si les scores en base
+    répondent à une AUTRE, et le retenir pour l'extraction (`scores_question_sha`,
+    `scores_stale_since` ; `scenario_store.scores_stale_sql`).
+
+    Enregistrer la question ne rescore rien et ne date aucun mouvement du corpus : sans
+    cette marque, une extraction lancée pendant ou juste après payait tout le sous-ensemble
+    pertinent de l'ancienne question, que la nouvelle allait défaire. La marque porte
+    l'empreinte de la nouvelle question, celle que tout balayage complet enregistrera
+    (`note_full_score_pass` résout la question comme ici) ; dès qu'il l'a fait, l'extraction
+    reprend.
+
+    Marquée seulement quand le scénario porte des scores, qu'une question NON VIDE est posée
+    et qu'aucun balayage complet ne l'a enregistrée (le score sémantique, et le
+    cross-encoder quand il est allumé). Sinon la marque est effacée : une question vide fait
+    lire la stratégie, dont l'empreinte dépend du texte que chaque passage reçoit, et une
+    marque qu'aucun balayage ne pourrait lever bloquerait l'extraction pour toujours.
+    Rend True quand la marque est posée. Jamais bloquant."""
+    from .scenario_store import cross_encoder_enabled
+    try:
+        question = scenario_scoring_question(scenario_id)
+        with engine.connect() as _c:
+            scored = bool(_c.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM article_scenarios WHERE scenario_id = :sid "
+                "AND (similarity_score IS NOT NULL OR rerank_score IS NOT NULL))"),
+                {"sid": scenario_id}).scalar())
+        kinds = ("semantic", "rerank") if cross_encoder_enabled() else ("semantic",)
+        stale = bool(question) and scored and any(needs_full_score_pass(scenario_id, query, k) for k in kinds)
+        with engine.begin() as _c:
+            if stale:
+                _c.execute(text("""
+                    INSERT INTO scenario_settings (scenario_id, scores_question_sha, scores_stale_since, updated_at)
+                    VALUES (:sid, :sha, NOW(), NOW())
+                    ON CONFLICT (scenario_id) DO UPDATE SET
+                        scores_stale_since = CASE WHEN scenario_settings.scores_question_sha
+                                                       IS DISTINCT FROM EXCLUDED.scores_question_sha
+                                                  THEN NOW()
+                                                  ELSE COALESCE(scenario_settings.scores_stale_since, NOW()) END,
+                        scores_question_sha = EXCLUDED.scores_question_sha
+                """), {"sid": scenario_id, "sha": score_query_sha(question)})
+            else:
+                _c.execute(text("UPDATE scenario_settings SET scores_question_sha = NULL, scores_stale_since = NULL "
+                                "WHERE scenario_id = :sid AND scores_question_sha IS NOT NULL"),
+                           {"sid": scenario_id})
+        return stale
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"mark_scoring_question {scenario_id}: {_e}")
+        return False
 
 
 def forget_score_passes(scenario_id: str) -> None:
@@ -460,7 +497,6 @@ def forget_score_passes(scenario_id: str) -> None:
     d'eux-mêmes. Oublié avec les balayages, il était replongé à chaque « Recalculer
     scores », un vecteur à peine différent marquait chaque score « changé », le corpus
     bougeait et un article au bord du seuil pouvait changer de côté (audit A3-11)."""
-    _ensure_score_pass_table()
     try:
         with engine.begin() as _c:
             _c.execute(text("DELETE FROM scenario_score_pass WHERE scenario_id = :sid AND kind <> :qv"),
@@ -472,7 +508,6 @@ def forget_score_passes(scenario_id: str) -> None:
 def _note_score_attempts(scenario_id: str, doc_ids: list, reason: str) -> None:
     """Compter un essai manqué sur ces articles, avec sa raison. Jamais d'erreur : c'est
     de la comptabilité, elle ne doit pas faire échouer un passage de scoring."""
-    _ensure_score_columns()
     if not doc_ids:
         return
     try:
@@ -489,7 +524,6 @@ def _note_score_attempts(scenario_id: str, doc_ids: list, reason: str) -> None:
 
 def _clear_score_attempts(scenario_id: str, doc_ids: list | None = None) -> None:
     """Oublier les essais manqués : le score est tombé, ou on repart de zéro à la demande."""
-    _ensure_score_columns()
     try:
         with engine.begin() as _c:
             if doc_ids:
@@ -554,6 +588,13 @@ def _embedding_pause_left_s() -> int:
     return max(0, int(until - _t.time()) + 1)
 
 
+def _pass_error_text(exc: BaseException) -> str:
+    """Une erreur rencontrée par un passage de scoring, telle que son compte rendu la garde
+    (`last_error`) : son type et son texte, sans clé (une erreur de fournisseur peut citer
+    une URL, donc une clé), et bornée."""
+    return redact_keys(f"{type(exc).__name__}: {exc}")[:300]
+
+
 def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | None = None,
                                 missing_only: bool = False,
                                 progress: Callable[[dict], None] | None = None) -> int:
@@ -593,18 +634,28 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
 
     Ce que dit `report` : `fast` et `fallback` (scores écrits par chaque chemin),
     `newly_scored`, `changed` (scores qui ont bougé), `crossed_threshold` (articles passés
-    d'un côté à l'autre du seuil), `cleared`, `fallback_failed` (articles des lots en
+    d'un côté à l'autre du seuil), `crossed_gate` (articles entrés dans le sous-ensemble
+    pertinent ou sortis : la porte entière, statut, résumé et rerank compris, et la
+    seule chose qui date le corpus), `reordered` (articles restés dans la porte dont le
+    score a bougé : l'ordre de pertinence, qui efface les caches gratuits sans rien
+    dater), `cleared`, `fallback_failed` (articles des lots en
     échec), `partial` et `partial_reason` (`cooldown`, `failures`, `fast_path` ou
     `query_embedding`),
-    `retry_after_s`, `unscored` (articles qui attendent un score pour entrer) et
-    `retryable` (ceux qu'un nouveau passage peut scorer)."""
+    `retry_after_s`, `unscored` (articles qui attendent un score pour entrer),
+    `retryable` (ceux qu'un nouveau passage peut scorer), `error` (ce qui a arrêté le
+    passage d'emblée : le plongement de la question) et `last_error` (la dernière erreur
+    d'un chemin ou d'un lot, que le passage a journalisée et contournée : un lot sauté sur
+    un délai dépassé ne posait aucune pause et n'était écrit nulle part, si bien qu'un
+    passage qui finissait sans aucun score se disait arrêté par une panne inconnue)."""
     rep = report if report is not None else {}
-    rep.update({"fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
-                "crossed_threshold": 0, "cleared": 0, "fallback_failed": 0,
+    rep.update({"scored_query_sha": None, "fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
+                "crossed_threshold": 0, "crossed_gate": 0, "reordered": 0, "cleared": 0,
+                "fallback_failed": 0,
                 "fallback_batches_failed": 0, "fallback_batches": 0, "embedded_back": 0,
                 "query_vector_reused": False,
                 "partial": False, "partial_reason": None,
-                "retry_after_s": None, "unscored": None, "retryable": None, "error": None})
+                "retry_after_s": None, "unscored": None, "retryable": None, "error": None,
+                "last_error": None})
 
     def _tick() -> None:
         if progress is None:
@@ -619,6 +670,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     # `scoring_query_text`), sinon sa requête. Résolu ICI, au bord de la fonction, et non
     # chez les six appelants, pour qu'aucun chemin de score ne puisse y échapper.
     query = scoring_query_text(scenario_id, query)
+    # Son empreinte, prise ICI, au début : c'est elle que le balayage complet enregistre
+    # (`note_full_score_pass(..., scored_sha=)`), et non la question en place à sa fin, qu'un
+    # relecteur a pu changer entre-temps.
+    rep["scored_query_sha"] = score_query_sha(query)
     try:
         from llm_usage import MeteredOpenAI as _OAI
         _client = _OAI(timeout=90.0, purpose="semantic_scoring")
@@ -655,6 +710,15 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # cosinus de chaque chunk du scénario était recalculé pour n'en garder que les
         # manquants (audit A3-10).
         _only_missing = " AND a.similarity_score IS NULL" if missing_only else ""
+        # Le côté de la porte de chaque article écrit, après (le RETURNING) et avant
+        # (`was`, la ligne telle que l'instruction l'a trouvée : la requête principale ne
+        # voit pas les écritures de son WITH). Seul un article qui l'a franchie date le
+        # corpus ; un premier score sous le seuil ne le datait pas moins (audit A3-18). Un
+        # article resté dedans dont le score bouge change de place dans l'ordre, que les
+        # projections plafonnées lisent (`reordered`). Les deux sont marqués DANS la
+        # transaction des scores (`_mark_scored`) : marqués à la fin du passage, après le
+        # repli, ils se perdaient quand un redémarrage tombait entre les deux, et la
+        # recherche relancée ne voyait plus rien franchir la porte (revue de WP-13).
         with engine.begin() as _c:
             fast = _c.execute(text("""
                 WITH upd AS (
@@ -672,23 +736,35 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                         GROUP BY c.document_id
                     ) sub
                     WHERE asn.scenario_id = :sid AND asn.document_id = sub.document_id
-                    RETURNING sub.old AS old, sub.sim AS new
+                    RETURNING asn.document_id AS document_id, sub.old AS old, sub.sim AS new,
+                              """ + in_gate_sql("asn", ":thr") + """ AS inside
+                ), g AS (
+                    SELECT upd.old, upd.new, upd.inside, """ + in_gate_sql("was", ":thr") + """ AS was_inside
+                    FROM upd
+                    JOIN article_scenarios was ON was.scenario_id = :sid AND was.document_id = upd.document_id
                 )
                 SELECT COUNT(*) AS n,
-                       COUNT(*) FILTER (WHERE old IS NULL) AS newly,
-                       COUNT(*) FILTER (WHERE old IS NOT NULL AND abs(old - new) > 1e-6) AS changed,
-                       COUNT(*) FILTER (WHERE (COALESCE(old, 0) >= :thr) <> (new >= :thr)) AS crossed
-                FROM upd
+                       COUNT(*) FILTER (WHERE g.old IS NULL) AS newly,
+                       COUNT(*) FILTER (WHERE g.old IS NOT NULL AND abs(g.old - g.new) > 1e-6) AS changed,
+                       COUNT(*) FILTER (WHERE (COALESCE(g.old, 0) >= :thr) <> (g.new >= :thr)) AS crossed,
+                       COUNT(*) FILTER (WHERE g.inside <> g.was_inside) AS crossed_gate,
+                       COUNT(*) FILTER (WHERE g.inside AND g.was_inside
+                                        AND (g.old IS NULL OR abs(g.old - g.new) > 1e-6)) AS reordered
+                FROM g
             """), {"q": q_str, "sid": scenario_id, "thr": thr}).mappings().first() or {}
+            _mark_scored(_c, scenario_id, fast.get("crossed_gate"), fast.get("reordered"))
         rep["fast"] = int(fast.get("n") or 0)
         rep["newly_scored"] += int(fast.get("newly") or 0)
         rep["changed"] += int(fast.get("changed") or 0)
         rep["crossed_threshold"] += int(fast.get("crossed") or 0)
+        rep["crossed_gate"] += int(fast.get("crossed_gate") or 0)
+        rep["reordered"] += int(fast.get("reordered") or 0)
     except Exception as _e:
         # Le repli ne dépend pas de pgvector : il passe quand même, et le passage se dit
         # partiel au lieu de rendre 0 pour tout le corpus.
         logger.warning(f"Rerank {scenario_id}: cosinus pgvector en échec ({_e}), repli seul.")
         rep["partial"], rep["partial_reason"] = True, "fast_path"
+        rep["last_error"] = _pass_error_text(_e)
     _tick()
 
     # 2) Un ancien score qu'aucune règle actuelle ne peut plus produire : ni chunk
@@ -696,7 +772,11 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     if not missing_only:
         try:
             with engine.begin() as _c:
-                rep["cleared"] = int(_c.execute(text(f"""
+                # Le côté de la porte avant (`was`) et après (RETURNING), comme le passage
+                # rapide : un score effacé ne date le corpus que s'il en sort un article, et
+                # celui d'un article qui reste dedans (inclus à la main) le déplace dans
+                # l'ordre.
+                _clr = _c.execute(text(f"""
                     WITH clr AS (
                         UPDATE article_scenarios asn SET similarity_score = NULL
                         FROM literature_document ld
@@ -707,10 +787,21 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                               SELECT 1 FROM document_chunk c
                               WHERE c.document_id = ld.id AND c.chunk_type = 'title_abstract'
                                 AND c.embedding IS NOT NULL)
-                        RETURNING 1
+                        RETURNING asn.document_id AS document_id, {in_gate_sql('asn')} AS inside
+                    ), g AS (
+                        SELECT clr.inside, {in_gate_sql('was')} AS was_inside
+                        FROM clr
+                        JOIN article_scenarios was ON was.scenario_id = :sid AND was.document_id = clr.document_id
                     )
-                    SELECT COUNT(*) FROM clr
-                """), {"sid": scenario_id}).scalar() or 0)
+                    SELECT COUNT(*) AS n,
+                           COUNT(*) FILTER (WHERE g.inside <> g.was_inside) AS crossed_gate,
+                           COUNT(*) FILTER (WHERE g.inside AND g.was_inside) AS reordered
+                    FROM g
+                """), {"sid": scenario_id}).mappings().first() or {}
+                _mark_scored(_c, scenario_id, _clr.get("crossed_gate"), _clr.get("reordered"))
+                rep["cleared"] = int(_clr.get("n") or 0)
+                rep["crossed_gate"] += int(_clr.get("crossed_gate") or 0)
+                rep["reordered"] += int(_clr.get("reordered") or 0)
         except Exception as _e:
             logger.warning(f"Rerank {scenario_id}: anciens scores non effacés ({_e}).")
 
@@ -757,6 +848,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         except Exception as _e:
             logger.warning(f"Rerank fallback {scenario_id}: lecture du lot en échec ({_e}).")
             rep["partial"], rep["partial_reason"] = True, "failures"
+            rep["last_error"] = _pass_error_text(_e)
             break
         if not batch:
             break
@@ -776,7 +868,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             data = _client.embeddings.create(model=_model("embedding"),
                                              input=[_fallback_text(dict(r)) for r in batch]).data
             by_index = {int(getattr(e, "index", j)): e.embedding for j, e in enumerate(data)}
-            ups, backs = [], []
+            ups, backs, moved_scores = [], [], set()
             for j, r in enumerate(batch):
                 if j not in by_index:
                     continue
@@ -792,15 +884,27 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                     rep["newly_scored"] += 1
                 elif abs(float(old) - sim) > 1e-6:
                     rep["changed"] += 1
+                if old is None or abs(float(old) - sim) > 1e-6:
+                    moved_scores.add(r["id"])
                 if (float(old or 0) >= thr) != (sim >= thr):
                     rep["crossed_threshold"] += 1
             if ups:
                 with engine.begin() as _c:
+                    # Le côté de la porte des articles du lot, relu avant et après leur
+                    # score, dans la même transaction (cf. `in_gate_sql`), et marqué dans
+                    # elle aussi (`_mark_scored`).
+                    _ids = [u["doc_id"] for u in ups]
+                    _was = relevant_ids_among(_c, scenario_id, _ids)
                     _c.execute(text("""
                         UPDATE article_scenarios SET similarity_score = :score
                         WHERE document_id = :doc_id AND scenario_id = :sid
                     """), ups)
+                    _now = relevant_ids_among(_c, scenario_id, _ids)
+                    _crossed, _reordered = len(_was ^ _now), len(_was & _now & moved_scores)
+                    rep["crossed_gate"] += _crossed
+                    rep["reordered"] += _reordered
                     rep["embedded_back"] += _write_back_embeddings(_c, backs, bool(_as_vector))
+                    _mark_scored(_c, scenario_id, _crossed, _reordered)
             rep["fallback"] += len(ups)
             rep["fallback_failed"] += len(batch) - len(ups)
             rep["fallback_batches"] += 1
@@ -818,6 +922,11 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             # leur chance. Il arrêtait tout le repli, si bien qu'une erreur passagère
             # laissait le reste du corpus sans score, à 0 pour la porte.
             logger.warning(f"Rerank fallback {scenario_id} (lot après l'id {after}): {_e}")
+            # Gardée au compte rendu, et non plus au seul journal : un délai dépassé ou une
+            # panne du fournisseur (5xx, 429 de débit) ne pose aucune pause, et le passage
+            # qui finissait sans aucun score se disait arrêté par une panne inconnue alors
+            # qu'il tenait l'erreur (cf. empty_scoring_reason).
+            rep["last_error"] = _pass_error_text(_e)
             rep["fallback_failed"] += len(batch)
             rep["fallback_batches_failed"] += 1
             rep["fallback_batches"] += 1
@@ -856,11 +965,19 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     return rep["fast"] + rep["fallback"]
 
 
+def _mark_scored(conn, scenario_id: str, crossed, reordered) -> None:
+    """Ce qu'une écriture de scores a fait au sous-ensemble pertinent, marqué dans SA
+    transaction (`mark_corpus_change`) : daté quand un article a franchi la porte, ses
+    caches gratuits effacés quand un article y a seulement changé de place. Sous un point
+    de sauvegarde (`quiet`) : une marque qui échoue ne défait pas les scores."""
+    mark_corpus_change(conn, scenario_id, corpus_change(crossed, reordered), quiet=True)
+
+
 def _close_scoring_report(scenario_id: str, rep: dict) -> None:
     """La fin de tout passage de scoring cosinus, réussi ou non : ce qui reste sans score,
-    une ligne de journal qui dit ce qui a changé, les cartes périmées quand le
-    sous-ensemble pertinent a bougé, et la date à laquelle le scoring automatique pourra
-    repasser. Jamais d'erreur : c'est un compte rendu."""
+    une ligne de journal qui dit ce qui a changé, et la date à laquelle le scoring
+    automatique pourra repasser. Le corpus, lui, a été marqué par chaque écriture de
+    scores (`_mark_scored`). Jamais d'erreur : c'est un compte rendu."""
     try:
         rep["unscored"] = scenario_unscored_count(scenario_id)
         rep["retryable"] = _retryable_unscored(scenario_id)
@@ -875,19 +992,159 @@ def _close_scoring_report(scenario_id: str, rep: dict) -> None:
     logger.info(f"Rerank {scenario_id}: {rep.get('fast', 0)} via pgvector + {rep.get('fallback', 0)} "
                 f"via OpenAI (fallback) ; {rep.get('changed', 0)} scores modifiés, "
                 f"{rep.get('newly_scored', 0)} nouveaux, {rep.get('cleared', 0)} effacés, "
-                f"{rep.get('crossed_threshold', 0)} ont changé de côté du seuil ; "
-                f"{rep.get('fallback_failed', 0)} en échec, {rep.get('unscored')} sans score"
+                f"{rep.get('crossed_threshold', 0)} ont changé de côté du seuil, "
+                f"{rep.get('crossed_gate', 0)} de la porte, {rep.get('reordered', 0)} de place "
+                f"dedans ; {rep.get('fallback_failed', 0)} en échec, {rep.get('unscored')} sans score"
                 + (f" (partiel : {rep.get('partial_reason')})" if rep.get("partial") else "") + ".")
-    if rep.get("newly_scored") or rep.get("changed") or rep.get("cleared"):
-        try:
-            with engine.begin() as _c:
-                mark_corpus_moved(_c, scenario_id)
-        except Exception as _e:
-            logger.warning(f"Rerank {scenario_id}: caches dérivés non invalidés ({_e}).")
+    # Le corpus n'est plus daté ICI : chaque écriture de scores l'a marqué dans sa propre
+    # transaction (`_mark_scored`), daté si un article a franchi la porte, ses caches
+    # gratuits effacés si un article y a seulement changé de place.
     try:
         _autoscore_note(scenario_id, rep)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"Rerank {scenario_id}: réarmement du scoring automatique ({_e}).")
+
+
+#: Les causes d'un passage de scoring sémantique qui n'a écrit AUCUN score, dans l'ordre où
+#: elles sont cherchées. Chacune est un `reason_code` que l'interface traduit
+#: (frontend/src/lib/unranked.ts) ; `no_scores` est celle qu'aucun fait connu ne nomme.
+#: Jamais le plafond quotidien : depuis #422 il ne compte ni ne refuse un embedding, et le
+#: scoring ne fait que plonger.
+EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "brake", "openai_paused", "no_scores")
+
+#: Les pauses que l'interface dit dans sa langue (`pause_kind`), reconnues à la raison que
+#: `core._openai_pause_reason` rend : une phrase ANGLAISE, écrite par qui pose la pause, que
+#: la page française recopiait telle quelle au milieu de sa phrase. Dans l'ordre :
+#:   quota         le disjoncteur du quota (core._pause_openai_account, sans raison propre :
+#:                 OpenAI a dit le crédit du compte épuisé ; commun, ou du seul rôle embedding
+#:                 quand Claude sert le chat, #434) ;
+#:   disabled      l'interrupteur OPENAI_ENABLED=0 (llm_usage._refusal) ;
+#:   refused       la clé ou le modèle refusé par le fournisseur (core._pause_after_llm_error).
+#: Une pause qu'aucune ne reconnaît est `other`, dite avec sa raison brute en détail
+#: technique. Le frein d'urgence n'en est pas : il a sa propre cause, `brake`. Ni les budgets
+#: quotidiens (les jetons, les dollars) : ils ne refusent jamais un embedding (#422).
+OPENAI_PAUSE_KINDS: tuple[tuple[str, str], ...] = (
+    ("quota", "quota circuit breaker"),
+    ("disabled", "OPENAI_ENABLED=0"),
+    ("refused", "refused by the provider"),
+)
+
+
+def openai_pause_kind(reason: str | None) -> str:
+    """Le genre d'une pause des appels OpenAI, d'après sa raison (`OPENAI_PAUSE_KINDS`)."""
+    text = reason or ""
+    return next((kind for kind, marker in OPENAI_PAUSE_KINDS if marker in text), "other")
+
+
+def empty_scoring_reason(report: dict | None, scorable: int | None,
+                         lang: str | None = None) -> dict[str, Any]:
+    """Pourquoi un passage de scoring sémantique n'a produit aucun score, dit à partir de ce
+    qu'il sait : son compte rendu (`report`, cf. `_run_semantic_rerank_inline` ; `error`,
+    ce qui l'a arrêté ou ce que le pipeline a attrapé, sinon `last_error`, la dernière
+    erreur d'un de ses lots), le nombre d'articles qui ont un résumé, les seuls qu'un score
+    fait entrer dans le sous-ensemble pertinent (`scorable`, None s'il n'a pas pu être
+    compté), la clé, et la pause des appels d'embedding en vigueur.
+
+    La raison disait « clé OpenAI indisponible ? » quoi qu'il fût arrivé. Le 28 octobre
+    2026, c'était le plafond quotidien de dépense (#419) qui refusait les embeddings : la
+    page envoyait vérifier une clé qui fonctionnait. Depuis #422, le plafond ne compte ni ne
+    refuse un embedding : il n'est jamais la cause, et la raison ne le nomme pas.
+
+    Dans l'ordre : aucun résumé, quand le passage n'a rencontré aucune erreur, aucune clé
+    configurée, le frein d'urgence du panneau d'administration (qui refuse tout appel payant,
+    embeddings compris, jusqu'à ce qu'il soit desserré), une autre pause en vigueur (avec son
+    genre, `pause_kind`, que l'interface dit dans sa langue, et sa raison brute, `detail`), et
+    sinon `no_scores`, avec l'erreur du passage quand il en a une. Ce qu'un fournisseur a
+    répondu passe par `redact_keys` : il peut citer une URL, donc une clé.
+
+    « Aucun résumé » ne se dit jamais d'un passage qui a échoué : le pipeline ne déclare pas
+    non classé un corpus sans résumé (`_scorable == 0` y vaut `done`), si bien qu'il ne
+    demandait cette raison que lorsque le passage avait cassé, et elle cachait alors
+    l'erreur (un délai de la base) derrière des résumés manquants. Elle ne dit pas non plus
+    que le scoring n'avait rien à noter : il note aussi un titre seul, assez long
+    (`_scorable_text_sql`) ; c'est le sous-ensemble pertinent qui demande un résumé.
+
+    Rend {"ok": False, "reason_code", "reason", ...} : `reason` en clair dans la langue
+    demandée (le journal, l'API), `reason_code` pour l'interface, qui le traduit."""
+    import llm_usage as _lu
+
+    rep = report or {}
+    error = redact_keys(str(rep.get("error") or rep.get("last_error") or ""))[:300]
+    pause = _openai_pause_reason("embedding")
+    pause_text = redact_keys(pause)[:300] if pause else ""
+    out: dict[str, Any] = {"ok": False}
+
+    if not error and scorable is not None and int(scorable) <= 0:
+        out["reason_code"] = "nothing_to_embed"
+        out["reason"] = _msg(
+            lang,
+            "Aucun article de ce corpus n'a de résumé, et seul un article qui en a un entre "
+            "dans le sous-ensemble pertinent par son score de similarité : chacun se juge "
+            "sur son titre.",
+            "No article of this corpus has an abstract, and only an article with one enters "
+            "the relevant subset on its similarity score: each one is screened on its title.")
+        return out
+    if not (os.getenv("OPENAI_API_KEY") or "").strip():
+        out["reason_code"] = "no_openai_key"
+        out["reason"] = _msg(
+            lang,
+            "Aucune clé OpenAI n'est configurée sur le serveur (OPENAI_API_KEY) : le scoring "
+            "sémantique ne peut rien plonger. Corpus construit mais non classé.",
+            "No OpenAI key is configured on the server (OPENAI_API_KEY): the semantic "
+            "scoring cannot embed anything. Corpus built but not ranked.")
+        return out
+    if _lu.is_admin_pause_reason(pause_text) or _lu.is_admin_pause_reason(error):
+        out["reason_code"] = "brake"
+        out["reason"] = _msg(
+            lang,
+            "Le frein d'urgence du panneau d'administration refuse tout appel payant, "
+            "embeddings compris : le scoring sémantique n'a rien pu plonger, et reprendra quand "
+            "le frein sera desserré. Corpus construit mais non classé.",
+            "The admin panel's emergency brake refuses every paid call, embeddings included: "
+            "the semantic scoring could not embed anything, and resumes once the brake is "
+            "released. Corpus built but not ranked.")
+        return out
+    if pause_text:
+        retry = rep.get("retry_after_s")
+        kind = openai_pause_kind(pause_text)
+        out.update({
+            "reason_code": "openai_paused",
+            "pause_kind": kind,
+            "detail": pause_text,
+            "retry_after_s": int(retry) if retry else _embedding_pause_left_s(),
+        })
+        # La pause dite dans la langue demandée ; la raison brute, anglaise, ne reste qu'en
+        # détail technique, là où elle est la seule à dire quoi (une clé, un modèle refusés).
+        fr_why, en_why = {
+            "quota": ("OpenAI a signalé le quota du compte épuisé (disjoncteur du quota ouvert)",
+                      "OpenAI reported the account's quota as spent (the quota circuit breaker "
+                      "is open)"),
+            "disabled": ("les appels OpenAI sont coupés sur ce serveur (OPENAI_ENABLED=0)",
+                         "OpenAI calls are switched off on this server (OPENAI_ENABLED=0)"),
+            "refused": ("OpenAI a refusé la clé ou le modèle d'embedding configuré "
+                        f"(détail technique : {pause_text})",
+                        "OpenAI refused the configured key or embedding model "
+                        f"(technical detail: {pause_text})"),
+        }.get(kind, (f"pause sans cause reconnue (détail technique : {pause_text})",
+                     f"a pause of no known cause (technical detail: {pause_text})"))
+        out["reason"] = _msg(
+            lang,
+            f"Les appels d'embedding OpenAI sont en pause : {fr_why}. Le scoring sémantique "
+            "n'a rien pu plonger. Corpus construit mais non classé.",
+            f"OpenAI embedding calls are paused: {en_why}. The semantic scoring could not "
+            "embed anything. Corpus built but not ranked.")
+        return out
+    out["reason_code"] = "no_scores"
+    out["detail"] = error or None
+    _why_fr = f" ({error})" if error else ""
+    out["reason"] = _msg(
+        lang,
+        f"Le scoring sémantique n'a produit aucun score{_why_fr} : corpus construit mais "
+        "non classé. L'ordre des articles et le seuil de similarité ne s'appliquent pas tant "
+        "qu'il n'a pas tourné.",
+        f"The semantic scoring produced no score{_why_fr}: corpus built but not ranked. The "
+        "order of the articles and the similarity threshold do not apply until it has run.")
+    return out
 
 
 #: Le rerank est limité en débit côté fournisseur, et le dépassement est la panne
@@ -974,13 +1231,25 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
     l'interrupteur est à zéro."""
     if not CROSS_ENCODER_ENABLED:
         if failure is not None:
-            failure.update({"status": None, "permanent": True,
-                            "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
-                                       "Mesuré sur les décisions de l'ISS, il classe moins "
-                                       "bien que le score sémantique, qui est gratuit."})
+            # `code` pour l'interface, qui le dit dans sa langue (WP-25, audit A3-31) ; la
+            # phrase reste dans `message`, dans la langue de la requête (api/messages.py).
+            failure.update({"status": None, "permanent": True, "unsent": True,
+                            "code": "cross_encoder_disabled",
+                            "message": say("The cross-encoder is off (COHERE_RERANK_ENABLED). "
+                                           "Measured on the ISS's decisions, it ranks worse "
+                                           "than the semantic score, which is free.",
+                                           "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
+                                           "Mesuré sur les décisions de l'ISS, il classe moins "
+                                           "bien que le score sémantique, qui est gratuit.")})
         return None
     key = os.getenv("COHERE_API_KEY")
-    if not key or not docs:
+    if not key:
+        if failure is not None:
+            failure.update({"status": None, "permanent": True, "unsent": True,
+                            "message": say("No Cohere key (COHERE_API_KEY): nothing was sent.",
+                                           "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé.")})
+        return None
+    if not docs:
         return None
     import time as _t
 
@@ -1116,8 +1385,9 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     `progress`, s'il est fourni, reçoit ces compteurs après chaque lot : c'est ce que lit
     l'écran pendant le balayage, qui affichait « Lancement du scoring... » pendant des
     heures sans rien dire."""
-    out: dict[str, Any] = {"scored": 0, "batches_ok": 0, "batches_failed": 0, "candidates": 0,
-                           "skipped_no_key": 0, "skipped_disabled": 0,
+    out: dict[str, Any] = {"scored_query_sha": None, "scored": 0, "crossed_gate": 0, "reordered": 0, "batches_ok": 0,
+                           "batches_failed": 0, "candidates": 0, "skipped_no_key": 0,
+                           "skipped_disabled": 0,
                            "last_error": None, "stopped": None}
     # Éteint : on ne lit même pas le corpus. `_cohere_rerank` refuserait de toute façon
     # (c'est là qu'est la garantie), mais un balayage qui parcourt 112 182 articles pour
@@ -1129,6 +1399,8 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     # Même résolution que pour le cosinus, au même endroit : les deux scores d'un scénario
     # répondent toujours à la même question, sinon son ordre et sa porte divergeraient.
     query = scoring_query_text(scenario_id, query)
+    # L'empreinte du texte comparé, prise au début (cf. `_run_semantic_rerank_inline`).
+    out["scored_query_sha"] = score_query_sha(query)
 
     def _report() -> None:
         if progress is not None:
@@ -1169,7 +1441,7 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
             failure: dict[str, Any] = {}
             scores = _cohere_rerank(_query, docs, failure=failure)
             ups = [{"s": s, "doc_id": r["id"], "sid": scenario_id}
-                   for r, s in zip(chunk, scores or []) if s is not None]
+                   for r, s in zip(chunk, scores or [], strict=False) if s is not None]
             if not ups:
                 # Le lot échoue, les suivants continuent : c'est tout l'intérêt des lots.
                 # Mais pas indéfiniment : un refus définitif (clé refusée, quota du mois
@@ -1188,10 +1460,20 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
                 continue
             consecutive = 0
             with engine.begin() as _c:
+                # Un score de rerank ne déplace la porte que sous un seuil de rerank : le
+                # côté de chaque article du lot, avant et après, le dit (cf. `in_gate_sql`).
+                # Resté dedans, l'article a reçu un score que l'ordre de pertinence lit (le
+                # cross-encoder allumé, seul cas où ce balayage écrit) : compté comme un
+                # changement de place, ce qui n'efface que des caches gratuits.
+                _ids = [u["doc_id"] for u in ups]
+                _was = relevant_ids_among(_c, scenario_id, _ids)
                 _c.execute(text("""
                     UPDATE article_scenarios SET rerank_score = :s
                     WHERE document_id = :doc_id AND scenario_id = :sid
                 """), ups)
+                _now = relevant_ids_among(_c, scenario_id, _ids)
+                out["crossed_gate"] += len(_was ^ _now)
+                out["reordered"] += len(_was & _now)
             out["scored"] += len(ups)
             out["batches_ok"] += 1
             _report()
@@ -1214,6 +1496,7 @@ _RERANK_JOBS: dict[str, dict] = {}
 #: Le verrou qui rend « lire puis écrire » indivisible. Deux appels simultanés
 #: pouvaient tous deux voir « pas de job » et démarrer leur fil.
 _rerank_jobs_lock = threading.Lock()
+register_job_registry("scoring", _RERANK_JOBS, lock=_rerank_jobs_lock)
 
 
 #: Silence au-delà duquel un scoring « en cours » est tenu pour mort. Lu sur le dernier
@@ -1303,10 +1586,14 @@ def _cosine_entry(cos: dict | None) -> dict:
         "retry_after_s": cos.get("retry_after_s"),
     }
     if _cosine_left_behind(cos):
-        out["message"] = (f"{cos.get('unscored') or 0} article(s) sans score, "
-                          f"nouvel essai automatique ({cos.get('partial_reason')})."
-                          + (f" Le fournisseur a répondu : {out['cosine_error']}"
-                             if out.get("cosine_error") else ""))
+        out["message"] = say(f"{cos.get('unscored') or 0} article(s) without a score, "
+                             f"tried again automatically ({cos.get('partial_reason')})."
+                             + (f" The provider answered: {out['cosine_error']}"
+                                if out.get("cosine_error") else ""),
+                             f"{cos.get('unscored') or 0} article(s) sans score, "
+                             f"nouvel essai automatique ({cos.get('partial_reason')})."
+                             + (f" Le fournisseur a répondu : {out['cosine_error']}"
+                                if out.get("cosine_error") else ""))
     return out
 
 
@@ -1343,67 +1630,19 @@ def _rerank_final_entry(n_cosine: int, ce: dict, cos: dict | None = None) -> dic
     return entry
 
 
-def _ensure_scenario_settings_table():
-    """Table pour stocker les paramètres par scénario (seuil, etc.).
+# `scenario_settings` naît au démarrage, avant les colonnes que d'autres modules lui
+# ajoutent : schema_boot._ensure_scenario_settings_table.
 
-    `similarity_threshold` n'a PLUS de valeur par défaut : la DDL écrivait 0.45 dans toute
-    ligne créée pour une autre raison (cache de visualisation, seuil de rerank, découpage),
-    si bien que « jamais choisi » se lisait « choisi 0.45 », et qu'un changement du seuil
-    de départ n'aurait jamais atteint ces scénarios. Rien n'est stocké tant qu'une personne
-    n'a pas réglé le seuil, et `similarity_threshold_set_at` date ce réglage (cf.
-    scenario_store.threshold_chosen_sql)."""
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS scenario_settings (
-                scenario_id     VARCHAR(80) PRIMARY KEY,
-                similarity_threshold FLOAT,
-                rerank_threshold     FLOAT DEFAULT 0,
-                evidence_brief_json  JSONB DEFAULT NULL,
-                brief_generated_at   TIMESTAMP DEFAULT NULL,
-                variables_json       JSONB DEFAULT NULL,
-                variables_validated  BOOLEAN DEFAULT FALSE,
-                variables_generated_at TIMESTAMP DEFAULT NULL,
-                updated_at           TIMESTAMP DEFAULT NOW()
-            )
-        """))
-        # Ajoutée après coup : la table existe déjà en production, donc le CREATE ci-dessus
-        # ne la crée pas et la colonne doit être posée séparément. NULL vaut 0, soit la
-        # porte d'avant, pour tous les scénarios déjà là.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS rerank_threshold FLOAT DEFAULT 0"))
-        # Idempotent : sans défaut, DROP DEFAULT ne fait rien.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ALTER COLUMN similarity_threshold DROP DEFAULT"))
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS similarity_threshold_set_at TIMESTAMP"))
-        # La date du dernier mouvement du sous-ensemble pertinent. Aucune autre date ne
-        # bouge quand une passe de scoring écrit un score, si bien qu'un résultat payé
-        # (clustering, carte des concepts, actions) serait servi comme neuf après un
-        # mouvement que personne n'a vu passer. Cf. `mark_corpus_moved`.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS corpus_moved_at TIMESTAMP"))
-        # La date du dernier constat que le spec actif est TOUJOURS celui de ce corpus (son
-        # évidence n'a pas bougé, cf. `variables._confirm_spec_is_current`). À part de
-        # `variables_generated_at`, qui reste la date d'écriture ou de validation du spec :
-        # l'onglet Variables l'affiche comme « validé par un relecteur humain le », et la
-        # réécrire à chaque réutilisation datait une validation que personne n'avait faite.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP"))
-        # La taille de l'échantillon d'audit du double aveugle, pris sous le seuil (0 = éteint).
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS double_blind_below_sample INTEGER DEFAULT 0"))
-        # Le dernier passage d'extraction : son départ et sa fin. Un départ sans fin, sans
-        # job en mémoire, dit qu'un redémarrage l'a coupé (cf. api/extraction.py).
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP"))
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP"))
-    logger.info("Table scenario_settings vérifiée/créée.")
 
-try:
-    _ensure_scenario_settings_table()
-except Exception as _e:
-    logger.warning(f"_ensure_scenario_settings_table: {_e}")
+def _query_embedding_refusal() -> str:
+    """Pourquoi le plongement d'une requête n'a rien rendu, en une phrase : pas de clé, une
+    pause OpenAI en cours, ou un échec que le journal de l'API détaille."""
+    if not os.getenv("OPENAI_API_KEY"):
+        return "Aucune clé OpenAI (OPENAI_API_KEY) : la requête n'a pas pu être plongée."
+    paused = _openai_pause_reason("embedding")
+    if paused is not None:
+        return redact_keys(f"Plongements OpenAI en pause : {paused}")[:200]
+    return "Le plongement de la requête a échoué (le journal de l'API dit pourquoi)."
 
 
 def _embed_query_vector(query: str) -> str | None:
@@ -1487,7 +1726,8 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
                                   fulltext_char_cap: int = 2500,
                                   fulltext_chunks_per_doc: int = 5,
                                   full_rows: int | None = None,
-                                  require_pico: bool = False) -> list[dict]:
+                                  require_pico: bool = False,
+                                  limit: int | None = None) -> list[dict]:
     """
     Retourne les articles au-dessus du seuil de similarité OU validés humainement.
     Priorité : included > similarity_score >= threshold > autres.
@@ -1506,6 +1746,11 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
     que 20 à 30 articles : charger 25 000 résumés + PICO (120 Mo) pour en lire 30 était
     inutile, et ces générateurs tournent en parallèle. `require_pico=True` restreint
     aux articles disposant d'un PICO extrait.
+
+    `limit=N` : les N PREMIERS articles pertinents seulement, dans le même ordre. Un appelant
+    qui n'en lit que 25 recevait toutes les lignes du sous-ensemble pour les couper ensuite
+    (audit A6-24) ; la question « y en a-t-il un ? » a son propre EXISTS
+    (`_has_above_threshold_articles`).
     """
     if threshold is None:
         threshold = _get_scenario_threshold(scenario_id)
@@ -1551,7 +1796,10 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
                   {"AND ld.pico_json IS NOT NULL" if require_pico else ""}
             ) ranked
             ORDER BY rn
-        """), {"sid": scenario_id, "threshold": threshold, "fr": _fr}).mappings().fetchall()
+            LIMIT :lim
+        """), {"sid": scenario_id, "threshold": threshold, "fr": _fr,
+               # NULL en LIMIT = pas de limite : le défaut rend tout le sous-ensemble.
+               "lim": max(0, int(limit)) if limit is not None else None}).mappings().fetchall()
     articles = [dict(r) for r in rows]
     if include_fulltext and articles:
         _top_ids = [a["id"] for a in articles[:fulltext_top_docs]]
@@ -1560,6 +1808,23 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
         for a in articles:
             a["fulltext"] = _ft.get(a["id"], "")
     return articles
+
+
+def _has_above_threshold_articles(scenario_id: str, threshold: float | None = None) -> bool:
+    """Le sous-ensemble pertinent a-t-il au moins un article ? Un EXISTS sur la porte
+    partagée, là où l'on chargeait toutes ses lignes pour tester si la liste était vide
+    (audit A6-24). La même porte que `_get_above_threshold_articles`, donc la même réponse
+    que `bool(_get_above_threshold_articles(...))`."""
+    if threshold is None:
+        threshold = _get_scenario_threshold(scenario_id)
+    with engine.connect() as conn:
+        return bool(conn.execute(text(f"""
+            SELECT EXISTS (
+                SELECT 1
+                FROM literature_document ld
+                JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+                WHERE {relevant_gate_sql('ld', 'asn', ':threshold')})
+        """), {"sid": scenario_id, "threshold": threshold}).scalar())
 
 
 def _evidence_fingerprint(doc_ids: list, threshold: float | None, lang: str | None, ctx: str) -> str:
@@ -1574,23 +1839,50 @@ def _evidence_fingerprint(doc_ids: list, threshold: float | None, lang: str | No
     return hashlib.sha256(_key.encode("utf-8")).hexdigest()
 
 
+def _scenario_and_query(scenario_id: str) -> tuple[dict[str, Any], str]:
+    """(the scenario's row, the query its articles are scored against). 404 when the scenario
+    does not exist. The two score threads each looked it up (audit A3-30)."""
+    row = _get_user_scenario_or_404(scenario_id)
+    return row, row["query"]
+
+
+def _score_scenario(scenario_id: str, job_id: str, query: str,
+                    missing_only: bool) -> tuple[int, dict[str, Any]]:
+    """The cosine phase of a scoring job, written once for its two threads, the rescore
+    asked by hand (`trigger_rerank`) and the automatic one (`_maybe_autorerank`), which each
+    held a copy (audit A3-30). The job says `cosine`; the documents without a summary chunk
+    get one, so they become searchable; then the articles are scored, each batch a sign of
+    life of the job (audit A3-05). `missing_only`: the articles still without a score, and
+    nothing is forgotten or recorded. Otherwise every article, and the full passes are
+    forgotten first and recorded after, so the automatic passes that follow only fill what
+    is missing (the question's vector is kept, see `forget_score_passes`).
+    (articles scored, the pass's report)."""
+    report: dict[str, Any] = {}
+    _rerank_job_update(scenario_id, job_id, phase="cosine")
+    _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
+
+    def _beat(p: dict) -> None:
+        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
+
+    if missing_only:
+        n = _run_semantic_rerank_inline(scenario_id, query, report=report, missing_only=True,
+                                        progress=_beat)
+    else:
+        forget_score_passes(scenario_id)
+        n = _run_semantic_rerank_inline(scenario_id, query, report=report, progress=_beat)
+        note_full_score_pass(scenario_id, query, "semantic", scored_sha=report.get("scored_query_sha"))
+    return n, report
+
+
 @app.post("/scenarios/{scenario_id}/rerank")
 def trigger_rerank(scenario_id: str, missing_only: bool = False,
                    _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Déclenche le scoring sémantique post-ingestion pour un scénario.
-    Fonctionne pour GESICA et user_scenarios.
     """
     import threading
 
-    # Récupérer la requête du scénario
-    if scenario_id.startswith("usr-"):
-        row = _get_user_scenario_or_404(scenario_id)
-        query = row["query"]
-    else:
-        meta = _get_db_gesica_scenario_or_404(scenario_id)
-        nl_queries = meta.get("nl_queries") or []
-        query = nl_queries[0] if nl_queries else _gesica_title(meta)
+    _row, query = _scenario_and_query(scenario_id)
 
     job_id = _claim_rerank_job(scenario_id)
     if job_id is None:
@@ -1601,32 +1893,13 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 "job": {k: v for k, v in (_RERANK_JOBS.get(scenario_id) or {}).items()
                         if k != "job"}}
 
-    def _beat(p: dict) -> None:
-        # Le signe de vie du passage cosinus : chaque lot du repli (audit A3-05).
-        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
-
     def _run():
         try:
-            n = 0
-            _cos: dict[str, Any] = {}
-            _rerank_job_update(scenario_id, job_id, phase="cosine")
-            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk -> searchable
-            if missing_only:
-                # Les articles encore sans score cosinus, et eux seuls : c'est le seul
-                # passage à la demande qui les note. Il sautait toute la phase cosinus et
-                # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est
-                # éteint (audit A3-02). Rien n'est oublié ni réenregistré : ce n'est pas un
-                # passage complet.
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True,
-                                                progress=_beat)
-            else:
-                # Un rescore demandé à la main refait TOUT, et le dit : les balayages
-                # enregistrés sont oubliés, puis réenregistrés à la fin, pour que les
-                # passages automatiques qui suivront ne recalculent plus que les manques.
-                # Le vecteur de la question est gardé (cf. `forget_score_passes`).
-                forget_score_passes(scenario_id)
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, progress=_beat)
-                note_full_score_pass(scenario_id, query, "semantic")
+            # `missing_only` : les articles encore sans score cosinus, et eux seuls : c'est le
+            # seul passage à la demande qui les note. Il sautait toute la phase cosinus et
+            # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est éteint
+            # (audit A3-02). Sinon, un rescore demandé à la main refait TOUT, et le dit.
+            n, _cos = _score_scenario(scenario_id, job_id, query, missing_only)
             # Recalcul COMPLET : après le cosinus, relancer AUSSI le cross-encoder Cohere
             # sur le sous-ensemble pertinent - sinon « Recalculer scores » ne rafraîchissait
             # que le cosinus et les rerank_score restaient figés/partiels.
@@ -1649,7 +1922,7 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                             rerank_batches_failed=p.get("batches_failed", 0),
                             rerank_last_error=p.get("last_error")))
                     if not missing_only and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                        note_full_score_pass(scenario_id, query, "rerank")
+                        note_full_score_pass(scenario_id, query, "rerank", scored_sha=_ce.get("scored_query_sha"))
                     logger.info(f"Rerank manuel {scenario_id}: {n} cosinus + {_ce['scored']} cross-encoder.")
                 except Exception as _ece:
                     logger.warning(f"cross-encoder (recalcul manuel) {scenario_id}: {_ece}")
@@ -1670,14 +1943,18 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
 
 
 def _maps_follow_rerank(scenario_id: str, ce: dict | None) -> None:
-    """Des scores de rerank viennent d'être écrits : ils déplacent la porte quand un seuil
-    de rerank est posé, et l'ordre des cartes plafonnées dans tous les cas. Ce qui avait
-    été calculé sur l'état d'avant est périmé (mark_corpus_moved)."""
-    if not (ce or {}).get("scored"):
+    """Des scores de rerank viennent d'être écrits : quand un seuil de rerank est posé, ils
+    peuvent faire entrer ou sortir des articles, et ce qui avait été calculé sur l'état
+    d'avant est alors périmé (mark_corpus_moved). Seulement alors : un balayage qui ne
+    change aucun article de côté ne date rien, comme le scoring cosinus (audit A3-18).
+    Mais il les déplace dans l'ordre de pertinence, où le graphe de similarité tire ses
+    nœuds : ses caches gratuits sont effacés (`reordered`, `mark_corpus_reordered`)."""
+    change = corpus_change((ce or {}).get("crossed_gate"), (ce or {}).get("reordered"))
+    if not change:
         return
     try:
         with engine.begin() as _c:
-            mark_corpus_moved(_c, scenario_id)
+            mark_corpus_change(_c, scenario_id, change)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"Rerank {scenario_id}: caches dérivés non invalidés ({_e}).")
 
@@ -1725,7 +2002,7 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
     query = (body.query if body.query is not None
              else scoring_query_text(scenario_id, row.get("query") or "")).strip()
     if not query:
-        raise HTTPException(status_code=400, detail="Aucune requête à essayer.")
+        raise HTTPException(status_code=400, detail=say("No query to try.", "Aucune requête à essayer."))
 
     ids = [int(i) for i in (body.ids or [])]
     with engine.connect() as conn:
@@ -1739,10 +2016,12 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
             """), {"sid": scenario_id}).all()]
         if len(ids) > PROBE_MAX_DOCS:
             raise HTTPException(status_code=400,
-                                detail=f"{len(ids)} articles demandés, {PROBE_MAX_DOCS} au plus.")
+                                detail=say(f"{len(ids)} articles asked for, {PROBE_MAX_DOCS} at most.",
+                                           f"{len(ids)} articles demandés, {PROBE_MAX_DOCS} au plus."))
         if not ids:
             return {"scenario_id": scenario_id, "n": 0, "articles": [],
-                    "message": "Aucun article tranché par un relecteur, et aucune liste donnée."}
+                    "message": say("No article decided by a reviewer, and no list given.",
+                                   "Aucun article tranché par un relecteur, et aucune liste donnée.")}
         rows = conn.execute(text(f"""
             SELECT d.id, d.title, d.abstract,
                    {screening_status_sql('d', 'ars')} AS status,
@@ -1764,7 +2043,11 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
     # les scores du cross-encoder, et DIT ce qui lui a manqué.
     qv = _embed_query_vector(query)
     cosine_error: str | None = None
-    if qv:
+    if not qv:
+        # Sans plongement de la requête, la moitié cosinus est vide AVANT tout SQL : la
+        # sonde le taisait, et rendait des cosinus à None sans dire pourquoi (audit A3-13).
+        cosine_error = _query_embedding_refusal()
+    else:
         try:
             with engine.connect() as conn:
                 for r in conn.execute(text("""
@@ -1787,20 +2070,26 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
         # La requête passe par la même préparation que le balayage (tags de champ retirés,
         # bornée), sinon la version booléenne mesurée ici ne serait pas celle qui tourne.
         ce_query = rerank_query_text(query)
-        scorable = [r for r in rows if (r["abstract"] or "") and len(r["abstract"]) > 30]
+        scorable = [r for r in rows if has_abstract(r["abstract"])]      # rerank_scorable_sql
         for i in range(0, len(scorable), _RERANK_BATCH):
             batch = scorable[i:i + _RERANK_BATCH]
             failure: dict[str, Any] = {}
             scores = _cohere_rerank(ce_query, [rerank_document_text(b["title"], b["abstract"]) for b in batch],
                                     failure=failure)
+            if failure.get("unsent"):
+                # Éteint ou sans clé : rien n'est parti, rien n'est compté, et la sonde dit
+                # pourquoi. Elle comptait un appel par lot qu'elle n'avait pas fait (A3-13).
+                ce["last_error"] = redact_keys(str(failure.get("message") or ""))[:200] or None
+                break
             ce["calls"] += 1
             if scores is None or len(scores) != len(batch):
                 ce["failed"] += 1
                 ce["last_error"] = redact_keys(str(failure.get("message") or ""))[:200] or None
+                ce["last_error_code"] = failure.get("code")
                 if failure.get("permanent"):
                     break
                 continue
-            for b, s in zip(batch, scores):
+            for b, s in zip(batch, scores, strict=True):
                 out[int(b["id"])]["rerank"] = float(s)
                 ce["scored"] += 1
 
@@ -1886,48 +2175,46 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
 
     Pourquoi : /rerank ne SCORE que les liens article_scenarios EXISTANTS ; il ne
     peut donc rien faire pour un scénario dont le corpus est vide (jamais peuplé,
-    ou seulement via l'ancien champ scenario_type). C'est le cas des scénarios
-    « ⚠ VIDÉ » repérés par scripts/migration1_scenario_type_diff.py. Cette route
-    reconstruit leur appartenance puis les score.
+    ou seulement via l'ancien champ scenario_type). Cette route reconstruit leur
+    appartenance puis les score.
 
-    Coût OpenAI minime : ~1 embedding de requête par scénario (la sélection des
-    documents se fait en base locale ; pas d'appel aux sources live). GESICA et
-    user_scenarios partagent la table user_scenarios, donc le traitement est
-    identique. Suivi via /scenarios/{id}/rerank/status."""
+    Ce que cela coûte (la sélection se fait en base locale, aucune source n'est
+    interrogée), tout dans la tâche de fond, rien dans la requête :
+      - un appel au modèle de chat quand le scénario n'a ni stratégie enregistrée ni
+        requête booléenne : la stratégie est alors générée depuis sa requête ;
+      - l'embedding de la requête, PLUS celui de chaque article du corpus dont le résumé
+        n'est pas encore vectorisé (le repli du cosinus, `_run_semantic_rerank_inline`) :
+        sur un corpus reconstruit, ce peut être tout le corpus ;
+      - le cross-encoder (Cohere, un appel par lot de candidats) quand il est allumé.
+    La docstring annonçait « ~1 embedding de requête », et la stratégie était générée
+    dans la requête HTTP, avant même de savoir si une reconstruction tournait déjà :
+    un second clic payait l'appel pour répondre `already_running` (audit A3-12).
+    Suivi via /scenarios/{id}/rerank/status."""
     import threading
     with engine.connect() as _conn:
         row = _conn.execute(
             text("SELECT * FROM user_scenarios WHERE id = :id"), {"id": scenario_id}
         ).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail=f"Scénario '{scenario_id}' non trouvé")
+        raise HTTPException(status_code=404, detail=say(f"Scenario '{scenario_id}' not found",
+                                                        f"Scénario '{scenario_id}' non trouvé"))
     row = dict(row)
 
     # Requête en langage naturel (sert à l'embedding de scoring).
-    _nl = row.get("nl_queries")
-    query = (row.get("query")
-             or (_nl[0] if isinstance(_nl, list) and _nl else None)
-             or row.get("title") or row.get("name") or "")
+    query = row.get("query") or row.get("name") or ""
     filters = row.get("filters") or {}
 
     # Requête BOOLÉENNE (définit l'appartenance, sur la base locale). Priorité :
-    # stratégie stockée → boolean_queries (GESICA) → génération depuis la requête.
+    # stratégie stockée → génération depuis la requête, qui appelle le modèle et se fait
+    # donc DANS la tâche, une fois le job réservé.
     _strat = row.get("search_strategy")
-    _bq = row.get("boolean_queries")
+    boolean: str | None = None
     if isinstance(_strat, dict) and _strat.get("general"):
         boolean = _strat["general"]
-    elif isinstance(_bq, list) and _bq:
-        boolean = _bq[0]
-    elif isinstance(_bq, str) and _bq.strip():
-        boolean = _bq
-    elif query:
-        try:
-            boolean = _generate_search_strategy(query).get("general") or query
-        except Exception:
-            boolean = query
-    else:
+    elif not query:
         raise HTTPException(status_code=422,
-                            detail="Scénario sans requête exploitable : reconstruction impossible.")
+                            detail=say("This scenario has no usable query: it cannot be rebuilt.",
+                                       "Scénario sans requête exploitable : reconstruction impossible."))
 
     job_id = _claim_rerank_job(scenario_id)
     if job_id is None:
@@ -1937,20 +2224,34 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
 
     def _run():
         try:
-            ids = _boolean_corpus_ids(boolean, filters)        # base LOCALE uniquement
-            n_corpus = _set_scenario_corpus(scenario_id, ids)  # fixe l'appartenance
-            _n_dup_rows = _dedup_scenario_links(scenario_id)   # un seul lien / article distinct
+            _boolean = boolean
+            if _boolean is None:                               # un appel au modèle, ici
+                try:
+                    _boolean = _generate_search_strategy(query).get("general") or query
+                except Exception:                              # noqa: BLE001 - la requête suffit
+                    _boolean = query
+            ids = _boolean_corpus_ids(_boolean, filters)       # base LOCALE uniquement
+            # Le gel et la dédup datent chacun LEUR mouvement DANS leur transaction
+            # (`date_own_move`), lu sur leurs propres lignes : une reconstruction coupée
+            # entre l'écriture et la date gardait l'une sans l'autre, et une empreinte du
+            # sous-ensemble relevée avant elle datait aussi ce qu'un autre avait déplacé
+            # entre-temps. `_undated` passe à [True] quand une date n'a pas pu s'écrire.
+            _undated = [False]
+            n_corpus = _set_scenario_corpus(scenario_id, ids, undated=_undated)  # fixe l'appartenance
+            _n_dup_rows = _dedup_scenario_links(scenario_id, undated=_undated)   # un seul lien / article distinct
             # Les liens qu'un relecteur a jugés, ou ajoutés à la main, restent, même hors
             # de la correspondance locale (_set_scenario_corpus) : ils sont au corpus, et
             # la carte les compte sur leur ligne. La reconstruction les supprimait avec
             # leur décision.
             _kept = _kept_link_counts(scenario_id, ids)
             n_corpus = n_corpus - _n_dup_rows + _kept["reviewed"] + _kept.get("added", 0)
-            # L'appartenance vient de changer : les cartes décrivaient l'ancien corpus, et
-            # le scoring qui suit ne voit pas les articles RETIRÉS. Elles restaient servies
-            # jusqu'à 30 jours. (Le scoring périme de nouveau ce qu'il change lui-même.)
-            with engine.begin() as _c:
-                mark_corpus_moved(_c, scenario_id)
+            # L'appartenance a pu changer : un article pertinent RETIRÉ (que le scoring qui
+            # suit ne voit pas) laisse les cartes décrire l'ancien corpus, et elles
+            # restaient servies jusqu'à 30 jours. C'est la porte qui le dit, et non
+            # l'ensemble brut des liens : un lien posé ou retiré hors de la porte ne date
+            # rien (audit A3-18). Le scoring périme de nouveau ce qu'il fait entrer.
+            # Ici le filet : la date que le gel ou la dédup n'a pas pu écrire.
+            date_left_undated(scenario_id, _undated)
             # PRISMA : une reconstruction n'interroge AUCUNE source. Elle rejoue la
             # requête booléenne sur la bibliothèque locale, et ses doublons sont les
             # lignes fusionnées par la dédup.
@@ -1978,7 +2279,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             _backfill_title_abstract_chunks(scenario_id)       # chunks résumé manquants
             _cos: dict[str, Any] = {}
             n = _run_semantic_rerank_inline(
-                scenario_id, query or boolean, report=_cos,
+                scenario_id, query or _boolean, report=_cos,
                 progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
             _rerank_job_update(scenario_id, job_id, phase="rerank", updated=n, **_cosine_entry(_cos))
             _ce: dict[str, Any] = {}
@@ -1987,7 +2288,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             else:
                 try:
                     _ce = _run_cross_encoder_rerank(                         # Cohere (si clé)
-                        scenario_id, query or boolean,
+                        scenario_id, query or _boolean,
                         progress=lambda p: _rerank_job_update(
                             scenario_id, job_id, reranked=p.get("scored", 0),
                             rerank_candidates=p.get("candidates", 0),
@@ -2005,7 +2306,10 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             logger.error(f"Rebuild corpus {scenario_id}: {_e}", exc_info=True)
 
     threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started", "scenario_id": scenario_id, "boolean": str(boolean)[:200]}
+    # `boolean` : la requête de l'appartenance quand elle était déjà écrite ; None quand la
+    # tâche la génère.
+    return {"status": "started", "scenario_id": scenario_id,
+            "boolean": str(boolean)[:200] if boolean is not None else None}
 
 
 def _backfill_title_abstract_chunks(scenario_id: str | None = None) -> int:
@@ -2028,9 +2332,9 @@ def _backfill_title_abstract_chunks(scenario_id: str | None = None) -> int:
                        'title_abstract', now()
                 FROM literature_document ld
                 {scope}
-                WHERE ld.project_context = 'literev'
-                  AND ld.is_duplicate IS NOT TRUE
-                  AND length(btrim(coalesce(ld.title, '') || ' ' || coalesce(ld.abstract, ''))) >= 30
+                -- The chunker's rule, written once (scenario_store): the indexing card
+                -- reads it too, to tell a document still to cut from one never cut.
+                WHERE {title_abstract_cuttable_sql('ld')}
                   AND NOT EXISTS (
                       SELECT 1 FROM document_chunk c
                       WHERE c.document_id = ld.id AND c.chunk_type = 'title_abstract'
@@ -2142,6 +2446,9 @@ def _maybe_autorerank(scenario_id: str) -> bool:
     import threading
     import time as _t
 
+    if not may_spend():
+        # A read-only key reads the page as it is: the scoring pass is paid, and writes.
+        return False
     # `_job_is_active`, comme les autres gardes : lire `status == "running"` nu
     # traitait une entrée laissée par un fil tué au redémarrage comme vivante (donc
     # blocage définitif), et une entrée POSÉE SANS HORODATAGE comme morte (donc un
@@ -2151,13 +2458,7 @@ def _maybe_autorerank(scenario_id: str) -> bool:
     if _t.time() < (_AUTOSCORE.get(scenario_id) or {}).get("not_before", 0.0):
         return False
     try:
-        if scenario_id.startswith("usr-"):
-            meta = _get_user_scenario_or_404(scenario_id)
-            query = meta["query"]
-        else:
-            meta = _get_db_gesica_scenario_or_404(scenario_id)
-            nl = meta.get("nl_queries") or []
-            query = nl[0] if nl else _gesica_title(meta)
+        meta, query = _scenario_and_query(scenario_id)
         if not query:
             return False
         # Une LECTURE (la page du corpus appelle ceci à chaque affichage) ne lance pas un
@@ -2182,12 +2483,7 @@ def _maybe_autorerank(scenario_id: str) -> bool:
 
     def _run():
         try:
-            _rerank_job_update(scenario_id, job_id, phase="cosine")
-            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
-            _cos: dict[str, Any] = {}
-            n = _run_semantic_rerank_inline(
-                scenario_id, query, report=_cos, missing_only=True,
-                progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
+            n, _cos = _score_scenario(scenario_id, job_id, query, missing_only=True)
             _rerank_job_finish(scenario_id, job_id, {
                 "status": "partial" if _cosine_left_behind(_cos) else "done", "updated": n,
                 **_cosine_entry(_cos)})
@@ -2210,13 +2506,48 @@ _SETTINGS_BLOB_COLUMNS = ("evidence_brief_json", "evidence_brief_llm_json",
                           "variables_json", "variables_proposal_json",
                           "variables_i18n", "clustering_json", "knowledge_graph_json",
                           "concept_graph_json", "seir_projection_json", "seir_observed_json",
-                          "codebook_json", "recommended_actions_json")
+                          "codebook_json", "recommended_actions_json", "extraction_request",
+                          "concept_request")
 
 
 def _blob_key(column: str) -> str:
     """La clé servie pour une colonne JSON. Le suffixe `_json` était retiré par une
     coupe de cinq caractères, ce qui mutilerait `variables_i18n` en `variables_`."""
     return column[:-5] if column.endswith("_json") else column
+
+
+#: Les types des colonnes JSON de `scenario_settings` : jamais servies par /settings.
+_JSON_COLUMN_TYPES = ("json", "jsonb")
+
+
+def _settings_columns(conn) -> list[tuple[str, str]]:
+    """Les colonnes VIVANTES de `scenario_settings` (nom, type), lues dans le catalogue.
+    La table reçoit ses colonnes de plusieurs modules, au démarrage ou à leur première
+    utilisation : une liste écrite ici en nommerait une qui manque sur une base, et la
+    lecture répondrait 500. Une lecture de `pg_attribute` par son OID, sans coût."""
+    return [(str(r[0]), str(r[1])) for r in conn.execute(text("""
+        SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+        FROM pg_attribute a
+        WHERE a.attrelid = to_regclass('scenario_settings') AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+    """)).all()]
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _blob_present_sql(column: str, typ: str) -> str:
+    """Le drapeau « en cache » d'une colonne JSON, calculé DANS la base : la valeur ne
+    voyage pas (`jsonb_typeof(col) IS NOT NULL`, audit A3-25). Il garde le sens du
+    `bool(valeur)` qu'il remplace : NULL, le null JSON et un objet, une liste ou une
+    chaîne vides ne sont pas un artefact en cache."""
+    col = f"ss.{_quote_ident(column)}"
+    if typ not in _JSON_COLUMN_TYPES:
+        return f"COALESCE({col} IS NOT NULL AND CAST({col} AS text) <> '', FALSE)"
+    v = col if typ == "jsonb" else f"CAST({col} AS jsonb)"
+    return (f"COALESCE(jsonb_typeof({v}) IS NOT NULL AND jsonb_typeof({v}) <> 'null'"
+            f" AND {v} NOT IN ('{{}}'::jsonb, '[]'::jsonb, '\"\"'::jsonb), FALSE)")
 
 
 @app.get("/scenarios/{scenario_id}/settings")
@@ -2226,7 +2557,10 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
     Les artefacts JSON en cache (brief, variables, clustering, graphe, actions) ne sont
     PAS renvoyés : chacun a son endpoint. Avec `SELECT *`, la page scénario téléchargeait
     à chaque ouverture, pour lire un seul seuil, le clustering complet et le graphe de
-    connaissances (2,5 Mo pour 25 000 articles). Seule leur présence est indiquée.
+    connaissances (2,5 Mo pour 25 000 articles). Seule leur présence est indiquée, et elle
+    est calculée DANS la base : la requête ne lit que les colonnes scalaires et, pour
+    chaque colonne JSON, un booléen (audit A3-25). Le `SELECT *` les faisait encore sortir
+    de la base à chaque ouverture de page, pour les jeter dans Python.
 
     `similarity_threshold` est le seuil EN VIGUEUR (jamais un NULL ni une valeur stockée
     d'office), et `threshold_chosen` dit si une personne l'a réglé : un seuil de départ
@@ -2234,13 +2568,23 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
 
     `rerank_threshold` est de même celui EN VIGUEUR, donc 0 quand le cross-encoder est
     éteint ; `rerank_threshold_stored` garde la valeur réglée et `rerank_threshold_dormant`
-    dit que les deux diffèrent. Trois clés plutôt qu'une parce qu'un curseur qui montre
-    0,6412 sans filtrer rien, ou un 0 qui effacerait de l'écran un réglage que la base
-    porte encore, mentent tous les deux."""
+    dit que les deux diffèrent (`rerank_threshold_view`, la même lecture que le PATCH).
+    Trois clés plutôt qu'une parce qu'un curseur qui montre 0,6412 sans filtrer rien, ou
+    un 0 qui effacerait de l'écran un réglage que la base porte encore, mentent tous les
+    deux."""
     with engine.connect() as conn:
-        row = conn.execute(text("""
-            SELECT * FROM scenario_settings WHERE scenario_id = :sid
-        """), {"sid": scenario_id}).mappings().first()
+        columns = _settings_columns(conn)
+        blobs = [(n, t) for n, t in columns if t in _JSON_COLUMN_TYPES or n in _SETTINGS_BLOB_COLUMNS]
+        blob_names = {n for n, _ in blobs}
+        scalars = [n for n, _ in columns if n not in blob_names]
+        row = None
+        if scalars:
+            select = ", ".join([f"ss.{_quote_ident(n)}" for n in scalars]
+                               + [f"{_blob_present_sql(n, t)} AS {_quote_ident('has:' + n)}"
+                                  for n, t in blobs])
+            row = conn.execute(text(f"""
+                SELECT {select} FROM scenario_settings ss WHERE ss.scenario_id = :sid
+            """), {"sid": scenario_id}).mappings().first()
     info = scenario_threshold_info(scenario_id)
     if not row:
         return {
@@ -2248,27 +2592,21 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
             "similarity_threshold": info["threshold"],
             "threshold_chosen": False,
             "similarity_threshold_set_at": None,
-            "rerank_threshold": DEFAULT_RERANK_THRESHOLD,
-            "rerank_threshold_stored": DEFAULT_RERANK_THRESHOLD,
-            "rerank_threshold_dormant": False,
+            **rerank_threshold_view(None),
             "double_blind_below_sample": 0,
             "brief_generated_at": None,
             "variables_validated": False,
             "variables_generated_at": None,
             "cached": {_blob_key(c): False for c in _SETTINGS_BLOB_COLUMNS},
         }
-    out = {k: v for k, v in dict(row).items() if k not in _SETTINGS_BLOB_COLUMNS}
+    out = {k: v for k, v in dict(row).items() if not k.startswith("has:")}
     out["similarity_threshold"] = info["threshold"]
     out["threshold_chosen"] = info["chosen"]
     # NULL en base veut dire « jamais réglé », et la porte le lit comme 0. L'interface doit
     # lire la même chose, sans quoi le curseur s'afficherait vide sur un corpus non filtré.
-    _stored = out.get("rerank_threshold")
-    _stored = DEFAULT_RERANK_THRESHOLD if _stored is None else float(_stored)
-    out["rerank_threshold"] = _get_scenario_rerank_threshold(scenario_id)
-    out["rerank_threshold_stored"] = _stored
-    out["rerank_threshold_dormant"] = _stored != out["rerank_threshold"]
+    out.update(rerank_threshold_view(out.get("rerank_threshold")))
     out["double_blind_below_sample"] = int(out.get("double_blind_below_sample") or 0)
-    out["cached"] = {_blob_key(c): bool(row.get(c)) for c in _SETTINGS_BLOB_COLUMNS if c in row}
+    out["cached"] = {_blob_key(n): bool(row[f"has:{n}"]) for n, _ in blobs}
     return out
 
 
@@ -2311,7 +2649,8 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
                "double_blind_below_sample"}
     updates = {k: v for k, v in payload.items() if k in allowed}
     if not updates:
-        raise HTTPException(status_code=422, detail="Aucun champ valide à mettre à jour")
+        raise HTTPException(status_code=422, detail=say("No valid field to update",
+                                                        "Aucun champ valide à mettre à jour"))
     # Les deux seuils bornent un score, et un score hors de [0, 1] ne veut rien dire. Sans
     # cette garde, un 45 tapé pour 0.45 vidait le corpus sans un mot d'explication.
     for _k in ("similarity_threshold", "rerank_threshold"):
@@ -2319,17 +2658,21 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             try:
                 _v = float(updates[_k])
             except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail=f"{_k} doit être un nombre")
+                raise HTTPException(status_code=422, detail=say(f"{_k} must be a number",
+                                                                f"{_k} doit être un nombre")) from None
             if not (0.0 <= _v <= 1.0):
-                raise HTTPException(status_code=422, detail=f"{_k} doit être compris entre 0 et 1")
+                raise HTTPException(status_code=422, detail=say(f"{_k} must be between 0 and 1",
+                                                                f"{_k} doit être compris entre 0 et 1"))
             updates[_k] = _v
     if "double_blind_below_sample" in updates:
         try:
             _n = int(updates["double_blind_below_sample"])
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="double_blind_below_sample doit être un entier")
+            raise HTTPException(status_code=422, detail=say("double_blind_below_sample must be an integer",
+                                                            "double_blind_below_sample doit être un entier")) from None
         if not (0 <= _n <= AUDIT_SAMPLE_MAX):
-            raise HTTPException(status_code=422, detail=(
+            raise HTTPException(status_code=422, detail=say(
+                f"double_blind_below_sample must be between 0 and {AUDIT_SAMPLE_MAX}",
                 f"double_blind_below_sample doit être compris entre 0 et {AUDIT_SAMPLE_MAX}"))
         updates["double_blind_below_sample"] = _n
 
@@ -2404,7 +2747,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     # jamais déclencher. Le test de la règle est donc l'ingestion, pas le nom du
     # scénario.
     rebuild = None
-    if moved and str(scenario_id).startswith("usr-"):
+    if moved:
         try:
             if _corpus_already_ingested(scenario_id):
                 from .scenarios import _launch_full_pipeline  # lazy: ordre de chargement
@@ -2436,15 +2779,10 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             "similarity_threshold": info["threshold"],
             "threshold_chosen": info["chosen"],
             "similarity_threshold_set_at": info["set_at"],
-            # En vigueur, stocké, et si les deux diffèrent : la même lecture que le GET,
-            # sans quoi l'écran afficherait après un PATCH un seuil que la porte n'applique
-            # pas, et le rechargement le contredirait.
-            "rerank_threshold": _get_scenario_rerank_threshold(scenario_id),
-            "rerank_threshold_stored": (float(updated_row["rerank_threshold"])
-                                        if updated_row["rerank_threshold"] is not None
-                                        else DEFAULT_RERANK_THRESHOLD),
-            "rerank_threshold_dormant": not CROSS_ENCODER_ENABLED and bool(
-                updated_row["rerank_threshold"]),
+            # En vigueur, stocké, et si les deux diffèrent : la même lecture que le GET
+            # (`rerank_threshold_view`), sans quoi l'écran afficherait après un PATCH un
+            # seuil que la porte n'applique pas, et le rechargement le contredirait.
+            **rerank_threshold_view(updated_row["rerank_threshold"]),
             "double_blind_below_sample": int(updated_row["double_blind_below_sample"] or 0),
             "variables_validated": bool(updated_row["variables_validated"]),
             "updated_at": updated_row["updated_at"].isoformat() if updated_row["updated_at"] else None,
@@ -2498,12 +2836,14 @@ def _threshold_curve_inputs(scenario_id: str, score: str = "similarity") -> dict
     que sur les articles qui passent déjà le seuil de similarité, et réciproquement. Sans
     cela, le panneau comptait le corpus entier et promettait des coupes que la base
     n'aurait jamais faites."""
-    from .variables import _param_regex                     # lazy: variables charge après
+    from .param_terms import PARAM_RX, param_terms_join_sql, reports_param_ta_sql   # lazy: chargé après
     if score not in CURVE_SCORES:
         raise HTTPException(status_code=422,
-                            detail=f"score inconnu : '{score}' (attendu : {', '.join(CURVE_SCORES)})")
+                            detail=say(f"Unknown score: '{score}' (expected: {', '.join(CURVE_SCORES)})",
+                                       f"score inconnu : '{score}' (attendu : {', '.join(CURVE_SCORES)})"))
     rerank = score == "rerank"
     col = "ars.rerank_score" if rerank else "COALESCE(ars.similarity_score, 0)"
+    raw = "ars.rerank_score" if rerank else "ars.similarity_score"
     # ── L'AUTRE moitié de la porte est déjà appliquée ────────────────────────
     # Le lot candidat était « ni doublon, ni exclu, ni inclus à la main », et rien de
     # plus : le seuil de l'autre score était ignoré. Le panneau annonçait donc, pour le
@@ -2518,70 +2858,70 @@ def _threshold_curve_inputs(scenario_id: str, score: str = "similarity") -> dict
                   if rerank else
                   f" AND (ars.rerank_score IS NULL"
                   f" OR ars.rerank_score >= {scenario_rerank_threshold_sql(':sid')})")
-    sql_where = f"""
-        FROM literature_document d
-        JOIN article_scenarios ars ON ars.document_id = d.id
-        WHERE ars.scenario_id = :sid
-          AND d.is_duplicate IS NOT TRUE
-          AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'excluded'
-          {other_half}
-    """
-    # Le non scoré sort de la courbe pour le rerank : il passe d'office, donc il n'a pas
-    # de place sur un axe de seuils. Une notice sans résumé n'en a pas non plus : aucun
-    # seuil ne la fait entrer (relevant_gate_sql), seule une inclusion à la main, et
-    # celle-là est comptée avec les inclus.
-    only_scored = " AND ars.rerank_score IS NOT NULL" if rerank else ""
+    status = screening_status_sql('d', 'ars')
+    # ── UNE lecture, trois ensembles ─────────────────────────────────────────
+    # Les points de la courbe, les compteurs et les décisions des relecteurs étaient trois
+    # requêtes sur le même lot (audit A3-28) : trois balayages, et l'expression régulière
+    # des termes de mesure passée sur le titre et le résumé de CHAQUE candidat à chaque
+    # appel (4,5 s des 4,9 s d'une courbe sur 41 000 articles, mesure locale). Une seule
+    # lecture rend, par article du lot, son score, son statut, s'il a un résumé exploitable
+    # et s'il rapporte un paramètre, et les trois ensembles se partagent ici, en Python,
+    # par les mêmes règles qu'en SQL. Le « rapporte un paramètre » est le drapeau rangé par
+    # article (api/param_terms.py), l'expression régulière seulement pour un article que le
+    # drapeau n'a pas encore atteint : la même réponse, sans la relire à chaque fois.
+    #
+    # Ce que chaque ensemble garde, et qui ne change pas :
+    #   - `rows` (un point par CANDIDAT) : ni inclus ni exclu, un résumé exploitable (une
+    #     notice sans résumé n'entre par aucun seuil, cf. relevant_gate_sql), et pour le
+    #     rerank un score (le non scoré passe d'office, il n'a pas de place sur l'axe) ;
+    #   - les compteurs : les inclus à la main (ils passent quel que soit le seuil), et les
+    #     non scorés parmi les candidats avec résumé ;
+    #   - `decided` (ce que la coupe aurait TROUVÉ) : les articles qu'un relecteur a jugés,
+    #     exclus compris, avec un résumé exploitable et, pour le rerank, un score. Ils
+    #     passent la porte par leur STATUT quel que soit le seuil : cette colonne MESURE la
+    #     coupe en répondant « aurait-elle trouvé ce que la revue a choisi ? », sur le MÊME
+    #     lot que `rows` (l'autre moitié de la porte s'applique), sans quoi « gardés 1 019 »
+    #     et « retenus trouvés 11 sur 73 » porteraient sur deux ensembles différents.
     with engine.connect() as conn:
-        rows = [(float(r["s"]), bool(r["p"])) for r in conn.execute(text(f"""
-            SELECT {col} AS s,
-                   ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx) AS p
-            {sql_where}
-              AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'
-              AND {has_abstract_sql('d')}
-              {only_scored}
-            ORDER BY s DESC
-        """), {"sid": scenario_id, "rx": _param_regex(boundary=r"\y")}).mappings()]
-        head = conn.execute(text(f"""
-            SELECT COUNT(*) FILTER (
-                     WHERE {screening_status_sql('d', 'ars')} = 'included') AS included,
-                   COUNT(*) FILTER (
-                     WHERE {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'
-                       AND {has_abstract_sql('d')}
-                       AND {'ars.rerank_score' if rerank else 'ars.similarity_score'} IS NULL) AS unscored
-            {sql_where}
-        """), {"sid": scenario_id}).mappings().first() or {}
-        # ── CE QUE LA COUPE AURAIT TROUVÉ ────────────────────────────────────
-        # La courbe disait combien d'articles un seuil garde, jamais combien de PAPIERS
-        # PERTINENTS il perd, si bien qu'aucun seuil ne pouvait se choisir autrement qu'à
-        # l'habitude. Les décisions des relecteurs sont la seule vérité terrain d'une
-        # revue : pour chaque coupe, combien des articles qu'ils ont RETENUS passeraient
-        # sur le seul score, et combien de ceux qu'ils ont ÉCARTÉS.
-        #
-        # Ces articles-là passent la porte par leur STATUT, quel que soit le seuil : cette
-        # colonne ne dit donc pas ce que la coupe retire aujourd'hui, elle MESURE la coupe,
-        # en répondant « aurait-elle trouvé ce que la revue a choisi ? ». Ils sont exclus de
-        # `rows` pour cette raison, et lus ici à part.
-        #
-        # Le MÊME lot que `rows` : l'autre moitié de la porte s'applique (`other_half`), et
-        # une notice sans résumé exploitable est écartée, parce que son score ne lit que son
-        # titre et qu'on ne juge pas une coupe là-dessus. Sans cette symétrie, « gardés
-        # 1 019 » et « retenus trouvés 11 sur 73 » porteraient sur deux ensembles
-        # différents, et la comparaison que l'écran invite à faire serait fausse.
-        decided = [(float(r["s"]), bool(r["inc"])) for r in conn.execute(text(f"""
-            SELECT {col} AS s,
-                   ({screening_status_sql('d', 'ars')} = 'included') AS inc
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE ars.scenario_id = :sid
-              AND d.is_duplicate IS NOT TRUE
-              AND {screening_status_sql('d', 'ars')} IN ('included', 'excluded')
-              AND {has_abstract_sql('d')}
-              {other_half}
-              {only_scored}
-            ORDER BY s DESC
-        """), {"sid": scenario_id}).mappings()]
-    return {"rows": rows, "included": int(head.get("included") or 0),
-            "unscored": int(head.get("unscored") or 0), "decided": decided,
+        # Le résumé exploitable (`has_abstract_sql`, un TRIM puis une longueur) se lit UNE
+        # fois par article : c'est l'expression la plus chère de la ligne après l'expression
+        # régulière (200 ms sur 41 000 articles), et la sous-requête la garde en une colonne
+        # (OFFSET 0 : sans lui, PostgreSQL remonte la sous-requête et la recalcule partout
+        # où `ab` est lu). Le « rapporte un paramètre » n'est lu que pour les candidats : le
+        # drapeau, ou l'expression régulière d'un article qu'il n'a pas encore atteint.
+        lot = conn.execute(text(f"""
+            SELECT x.s, x.unscored, x.st, x.ab,
+                   CASE WHEN x.st IS DISTINCT FROM 'included' AND x.st IS DISTINCT FROM 'excluded'
+                             AND x.ab
+                        THEN {reports_param_ta_sql('x', 'x', ':rx')} END AS p
+            FROM (
+                SELECT {col} AS s, ({raw} IS NULL) AS unscored, {status} AS st,
+                       {has_abstract_sql('d')} AS ab, d.title, d.abstract,
+                       pt.rx_version, pt.ta_hash, pt.in_title_abstract
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                {param_terms_join_sql('d', 'pt')}
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  {other_half}
+                OFFSET 0
+            ) x
+            ORDER BY x.s DESC NULLS LAST
+        """), {"sid": scenario_id, "rx": PARAM_RX}).all()
+    rows: list[tuple[float, bool]] = []
+    decided: list[tuple[float, bool]] = []
+    included = unscored = 0
+    for s_, unscored_, st, ab, p in lot:
+        if st == "included":
+            included += 1
+        elif st != "excluded" and ab:
+            if unscored_:
+                unscored += 1
+            if s_ is not None:
+                rows.append((float(s_), bool(p)))
+        if (st == "included" or st == "excluded") and ab and s_ is not None:
+            decided.append((float(s_), st == "included"))
+    return {"rows": rows, "included": included, "unscored": unscored, "decided": decided,
             "score": score, "unscored_are_kept": rerank}
 
 
@@ -2730,7 +3070,8 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
     if target is not None:
         t = int(target)
         if t < 1:
-            raise HTTPException(status_code=422, detail="target doit être un entier positif")
+            raise HTTPException(status_code=422, detail=say("target must be a positive integer",
+                                                            "target doit être un entier positif"))
         targets.insert(0, t)                    # en tête : elle l'emporte sur le barème
     curve = threshold_curve(rows, free, targets, current, data["decided"])
     out: dict[str, Any] = {

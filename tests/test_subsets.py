@@ -19,14 +19,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.subsets import (  # noqa: E402
+import main
+from api.subsets import (
     SUBSET_REASON_PREFIX,
     describe_selection,
     plan_subset,
     scope_threshold_of,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import app_client as _client, WRITE_HEADERS as HDR
 
 SID = "usr-subset-test"
 OTHER = "usr-subset-other"
@@ -134,14 +134,6 @@ def test_a_reason_written_before_the_change_is_still_read():
 
 
 # ── Integration: the decision lands where the rest of the app reads ─────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 def _clustering_cache(groups: dict[int, list[int]], names: dict[int, str]) -> str:
     return json.dumps({
         "n_docs": sum(len(v) for v in groups.values()),
@@ -157,26 +149,8 @@ def _clustering_cache(groups: dict[int, list[int]], names: dict[int, str]) -> st
 
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        # PRISMA counts embedded chunks. Where pgvector is absent the column is missing
-        # entirely, and the query only tests it for NULL, so a plain text column does.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         for sid in (SID, OTHER):
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
@@ -217,16 +191,6 @@ def seeded(db_conn):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
-HDR = {"X-API-Key": "test-write-key"}
 
 
 def test_a_preview_writes_nothing(seeded):
@@ -251,6 +215,10 @@ def test_applying_excludes_exactly_what_the_preview_announced(seeded):
                     "AND screening_status = 'excluded' AND screening_reason LIKE %s "
                     "ORDER BY document_id", (SID, SUBSET_REASON_PREFIX + "%"))
         assert [r[0] for r in cur.fetchall()] == [9603, 9604]
+        # A narrowing is a reviewer's exclusion: it names its key (WP-39), the master's here.
+        cur.execute("SELECT DISTINCT screened_by FROM article_scenarios WHERE scenario_id = %s "
+                    "AND screening_reason LIKE %s", (SID, SUBSET_REASON_PREFIX + "%"))
+        assert cur.fetchall() == [("master",)]
 
 
 def test_narrowing_one_scenario_leaves_the_same_document_alone_in_another(seeded):
@@ -432,7 +400,10 @@ def test_a_second_narrowing_by_cluster_needs_the_clustering_recomputed_first(see
                    json={"clusters": [0, 1], "unassigned": "exclude"}, headers=HDR)
     again = _client().post(f"/user-scenarios/{SID}/subset/apply",
                            json={"clusters": [0]}, headers=HDR)
-    assert again.status_code == 404 and "clustering" in again.json()["detail"].lower()
+    detail = again.json()["detail"]
+    # Coded since 5 November 2026: the interface says it in its own language.
+    assert again.status_code == 404 and detail["code"] in ("clustering_stale", "clustering_missing")
+    assert "clustering" in detail["message"].lower()
 
 
 def test_narrowings_compound_and_the_state_lists_each_step(seeded):
@@ -478,6 +449,9 @@ def test_a_selection_that_would_empty_the_corpus_is_refused(seeded):
                                        {0: "Everything", 7: "Elsewhere"}), SID))
     r = _client().post(f"/user-scenarios/{SID}/subset/apply",
                        json={"clusters": [7]}, headers=HDR)
+    assert r.status_code == 422 and "no article" in r.json()["detail"].lower()
+    r = _client().post(f"/user-scenarios/{SID}/subset/apply", json={"clusters": [7]},
+                       headers={**HDR, "X-LiteRev-Lang": "fr"})
     assert r.status_code == 422 and "aucun article" in r.json()["detail"].lower()
     with seeded.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = %s "
@@ -599,7 +573,9 @@ def test_a_selection_without_a_clustering_cache_says_so_instead_of_emptying_the_
     with seeded.cursor() as cur:
         cur.execute("UPDATE scenario_settings SET clustering_json = NULL WHERE scenario_id = %s", (SID,))
     r = _client().post(f"/user-scenarios/{SID}/subset/preview", json={"clusters": [0]})
-    assert r.status_code == 404 and "clustering" in r.json()["detail"].lower()
+    detail = r.json()["detail"]
+    assert r.status_code == 404 and detail["code"] == "clustering_missing"
+    assert "clustering" in detail["message"].lower()
 
 
 def test_an_unknown_cluster_is_a_404_naming_the_ones_that_exist(seeded):
@@ -636,8 +612,11 @@ def test_applying_dates_the_caches_computed_on_the_old_corpus(seeded):
                     "corpus_moved_at FROM scenario_settings WHERE scenario_id = %s", (SID,))
         clustering, concepts, actions, moved = cur.fetchone()
     assert moved is not None, "the narrowing was not recorded, so nothing can read as old"
-    for paid in (clustering, concepts, actions):
+    for paid in (clustering, actions):
         assert paid is not None, "a paid artefact was destroyed by a narrowing"
+    # The concept map is a free count of the annotations stored on each article: dropped,
+    # and recounted on read for the narrowed corpus (6 November 2026).
+    assert concepts is None, "the concept map of the previous corpus is still served"
 
     # And it is served as what it is: old, with both dates.
     from api.clustering import _load_viz_cache
@@ -650,7 +629,6 @@ def test_applying_dates_the_caches_computed_on_the_old_corpus(seeded):
 # The dimension the user asked for, with the same semantics as the clusters: it EXCLUDES
 # from the corpus, so every extraction afterwards reads the narrowed set and the PRISMA
 # records it as a reviewer decision rather than a display filter.
-from api.subsets import describe_selection, plan_subset  # noqa: E402
 
 _DESIGNS = {1: "Essai contrôlé randomisé", 2: "Cohorte", 3: "Essai contrôlé randomisé",
             4: "Devis non précisé"}
@@ -706,8 +684,11 @@ def test_the_tally_names_the_new_dimensions():
 
 
 def test_selecting_nothing_at_all_is_still_refused():
-    with pytest.raises(ValueError, match="aucune dimension"):
+    # Outside a request (a job, this test), the French one (api/messages.py); a request
+    # that names no language reads the English one.
+    with pytest.raises(ValueError, match="aucune dimension") as refused:
         plan_subset([1, 2])
+    assert refused.value.en.startswith("no dimension of selection")
 
 
 def test_the_reason_names_the_designs_in_words():
@@ -817,12 +798,16 @@ def test_the_geography_panel_offers_the_narrowing_in_both_languages():
 
     root = Path(__file__).resolve().parents[1]
     panel = (root / "frontend" / "src" / "components" / "GeographyPanel.tsx").read_text(encoding="utf-8")
-    assert "previewScenarioSubset(scenarioId, { countries: picked })" in panel
-    assert "applyScenarioSubset(scenarioId, { countries: picked })" in panel
+    sel = '{ countries: picked, unassigned: strict ? "exclude" : "keep" }'
+    assert f"previewScenarioSubset(scenarioId, {sel})" in panel
+    assert f"applyScenarioSubset(scenarioId, {sel})" in panel
+    # The strict option is off until ticked: a paper no place can judge is kept by default.
+    assert "React.useState(false);" in panel.split("const [strict, setStrict] =")[1][:30]
     assert 'setPicked(["EUROPE"])' in panel, "the one selection nobody assembles by hand"
 
     keys = ("narrowEurope", "narrowPick", "narrowPicked", "narrowPlan", "narrowUnjudged",
-            "narrowApply", "narrowClear", "narrowNeedsKey", "narrowHint", "narrowApplied")
+            "narrowApply", "narrowClear", "narrowNeedsKey", "narrowHint", "narrowApplied",
+            "narrowStrict", "narrowStrictCount")
     import re
     seen = {}
     for loc in ("fr", "en"):

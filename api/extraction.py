@@ -10,11 +10,16 @@ of staying silent.
 
 House rule (CLAUDE.md): every extraction draws on ALL the relevant articles. This is the
 MAP half: per-article facts are extracted once and cached on the article row
-(`extraction_json`), so the cost is one-time and incremental; a paper is re-read only when
-the full text arrives after an abstract-only pass, or when the extraction version moves.
-The REDUCE half (counts and coverage over the whole relevant subset, in SQL) is the next
-step. `EXTRACTION_MAX_ARTICLES` defaults to zero, meaning no limit; a positive value is an
-operational fallback for a day when the LLM budget must be held.
+(`extraction_json`), so the cost is one-time and incremental. A paper is READ ONCE: when the
+outcome of its full text is definitive (a text stored, or the full-text step has settled that
+none will come, `fulltext_settled_sql`), never from its abstract first and again when the
+text arrives (the 2.6 calls per relevant article of the 28 October bill). Until then it
+waits, and the panel says so. It is read again only when the extraction version moves, when
+its text was cut under a smaller limit than today's, or when someone asks for it and is told
+the price (`reread_fulltext`). The REDUCE half (counts and coverage over the whole relevant
+subset, in SQL) is the next step. `EXTRACTION_MAX_ARTICLES` defaults to zero, meaning no
+limit; a positive value is an operational fallback for a day when the LLM budget must be
+held.
 
 The per-article TEXT is capped (`EXTRACTION_MAX_CHARS`): that is the size of one prompt,
 not a sample of the corpus, and the extraction records when it had to cut.
@@ -28,31 +33,40 @@ import io
 import json
 import os
 import re
+import socket
 import threading
 import time
 import unicodedata
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .codebook import (annotate, asked_variable_keys, asked_variables_prompt, get_codebook,
-                       get_index, normalise, sheet_key, vocabulary_prompt)
+from .codebook import (annotate, asked_variable_keys, codebook_prompt, get_codebook,
+                       get_index, normalise, sheet_key)
 from .diseases import disease_key
-from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
-                   require_api_key)
+from .core import (_env_int, _is_openai_quota_error, _openai_pause_reason, _pause_after_llm_error, app,
+                   engine, logger, redact_keys, require_api_key, register_job_registry, say)
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
+from .pico_map import ARTICLES_ARE_DATA
 from .digest import _rows
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, screening_status_sql)
-from .schema_boot import _exec_ddl_isolated
+from .exports import ARTICLE_ID_COLUMN, ARTICLE_ID_PREFIX, article_ref
+from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _get_scenario_threshold,
+                             _get_user_scenario_or_404,
+                             corpus_moved_at, cross_encoder_enabled, fulltext_settled_sql,
+                             has_fulltext_chunk_sql, relevant_gate_sql, scenario_scope_sql,
+                             scores_stale_sql, screening_status_sql)
 import runtime_settings
-from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
+from llm_usage import (LLMCallBlocked, LLMProviderDeclined, LLMProviderError, LLMTruncated, ProviderWatch,
+                       budget_resets_at, is_admin_pause_reason, is_cost_ceiling_reason, is_transient_llm_error)
+from llm_usage import call_settings as _call_settings
+from llm_usage import extraction_effort as _extraction_effort
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
@@ -88,8 +102,18 @@ def extraction_workers() -> int:
 #: otherwise be paid for again at every run). A success resets the counter. A transient
 #: failure (an outage, a refused call, a quota) is never charged.
 _MAX_ATTEMPTS = 3
+#: Calls of one article that timed out in a row after which its attempts are spent at once
+#: (`extraction_timeouts`): a timed-out long answer is billed, and a timeout costs no
+#: attempt, so the same paper was paid at every run (and at every generation of one run).
+_MAX_TIMEOUTS = 2
 _MAX_OBSERVATIONS = 120
 _MIN_ABSTRACT_CHARS = 80
+#: A stored full text is READ as the full text only above this many characters (all its
+#: chunks together); under it the abstract is read (`_article_text_info`). The same rule
+#: decides whether a re-read from the full text is offered (`fulltext_readable_sql`): a
+#: 380-character stored text counted as "has a full text now", and each priced re-read paid
+#: for the same abstract again.
+FULLTEXT_READ_MIN_CHARS = 500
 
 
 def extraction_possible_sql(doc: str = "d") -> str:
@@ -119,8 +143,21 @@ def extraction_text_sql(doc: str = "d") -> str:
     tile disagreed with the panel's "cannot be extracted" (audit A5-08). TRUE or FALSE, never
     NULL. Pure."""
     return (f"COALESCE(LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
-            f" OR EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = {doc}.id"
-            f" AND c.chunk_type IN ('fulltext_section', 'full_text')), FALSE)")
+            f" OR {has_fulltext_chunk_sql(doc)}, FALSE)")
+
+
+def fulltext_readable_sql(doc: str = "d") -> str:
+    """Would the extraction READ the stored full text of `doc` as its full text: a chunk is
+    stored (`has_fulltext_chunk`, the flag) and all its full-text chunks together hold more
+    than FULLTEXT_READ_MIN_CHARS characters, the rule `_article_text_info` applies. The
+    lengths are summed only behind the flag (a CASE, so the subquery runs for those rows
+    alone): it is asked of the few articles a re-read from the full text is offered for
+    (`_mark_readable`, the claim's `reread_fulltext` mode), never in the row query nor in a
+    scan of the corpus. TRUE or FALSE, never NULL. Pure."""
+    types = ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+    return (f"(CASE WHEN {has_fulltext_chunk_sql(doc)} THEN COALESCE((SELECT SUM(char_length(_rc.content))"
+            f" FROM document_chunk _rc WHERE _rc.document_id = {doc}.id AND _rc.chunk_type IN ({types})), 0)"
+            f" > {FULLTEXT_READ_MIN_CHARS} ELSE FALSE END)")
 #: A row's verbatim quote and its description, in characters. They were 300 and 400: a serology
 #: table row or an adjusted odds ratio with its interval and covariates did not fit, and the
 #: quote, cut, no longer held the figures it was meant to prove. Rows extracted before keep
@@ -139,8 +176,34 @@ _EXTRACTION_MAX_TOKENS = _env_int("EXTRACTION_MAX_TOKENS", 24000, 4000)
 _FALLBACK_MAX_TOKENS = 8000
 #: A 24,000-token answer takes minutes to write: the client waits for it.
 _LLM_TIMEOUT_S = 600.0
-#: When the answer is cut, ONE more call asks for a condensed answer that fits.
+#: The openai SDK retries a timeout, a lost connection, a 408, 409, 429 and every 5xx by
+#: itself, twice by default (`DEFAULT_MAX_RETRIES = 2`), out of sight of the meter: with a
+#: 600 s timeout, one call recorded in llm_usage could hide three generations of a long
+#: answer, each billed. The extraction client is built with no SDK retry
+#: (`_llm_client`): a timeout or a 5xx is counted once by the run's ProviderWatch (no
+#: attempt charged), and the article waits for the next run.
+_SDK_MAX_RETRIES = 0
+#: A 429 that is not a quota is a rate limit, refused BEFORE any generation, so asking again
+#: costs nothing: it is retried here, at most this many times, after the wait its
+#: `Retry-After` asks (bounded), so a burst does not pause a run of four workers
+#: (`TRANSIENT_STREAK_LIMIT`). A quota 429 is not retried: it pauses the run.
+_RATE_LIMIT_RETRIES = 2
+_RATE_LIMIT_WAIT_CAP_S = 30.0
+_RATE_LIMIT_WAIT_DEFAULT_S = 2.0
+#: The sleep of the rate-limit retry, a seam the tests replace.
+_sleep = time.sleep
+#: When the answer is cut and its complete part cannot be kept (`salvage_cut_answer`), ONE
+#: more call asks for a condensed answer that fits.
 _CONDENSED_MAX_OBSERVATIONS = 50
+#: Off by default (0): a text at least this long is asked the condensed form at once. The
+#: cut answers of production do not come from the longest texts (40 of 7,089 full-text
+#: extractions were condensed, their median 52k characters against 36k for all; 8 of the 40
+#: at 100k or more), so a size rule saves 1 to 8 calls for 122 to 887 rows lost on uncut
+#: papers. Keeping the complete rows of the cut answer does it in one call, for every size.
+EXTRACTION_CONDENSED_FIRST_CHARS = _env_int("EXTRACTION_CONDENSED_FIRST_CHARS", 0, 0)
+#: A cut answer is kept only when it is not a loop: over this share of its rows repeating
+#: another, the model was writing the same rows until the ceiling.
+_SALVAGE_MAX_DUPLICATE_SHARE = 0.3
 _CONDENSED_RULE = (
     "\n\nTHIS PAPER HOLDS MORE DATA THAN ONE ANSWER CAN CARRY: a first answer was cut off. "
     "Return at most " + str(_CONDENSED_MAX_OBSERVATIONS) + " observations, each quote at most "
@@ -207,37 +270,13 @@ REVIEW_COLUMNS = (("Page/section", "page_section"), ("Codebook label", "label_pa
                   ("Quote found in text", "quote_verified"), ("Extracted from", "source"))
 #: On the right of REF: what was read of each paper, and whether the answer was condensed.
 REF_READ_COLUMNS = (("Extracted from", "source"), ("Characters read", "chars_read"),
-                    ("Text cut at the size limit (Y/N)", "text_cut"), ("Condensed answer (Y/N)", "condensed"))
+                    ("Text cut at the size limit (Y/N)", "text_cut"), ("Condensed answer (Y/N)", "condensed"),
+                    ("Answer cut, complete rows kept (Y/N)", "salvaged"))
 
 
-def _ensure_extraction_columns() -> None:
-    stmts = [
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_json JSONB",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_at TIMESTAMP",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0",
-        # Paramètres épidémiologiques extraits PAR ARTICLE. La règle de la maison : le
-        # travail par article est mis en cache sur sa ligne (comme pico_json et
-        # concepts_json), et seule la réduction est refaite. Cette extraction ne cachait
-        # rien et renvoyait au modèle les mêmes résumés à chaque régénération.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS epi_params_json JSONB",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS epi_params_at TIMESTAMP",
-        # Le lien d'accès ouvert rendu par Unpaywall. Il était écrit dans `url` en
-        # posant `has_fulltext = true`, sans stocker une ligne de texte : le panneau
-        # annonçait « texte intégral récupéré » pour une adresse.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS oa_url TEXT",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS oa_url_found_at TIMESTAMP",
-        # Tentatives d'annotation des concepts. Sans ce compteur, un article qu'aucun
-        # passage ne sait annoter restait « manquant » et relançait un passage payant à
-        # chaque affichage de la carte des concepts, jusqu'à quarante fois par page.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS concepts_attempts INTEGER DEFAULT 0",
-    ]
-    _exec_ddl_isolated(stmts, "_ensure_extraction_columns")
-
-
-try:
-    _ensure_extraction_columns()
-except Exception as _e:                                       # noqa: BLE001 - never blocks startup
-    logger.warning(f"_ensure_extraction_columns: {_e}")
+# The per-article columns of the extraction (extraction_json, epi_params_json, oa_url,
+# concepts_attempts...) are created at startup: schema_boot._ensure_extraction_columns,
+# with the other columns that requests read (audit A5-32).
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -248,7 +287,9 @@ _EXTRACTION_SYSTEM = (
     "emerging infectious diseases (One Health: humans, animals, environment, vectors). "
     "Report ONLY what the text states: never infer, never estimate, never carry a value over "
     "from another paper or another disease. If the paper does not report something, leave it "
-    "out. Return ONLY JSON of this shape:\n"
+    "out.\n\n"
+    "The paper is the 'text' field of the JSON you are given. " + ARTICLES_ARE_DATA + "\n\n"
+    "Return ONLY JSON of this shape:\n"
     '{"ref": {"description": <one or two sentences: study type, population, setting>, '
     '"article_type": <research | short communication | outbreak report | review | other>, '
     '"study_start": <string as written or null>, "study_end": <string as written or null>, '
@@ -540,7 +581,11 @@ def _article_text_info(conn, row: dict) -> dict[str, Any]:
     the title always leads. `source` is what the reviewer must know: values extracted from an
     abstract are a fraction of what the paper reports (tables are not in abstracts).
     `chars_read` of `chars_total` characters were read under the limit `max_chars`;
-    `truncated` says the text was cut."""
+    `truncated` says the text was cut.
+
+    A stored full text is read as such when its chunks together hold more than
+    FULLTEXT_READ_MIN_CHARS characters, the rule `fulltext_readable_sql` writes in SQL: the
+    re-read from the full text is offered by that rule, so it must be this one."""
     title = (row.get("title") or "").strip()
     chunks = [r[0] for r in conn.execute(text("""
         SELECT content FROM document_chunk
@@ -549,7 +594,7 @@ def _article_text_info(conn, row: dict) -> dict[str, Any]:
     """), {"id": row["id"]}).all()]
     full = _join_fulltext_chunks(chunks)
     limit = extraction_max_chars()
-    if full and len(full) > 500:
+    if full and sum(len(c or "") for c in chunks) > FULLTEXT_READ_MIN_CHARS:
         body, refs = _drop_references(full)
         read = body[:limit]
         return {"text": f"{title}\n\n{read}", "source": "fulltext", "truncated": len(body) > limit,
@@ -587,9 +632,132 @@ _RE_CEILING = re.compile(r"max_completion_tokens|max_tokens|max(?:imum)? (?:numb
                          re.I)
 
 
+def salvage_cut_answer(content: str | None) -> dict[str, Any] | None:
+    """The complete part of an answer cut at its token ceiling, or None. PURE.
+
+    The extraction answer is one JSON object written in the order of the prompt's shape:
+    "ref", then "coverage", then "observations". When the ceiling cuts it, everything
+    before the cut was paid for and most of it is whole. This reads it member by member
+    (`json.JSONDecoder.raw_decode`), keeps "ref", "coverage" and each COMPLETE object of
+    "observations" up to the cut, drops identical repeats, and returns
+    {"ref", "coverage", "observations", "n_cut_rows_kept", "n_duplicates"}.
+
+    None, so the caller asks the condensed form instead, when "ref" or "coverage" is
+    missing or not an object, when no observation is whole, or when more than
+    _SALVAGE_MAX_DUPLICATE_SHARE of the rows repeat another (a looping answer).
+
+    A leading code-fence line (a fence and its tag, "json") is skipped: Claude is asked for
+    no fence, and claude_provider removes one only around a WHOLE answer (`strip_fence` needs
+    both ends), so a fenced answer cut at its ceiling lost its complete rows and paid the
+    condensed call."""
+    if not isinstance(content, str) or not content.strip():
+        return None
+    dec = json.JSONDecoder()
+    s, n = content, len(content)
+
+    def ws(i: int) -> int:
+        while i < n and s[i] in " \t\r\n":
+            i += 1
+        return i
+
+    i = ws(0)
+    if s.startswith("```", i):
+        newline = s.find("\n", i)
+        if newline == -1:
+            return None
+        i = ws(newline + 1)
+    if i >= n or s[i] != "{":
+        return None
+    i += 1
+    out: dict[str, Any] = {}
+    rows: list = []
+    while True:
+        i = ws(i)
+        if i >= n or s[i] == "}":
+            break
+        try:
+            key, i = dec.raw_decode(s, i)
+        except ValueError:
+            break
+        i = ws(i)
+        if not isinstance(key, str) or i >= n or s[i] != ":":
+            break
+        i = ws(i + 1)
+        if key == "observations":
+            if i >= n or s[i] != "[":
+                break
+            i += 1
+            while True:
+                i = ws(i)
+                if i >= n or s[i] == "]":
+                    break
+                try:
+                    row, i = dec.raw_decode(s, i)
+                except ValueError:
+                    break                                    # the cut: this row is not whole
+                rows.append(row)
+                i = ws(i)
+                if i < n and s[i] == ",":
+                    i += 1
+            break                                            # the cut lies in or after the rows
+        try:
+            value, i = dec.raw_decode(s, i)
+        except ValueError:
+            break
+        out[key] = value
+        i = ws(i)
+        if i < n and s[i] == ",":
+            i += 1
+    if not isinstance(out.get("ref"), dict) or not isinstance(out.get("coverage"), dict):
+        return None
+    seen: set[str] = set()
+    kept: list = []
+    for row in rows:
+        k = json.dumps(row, sort_keys=True, ensure_ascii=False)
+        if k not in seen:
+            seen.add(k)
+            kept.append(row)
+    n_dup = len(rows) - len(kept)
+    if not kept or (rows and n_dup / len(rows) > _SALVAGE_MAX_DUPLICATE_SHARE):
+        return None
+    return {"ref": out["ref"], "coverage": out["coverage"], "observations": kept,
+            "n_cut_rows_kept": len(kept), "n_duplicates": n_dup}
+
+
 class ExtractionCutTwice(LLMTruncated):
     """The answer was cut at its ceiling, then cut again condensed. Deterministic: the paper
     will not fit, and its remaining attempts are spent at once instead of one per run."""
+
+
+class ExtractionClaimLost(RuntimeError):
+    """The article's claim was taken over by another run while its first answer was being
+    written (it outlived EXTRACTION_CLAIM_STALE_S): the condensed second call is NOT made, since
+    that run reads the article and would pay for it too. Nothing is charged to the article."""
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    """A 429 (or the SDK's RateLimitError) that is NOT an exhausted quota: refused before any
+    generation, so retrying it is free. A quota is not retried (`_is_openai_quota_error`)."""
+    if _is_openai_quota_error(exc):
+        return False
+    if any(c.__name__ == "RateLimitError" for c in type(exc).__mro__):
+        return True
+    return getattr(exc, "status_code", None) == 429
+
+
+def _retry_after_s(exc: BaseException) -> float:
+    """The wait a rate limit asks (`retry-after-ms` or `Retry-After`), bounded by
+    _RATE_LIMIT_WAIT_CAP_S; _RATE_LIMIT_WAIT_DEFAULT_S when it says none. Pure."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    try:
+        ms = headers.get("retry-after-ms")
+        if ms is not None:
+            return max(0.0, min(float(ms) / 1000.0, _RATE_LIMIT_WAIT_CAP_S))
+        raw = headers.get("retry-after")
+        wait = float(raw) if raw is not None else _RATE_LIMIT_WAIT_DEFAULT_S
+    except (TypeError, ValueError, AttributeError):
+        wait = _RATE_LIMIT_WAIT_DEFAULT_S
+    return max(0.0, min(wait, _RATE_LIMIT_WAIT_CAP_S))
 
 
 def _refuses_ceiling(exc: BaseException) -> bool:
@@ -603,25 +771,53 @@ def _refuses_ceiling(exc: BaseException) -> bool:
 
 def extract_article(client, row: dict, source_text: str, source: str, truncated: bool,
                     disease_hint: str | None = None, system: str | None = None,
-                    text_info: dict | None = None) -> dict[str, Any]:
+                    text_info: dict | None = None, on_answer=None, before_retry=None) -> dict[str, Any]:
     """One LLM call for one article, parsed and checked. Raises on any failure, so the
     caller counts an attempt instead of caching an empty result as if it were an answer.
-    `text_info` (from `_article_text_info`) says how much of the paper `source_text` is."""
+    `text_info` (from `_article_text_info`) says how much of the paper `source_text` is.
+    `on_answer()` is called once per answer the provider returned (the calls llm_usage
+    meters), so a run can say how many calls it paid per article. `before_retry()` is asked
+    right before the condensed second call: the run renews its claim on the article there
+    (`_renew_claim`), and False (the claim was taken over) raises `ExtractionClaimLost`
+    instead of paying that call."""
     system = system or _EXTRACTION_SYSTEM
     payload = {"disease_of_interest": disease_hint or None, "text_is": source, "text": source_text}
     model = _model("bulk")
+    # The extraction's own effort (the panel's LLM_REASONING_EFFORT_EXTRACTION), read once with
+    # the model: the condensed second call is asked at the same one, and the record names it.
+    effort = _extraction_effort()
     ceiling = [min(_FALLBACK_MAX_TOKENS, _EXTRACTION_MAX_TOKENS) if model in _CEILING_REFUSED
                else _EXTRACTION_MAX_TOKENS]
 
     def _ask(system_prompt: str):
-        def call(max_tokens: int):
+        def create(max_tokens: int):
             return client.chat.completions.create(
                 model=model,
+                reasoning_effort=effort,
                 messages=[{"role": "system", "content": system_prompt},
                           {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 temperature=0, seed=42, max_tokens=max_tokens,
                 response_format={"type": "json_object"},
             )
+
+        def call(max_tokens: int):
+            # A rate limit is refused before any generation: asked again here, a bounded
+            # number of times, since the SDK no longer retries anything (`_SDK_MAX_RETRIES`).
+            for attempt in range(_RATE_LIMIT_RETRIES + 1):
+                try:
+                    resp = create(max_tokens)
+                except Exception as e:
+                    if attempt >= _RATE_LIMIT_RETRIES or not _is_rate_limit(e):
+                        raise
+                    wait = _retry_after_s(e)
+                    logger.warning(f"extraction {row.get('id')}: rate limited, asking again in {wait:.1f} s "
+                                   f"({attempt + 1}/{_RATE_LIMIT_RETRIES})")
+                    _sleep(wait)
+                    continue
+                if on_answer is not None:
+                    on_answer()
+                return resp
+
         try:
             return call(ceiling[0])
         except Exception as e:
@@ -639,29 +835,51 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
     # paper carried a different `prompt_sha`, so one register showed two prompts for one
     # prompt (audit A5-30). `condensed` already says which papers took the second road.
     prompt_sha = hashlib.sha256(system.encode("utf-8")).hexdigest()[:10]
-    # An answer cut at its ceiling is no answer (json_content raises), and asking the same
-    # question again gives the same cut. The paper is asked once more for a condensed answer,
-    # and the extraction says so: fewer rows were kept than the paper reports.
-    condensed = False
-    try:
-        content = _json_content(_ask(system), f"extraction {row.get('id')}")
-    except LLMTruncated:
+    # An answer cut at its ceiling is no whole answer (json_content raises), and asking the
+    # same question again gives the same cut. Its complete rows, written before the cut and
+    # already paid for, are kept when they can be (`salvage_cut_answer`): ONE call. Only
+    # when they cannot is the paper asked once more for a condensed answer, and the
+    # extraction says which road it took: fewer rows were kept than the paper reports.
+    condensed = cut_answer = False
+    raw: Any = None
+    if EXTRACTION_CONDENSED_FIRST_CHARS and len(source_text) >= EXTRACTION_CONDENSED_FIRST_CHARS:
         system = system + _CONDENSED_RULE
         condensed = True
-        try:
-            content = _json_content(_ask(system), f"extraction {row.get('id')} (condensed)")
-        except LLMTruncated as cut:
-            # Cut even condensed: the same two calls give the same two cuts at temperature 0,
-            # and the next two runs asked them again identically (audit A5-06). The caller
-            # spends the article's remaining attempts at once.
-            raise ExtractionCutTwice(str(cut)) from None
-    parsed = parse_extraction(json.loads(content), source_text)
+    try:
+        content = _json_content(_ask(system), f"extraction {row.get('id')}")
+    except LLMTruncated as first_cut:
+        cut_answer = True
+        raw = salvage_cut_answer(getattr(first_cut, "partial", None))
+        if raw is None and condensed:
+            raise ExtractionCutTwice(str(first_cut)) from None
+        if raw is None:
+            # The first answer took up to the call's timeout, and a claim older than
+            # EXTRACTION_CLAIM_STALE_S is taken over by another run: renewed here, before a
+            # second call of the same length, or given up if another run holds it already.
+            if before_retry is not None and before_retry() is False:
+                raise ExtractionClaimLost(f"extraction {row.get('id')}: claim taken over before the "
+                                          "condensed call") from None
+            system = system + _CONDENSED_RULE
+            condensed = True
+            try:
+                content = _json_content(_ask(system), f"extraction {row.get('id')} (condensed)")
+            except LLMTruncated as cut:
+                # Cut even condensed: the same two calls give the same two cuts at temperature
+                # 0, and the next two runs asked them again identically (audit A5-06). The
+                # caller spends the article's remaining attempts at once.
+                raise ExtractionCutTwice(str(cut)) from None
+    salvaged = raw is not None
+    parsed = parse_extraction(raw if salvaged else json.loads(content), source_text)
     # The record of how this was made: the model, the prompt, and when. An extraction that
     # cannot say which model and prompt produced it cannot be reproduced or compared.
     parsed.update({"v": EXTRACTION_VERSION, "source": source, "truncated": truncated,
                    "condensed": condensed,
+                   # The answer was cut at its ceiling: `salvaged` when its complete rows were
+                   # kept from that one call, otherwise the condensed answer replaced it.
+                   "cut_answer": cut_answer, "salvaged": salvaged,
+                   **({"duplicates_dropped": raw["n_duplicates"]} if salvaged else {}),
                    "n_chars": len(source_text), "model": model, "max_tokens": ceiling[0],
-                   "prompt_sha": prompt_sha,
+                   "prompt_sha": prompt_sha, "reasoning_effort": _effort_of(model, effort),
                    "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
     # How much of the paper that text is, and under which limit: a paper cut under a smaller
     # limit than the current one is read again (`_needs_extraction`).
@@ -669,6 +887,17 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
         if text_info and k in text_info:
             parsed[k] = text_info[k]
     return parsed
+
+
+def _effort_of(model: str, effort: str | None = None) -> str | None:
+    """The reasoning effort this extraction was asked at (`llm_usage.call_settings`, with the
+    extraction's own `effort` when it sent one), kept with the model and the prompt: the effort
+    was "high" from 30 October to 3 December 2026, and an answer that cannot say how it was made
+    cannot be compared. None in doubt; never raises."""
+    try:
+        return str(_call_settings(model, effort).get("reasoning_effort") or "") or None
+    except Exception:                                        # noqa: BLE001 - a record, never a failure
+        return None
 
 
 def _cut_under_smaller_limit(ex: dict) -> bool:
@@ -757,18 +986,26 @@ def variable_gap(scenario_id: str) -> dict[str, Any]:
 
 
 def _needs_extraction(row: dict) -> bool:
-    """An article is (re)extracted when it has none, when the extraction version moved,
-    when the full text arrived after an abstract-only pass, or when its text was cut under a
-    smaller limit than the current one. It is skipped once it has failed `_MAX_ATTEMPTS`
-    times, and when it has nothing to read.
+    """An article is extracted ONCE, when the outcome of its full text is definitive (a
+    text stored, or the full-text step has settled that none will come:
+    `fulltext_settled`), and again only when the extraction version moved, or when its text
+    was cut under a smaller limit than the current one. It is skipped once it has failed
+    `_MAX_ATTEMPTS` times, and when it has nothing to read.
 
-    "The full text arrived" is asked of the stored CHUNKS (`has_fulltext_chunk`), never of
-    the `has_fulltext` flag. That flag is set by the enrichment pass as soon as Unpaywall
-    returns an open access LINK, and no text is stored with it. An article flagged that
-    way with no full text chunk was therefore selected on every run, read from its
-    abstract, written back with `source: "abstract"` and `extraction_attempts` reset to
-    zero, then selected again on exactly the same grounds: an unbounded loop, paid every
-    time, with 60 000 characters of model budget per article."""
+    It was read from its abstract as soon as it had one, then AGAIN when its full text
+    arrived: the run that would re-read it is what made the extraction cost 2.6 calls per
+    relevant article over 36 hours (28 October). Until its full text is settled it waits
+    (`_waiting_for_fulltext`), and once read from an abstract it is not read again by
+    itself when a text appears later: that re-read is asked for, at a stated price
+    (`_upgradable`, `reread_fulltext`).
+
+    "A text is stored" is asked of the stored CHUNKS (`has_fulltext_chunk`), never of the
+    `has_fulltext` flag. That flag is set by the enrichment pass as soon as Unpaywall
+    returns an open access LINK, and no text is stored with it: an article flagged that way
+    was selected on every run, read from its abstract, written back and selected again, an
+    unbounded loop paid every time.
+
+    `needs_extraction_sql` is its SQL twin, for the check made right before each paid call."""
     if int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS:
         return False
     return _would_need_extraction(row)
@@ -776,39 +1013,166 @@ def _needs_extraction(row: dict) -> bool:
 
 def _given_up(row: dict) -> bool:
     """The run would read this article, and has stopped trying: `_MAX_ATTEMPTS` failures.
-    Defined through `_would_need_extraction`, not through "holds no extraction": a paper read
-    from its abstract, whose re-read from the full text then failed three times, was in no
-    counter at all, neither pending nor given up (audit A5-07)."""
-    return int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS and _would_need_extraction(row)
+    Defined through `_would_need_extraction`, not through "holds no extraction": a paper whose
+    re-read (a newer version, a text cut under a smaller limit) then failed three times was in
+    no counter at all, neither pending nor given up (audit A5-07). Its attempts were spent
+    reading it, so its full text was settled then: the waiting gate does not apply."""
+    return (int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS
+            and _would_need_extraction({**row, "fulltext_settled": True}))
 
 
 def _would_need_extraction(row: dict) -> bool:
     """`_needs_extraction` without the attempts gate: what the run WOULD read if the article
-    had attempts left. The attempts gate is the only difference, so the two cannot drift."""
+    had attempts left. The attempts gate is the only difference, so the two cannot drift.
+
+    No longer "read from the abstract and a chunk is stored now": that was the automatic
+    re-read the owner stopped (Cost PR C). A row that does not say whether its full text is
+    settled (`fulltext_settled` absent) is taken as not settled: nothing is paid on a maybe."""
     has_chunk = bool(row.get("has_fulltext_chunk"))
     has_text = has_chunk or len((row.get("abstract") or "").strip()) >= _MIN_ABSTRACT_CHARS
     if not has_text:
         return False
+    settled = has_chunk or bool(row.get("fulltext_settled")) or not _fulltext_fetched_here(row)
     ex = row.get("extraction_json")
     if not isinstance(ex, dict):
-        return True
+        return settled
     if int(ex.get("v") or 0) < EXTRACTION_VERSION:
-        return True
-    if has_chunk and _cut_under_smaller_limit(ex):
-        return True
-    return ex.get("source") == "abstract" and has_chunk
+        return settled
+    return has_chunk and _cut_under_smaller_limit(ex)
+
+
+def _fulltext_fetched_here(row: dict) -> bool:
+    """Does the full-text step look for this article's text: its context is
+    FULLTEXT_PROJECT_CONTEXT (`rows_waiting_for_fulltext` takes no other). A row that does not
+    carry the column is taken as fetched. Pure."""
+    return row.get("project_context", FULLTEXT_PROJECT_CONTEXT) == FULLTEXT_PROJECT_CONTEXT
+
+
+def _waiting_for_fulltext(row: dict) -> bool:
+    """The run would read this article once its full text is settled, and it is not yet:
+    no chunk stored, and the full-text step has not tried, or has only failed in error fewer
+    than FULLTEXT_SETTLE_ERRORS times, errors spaced by FULLTEXT_ERROR_RETRY_S (the same
+    outage asked again at once does not count). It has something to read and attempts left.
+    Not pending: it waits, and the panel says why ("waiting for its full text", and for those
+    whose last attempt was an error, that it is asked again by itself after the delay:
+    `pipeline.follow_up_fulltext_errors`)."""
+    if int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS:
+        return False
+    if row.get("has_fulltext_chunk") or row.get("fulltext_settled"):
+        return False
+    if not _fulltext_fetched_here(row):
+        # Outside the context the full-text step fetches (`rows_waiting_for_fulltext`): no
+        # step would ever settle it, so it does not wait; it is read once, from its abstract
+        # (`fulltext_settled_sql` says the same in SQL).
+        return False
+    if len((row.get("abstract") or "").strip()) < _MIN_ABSTRACT_CHARS:
+        return False
+    ex = row.get("extraction_json")
+    return not isinstance(ex, dict) or int(ex.get("v") or 0) < EXTRACTION_VERSION
+
+
+def _upgradable(row: dict) -> bool:
+    """Read from its abstract, and a full text the extraction would READ is stored now: a run
+    reads it again ONLY when asked (`reread_fulltext`), at the price the panel states. Never by
+    itself, since that re-read was the automatic second call per paper. Not counted when a
+    run would read it anyway (`_needs_extraction`), nor once its attempts are spent.
+
+    "Would read" is `fulltext_readable` (`fulltext_readable_sql`), not the flag: a stored text
+    of FULLTEXT_READ_MIN_CHARS characters or fewer is not read as the full text
+    (`_article_text_info` reads the abstract), so counting it offered, at full-text price, a
+    re-read of the same abstract, and every click paid it again. A row without the column
+    falls back to the flag."""
+    ex = row.get("extraction_json")
+    readable = row.get("fulltext_readable", row.get("has_fulltext_chunk"))
+    return (isinstance(ex, dict) and ex.get("source") == "abstract" and bool(readable)
+            and int(row.get("extraction_attempts") or 0) < _MAX_ATTEMPTS and not _needs_extraction(row))
+
+
+def _json_int_sql(obj: str, key: str, default: int) -> str:
+    """`int(obj.get(key) or default)` in SQL, as `_would_need_extraction` reads it: a JSON
+    number truncated toward zero (0 falls back to `default`, being falsy), a string of
+    digits as its integer, anything else `default`. Pure."""
+    return (f"COALESCE(CASE jsonb_typeof({obj}->'{key}')"
+            f" WHEN 'number' THEN NULLIF(trunc(({obj}->>'{key}')::numeric), 0)::bigint"
+            f" WHEN 'string' THEN CASE WHEN {obj}->>'{key}' ~ '^\\s*[+-]?[0-9]+\\s*$'"
+            f" THEN btrim({obj}->>'{key}')::bigint END END, {int(default)})")
+
+
+def needs_extraction_sql(doc: str = "d") -> str:
+    """`_needs_extraction` in SQL, over the columns of `doc` (literature_document): the
+    check a run makes right before each paid call, in the statement that claims the article,
+    so that an article another run wrote meanwhile, or that settled into needing nothing,
+    gets no call. A parity test holds the two together over a matrix of row states, with and
+    without the admin panel's text limit. TRUE or FALSE, never NULL. Pure but for the limit in
+    force, read when the statement is built (`extraction_max_chars`, as
+    `_cut_under_smaller_limit` reads it): with the module's EXTRACTION_MAX_CHARS here, a limit
+    raised in the panel listed the cut papers for a re-read that every claim then refused as
+    no longer needed, run after run, and the panel said so."""
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND {extraction_text_sql(doc)}"
+            f" AND {_would_read_sql(doc, fulltext_settled_sql(doc))}, FALSE)")
+
+
+def _would_read_sql(doc: str, settled: str) -> str:
+    """The extraction-state half of `_would_need_extraction` in SQL, with `settled` the SQL
+    of "the full text's outcome is definitive" (the column's rule, or TRUE for a paper whose
+    attempts were spent reading it, `_given_up`). Pure but for the text limit in force."""
+    held = has_fulltext_chunk_sql(doc)
+    ex = f"{doc}.extraction_json"
+    version = _json_int_sql(ex, "v", 0)
+    cut_at = _json_int_sql(ex, "max_chars", _LEGACY_MAX_CHARS)
+    limit = int(extraction_max_chars())
+    return (f"(CASE WHEN jsonb_typeof({ex}) IS DISTINCT FROM 'object' THEN {settled}"
+            f" WHEN {version} < {EXTRACTION_VERSION} THEN {settled}"
+            f" ELSE {held} AND {ex}->'truncated' = 'true'::jsonb AND {cut_at} < {limit} END)")
+
+
+def given_up_sql(doc: str = "d") -> str:
+    """`_given_up` in SQL: the run would read this article and has stopped trying,
+    `_MAX_ATTEMPTS` failures, its full text taken as settled. TRUE or FALSE, never NULL.
+    Held to the Python by the agreement matrix of
+    tests/test_extraction_status_is_counted_in_sql.py."""
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) >= {_MAX_ATTEMPTS}"
+            f" AND {extraction_text_sql(doc)}"
+            f" AND {_would_read_sql(doc, 'TRUE')}, FALSE)")
+
+
+def waiting_for_fulltext_sql(doc: str = "d") -> str:
+    """`_waiting_for_fulltext` in SQL: attempts left, the full text's outcome not settled
+    (which also says the full-text step fetches it: another context is settled), an
+    abstract to read, and no extraction of the current version. TRUE or FALSE, never NULL."""
+    ex = f"{doc}.extraction_json"
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND NOT {fulltext_settled_sql(doc)}"
+            f" AND LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
+            f" AND (jsonb_typeof({ex}) IS DISTINCT FROM 'object'"
+            f" OR {_json_int_sql(ex, 'v', 0)} < {EXTRACTION_VERSION}), FALSE)")
+
+
+def upgradable_sql(doc: str = "d") -> str:
+    """`_upgradable` in SQL: read from its abstract, attempts left, not due anyway, and a
+    stored full text the extraction would READ (`fulltext_readable_sql`). The probe of the
+    chunks sits last, behind a CASE, so that it runs for the few rows that pass the rest;
+    asked in a statement of its own, never in the counts' scan. TRUE or FALSE, never NULL."""
+    ex = f"{doc}.extraction_json"
+    return (f"(CASE WHEN COALESCE(jsonb_typeof({ex}) = 'object' AND {ex}->>'source' = 'abstract'"
+            f" AND COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND {has_fulltext_chunk_sql(doc)}"
+            f" AND NOT {needs_extraction_sql(doc)}, FALSE)"
+            f" THEN {fulltext_readable_sql(doc)} ELSE FALSE END)")
 
 
 _ARTICLE_ROWS_SQL = f"""
-    SELECT d.id, d.title, d.abstract, d.doi, d.year, d.authors, d.has_fulltext, d.country,
+    SELECT d.id, d.title, d.abstract, d.doi, d.pmid, d.year, d.authors, d.has_fulltext, d.country,
+           d.fulltext_outcome, d.project_context,
            d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
+           COALESCE(d.extraction_timeouts, 0) AS extraction_timeouts,
            -- « On DÉTIENT le texte », qui n'est pas « un lien existe » : c'est la
            -- présence d'un morceau de texte intégral, la même question que se pose
            -- scenario_store.scenario_counts_sql.
-           EXISTS (SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id
-                      AND c.chunk_type IN ('fulltext_section', 'full_text'))
-               AS has_fulltext_chunk,
+           {has_fulltext_chunk_sql('d')} AS has_fulltext_chunk,
+           -- L'issue du texte intégral est-elle DÉFINITIVE ? La porte du « lire une fois ».
+           {fulltext_settled_sql('d')} AS fulltext_settled,
            {screening_status_sql('d', 'ars')} AS screening_status
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id
@@ -819,12 +1183,33 @@ _ARTICLE_ROWS_SQL = f"""
 
 def _relevant_rows(scenario_id: str) -> list[dict]:
     """EVERY relevant article of the scenario (above the threshold, or included by hand,
-    never the excluded): the same gate as the rest of the application."""
+    never the excluded): the same gate as the rest of the application. Each row says
+    whether its stored full text would be READ (`fulltext_readable`, `_mark_readable`)."""
     thr = _get_scenario_threshold(scenario_id)
     with engine.connect() as conn:
-        return [dict(r) for r in conn.execute(
+        rows = [dict(r) for r in conn.execute(
             text(_ARTICLE_ROWS_SQL.format(gate=relevant_gate_sql("d", "ars", ":thr"))),
             {"sid": scenario_id, "thr": thr}).mappings().all()]
+        _mark_readable(conn, rows)
+    return rows
+
+
+def _mark_readable(conn, rows: list[dict]) -> None:
+    """`fulltext_readable` on each row: would the extraction READ its stored full text
+    (`fulltext_readable_sql`). Asked, in one separate query, of the rows read from their
+    abstract that hold a chunk, the only ones a re-read is offered for; the flag answers for
+    the others. Never inside the row query: a probe of `document_chunk` per row there is what
+    killed its parallel plans (the flag's reason to exist)."""
+    ask = sorted({int(r["id"]) for r in rows if r.get("has_fulltext_chunk")
+                  and isinstance(r.get("extraction_json"), dict)
+                  and r["extraction_json"].get("source") == "abstract"})
+    readable: dict[int, bool] = {}
+    if ask:
+        readable = {int(i): bool(v) for i, v in conn.execute(text(
+            f"SELECT d.id, {fulltext_readable_sql('d')} FROM literature_document d"
+            " WHERE d.id = ANY(CAST(:ids AS bigint[]))"), {"ids": ask}).all()}
+    for r in rows:
+        r["fulltext_readable"] = readable.get(int(r["id"]), bool(r.get("has_fulltext_chunk")))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -832,39 +1217,366 @@ def _relevant_rows(scenario_id: str) -> list[dict]:
 # ─────────────────────────────────────────────────────────────────────────────
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("extraction", _jobs, lock=_jobs_lock)
 
 
 def _llm_client():
     """The LLM client, in one place that the tests replace. Metered under the pass's name:
-    a client built through a helper was metered under the helper's (audit A5-28)."""
+    a client built through a helper was metered under the helper's (audit A5-28). No SDK
+    retry (`_SDK_MAX_RETRIES`, the SDK's default is 2): a retried long answer is billed
+    again, out of sight of the meter."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction")
+    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction", max_retries=_SDK_MAX_RETRIES,
+                background=True)
 
 
 #: The per-job counters: `transient` failures cost no attempt, `skipped` articles were not
-#: tried because the job had paused (`paused` says why: the provider looked down).
-_JOB_COUNTS = ("total", "done", "failed", "transient", "skipped")
+#: tried because the job had paused (`paused` says why: the provider looked down). `calls`
+#: are the answers the provider returned and llm_usage meters, condensed retries included:
+#: divided by `done`, the calls paid per article. `stale`: no longer relevant or no longer
+#: needing a read when its turn came, so no call; `busy`: being read by another run, so no
+#: call either.
+_JOB_COUNTS = ("total", "done", "failed", "transient", "skipped", "stale", "busy", "calls")
+
+# ── One article, one call at a time; no call for an article that stopped needing it ──
+# A run took its list once and read it to the end. Two runs (two scenarios sharing an
+# article, a run and its relaunch) each paid for the shared articles; a run started before
+# a rescore or a threshold move kept paying for articles the new subset had dropped. About
+# 55 to 65% of the 36 hours of calls of the 28 October bill went to articles no scenario
+# counted as relevant afterwards.
+#
+# Right before each paid call, ONE statement claims the article (`extraction_claimed_at`,
+# `extraction_claimed_by`) only if no live run holds it, it is STILL in the scenario's
+# relevant subset at the threshold in force, it STILL needs the read, and the scenario's
+# scores answer its CURRENT scoring question (`scores_stale_sql`: a question saved on a
+# scored corpus rescores nothing, so until the next full score pass the subset is the old
+# question's); it returns the scenario's `corpus_moved_at` and that staleness in the same
+# round trip. No row claimed: no call, no charge.
+#: A claim older than this is taken over: twice the 600 s timeout of one call, plus margin.
+EXTRACTION_CLAIM_STALE_S = _env_int("EXTRACTION_CLAIM_STALE_S", 1800, 60)
+#: A move of the relevant subset during a run (`corpus_moved_at`: a rescore, a threshold, a
+#: screening exclusion, a manual addition, a living-review link) no longer stops the run:
+#: the claim already refuses, uncharged, an article that left the subset. When its list is
+#: read, the run lists the subset ONCE more and reads what it has not seen (an article that
+#: entered it, one whose full text settled meanwhile): a new generation, in the same job, so
+#: `running` never drops. A generation that claims nothing counts toward _MAX_GENERATIONS,
+#: one that reads something never does: stopping on each move left most of a scenario unread
+#: while a reviewer screened (20 exclusions ended the job), and saved nothing on the bill.
+_MAX_GENERATIONS = 20
+
+
+def _claimer_prefix() -> str:
+    """`host:pid`: a claim of this process starts with it (`_claim_article`)."""
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _claim_sql(mode: str, rerank: bool = False) -> str:
+    """The claim and its recheck, in one statement (see the block above). `mode`: `normal`
+    (`needs_extraction_sql`), `new_variables` (still the extraction that was listed, read
+    again for the variables it was never asked: `:seen`), or `reread_fulltext` (still read
+    from its abstract, a full text stored that the extraction would READ: more than
+    FULLTEXT_READ_MIN_CHARS characters, `fulltext_readable_sql`). `rerank`: the
+    cross-encoder is on, so its scores must answer the current question too. Pure."""
+    attempts = f"COALESCE(d.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+    still = {
+        "normal": needs_extraction_sql("d"),
+        "new_variables": f"{attempts} AND (d.extraction_json->>'extracted_at') IS NOT DISTINCT FROM CAST(:seen AS TEXT)",
+        "reread_fulltext": (f"{attempts} AND jsonb_typeof(d.extraction_json) = 'object'"
+                            f" AND d.extraction_json->>'source' = 'abstract'"
+                            f" AND {fulltext_readable_sql('d')}"),
+    }[mode]
+    gate = scenario_scope_sql("relevant", doc="d", link="ars", sid=":sid")
+    stale_scores = scores_stale_sql(":sid", rerank=rerank)
+    return f"""
+        WITH c AS (
+            UPDATE literature_document d
+               SET extraction_claimed_at = LOCALTIMESTAMP, extraction_claimed_by = :me
+             WHERE d.id = :id
+               AND (d.extraction_claimed_at IS NULL OR d.extraction_claimed_by = :me
+                    OR d.extraction_claimed_at < LOCALTIMESTAMP - make_interval(secs => :stale))
+               AND NOT {stale_scores}
+               AND EXISTS (SELECT 1 FROM article_scenarios ars
+                            WHERE ars.scenario_id = :sid AND ars.document_id = d.id AND {gate})
+               AND {still}
+            RETURNING d.id)
+        SELECT (SELECT id FROM c) AS claimed,
+               (SELECT ss.corpus_moved_at FROM scenario_settings ss WHERE ss.scenario_id = :sid) AS moved,
+               {stale_scores} AS scores_stale
+    """
+
+
+def _claim_article(scenario_id: str, row: dict, me: str, mode: str) -> dict[str, Any]:
+    """{"claimed": bool, "why": None | "stale" | "busy" | "scores_stale", "moved":
+    corpus_moved_at, "scores_stale": bool}. The row is claimed by `me` only if no live run
+    holds it, it is still relevant and still needs the read, and the scenario's scores answer
+    its current question (`_claim_sql`); otherwise `scores_stale` when they do not (the run
+    stops), `busy` when another live run holds it, `stale` when it stopped being relevant or
+    needing it. One statement, one round trip; a second, cheap one only to say which of the
+    last two refusals it was."""
+    params = {"id": int(row["id"]), "sid": scenario_id, "me": me, "stale": int(EXTRACTION_CLAIM_STALE_S),
+              "seen": (row.get("extraction_json") or {}).get("extracted_at")
+              if isinstance(row.get("extraction_json"), dict) else None}
+    with engine.begin() as conn:
+        got = conn.execute(text(_claim_sql(mode, rerank=cross_encoder_enabled())), params).mappings().first()
+        stale_scores = bool(got["scores_stale"])
+        if got["claimed"] is not None:
+            return {"claimed": True, "why": None, "moved": got["moved"], "scores_stale": stale_scores}
+        if stale_scores:
+            return {"claimed": False, "why": "scores_stale", "moved": got["moved"], "scores_stale": True}
+        busy = conn.execute(text(
+            "SELECT extraction_claimed_by IS NOT NULL AND extraction_claimed_by <> :me"
+            " AND extraction_claimed_at >= LOCALTIMESTAMP - make_interval(secs => :stale)"
+            " FROM literature_document WHERE id = :id"), params).scalar()
+    return {"claimed": False, "why": "busy" if busy else "stale", "moved": got["moved"], "scores_stale": False}
+
+
+def scores_stale_since(scenario_id: str):
+    """When the scoring question changed on this scenario's scored corpus, while no full score
+    pass has answered it yet (`scores_stale_sql`): the extraction pays for nothing until then.
+    None when the scores answer the current question. Never raises (read as current)."""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                f"SELECT {scores_stale_sql(':sid', rerank=cross_encoder_enabled())} AS stale, "
+                "(SELECT scores_stale_since FROM scenario_settings WHERE scenario_id = :sid) AS since"),
+                {"sid": scenario_id}).mappings().first()
+        if row and row["stale"]:
+            return row["since"] or datetime.now(timezone.utc).replace(tzinfo=None)
+        return None
+    except Exception as e:                                   # noqa: BLE001 - read as current
+        logger.warning(f"extraction {scenario_id}: scores staleness unreadable ({e})")
+        return None
+
+
+_RELEASE_SQL = ("extraction_claimed_at = CASE WHEN extraction_claimed_by = :me THEN NULL ELSE extraction_claimed_at END,"
+                " extraction_claimed_by = CASE WHEN extraction_claimed_by = :me THEN NULL ELSE extraction_claimed_by END")
+
+
+def _release(article_id: int, me: str) -> None:
+    """Give the claim back, if it is still ours. Never raises."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE literature_document SET extraction_claimed_at = NULL, extraction_claimed_by = NULL"
+                              " WHERE id = :id AND extraction_claimed_by = :me"), {"id": int(article_id), "me": me})
+    except Exception as e:                                   # noqa: BLE001 - the claim goes stale on its own
+        logger.warning(f"extraction claim {article_id}: not released ({e})")
+
+
+def _renew_claim(article_id: int, me: str) -> bool:
+    """Date the claim again, now, if it is still ours: True. False when another run holds it
+    (it outlived EXTRACTION_CLAIM_STALE_S and was taken over): the caller pays no further call
+    for that article. A failed write is not a lost claim (True, logged)."""
+    try:
+        with engine.begin() as conn:
+            n = conn.execute(text("UPDATE literature_document SET extraction_claimed_at = LOCALTIMESTAMP"
+                                  " WHERE id = :id AND extraction_claimed_by = :me"),
+                             {"id": int(article_id), "me": me}).rowcount
+        return bool(n)
+    except Exception as e:                                   # noqa: BLE001 - never blocks the call
+        logger.warning(f"extraction claim {article_id}: not renewed ({e})")
+        return True
+
+
+def release_claims_of_this_host() -> int:
+    """At startup: the claims an earlier process of THIS host left (a restart cut its calls).
+    Production runs one uvicorn worker, so no other live process of the host holds one;
+    with several, the stale window alone frees them. Never raises; returns how many."""
+    host, mine = f"{socket.gethostname()}:", f"{_claimer_prefix()}:"
+    try:
+        with engine.begin() as conn:
+            n = conn.execute(text(
+                "UPDATE literature_document SET extraction_claimed_at = NULL, extraction_claimed_by = NULL"
+                " WHERE extraction_claimed_at IS NOT NULL"
+                " AND left(extraction_claimed_by, length(:host)) = :host"
+                " AND left(extraction_claimed_by, length(:mine)) <> :mine"), {"host": host, "mine": mine}).rowcount
+        if n:
+            logger.info(f"extraction: {n} claims of an earlier process released")
+        return int(n or 0)
+    except Exception as e:                                   # noqa: BLE001 - never blocks startup
+        logger.warning(f"release_claims_of_this_host: {e}")
+        return 0
+
+
+def _corpus_moved(scenario_id: str):
+    try:
+        with engine.connect() as conn:
+            return corpus_moved_at(conn, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - read as unmoved
+        logger.warning(f"extraction {scenario_id}: corpus_moved_at unreadable ({e})")
+        return None
+
+
+def _run_rows(rows: list[dict], asked_now: list[str], new_variables: bool = False,
+              reread_fulltext: bool = False, only_ids=None) -> list[dict]:
+    """The rows a run reads, among the relevant ones. PURE.
+
+    `_needs_extraction` everywhere, which a waiting article does not pass. `new_variables`
+    and `reread_fulltext` are FALSE everywhere but on the endpoint that asks for them: the
+    pipeline must not start re-reading a corpus because a variable was added or because full
+    texts arrived. A re-read is a spend, and a spend is clicked, at a stated price.
+    `reread_fulltext` reads exactly the upgradable articles (`_upgradable`), nothing else.
+
+    `only_ids` (None: no restriction): a run started for these articles alone, by the
+    background follow-up of the full-text errors (`pipeline.follow_up_fulltext_errors`),
+    which reads what its own fetch settled and nothing else. Nobody clicked, so nothing else
+    is spent: a version move or a larger text limit still waits for a pipeline or a click."""
+    if only_ids is not None:
+        keep = {int(i) for i in only_ids}
+        rows = [r for r in rows if int(r["id"]) in keep]
+    if reread_fulltext:
+        return [r for r in rows if _upgradable(r)]
+    return [r for r in rows
+            if _needs_extraction(r) or (new_variables
+                                        and int(r.get("extraction_attempts") or 0) < _MAX_ATTEMPTS
+                                        and _missing_variables(r.get("extraction_json"), asked_now))]
+
+
+#: The timeouts of a call: the SDK's, and the httpx ones it wraps (`__cause__`).
+_TIMEOUT_CLASSES = frozenset({"APITimeoutError", "TimeoutException", "ReadTimeout", "TimeoutError"})
+#: A timeout before the request was sent whole: nothing was generated, nothing billed.
+_UNSENT_TIMEOUT_CLASSES = frozenset({"ConnectTimeout", "PoolTimeout", "WriteTimeout", "ConnectError"})
+#: A call that ran this share of _LLM_TIMEOUT_S before its timeout was waiting for an answer.
+_BILLED_TIMEOUT_SHARE = 0.9
+
+
+def _cause_chain(exc: BaseException) -> list[BaseException]:
+    out: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and cur not in out and len(out) < 8:
+        out.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return out
+
+
+def _is_timeout(exc: BaseException, elapsed_s: float | None = None) -> bool:
+    """A BILLED timeout: the request was sent and the answer was being written when the time
+    ran out, so the provider charges it. A read timeout (`ReadTimeout`, as the cause the SDK
+    keeps under its `APITimeoutError`), or a timeout of any kind after a call that ran at
+    least _BILLED_TIMEOUT_SHARE of _LLM_TIMEOUT_S (`elapsed_s`) when the cause is lost.
+
+    Never a connect, pool or write timeout (the SDK raises `APITimeoutError` for those too:
+    nothing reached the model), a 408, nor a message that merely says "timeout" (a gateway's
+    504 page, a proxy's connection timeout): an outage is not the article's fault, it is
+    counted by the run's ProviderWatch and costs the article nothing. A DNS or proxy outage
+    during two runs gave up the head of the queue, and the panel said it was paid. Pure."""
+    chain = _cause_chain(exc)
+    names = {c.__name__ for e in chain for c in type(e).__mro__}
+    if names & _UNSENT_TIMEOUT_CLASSES:
+        return False
+    if "ReadTimeout" in names:
+        return True
+    return bool(names & _TIMEOUT_CLASSES) and elapsed_s is not None \
+        and float(elapsed_s) >= _BILLED_TIMEOUT_SHARE * _LLM_TIMEOUT_S
+
+
+def _billed_failure(exc: BaseException) -> bool:
+    """A call that failed AFTER the provider billed it: a provider error (Claude's,
+    `LLMProviderError`) that carries what the API had counted when it failed (`usage`) or the
+    output received before it did (`streamed_chars`): a stream cut by an overload or a dropped
+    connection, which claude_provider raises with what it cost. Transient, so never an attempt;
+    but billed, so counted like a billed timeout (`_charge_timeout`): read as a plain outage, the
+    same article was paid again at every run, without bound. An OpenAI extraction call is never
+    streamed, so its only billed failure is the read timeout (`_is_timeout`). Pure."""
+    if not isinstance(exc, LLMProviderError):
+        return False
+    try:
+        chars = int(getattr(exc, "streamed_chars", 0) or 0)
+    except (TypeError, ValueError):
+        chars = 0
+    return getattr(exc, "usage", None) is not None or chars > 0
+
+
+def _charge_timeout(article_id: int, me: str, error: str | None = None) -> bool:
+    """One more timeout for this article (`extraction_timeouts`), and its attempts spent at
+    once from the _MAX_TIMEOUTS-th in a row; the claim given back in the same statement, and
+    `error` (`failure_text`) recorded as the reason of its last failure. True when written.
+    Never raises."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"""
+                UPDATE literature_document
+                SET extraction_timeouts = COALESCE(extraction_timeouts, 0) + 1,
+                    extraction_attempts = CASE WHEN COALESCE(extraction_timeouts, 0) + 1 >= {_MAX_TIMEOUTS}
+                                               THEN GREATEST(COALESCE(extraction_attempts, 0), {_MAX_ATTEMPTS})
+                                               ELSE extraction_attempts END,
+                    extraction_error = COALESCE(CAST(:err AS TEXT), extraction_error),
+                    {_RELEASE_SQL}
+                WHERE id = :id
+            """), {"id": int(article_id), "me": me, "err": error})
+        return True
+    except Exception as e:                                   # noqa: BLE001 - the claim goes stale on its own
+        logger.warning(f"extraction timeouts {article_id}: {e}")
+        return False
+
+
+#: Why an article's last call failed: the first word of `extraction_error`, in the order the
+#: panel lists them (`failure_kind`). A count was all the panel had ("3 failed"), and a
+#: reviewer could not tell a paper the model declined from an outage that will pass.
+FAILURE_KINDS = ("timeout", "cut_off", "unavailable", "declined", "cut_twice", "unreadable", "error")
+
+
+def failure_kind(exc: BaseException, elapsed_s: float | None = None) -> str:
+    """The kind of a failed extraction call (`FAILURE_KINDS`). Pure.
+
+    `timeout`: a billed read timeout (`_is_timeout`); `cut_off`: a Claude call cut after it was
+    billed (`_billed_failure`); `unavailable`: any other transient failure, the provider did
+    not answer (an outage, an overload, a 5xx); `declined`: the model declined the request (a
+    refusal no fallback recovered); `cut_twice`: the answer cut at its ceiling, plain and
+    condensed; `unreadable`: an answer that was no JSON object of the expected shape;
+    `error`: anything else."""
+    if isinstance(exc, ExtractionCutTwice):
+        return "cut_twice"
+    if isinstance(exc, LLMProviderDeclined):
+        return "declined"
+    if is_transient_llm_error(exc):
+        if _is_timeout(exc, elapsed_s):
+            return "timeout"
+        return "cut_off" if _billed_failure(exc) else "unavailable"
+    if isinstance(exc, (ValueError, LLMTruncated)):          # json.JSONDecodeError is a ValueError
+        return "unreadable"
+    return "error"
+
+
+def failure_text(exc: BaseException, elapsed_s: float | None = None) -> str:
+    """`kind: message`, what `extraction_error` stores: the kind first, so a count splits on
+    it in SQL, and the provider's words, redacted (they can quote a URL, so a key) and cut."""
+    return f"{failure_kind(exc, elapsed_s)}: {redact_keys(str(exc))[:240]}"
+
+
+def _note_failure(article_id: int, error: str) -> None:
+    """Record why the article's last call failed, nothing else (a failure that costs no
+    attempt). Never raises."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE literature_document SET extraction_error = :err WHERE id = :id"),
+                         {"id": int(article_id), "err": error})
+    except Exception as e:                                   # noqa: BLE001 - a reason, never blocking
+        logger.warning(f"extraction error {article_id}: not recorded ({e})")
 
 
 def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: int = 0,
-                      new_variables: bool = False) -> dict[str, int]:
-    _asked_now = asked_variable_keys(get_codebook(scenario_id)["nodes"])
-    rows = [r for r in _relevant_rows(scenario_id)
-            # `new_variables` est FAUX partout sauf sur l'endpoint qui le demande : le
-            # pipeline ne doit pas se mettre à relire un corpus parce qu'une variable a
-            # été ajoutée. Ajouter une variable est une dépense, et une dépense se clique.
-            if _needs_extraction(r) or (new_variables
-                                        and int(r.get("extraction_attempts") or 0) < _MAX_ATTEMPTS
-                                        and _missing_variables(r.get("extraction_json"), _asked_now))]
-    cap = int(max_articles or EXTRACTION_MAX_ARTICLES or 0)
-    if cap > 0:
-        rows = rows[:cap]
-    with _jobs_lock:
-        _jobs[scenario_id].update({**{k: 0 for k in _JOB_COUNTS}, "total": len(rows), "paused": None,
-                                   "paused_at": None})
-    if not rows:
-        return {"total": 0, "done": 0, "failed": 0}
-    client = _llm_client()
+                      new_variables: bool = False, reread_fulltext: bool = False,
+                      only_ids=None) -> dict[str, int]:
+    """Read every relevant article that needs it (or, with `only_ids`, those of them alone:
+    `_run_rows`), once, with at most one paid call in
+    flight per article across runs and scenarios (`_claim_article`), and no call for an article
+    that stopped being relevant or needing it: the claim re-checks, right before each call,
+    that the article is still in the relevant subset at the threshold in force and still
+    needs the read, so a move of the subset during the run (a rescore, a threshold, a
+    screening exclusion) costs nothing and stops nothing.
+
+    When its list is read, the run lists the subset ONCE more and reads what it has not seen:
+    an article that entered the subset meanwhile, or whose full text settled meanwhile (the
+    pipeline's full-text step settling a newcomer while this run reads). Each such listing is
+    a generation of the same job. The run ends when a listing finds nothing new; a generation
+    that claims nothing counts toward _MAX_GENERATIONS (`stopped: corpus_kept_moving`), one
+    that reads something never does.
+
+    An article is tried at most ONCE per job, whatever its outcome (`tried`); one another run
+    held (`busy`) is not listed again either, and one refused as no longer relevant is listed
+    again only once the subset has moved since. And when the scoring question changed on the
+    scored corpus (`scores_stale_sql`), the run stops (`stopped: scores_stale`): until a full
+    score pass answers the new question, the relevant subset is the old question's."""
     # Le codebook du scénario ne faisait que STEERER le nom des groupes : un relecteur
     # pouvait ajouter « niveau de biosécurité » et ne rien voir changer, parce que rien ne
     # le DEMANDAIT. Le registre demande maintenant ses variables par leur nom, et chaque
@@ -872,60 +1584,204 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
     # qu'ajouter une variable soit un travail qu'on peut compter et qu'en retirer une ne
     # coûte rien.
     _nodes = get_codebook(scenario_id)["nodes"]
-    system = (_EXTRACTION_SYSTEM + vocabulary_prompt(_nodes) + asked_variables_prompt(_nodes))
+    # ONE codebook block (`codebook_prompt`): the vocabulary and the asked variables said the
+    # same group names twice, in overlapping forms, on every call.
+    system = _EXTRACTION_SYSTEM + codebook_prompt(_nodes)
     asked_now = asked_variable_keys(_nodes)
+    cap = int(max_articles or EXTRACTION_MAX_ARTICLES or 0)
+    me = f"{_claimer_prefix()}:{uuid.uuid4().hex[:12]}"
     # An outage is not the article's fault. A refused call (the switch, the budget), a quota,
     # a timeout or a 5xx used to count as one of the article's three attempts, so one bad
     # night gave up the whole queue; now they cost nothing, and when the provider looks down
     # the job stops instead of failing through every article left.
     watch = ProviderWatch(cooldown=_openai_pause_reason)
-
-    def _work(row: dict) -> str:
-        if watch.stopped():
-            return "skipped"
-        try:
-            with engine.connect() as conn:
-                info = _article_text_info(conn, row)
-            result = extract_article(client, row, info["text"], info["source"], info["truncated"],
-                                     disease_hint, system, text_info=info)
-            # Ce qui a été DEMANDÉ à cet article, pour que l'ajout d'une variable sache
-            # quels articles ne l'ont jamais été. Écrit par le job, pas par le parseur :
-            # c'est une propriété de l'appel, pas de la réponse du modèle.
-            result["vars_asked"] = asked_now
-            watch.success()
-            with engine.begin() as conn:
-                conn.execute(text("""
-                    UPDATE literature_document
-                    SET extraction_json = CAST(:j AS jsonb), extraction_at = now(),
-                        extraction_attempts = 0
-                    WHERE id = :id
-                """), {"j": json.dumps(result, ensure_ascii=False), "id": row["id"]})
-            return "done"
-        except Exception as e:                               # noqa: BLE001 - one article never stops the run
-            if is_transient_llm_error(e):
-                watch.failure(e)
-                _pause_after_llm_error(e)
-                logger.warning(f"extraction article {row.get('id')}: {e} (transient: no attempt charged)")
-                return "transient"
-            watch.success()                                  # the provider answered; the article failed
-            logger.warning(f"extraction article {row.get('id')}: {e}")
-            # Cut twice (plain, then condensed): the paper does not fit, and asking again
-            # gives the same two cuts. Its attempts are spent at once (audit A5-06).
-            _charge = ("GREATEST(COALESCE(extraction_attempts, 0) + 1, :max)"
-                       if isinstance(e, ExtractionCutTwice) else "COALESCE(extraction_attempts, 0) + 1")
-            try:
-                with engine.begin() as conn:
-                    conn.execute(text(f"UPDATE literature_document SET extraction_attempts = {_charge} "
-                                      "WHERE id = :id"), {"id": row["id"], "max": _MAX_ATTEMPTS})
-            except Exception as e2:                          # noqa: BLE001
-                logger.warning(f"extraction attempts {row.get('id')}: {e2}")
-            return "failed"
-
-    with ThreadPoolExecutor(max_workers=extraction_workers()) as ex:
-        for outcome in ex.map(_work, rows):
-            with _jobs_lock:
-                _jobs[scenario_id][outcome] += 1
     with _jobs_lock:
+        _jobs[scenario_id].update({**{k: 0 for k in _JOB_COUNTS}, "paused": None, "paused_at": None,
+                                   "stopped": None, "generation": 0})
+    clients: list = []
+    claimed = [0]
+    # The articles this job has called, whatever came of it, and those another live run held
+    # when their turn came: never listed again by a later generation of the same job. The
+    # ones refused as no longer relevant (or no longer needing the read), with the subset's
+    # mark at that moment: listed again only once the subset has moved since (they may have
+    # come back), so a listing that disagrees with the claim cannot spin.
+    tried: set[int] = set()
+    busy: set[int] = set()
+    stale_at: dict[int, Any] = {}
+    stale_scores = threading.Event()
+
+    def _count(key: str, n: int = 1) -> None:
+        with _jobs_lock:
+            _jobs[scenario_id][key] = int(_jobs[scenario_id].get(key) or 0) + n
+
+    def _cancelled() -> bool:
+        # Asked to stop (`stop_extraction`): no further claim, the calls in flight end.
+        with _jobs_lock:
+            return bool(_jobs[scenario_id].get("cancel"))
+
+    def _listable(r: dict, moved_now) -> bool:
+        i = int(r["id"])
+        if i in tried or i in busy:
+            return False
+        return i not in stale_at or stale_at[i] != moved_now
+
+    generation, idle = 0, 0
+    while True:
+        if _cancelled():
+            break
+        if scores_stale_since(scenario_id) is not None:
+            stale_scores.set()
+            break
+        moved_now = _corpus_moved(scenario_id)
+        rows = [r for r in _run_rows(_relevant_rows(scenario_id), asked_now, new_variables, reread_fulltext,
+                                     only_ids)
+                if _listable(r, moved_now)]
+        if cap > 0:
+            rows = rows[:max(0, cap - claimed[0])]
+        if not rows:
+            break
+        generation += 1
+        with _jobs_lock:
+            job = _jobs[scenario_id]
+            job["generation"] = generation
+            job["total"] = int(job.get("done") or 0) + int(job.get("failed") or 0) + len(rows)
+        if generation > 1:
+            logger.info(f"extraction {scenario_id}: generation {generation}, {len(rows)} articles the "
+                        f"last listing had not seen")
+        if not clients:
+            clients.append(_llm_client())
+        client = clients[0]
+        claimed_before = claimed[0]
+
+        def _work(row: dict, client=client) -> str:
+            if watch.stopped() or _cancelled():
+                return "skipped"
+            if stale_scores.is_set():
+                return "deferred"                            # left to a run after the rescore
+            mode = ("reread_fulltext" if reread_fulltext
+                    else "normal" if _needs_extraction(row) else "new_variables")
+            try:
+                got = _claim_article(scenario_id, row, me, mode)
+            except Exception as e:                           # noqa: BLE001 - no claim, no call
+                logger.warning(f"extraction article {row.get('id')}: claim failed ({e})")
+                return "deferred"
+            if got.get("scores_stale"):
+                # The scoring question changed: the subset is the old question's until the
+                # corpus is scored again. No call; the run stops after its calls in flight.
+                stale_scores.set()
+                if got["claimed"]:
+                    _release(row["id"], me)
+                return "deferred"
+            if not got["claimed"]:
+                with _jobs_lock:
+                    if got["why"] == "busy":
+                        busy.add(int(row["id"]))
+                    else:
+                        stale_at[int(row["id"])] = got.get("moved")
+                return got["why"]
+            with _jobs_lock:
+                claimed[0] += 1
+                tried.add(int(row["id"]))
+            held = True
+            t0 = time.monotonic()
+            try:
+                with engine.connect() as conn:
+                    info = _article_text_info(conn, row)
+                if reread_fulltext and info["source"] != "fulltext":
+                    # Asked to read it again from its full text, and the stored text is not one
+                    # the extraction reads (FULLTEXT_READ_MIN_CHARS): the same abstract again,
+                    # never paid for.
+                    return "stale"
+                t0 = time.monotonic()
+                result = extract_article(client, row, info["text"], info["source"], info["truncated"],
+                                         disease_hint, system, text_info=info, on_answer=lambda: _count("calls"),
+                                         before_retry=lambda: _renew_claim(row["id"], me))
+                # Ce qui a été DEMANDÉ à cet article, pour que l'ajout d'une variable sache
+                # quels articles ne l'ont jamais été. Écrit par le job, pas par le parseur :
+                # c'est une propriété de l'appel, pas de la réponse du modèle.
+                result["vars_asked"] = asked_now
+                watch.success()
+                with engine.begin() as conn:
+                    conn.execute(text(f"""
+                        UPDATE literature_document
+                        SET extraction_json = CAST(:j AS jsonb), extraction_at = now(),
+                            extraction_attempts = 0, extraction_timeouts = 0, extraction_error = NULL,
+                            {_RELEASE_SQL}
+                        WHERE id = :id
+                    """), {"j": json.dumps(result, ensure_ascii=False), "id": row["id"], "me": me})
+                held = False
+                return "done"
+            except Exception as e:                           # noqa: BLE001 - one article never stops the run
+                if isinstance(e, ExtractionClaimLost):
+                    # Another run holds it now and reads it: no second call here, nothing
+                    # charged, and the claim is not ours to give back.
+                    held = False
+                    with _jobs_lock:
+                        busy.add(int(row["id"]))
+                    logger.warning(f"{e}; left to the run that holds it")
+                    return "busy"
+                elapsed = time.monotonic() - t0
+                if is_transient_llm_error(e):
+                    watch.failure(e)
+                    _pause_after_llm_error(e)
+                    if _is_timeout(e, elapsed) or _billed_failure(e):
+                        # A read timeout: the answer was being written, and it is billed; or a
+                        # Claude call cut after it was billed (`_billed_failure`). No attempt
+                        # charged: counted apart, and _MAX_TIMEOUTS in a row spend the attempts
+                        # at once (the panel's "given up").
+                        held = not _charge_timeout(row["id"], me, failure_text(e, elapsed))
+                        logger.warning(f"extraction article {row.get('id')}: {e} (billed failure counted, "
+                                       f"no attempt charged)")
+                        return "transient"
+                    if not isinstance(e, LLMCallBlocked):
+                        # A call refused HERE (the ceiling, the brake) says nothing of the paper:
+                        # the run stops and its request resumes; no reason is written on it.
+                        _note_failure(row["id"], failure_text(e, elapsed))
+                    logger.warning(f"extraction article {row.get('id')}: {e} (transient: no attempt charged)")
+                    return "transient"
+                watch.success()                              # the provider answered; the article failed
+                logger.warning(f"extraction article {row.get('id')}: {e}")
+                # Cut twice (plain, then condensed): the paper does not fit, and asking again
+                # gives the same two cuts. Its attempts are spent at once (audit A5-06).
+                _charge = ("GREATEST(COALESCE(extraction_attempts, 0) + 1, :max)"
+                           if isinstance(e, ExtractionCutTwice) else "COALESCE(extraction_attempts, 0) + 1")
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(f"UPDATE literature_document SET extraction_attempts = {_charge}, "
+                                          f"extraction_error = :err, {_RELEASE_SQL} WHERE id = :id"),
+                                     {"id": row["id"], "max": _MAX_ATTEMPTS, "me": me,
+                                      "err": failure_text(e, elapsed)})
+                    held = False
+                except Exception as e2:                      # noqa: BLE001
+                    logger.warning(f"extraction attempts {row.get('id')}: {e2}")
+                return "failed"
+            finally:
+                if held:
+                    _release(row["id"], me)
+
+        with ThreadPoolExecutor(max_workers=extraction_workers()) as ex:
+            for outcome in ex.map(_work, rows):
+                if outcome != "deferred":
+                    _count(outcome)
+        if watch.stopped() or stale_scores.is_set() or _cancelled():
+            break
+        if claimed[0] == claimed_before:
+            # Nothing of this listing could be claimed (no longer relevant, held elsewhere):
+            # what is left is listed again only after another move of the subset.
+            idle += 1
+            if idle >= _MAX_GENERATIONS:
+                with _jobs_lock:
+                    _jobs[scenario_id]["stopped"] = "corpus_kept_moving"
+                logger.warning(f"extraction {scenario_id}: {idle} listings in which nothing could be "
+                               f"claimed; the rest is left to the next run")
+                break
+    with _jobs_lock:
+        if _jobs[scenario_id].get("cancel"):
+            _jobs[scenario_id]["stopped"] = "cancelled"
+        if stale_scores.is_set():
+            _jobs[scenario_id]["stopped"] = "scores_stale"
+            logger.warning(f"extraction {scenario_id}: the scoring question changed and the corpus "
+                           f"is not scored on it yet; the rest is left to a run after the rescore")
         if watch.reason:
             # `paused_at`: when the job was stopped, not when its calls in flight drained. The
             # pipeline that waits for it dates its own wait from it (pipeline._step_record).
@@ -954,6 +1810,16 @@ def _mark_extraction(scenario_id: str, moment: str) -> None:
         logger.warning(f"extraction mark {moment} {scenario_id}: {e}")
 
 
+def note_extraction_step(scenario_id: str) -> None:
+    """An extraction step that found nothing to read yet, every relevant article waiting for
+    its full text: dated as a pass that started and ended (`extraction_started_at`,
+    `extraction_finished_at`), so that the background follow-up of the full-text errors
+    (`pipeline.follow_up_fulltext_errors`, which only starts an extraction where one has been
+    asked) reads those articles once their text is settled. Never raises."""
+    _mark_extraction(scenario_id, "start")
+    _mark_extraction(scenario_id, "finish")
+
+
 def _extraction_marks(scenario_id: str) -> tuple:
     """(started_at, finished_at) du dernier passage, ou (None, None)."""
     try:
@@ -967,40 +1833,464 @@ def _extraction_marks(scenario_id: str) -> tuple:
         return (None, None)
 
 
+def _fetch_waiting_fulltexts(scenario_id: str) -> dict[str, int]:
+    """Before a run started by hand: download the full text of EXACTLY the relevant articles
+    the panel says wait for it (`_waiting_for_fulltext`, the rule `n_waiting_fulltext`
+    counts), looked for recently or not, until each outcome is settled
+    (`pipeline.settle_waiting_fulltexts`: an error is asked again at once), so that they are
+    read ONCE, in this run, from their text or from their abstract. The button promised
+    "Fetch the {n} waiting full texts" and skipped, for six hours, those whose one attempt
+    had ended in an error. The pipeline does not ask for it: its full-text step settles its
+    own. Never blocks the run."""
+    try:
+        from .pipeline import settle_waiting_fulltexts  # lazy: pipeline imports this module's neighbours
+        ids = [int(r["id"]) for r in _relevant_rows(scenario_id) if _waiting_for_fulltext(r)]
+        if not ids:
+            return {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
+
+        def _progress(done: int, total: int, _failed: int) -> None:
+            with _jobs_lock:
+                _jobs[scenario_id].update({"phase": "fulltext", "fulltext_done": done, "fulltext_total": total})
+        with _jobs_lock:
+            _jobs[scenario_id].update({"phase": "fulltext", "fulltext_done": 0, "fulltext_total": len(ids)})
+        return settle_waiting_fulltexts(scenario_id, ids=ids, progress=_progress)
+    except Exception as e:                                   # noqa: BLE001 - the run reads what it can
+        logger.warning(f"extraction {scenario_id}: full texts before the run: {e}")
+        return {"total": 0, "fetched": 0, "failed": 0, "errors": 1, "passes": 0}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A request is carried to its end
+# ─────────────────────────────────────────────────────────────────────────────
+# A run lived in memory and ended for good at the first thing that stopped it: the daily cost
+# ceiling, a streak of provider failures (`ProviderWatch`), an API restart (every merge to main
+# deploys), or its list read to the end with some papers failed or held by another run (each is
+# called once per job, the cost rule above). What was left stayed pending until someone clicked
+# again: "it leaves out some articles and only retrieves them after I ask again" (ISS, November
+# 2026). A request someone made (the button) is now written on the scenario
+# (`scenario_settings.extraction_request`) and carried to its end. When a job ends with articles
+# left, the record says why (`stop`), how many (`remaining`) and when it resumes (`resume_at`),
+# and the background worker starts it again then (`resume_requested_extractions`): after
+# midnight in Geneva for the ceiling, once the brake is released, after a wait doubled at each
+# resume that extracted nothing for failures and outages, about a minute after a restart. A
+# resume pays only what is left, under the same rules: one call per article and job, attempts
+# and timeouts counted on the article, so a paper that keeps failing is given up after three
+# attempts, with its reason (`extraction_error`). The record goes when nothing is left or when
+# someone stops it (`stop_extraction`); it stays, `gave_up`, after EXTRACTION_MAX_RESUMES
+# resumes in a row that extracted nothing, until the next click.
+
+#: How often the background worker looks for requests to resume (its cycle is 30 s).
+EXTRACTION_RESUME_EVERY_S = 60
+#: The wait before a resume after failures or an outage, doubled at each resume that extracted
+#: nothing, up to EXTRACTION_RESUME_MAX_WAIT_S.
+EXTRACTION_RESUME_WAIT_S = 300
+EXTRACTION_RESUME_MAX_WAIT_S = 6 * 3600
+#: Resumes in a row that extract nothing after which a request stops resuming by itself.
+EXTRACTION_MAX_RESUMES = 5
+#: Why a job stopped with articles left (`stop` of the record), which decides when it resumes.
+REQUEST_STOPS = ("ceiling", "brake", "provider", "scores_stale", "error", "corpus_moved", "failures")
+#: The stops that are not the request's own failures: they lift by themselves, and never make
+#: it give up.
+_STOPS_THAT_LIFT = ("ceiling", "brake", "scores_stale")
+_REQUEST_KEYS = ("disease_hint", "new_variables", "reread_fulltext", "fetch_first")
+#: The first look waits a period after the start: the claims of the process a restart cut are
+#: released in the background meanwhile (`release_claims_of_this_host`).
+_resume_last = [time.time()]
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _request_when(value: Any) -> datetime | None:
+    """A date of the record (ISO), aware (UTC when it names no zone), or None. Pure."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _persistable(request: dict) -> bool:
+    """Is this request carried to its end? Not a run capped by hand or by EXTRACTION_MAX_ARTICLES
+    (an operator's fallback for a day the budget must be held: resuming it batch after batch
+    would lift the cap), nor one restricted to some articles (`only_ids`, the background
+    follow-up of the full-text errors, which nobody clicked). Pure."""
+    return (not int(request.get("max_articles") or 0) and not int(EXTRACTION_MAX_ARTICLES or 0)
+            and request.get("only_ids") is None)
+
+
+def _stop_of(paused: str | None = None, stopped: str | None = None, error: str | None = None) -> str:
+    """The `stop` of a job that left articles (`REQUEST_STOPS`), from its pause reason, its
+    stop and its error. Pure."""
+    if paused:
+        if is_cost_ceiling_reason(paused):
+            return "ceiling"
+        if is_admin_pause_reason(paused):
+            return "brake"
+        return "provider"
+    if stopped == "scores_stale":
+        return "scores_stale"
+    if error:
+        return "error"
+    if stopped == "corpus_kept_moving":
+        return "corpus_moved"
+    return "failures"
+
+
+def _resume_at(stop: str | None, resumes: int, now: datetime | None = None) -> str | None:
+    """When a request stopped by `stop` resumes by itself (ISO), or None for "at the next
+    look": the ceiling at the reset of the budget's day (midnight in Geneva); the brake and a
+    stale scoring question at every look (the start refuses them at no cost until they lift);
+    anything else after EXTRACTION_RESUME_WAIT_S, doubled per resume that extracted nothing.
+    Pure but for the clock."""
+    now = now or _now_utc()
+    if stop == "ceiling":
+        try:
+            return budget_resets_at(now).isoformat()
+        except Exception:                                    # noqa: BLE001 - never blocking
+            return (now + timedelta(hours=1)).isoformat()
+    if stop is None or stop in ("brake", "scores_stale"):
+        return None
+    wait = min(EXTRACTION_RESUME_WAIT_S * (2 ** min(max(0, int(resumes)), 16)), EXTRACTION_RESUME_MAX_WAIT_S)
+    return (now + timedelta(seconds=wait)).isoformat()
+
+
+def _load_request(scenario_id: str) -> dict | None:
+    """The scenario's unfinished request (`extraction_request`), or None. Never raises."""
+    try:
+        with engine.connect() as conn:
+            rec = conn.execute(text("SELECT extraction_request FROM scenario_settings WHERE scenario_id = :sid"),
+                               {"sid": scenario_id}).scalar()
+        return rec if isinstance(rec, dict) else None
+    except Exception as e:                                   # noqa: BLE001 - read as none
+        logger.warning(f"extraction request {scenario_id}: unreadable ({e})")
+        return None
+
+
+def _store_request(scenario_id: str, rec: dict | None) -> None:
+    """Write the record, or clear it (None). Never raises."""
+    try:
+        with engine.begin() as conn:
+            if rec is None:
+                conn.execute(text("UPDATE scenario_settings SET extraction_request = NULL WHERE scenario_id = :sid"),
+                             {"sid": scenario_id})
+            else:
+                conn.execute(text(
+                    "INSERT INTO scenario_settings (scenario_id, extraction_request) VALUES (:sid, CAST(:j AS jsonb)) "
+                    "ON CONFLICT (scenario_id) DO UPDATE SET extraction_request = EXCLUDED.extraction_request"),
+                    {"sid": scenario_id, "j": json.dumps(rec, ensure_ascii=False, default=str)})
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"extraction request {scenario_id}: not written ({e})")
+
+
+def _record_request(scenario_id: str, request: dict, mode: str, stop: str | None = None,
+                    reason: str | None = None) -> dict:
+    """Write the request and the outcome of its start. `mode`: `new` (someone asked: a fresh
+    record, no resume counted, a request that had given up starts over), `resume` (the
+    worker started it again: one more resume when a run did start) or `pipeline` (the
+    pipeline's extraction step: a request of its own, `by` the pipeline, unless the scenario
+    has one already, which stands as it is, what it asks included). `stop`: None for a run
+    started or queued on the one running, else why none could start (the ceiling, the brake,
+    an outage, a stale scoring question)."""
+    before = _load_request(scenario_id) if mode in ("resume", "pipeline") else None
+    rec = before or {"requested_at": _now_utc().isoformat(), **({"by": "pipeline"} if mode == "pipeline" else {})}
+    resumes = int(rec.get("resumes") or 0) if mode in ("resume", "pipeline") else 0
+    if mode == "resume" and stop is None:
+        resumes += 1
+    if not (mode == "pipeline" and before):
+        rec["req"] = {k: request.get(k) for k in _REQUEST_KEYS}
+    rec.update({"resumes": resumes, "stop": stop,
+                "reason": str(reason)[:300] if reason else None, "gave_up": False,
+                "resume_at": _resume_at(stop, resumes)})
+    _store_request(scenario_id, rec)
+    return rec
+
+
+def _remaining(scenario_id: str, req: dict) -> int:
+    """What a run of this request would read now: the panel's `n_pending` (its SQL twin is
+    held to `_needs_extraction`), `n_upgradable` for a re-read from the full text, and for new
+    variables the job's own listing (`_run_rows`). Raises on a database error."""
+    if req.get("new_variables"):
+        asked = asked_variable_keys(get_codebook(scenario_id)["nodes"])
+        return len(_run_rows(_relevant_rows(scenario_id), asked, new_variables=True))
+    c = extraction_counts(scenario_id)
+    return int(c["n_upgradable"] if req.get("reread_fulltext") else c["n_pending"])
+
+
+def _settle_request(scenario_id: str, done: int) -> None:
+    """At the end of a job (all its passes), what becomes of the scenario's request: cleared
+    when nothing is left for it to read, or when the job was stopped (`stop_extraction`);
+    otherwise kept, with why the job stopped (`stop`, `reason`), what is left (`remaining`) and
+    when it resumes (`resume_at`). A job that extracted something (`done`) resets the count of
+    resumes; after EXTRACTION_MAX_RESUMES resumes that extracted nothing the request gives up
+    (`gave_up`), unless the ceiling, the brake or a stale scoring question stopped it: those are
+    not its failures, and lift by themselves. Called while the job still counts as running, so
+    no resume races it. Never raises."""
+    try:
+        rec = _load_request(scenario_id)
+        if rec is None:
+            return
+        with _jobs_lock:
+            job = dict(_jobs.get(scenario_id) or {})
+        if job.get("cancel"):
+            _store_request(scenario_id, None)
+            return
+        remaining = _remaining(scenario_id, rec.get("req") or {})
+        if remaining <= 0:
+            _store_request(scenario_id, None)
+            logger.info(f"extraction {scenario_id}: request complete, nothing left to read")
+            return
+        stop = _stop_of(job.get("paused"), job.get("stopped"), job.get("error"))
+        resumes = 0 if done > 0 else int(rec.get("resumes") or 0)
+        gave_up = done <= 0 and resumes >= EXTRACTION_MAX_RESUMES and stop not in _STOPS_THAT_LIFT
+        rec.update({"stop": stop, "reason": str(job.get("paused") or job.get("error") or "")[:300] or None,
+                    "remaining": remaining, "resumes": resumes, "gave_up": gave_up,
+                    "resume_at": None if gave_up else _resume_at(stop, resumes),
+                    "stopped_at": _now_utc().isoformat()})
+        _store_request(scenario_id, rec)
+        logger.info(f"extraction {scenario_id}: {remaining} articles left ({stop}); "
+                    + ("gave up resuming by itself" if gave_up else f"resumes at {rec['resume_at'] or 'the next look'}"))
+    except Exception as e:                                   # noqa: BLE001 - the run is over
+        logger.warning(f"extraction {scenario_id}: request not settled ({e})")
+
+
+def drop_pipeline_request(scenario_id: str) -> bool:
+    """The request the pipeline's extraction step recorded (`by` the pipeline), dropped: the
+    pass the daily ceiling or the brake held will not resume by itself (an existing scenario,
+    schema_boot.budget_resume_sql), and its extraction waits with it for someone to relaunch it,
+    as before the pipeline recorded one. A request someone made stays. True when one was dropped.
+    Never raises."""
+    try:
+        rec = _load_request(scenario_id)
+        if isinstance(rec, dict) and rec.get("by") == "pipeline":
+            _store_request(scenario_id, None)
+            logger.info(f"extraction {scenario_id}: the pipeline's request dropped, its pass waits to be relaunched")
+            return True
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"extraction {scenario_id}: the pipeline's request not dropped ({e})")
+    return False
+
+
+def request_view(rec: dict | None) -> dict | None:
+    """What the panel reads of a request: None when there is none. Pure."""
+    if not isinstance(rec, dict):
+        return None
+    return {"requested_at": rec.get("requested_at"), "stop": rec.get("stop"), "reason": rec.get("reason"),
+            "resume_at": rec.get("resume_at"), "remaining": rec.get("remaining"),
+            "resumes": int(rec.get("resumes") or 0), "max_resumes": EXTRACTION_MAX_RESUMES,
+            "gave_up": bool(rec.get("gave_up")),
+            "reread_fulltext": bool((rec.get("req") or {}).get("reread_fulltext")),
+            "new_variables": bool((rec.get("req") or {}).get("new_variables"))}
+
+
+def resume_requested_extractions(force: bool = False) -> dict[str, int]:
+    """Start again the requests a job left unfinished, once they are due (`resume_at`, None
+    being "now"): the background worker calls it every cycle, and it looks at most once per
+    EXTRACTION_RESUME_EVERY_S (`force`: the tests). A request whose scenario is gone is
+    cleared; one that gave up waits for a click; one whose scenario runs a job waits for its
+    end, which settles it. A start that cannot call (the ceiling, the brake, an outage) writes
+    when to look again, and counts no resume. Never raises; returns the counts."""
+    out = {"requests": 0, "started": 0, "waiting": 0, "cleared": 0}
+    if not force and time.time() - _resume_last[0] < EXTRACTION_RESUME_EVERY_S:
+        return out
+    _resume_last[0] = time.time()
+    if not os.getenv("OPENAI_API_KEY"):
+        return out
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT scenario_id, extraction_request FROM scenario_settings "
+                                     "WHERE extraction_request IS NOT NULL")).all()
+    except Exception as e:                                   # noqa: BLE001 - the next look
+        logger.warning(f"resume_requested_extractions: {e}")
+        return out
+    now = _now_utc()
+    for sid, rec in rows:
+        sid = str(sid)
+        if not isinstance(rec, dict) or rec.get("gave_up"):
+            continue
+        out["requests"] += 1
+        with _jobs_lock:
+            if (_jobs.get(sid) or {}).get("running"):
+                continue
+        due = _request_when(rec.get("resume_at"))
+        if due is not None and due > now:
+            out["waiting"] += 1
+            continue
+        try:
+            scenario = _get_user_scenario_or_404(sid)
+        except HTTPException:
+            _store_request(sid, None)
+            out["cleared"] += 1
+            continue
+        except Exception as e:                               # noqa: BLE001 - the next look
+            logger.warning(f"resume_requested_extractions {sid}: {e}")
+            continue
+        req = rec.get("req") or {}
+        try:
+            got = start_extraction(sid, req.get("disease_hint") or scenario.get("name"), 0,
+                                   new_variables=bool(req.get("new_variables")),
+                                   reread_fulltext=bool(req.get("reread_fulltext")),
+                                   fetch_first=bool(req.get("fetch_first")), persist="resume")
+        except Exception as e:                               # noqa: BLE001 - one scenario never stops the others
+            logger.warning(f"resume_requested_extractions {sid}: {e}")
+            continue
+        if got.get("status") in ("started", "running"):
+            out["started"] += 1
+            logger.info(f"extraction {sid}: request resumed (last stop: {rec.get('stop') or 'cut by a restart'}, "
+                        f"{rec.get('remaining')} left)")
+        else:
+            out["waiting"] += 1
+    return out
+
+
+def stop_extraction(scenario_id: str) -> dict[str, Any]:
+    """Stop the scenario's extraction: its request is cleared (no resume), and a running job
+    claims no further article; the calls in flight end and are kept. A queued pass is
+    dropped. Returns whether a job was running."""
+    _store_request(scenario_id, None)
+    with _jobs_lock:
+        job = _jobs.get(scenario_id)
+        running = bool(job and job.get("running"))
+        if running:
+            job["cancel"] = True
+            job.pop("rerun", None)
+    return {"status": "stopping" if running else "stopped"}
+
+
 def start_extraction(scenario_id: str, disease_hint: str | None = None, max_articles: int = 0,
-                     new_variables: bool = False) -> dict[str, Any]:
+                     new_variables: bool = False, reread_fulltext: bool = False,
+                     fetch_first: bool = False, only_ids=None, persist: str | None = None) -> dict[str, Any]:
     """Start the extraction in the background, one run per scenario at a time. Nothing is
     started while no call could be made (the master switch, the day's budget, the quota
-    circuit breaker): `paused`, with the reason."""
+    circuit breaker): `paused`, with the reason.
+
+    `persist` (`new` from the button, `resume` from the background worker, `pipeline` from the
+    pipeline's extraction step): the request is written on the scenario and carried to its end
+    (`_record_request`, `_settle_request`, `resume_requested_extractions`), even when no call
+    can be made now: `paused` or `scores_stale` then also carry `request`, which says when it
+    starts by itself. The pipeline's step recorded none until 2 December 2026, and a deploy that
+    cut it left the articles it had not read until someone clicked; the pass that the ceiling
+    or the brake holds and that will not resume by itself drops it (`drop_pipeline_request`).
+
+    `only_ids`: read these articles and no other (`_run_rows`). The background follow-up of
+    the full-text errors passes the ones its fetch settled: it starts a run nobody clicked, so
+    it must not pay for anything else the scenario has pending (a version move, a larger text
+    limit), which waits for a pipeline or a click as before.
+
+    `fetch_first` (the button): the run first downloads the full texts it waits for
+    (`_fetch_waiting_fulltexts`, phase `fulltext`), then reads. The pipeline passes False:
+    its full-text step has just run. `reread_fulltext` reads again, once, the articles read
+    from their abstract whose full text is stored now (`_upgradable`), and nothing else.
+
+    `scores_stale`, with `since`: the scoring question changed on the scored corpus and no
+    full score pass has answered it yet (`scores_stale_since`), so the relevant subset is the
+    old question's: nothing is started until the corpus is scored again.
+
+    `running`, with `queued`: a run is going. The request is QUEUED on it (`rerun`) and run
+    by the same job, in the same thread, once the current pass ends, so `running` never drops
+    in between and whoever waits for the job waits for it too. An article that became
+    readable after the running pass last listed the subset (the pipeline's full-text step
+    settling a newcomer while a run started earlier reads) was otherwise left to nobody: the
+    pipeline waited for the old run and recorded its step done with that article pending."""
     if not os.getenv("OPENAI_API_KEY"):
         return {"status": "no_llm"}
+    request = {"disease_hint": disease_hint, "max_articles": int(max_articles or 0),
+               "new_variables": bool(new_variables), "reread_fulltext": bool(reread_fulltext),
+               "fetch_first": bool(fetch_first),
+               "only_ids": sorted({int(i) for i in only_ids}) if only_ids is not None else None}
+    keep = persist in ("new", "resume", "pipeline") and _persistable(request)
     probe = ProviderWatch(cooldown=_openai_pause_reason)
     if probe.preflight("extraction"):
-        return {"status": "paused", "reason": probe.reason}
+        out: dict[str, Any] = {"status": "paused", "reason": probe.reason}
+        if keep:
+            stop = _stop_of(probe.reason)
+            out["request"] = request_view(_record_request(scenario_id, request, persist, stop, probe.reason))
+        return out
+    _since = scores_stale_since(scenario_id)
+    if _since is not None:
+        out = {"status": "scores_stale", "since": _since.isoformat() if hasattr(_since, "isoformat") else str(_since)}
+        if keep:
+            out["request"] = request_view(_record_request(scenario_id, request, persist, "scores_stale"))
+        return out
+    if keep:
+        # Written before the job starts: its end settles the record, and must find it.
+        _record_request(scenario_id, request, persist)
     with _jobs_lock:
         if _jobs.get(scenario_id, {}).get("running"):
-            return {"status": "running", **{k: _jobs[scenario_id].get(k, 0) for k in ("total", "done", "failed")}}
-        _jobs[scenario_id] = {"running": True, "started_at": time.time(), "total": 0, "done": 0, "failed": 0}
+            job = _jobs[scenario_id]
+            # Asked again after a stop: the job goes on claiming.
+            job.pop("cancel", None)
+            queue = job.setdefault("rerun", [])
+            if request not in queue:
+                queue.append(request)
+            return {"status": "running", "queued": True,
+                    **{k: job.get(k, 0) for k in ("total", "done", "failed")}}
+        _jobs[scenario_id] = {"running": True, "started_at": time.time(), "total": 0, "done": 0, "failed": 0,
+                              "phase": "fulltext" if fetch_first else "extraction"}
+
+    def _pass(req: dict) -> None:
+        if req["fetch_first"]:
+            fetched = _fetch_waiting_fulltexts(scenario_id)
+            with _jobs_lock:
+                _jobs[scenario_id]["fulltext"] = fetched
+        with _jobs_lock:
+            _jobs[scenario_id]["phase"] = "extraction"
+        _extract_scenario(scenario_id, req["disease_hint"], req["max_articles"], req["new_variables"],
+                          req["reread_fulltext"], req.get("only_ids"))
+
+    def _next_queued(job: dict) -> dict | None:
+        # The next request queued while this pass ran, in the same lock as `running`: a start
+        # either sees the job running and queues on it, or sees it ended and starts its own.
+        # Not after a pause (the provider is down: the queued pass would stop at once), an
+        # error, or a stop.
+        queue = job.get("rerun") or []
+        if not queue or job.get("paused") or job.get("error") or job.get("cancel"):
+            return None
+        nxt = queue.pop(0)
+        job["phase"] = "fulltext" if nxt["fetch_first"] else "extraction"
+        job["passes"] = int(job.get("passes") or 1) + 1
+        return nxt
 
     def _run():
         _mark_extraction(scenario_id, "start")
-        try:
-            _extract_scenario(scenario_id, disease_hint, max_articles, new_variables)
-        except Exception as e:                               # noqa: BLE001
-            logger.warning(f"extraction {scenario_id}: {e}")
+        req, done = request, 0
+        while True:
+            try:
+                _pass(req)
+            except Exception as e:                           # noqa: BLE001
+                logger.warning(f"extraction {scenario_id}: {e}")
+                with _jobs_lock:
+                    _jobs[scenario_id]["error"] = str(e)[:300]
             with _jobs_lock:
-                _jobs[scenario_id]["error"] = str(e)[:300]
-        finally:
+                job = _jobs[scenario_id]
+                done += int(job.get("done") or 0)            # each pass counts from zero
+                nxt = _next_queued(job)
+            if nxt is not None:
+                req = nxt
+                continue
+            # Still `running`: the worker's resume cannot start a second job meanwhile.
+            _settle_request(scenario_id, done)               # never raises
             with _jobs_lock:
-                _jobs[scenario_id]["running"] = False
-                hooks = _jobs[scenario_id].pop("on_end", None) or []
-                paused = _jobs[scenario_id].get("paused")
-            _mark_extraction(scenario_id, "finish")
-            for hook in hooks:
-                try:
-                    hook(paused)
-                except Exception as e:                       # noqa: BLE001 - the run is over
-                    logger.warning(f"extraction {scenario_id}: end hook: {e}")
+                job = _jobs[scenario_id]
+                nxt = _next_queued(job)
+                if nxt is None:
+                    job.pop("rerun", None)
+                    job["running"] = False
+                    hooks = job.pop("on_end", None) or []
+                    paused = job.get("paused")
+            if nxt is not None:
+                req = nxt
+                continue
+            break
+        _mark_extraction(scenario_id, "finish")              # never raises
+        for hook in hooks:
+            try:
+                hook(paused)
+            except Exception as e:                           # noqa: BLE001 - the run is over
+                logger.warning(f"extraction {scenario_id}: end hook: {e}")
 
     threading.Thread(target=_run, daemon=True, name=f"extraction-{scenario_id}").start()
     return {"status": "started"}
@@ -1035,58 +2325,295 @@ def when_extraction_ends(scenario_id: str, callback) -> bool:
 def reset_given_up(scenario_id: str) -> int:
     """Give back their attempts to the scenario's relevant articles that failed three times
     and that a run would still read (`_given_up`): never read, or holding an extraction a run
-    would read again (the full text arrived since, a newer extraction version, a text cut under
-    a smaller limit). Returns how many."""
+    would read again (a newer extraction version, a text cut under a smaller limit). Returns
+    how many."""
     ids = [int(r["id"]) for r in _relevant_rows(scenario_id) if _given_up(r)]
     if not ids:
         return 0
     with engine.begin() as conn:
-        conn.execute(text("UPDATE literature_document SET extraction_attempts = 0 "
+        conn.execute(text("UPDATE literature_document SET extraction_attempts = 0, extraction_timeouts = 0 "
                           "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": ids})
     return len(ids)
 
 
+#: What a call that reads a full text uses, when llm_usage has too few of them to say: the
+#: measured average of the 28 October bill, about 10k prompt and 3.1k output tokens (0.0057 USD
+#: on the OpenAI bulk model it was measured on). Of the prompt, the system prompt (about 1.5k
+#: tokens) is what a provider with a prompt cache reads from it after the first call: Claude's
+#: bulk role marks it for the cache (`claude_provider._CACHED_ROLES`), at a tenth of the input
+#: price on Haiku. And the prompt size from which a metered extraction call is taken for one
+#: that read a full text (an abstract call is 1.8k to 3.8k input tokens).
+FULLTEXT_CALL_PROMPT_TOKENS = 10000
+FULLTEXT_CALL_COMPLETION_TOKENS = 3100
+FULLTEXT_CALL_CACHED_PROMPT_TOKENS = 1500
+_FULLTEXT_CALL_MIN_PROMPT_TOKENS = 6000
+_COST_SAMPLE_MIN_CALLS = 50
+
+
+def _fulltext_call_fallback_usd(model: str) -> float:
+    """The measured average call (FULLTEXT_CALL_*_TOKENS) at the price of `model`, its system
+    prompt read from the cache when `model` is a Claude model. Never raises."""
+    try:
+        import llm_usage as _lu
+        cached = FULLTEXT_CALL_CACHED_PROMPT_TOKENS if _lu.is_claude_model(model) else 0
+        return round(_lu.cost_usd(model, FULLTEXT_CALL_PROMPT_TOKENS, FULLTEXT_CALL_COMPLETION_TOKENS,
+                                  cache_read_tokens=cached), 6)
+    except Exception as e:                                   # noqa: BLE001 - an estimate, never blocking
+        logger.debug(f"fulltext_call_fallback_usd: {e}")
+        return 0.0057
+
+
+def fulltext_call_cost_usd() -> float:
+    """The average price of one extraction call that read a full text ON THE BULK MODEL IN
+    FORCE (`_model("bulk")`, which the provider switch moves): what llm_usage metered for that
+    model over 30 days (`extraction:chat` calls with a full-text-sized prompt), its cache reads
+    and writes priced at their own rates; or the measured average call at that model's price
+    (`_fulltext_call_fallback_usd`) when fewer than 50 such calls were metered. It averaged
+    every model of the 30 days at a single price per token, so after a switch to Claude the
+    re-read was priced at a mix of both providers, and from the OpenAI constant when Claude had
+    too few calls; Claude's prompt counts its cache reads, priced as full input. Never raises:
+    the estimate is shown beside a button, it must not take the panel down."""
+    model = _model("bulk")
+    try:
+        import llm_usage as _lu
+        with engine.connect() as conn:
+            row = conn.execute(text("""
+                SELECT COUNT(*) AS n, AVG(prompt_tokens) AS p, AVG(completion_tokens) AS c,
+                       AVG(COALESCE(cache_read_tokens, 0)) AS r, AVG(COALESCE(cache_write_tokens, 0)) AS w
+                FROM llm_usage
+                WHERE purpose = 'extraction:chat' AND model = :model AND ts > now() - interval '30 days'
+                  AND prompt_tokens >= :min_prompt
+            """), {"model": model, "min_prompt": _FULLTEXT_CALL_MIN_PROMPT_TOKENS}).mappings().first()
+        if not row or int(row["n"] or 0) < _COST_SAMPLE_MIN_CALLS:
+            return _fulltext_call_fallback_usd(model)
+        cost = _lu.cost_usd(model, int(float(row["p"] or 0)), int(float(row["c"] or 0)),
+                            cache_read_tokens=int(float(row["r"] or 0)),
+                            cache_write_tokens=int(float(row["w"] or 0)))
+        return round(cost, 6) if cost > 0 else _fulltext_call_fallback_usd(model)
+    except Exception as e:                                   # noqa: BLE001 - an estimate, never blocking
+        logger.debug(f"fulltext_call_cost_usd: {e}")
+        return _fulltext_call_fallback_usd(model)
+
+
+def _fulltext_retry_hours() -> float:
+    """FULLTEXT_ERROR_RETRY_S in hours, for the panel. Never raises."""
+    try:
+        from .pipeline import FULLTEXT_ERROR_RETRY_S     # lazy: pipeline is loaded before, read at call time
+        return round(int(FULLTEXT_ERROR_RETRY_S) / 3600.0, 1)
+    except Exception:                                        # noqa: BLE001
+        return 6.0
+
+
+#: The counts of `extraction_status`, each a FILTER over the per-row flags of
+#: `_status_flags_sql`, in the order the panel reads them.
+_STATUS_COUNTS = {
+    "n_relevant": "TRUE",
+    "n_extracted": "done",
+    "n_from_fulltext": "done AND source = 'fulltext'",
+    "n_from_abstract": "done AND source = 'abstract'",
+    # Of the relevant, those the next run reads; of them, those already extracted that it
+    # reads again: a newer extraction version, or a text cut under a smaller limit than
+    # today's.
+    "n_pending": "needs",
+    "n_to_reread": "needs AND done",
+    # Read once: an article whose full text is not settled yet waits for it, instead of
+    # being read from its abstract now and again when its text arrives. Of them, those whose
+    # last attempt ended in an error (a source that did not answer): asked again by itself
+    # once FULLTEXT_ERROR_RETRY_S has passed, then read once.
+    "n_waiting_fulltext": "waiting",
+    "n_waiting_fulltext_error": "waiting AND outcome = 'error'",
+    # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and those
+    # holding an earlier extraction (kept) whose re-read failed: from the full text that
+    # arrived since, under a newer extraction version, or from a text cut under a smaller
+    # limit than today's (audit A5-07). Of them, those whose calls timed out _MAX_TIMEOUTS
+    # times in a row: a timed-out answer is billed, so they are not asked again by themselves.
+    "n_given_up": "given_up",
+    "n_given_up_unread": "given_up AND NOT done",
+    "n_given_up_reread": "given_up AND done",
+    "n_given_up_timeout": f"given_up AND timeouts >= {_MAX_TIMEOUTS}",
+    # Read through the condensed retry: at most _CONDENSED_MAX_OBSERVATIONS rows kept. Answers
+    # cut at their ceiling whose complete rows were kept, from that one call. Read from a
+    # text cut at the size limit: the end of the paper was not read.
+    "n_condensed": "done AND condensed",
+    "n_salvaged": "done AND salvaged",
+    "n_truncated": "done AND truncated",
+}
+
+
+def _status_flags_sql() -> str:
+    """One row per relevant article, the flags `extraction_status` counts: the SQL twins of
+    `_needs_extraction`, `_waiting_for_fulltext` and `_given_up`, and the few scalars of the
+    extraction it reads. Nothing of the extraction itself leaves the database. Built at the
+    call: the twins read the text limit in force."""
+    ex = "d.extraction_json"
+
+    def _is_true(key: str) -> str:
+        # `ex.get(key) is True`: the JSON true, not the string "true".
+        return f"COALESCE({ex}->'{key}' = 'true'::jsonb, FALSE)"
+
+    # The columns the twins read, the extraction detoasted ONCE per row: `|| '{}'` hands
+    # back the value read whole (or an array for a non-object, which no twin reads as one),
+    # and OFFSET 0 keeps the subquery from being folded into the outer one, where each of
+    # the twenty-odd reads of `extraction_json` would decompress it again (100 ms for a
+    # thousand 16 KB extractions, against about 20 ms read once).
+    return f"""
+        SELECT COALESCE(jsonb_typeof({ex}) = 'object', FALSE) AS done,
+               {ex}->>'source' AS source,
+               {needs_extraction_sql('d')} AS needs,
+               {waiting_for_fulltext_sql('d')} AS waiting,
+               {given_up_sql('d')} AS given_up,
+               d.fulltext_outcome AS outcome,
+               COALESCE(d.extraction_timeouts, 0) AS timeouts,
+               {_is_true('condensed')} AS condensed,
+               {_is_true('salvaged')} AS salvaged,
+               {_is_true('truncated')} AS truncated,
+               CASE WHEN jsonb_typeof({ex}->'observations') = 'array'
+                    THEN jsonb_array_length({ex}->'observations') ELSE 0 END AS n_obs,
+               {_json_int_sql(ex, 'n_rows_dropped', 0)} AS rows_dropped
+        FROM (
+            SELECT d.id, d.abstract, d.extraction_attempts, d.extraction_timeouts,
+                   d.has_fulltext_chunk, d.project_context, d.fulltext_outcome,
+                   d.fulltext_errors, d.fulltext_checked_at,
+                   d.extraction_json || '{{}}'::jsonb AS extraction_json
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars', ':thr')}
+            OFFSET 0
+        ) d
+    """
+
+
+def extraction_counts(scenario_id: str, threshold: float | None = None) -> dict[str, int]:
+    """The counts of `extraction_status`, over EVERY relevant article, in SQL: two
+    statements, one scan of the subset for the flags and one for the re-reads on offer.
+
+    It loaded every relevant article's whole extraction (`_relevant_rows`) to count it, and
+    two pollers asked for it every 3 to 4 seconds for the whole of a run (audit A5-03): the
+    observations, quotes and coverage of a thousand papers crossed the connection and were
+    parsed into Python a thousand times an hour, to give twenty integers. The Python
+    predicates stay the job's (`_run_rows`); their twins here are held to them by an
+    agreement matrix (tests/test_extraction_status_is_counted_in_sql.py)."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    counts = ",\n".join(f"COUNT(*) FILTER (WHERE {pred}) AS {name}" for name, pred in _STATUS_COUNTS.items())
+    with engine.connect() as conn:
+        head = conn.execute(text(f"""
+            SELECT {counts},
+                   COALESCE(SUM(n_obs) FILTER (WHERE done), 0) AS n_observations,
+                   COALESCE(SUM(rows_dropped) FILTER (WHERE done), 0) AS n_rows_dropped
+            FROM ({_status_flags_sql()}) f
+        """), {"sid": scenario_id, "thr": thr}).mappings().first() or {}
+        # Les relectures depuis le texte intégral offertes : leur sonde des morceaux reste
+        # hors du balayage des comptes, qu'elle priverait de ses plans parallèles.
+        n_upgradable = conn.execute(text(f"""
+            SELECT COUNT(*)
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars', ':thr')}
+              AND d.extraction_json->>'source' = 'abstract' AND {has_fulltext_chunk_sql('d')}
+              AND {upgradable_sql('d')}
+        """), {"sid": scenario_id, "thr": thr}).scalar()
+    out = {k: int(v or 0) for k, v in dict(head).items()}
+    out["n_upgradable"] = int(n_upgradable or 0)
+    return out
+
+
+def failure_counts(scenario_id: str, threshold: float | None = None) -> dict[str, Any]:
+    """The relevant articles whose last call failed (`extraction_error`), by kind
+    (`FAILURE_KINDS`, an unknown word counted as `error`): `n_failing`, those a run still
+    reads (attempts left: the request resumes them), and `failure_kinds`, those and the given
+    up together, per kind. `n_given_up_unrecorded`: given up before the reason was recorded.
+    One statement over the few rows that carry an error. Never raises (zeros, logged)."""
+    out: dict[str, Any] = {"n_failing": 0, "failure_kinds": {}, "n_given_up_recorded": 0}
+    try:
+        thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+        with engine.connect() as conn:
+            rows = conn.execute(text(f"""
+                SELECT split_part(d.extraction_error, ':', 1) AS kind,
+                       COUNT(*) FILTER (WHERE {needs_extraction_sql('d')}) AS failing,
+                       COUNT(*) FILTER (WHERE {given_up_sql('d')}) AS given_up
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                WHERE ars.scenario_id = :sid AND d.extraction_error IS NOT NULL
+                  AND {relevant_gate_sql('d', 'ars', ':thr')}
+                GROUP BY 1
+            """), {"sid": scenario_id, "thr": thr}).mappings().all()
+    except Exception as e:                                   # noqa: BLE001 - a detail of the panel
+        logger.warning(f"failure_counts {scenario_id}: {e}")
+        return out
+    kinds: Counter = Counter()
+    for r in rows:
+        kind = r["kind"] if r["kind"] in FAILURE_KINDS else "error"
+        n = int(r["failing"] or 0) + int(r["given_up"] or 0)
+        out["n_failing"] += int(r["failing"] or 0)
+        out["n_given_up_recorded"] += int(r["given_up"] or 0)
+        if n:
+            kinds[kind] += n
+    out["failure_kinds"] = {k: kinds[k] for k in FAILURE_KINDS if kinds[k]}
+    return out
+
+
 def extraction_status(scenario_id: str) -> dict[str, Any]:
-    """Where the scenario stands, counted over ALL its relevant articles."""
-    rows = _relevant_rows(scenario_id)
-    done = [r for r in rows if isinstance(r.get("extraction_json"), dict)]
-    pending = [r for r in rows if _needs_extraction(r)]
+    """Where the scenario stands, counted over ALL its relevant articles, in SQL
+    (`extraction_counts`), with the failures by reason (`failure_counts`) and the request
+    being carried to its end (`request`: why it stopped, what is left, when it resumes)."""
+    c = extraction_counts(scenario_id)
+    fails = failure_counts(scenario_id)
+    n_upgradable = c["n_upgradable"]
     with _jobs_lock:
         job = dict(_jobs.get(scenario_id) or {})
     _started, _finished = _extraction_marks(scenario_id)
+    _stale = scores_stale_since(scenario_id)
     return {
         "scenario_id": scenario_id,
-        "n_relevant": len(rows),
-        "n_extracted": len(done),
-        "n_from_fulltext": sum(1 for r in done if r["extraction_json"].get("source") == "fulltext"),
-        "n_from_abstract": sum(1 for r in done if r["extraction_json"].get("source") == "abstract"),
-        "n_pending": len(pending),
-        # Of the pending, those already extracted that the next run reads again: their full
-        # text arrived, or their text was cut under a smaller limit than today's.
-        "n_to_reread": sum(1 for r in pending if isinstance(r.get("extraction_json"), dict)),
-        "n_observations": sum(len(r["extraction_json"].get("observations") or []) for r in done),
-        # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and those
-        # holding an earlier extraction (kept) whose re-read failed: from the full text that
-        # arrived since, under a newer extraction version, or from a text cut under a smaller
-        # limit than today's (audit A5-07).
-        "n_given_up": sum(1 for r in rows if _given_up(r)),
-        "n_given_up_unread": sum(1 for r in rows if _given_up(r)
-                                 and not isinstance(r.get("extraction_json"), dict)),
-        "n_given_up_reread": sum(1 for r in rows if _given_up(r)
-                                 and isinstance(r.get("extraction_json"), dict)),
-        # Read through the condensed retry: at most _CONDENSED_MAX_OBSERVATIONS rows kept.
-        "n_condensed": sum(1 for r in done if r["extraction_json"].get("condensed") is True),
-        # Read from a text cut at the size limit: the end of the paper was not read.
-        "n_truncated": sum(1 for r in done if r["extraction_json"].get("truncated") is True),
+        "n_relevant": c["n_relevant"],
+        "n_extracted": c["n_extracted"],
+        "n_from_fulltext": c["n_from_fulltext"],
+        "n_from_abstract": c["n_from_abstract"],
+        "n_pending": c["n_pending"],
+        "n_to_reread": c["n_to_reread"],
+        "n_waiting_fulltext": c["n_waiting_fulltext"],
+        "n_waiting_fulltext_error": c["n_waiting_fulltext_error"],
+        "fulltext_retry_hours": _fulltext_retry_hours(),
+        # Read from the abstract, and a full text is stored now: read again ONLY when asked
+        # (`reread_fulltext`), at about this price.
+        "n_upgradable": n_upgradable,
+        "upgrade_estimate_usd": (round(n_upgradable * fulltext_call_cost_usd(), 2) if n_upgradable else 0.0),
+        "n_observations": c["n_observations"],
+        "n_given_up": c["n_given_up"],
+        "n_given_up_unread": c["n_given_up_unread"],
+        "n_given_up_reread": c["n_given_up_reread"],
+        "n_given_up_timeout": c["n_given_up_timeout"],
+        # Of `n_pending`, those whose last call failed: the request's next run tries them again
+        # (three attempts in all, then `n_given_up`). And every failed paper, given up or not,
+        # by the kind of its last failure; the given up from before the reason was recorded
+        # are `n_given_up` minus those counted here.
+        "n_failing": fails["n_failing"],
+        "failure_kinds": fails["failure_kinds"],
+        "n_given_up_unrecorded": max(0, c["n_given_up"] - fails["n_given_up_recorded"]),
+        "n_condensed": c["n_condensed"],
+        "n_salvaged": c["n_salvaged"],
+        "n_truncated": c["n_truncated"],
         "max_chars": extraction_max_chars(),
         # Rows of the answers that named no sheet the template has, or no covariate.
-        "n_rows_dropped": sum(int(r["extraction_json"].get("n_rows_dropped") or 0) for r in done),
+        "n_rows_dropped": c["n_rows_dropped"],
         "running": bool(job.get("running")),
         "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused"),
-                 "paused_at": job.get("paused_at")}
+                 "paused_at": job.get("paused_at"),
+                 # `fulltext` while a run started by hand downloads the texts it waits for.
+                 "phase": job.get("phase"), "fulltext_done": job.get("fulltext_done", 0),
+                 "fulltext_total": job.get("fulltext_total", 0),
+                 # The relevant subset moved during the run: each move starts a generation
+                 # over the new one; `corpus_kept_moving` past _MAX_GENERATIONS.
+                 "generation": job.get("generation", 0), "stopped": job.get("stopped")}
                 if job else None),
+        # The scoring question changed on the scored corpus, and no full score pass has
+        # answered it yet: the relevant subset is the old question's, nothing is paid.
+        "scores_stale_since": _stale.isoformat() if hasattr(_stale, "isoformat") else _stale,
         # A start without an end, and no job in memory: an API restart cut the run (A5-27).
         "interrupted": bool(_started and not _finished and not job.get("running")),
+        # The request someone made and that is not finished: carried to its end by the
+        # background worker (`resume_requested_extractions`), None when there is none.
+        "request": request_view(_load_request(scenario_id)),
         "started_at": _started.isoformat() if _started else None,
         "finished_at": _finished.isoformat() if _finished else None,
         "version": EXTRACTION_VERSION,
@@ -1157,6 +2684,7 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
                        COUNT(*) FILTER (WHERE d.extraction_json->>'source' = 'abstract') AS n_abstract,
                        COUNT(*) FILTER (WHERE d.extraction_json->>'truncated' = 'true') AS n_truncated,
                        COUNT(*) FILTER (WHERE d.extraction_json->>'condensed' = 'true') AS n_condensed,
+                       COUNT(*) FILTER (WHERE d.extraction_json->>'salvaged' = 'true') AS n_salvaged,
                        COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) IS DISTINCT FROM 'object'
                            AND NOT ({extraction_text_sql('d')})) AS n_title_only,
                        COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) IS DISTINCT FROM 'object'
@@ -1172,9 +2700,11 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
             out["n_fulltext"] = int(head["n_fulltext"] or 0)
             out["n_abstract"] = int(head["n_abstract"] or 0)
             # Read from a text cut at the size limit (its end unread), and through the
-            # condensed retry (at most 50 rows kept): fewer rows than the paper reports.
+            # condensed retry (at most _CONDENSED_MAX_OBSERVATIONS rows kept): fewer rows than the paper reports.
             out["n_truncated"] = int(head["n_truncated"] or 0)
             out["n_condensed"] = int(head["n_condensed"] or 0)
+            # Cut at the model's ceiling, the complete rows kept from that one call.
+            out["n_salvaged"] = int(head["n_salvaged"] or 0)
             out["max_chars"] = extraction_max_chars()
             out["n_unread"] = out["n_relevant"] - out["n_extracted"]
             # Pourquoi un article pertinent n'est pas extrait. Sans ces deux lignes les
@@ -1393,7 +2923,7 @@ def _cell(v: Any) -> Any:
     return v
 
 
-def template_rows(articles: list[dict], id_prefix: str = "LR", index=None, reviews: dict | None = None,
+def template_rows(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, index=None, reviews: dict | None = None,
                   include_rejected: bool = False, nuts_index=None) -> dict[str, list[dict]]:
     """The extractions as template rows: `{"ref": [...], "human_susc": [...], ...}`.
     `articles` are relevant-article rows carrying an `extraction_json`. Pure."""
@@ -1402,7 +2932,7 @@ def template_rows(articles: list[dict], id_prefix: str = "LR", index=None, revie
         ex = a.get("extraction_json")
         if not isinstance(ex, dict):
             continue
-        aid = f"{id_prefix}{a['id']}"
+        aid = article_ref(a["id"], id_prefix)
         ref = ex.get("ref") or {}
         doi = (a.get("doi") or "").strip()
         place = resolve_location(ref.get("location"), a.get("country"), nuts_index) if nuts_index is not None else {}
@@ -1420,6 +2950,7 @@ def template_rows(articles: list[dict], id_prefix: str = "LR", index=None, revie
             "exclusion": (a.get("screening_reason") if a.get("screening_status") == "excluded" else None),
             "source": ex.get("source"), "chars_read": ex.get("chars_read", ex.get("n_chars")),
             "text_cut": ex.get("truncated") is True, "condensed": ex.get("condensed") is True,
+            "salvaged": ex.get("salvaged") is True,
         })
         observations = [o for o in (ex.get("observations") or []) if isinstance(o, dict)]
         if reviews is not None:
@@ -1465,7 +2996,7 @@ COUNTRY_SHEET_HEADER = ["Country", "ISO 3166-1 alpha-2", "NUTS 0", "Papers", "Ro
                         "Papers in the region"]
 
 
-def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "LR", index=None,
+def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = ARTICLE_ID_PREFIX, index=None,
                    reviews: dict | None = None, include_rejected: bool = False, nuts_index=None,
                    geo: dict | None = None, pooled: dict | None = None) -> bytes:
     """An .xlsx with the template's sheets and column titles, plus review columns on the
@@ -1498,13 +3029,18 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "L
         f"{n_condensed} papers held more data than one answer of the model can carry and were read "
         f"in a condensed form (at most {_CONDENSED_MAX_OBSERVATIONS} rows each, rows with counts "
         "first): some of their rows are missing. REF says which ('Condensed answer').",
+        f"{sum(1 for a in articles if isinstance(a.get('extraction_json'), dict) and a['extraction_json'].get('salvaged') is True)} "
+        "papers had an answer cut at the model's ceiling: the complete rows written before the cut "
+        "were kept, the rest of the answer is missing. REF says which ('Answer cut, complete rows kept').",
         "NUTS columns are filled from the place name where it matches the NUTS list in use: the "
         "country always, a region only when the list knows it (load Eurostat's NUTS file for the "
         "whole of Europe). A blank means the place could not be resolved, not that it is nowhere.",
         "'Review status' says what the reviewers decided (accepted, edited, rejected, conflict or "
         "unreviewed). Edited values are the reviewers' corrections; rejected rows are left out "
         "unless the file was exported with them.",
-        "ID is LR + the LiteRev article id; rename it to your initials and a number if needed.",
+        "ID is LR + the LiteRev article id: the ID the app shows beside each article, and the ID column "
+        "of every LiteRev export (corpus, clusters, concepts, selections, screening), so a row of this "
+        "file matches a row of those. Rename it to your initials and a number if needed.",
         "Made with: " + (_models_line(articles) or "unknown") + ".",
     ]
     if n_dropped:
@@ -1561,7 +3097,7 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "L
     return buf.getvalue()
 
 
-def build_long_csv(articles: list[dict], id_prefix: str = "LR", index=None, reviews: dict | None = None,
+def build_long_csv(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, index=None, reviews: dict | None = None,
                    include_rejected: bool = False, nuts_index=None) -> str:
     """One flat table, one row per observation, with its sheet: for scripts and datasets.
     `text_truncated` and `condensed` say, on each row, that its paper was read cut or condensed;
@@ -1573,7 +3109,8 @@ def build_long_csv(articles: list[dict], id_prefix: str = "LR", index=None, revi
               "disease_key"]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(fields)
+    # The ID column is named as in every other export; the rows read it from `id`.
+    w.writerow([ARTICLE_ID_COLUMN if f == "id" else f for f in fields])
     for key in SHEETS:
         for r in rows[key]:
             w.writerow([key if f == "sheet" else r.get(f) for f in fields])
@@ -1585,13 +3122,22 @@ def build_long_csv(articles: list[dict], id_prefix: str = "LR", index=None, revi
 # ─────────────────────────────────────────────────────────────────────────────
 @app.post("/user-scenarios/{scenario_id}/extraction/run")
 def run_scenario_extraction(scenario_id: str, max_articles: int = 0, retry_given_up: bool = False,
-                            new_variables: bool = False,
+                            new_variables: bool = False, reread_fulltext: bool = False,
                             _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Extract, in the background, every relevant article that has no extraction yet (or
-    whose full text arrived since an abstract-only pass, or whose text was cut under a smaller
-    limit than today's). No cap unless `max_articles` or EXTRACTION_MAX_ARTICLES says so.
-    `status` is `paused`, with a `reason`, when no call can be made (the master switch, the
-    day's budget, the quota circuit breaker).
+    """Extract, in the background, every relevant article that has no extraction yet and
+    whose full text is settled (or whose text was cut under a smaller limit than today's).
+    The run first downloads the full texts it waits for (`fetch_first`), so that an article
+    is read once, from its text. No cap unless `max_articles` or EXTRACTION_MAX_ARTICLES
+    says so. `status` is `paused`, with a `reason`, when no call can be made (the master
+    switch, the day's budget, the quota circuit breaker), and `scores_stale`, with `since`,
+    when the scoring question changed and the corpus is not scored on it yet: its relevant
+    subset is the old question's, so nothing is paid until a full score pass (the pipeline,
+    or "Recompute scores") answers the new one.
+
+    `reread_fulltext` reads again, and only, the articles read from their abstract whose full
+    text is stored now (`n_upgradable`): never done by itself, since that re-read was the
+    second call per paper. The answer says how many and about what it costs
+    (`upgrade_estimate_usd`), as the panel does before the click.
 
     `retry_given_up` first gives the articles left alone after three failures their
     attempts back, for when the cause of the failures has been fixed (the answer ceiling
@@ -1601,15 +3147,35 @@ def run_scenario_extraction(scenario_id: str, max_articles: int = 0, retry_given
     variable the register asks today, which is what adding a variable to the register
     costs. It is false everywhere else, the pipeline included: GET
     `extraction/variable-gap` prices it first, and nothing spends on it without this
-    flag. Papers read before that record existed are never swept in by it."""
+    flag. Papers read before that record existed are never swept in by it.
+
+    One click is carried to its end (`persist`, `resume_requested_extractions`): when a run
+    stops with articles left (the daily cost ceiling, the brake, an outage, an API restart,
+    papers that failed and have attempts left), the background worker starts it again by
+    itself, when its cause lifts, until every eligible relevant article is read or given up.
+    `request` in the answer (and in the status) says why it waits and when it resumes; POST
+    `extraction/stop` ends it."""
     scenario = _get_user_scenario_or_404(scenario_id)
     n_reset = reset_given_up(scenario_id) if retry_given_up else 0
+    before = extraction_status(scenario_id) if reread_fulltext else None
     out = start_extraction(scenario_id, scenario.get("name"), max(0, int(max_articles or 0)),
-                           new_variables=bool(new_variables))
+                           new_variables=bool(new_variables), reread_fulltext=bool(reread_fulltext),
+                           fetch_first=not reread_fulltext, persist="new")
     if retry_given_up:
         out = {**out, "n_reset": n_reset}
+    if before is not None:
+        out = {**out, "n_reread": before["n_upgradable"], "estimate_usd": before["upgrade_estimate_usd"]}
     return {**out, **{k: v for k, v in extraction_status(scenario_id).items()
-                      if k in ("n_relevant", "n_pending")}}
+                      if k in ("n_relevant", "n_pending", "n_waiting_fulltext")}}
+
+
+@app.post("/user-scenarios/{scenario_id}/extraction/stop")
+def stop_scenario_extraction(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Stop the scenario's extraction: the request is no longer resumed by itself, and a running
+    job claims no further article (the calls in flight end, and what they read is kept).
+    `status` is `stopping` while such calls end, `stopped` when no job was running."""
+    _get_user_scenario_or_404(scenario_id)
+    return stop_extraction(scenario_id)
 
 
 @app.get("/user-scenarios/{scenario_id}/extraction/variable-gap")
@@ -1675,7 +3241,9 @@ def reverify_scenario_quotes(scenario_id: str, _: None = Depends(require_api_key
     _get_user_scenario_or_404(scenario_id)
     with _jobs_lock:
         if _jobs.get(scenario_id, {}).get("running"):
-            raise HTTPException(status_code=409, detail="An extraction run is in progress: re-check the quotes when it ends.")
+            raise HTTPException(status_code=409, detail=say(
+                "An extraction run is in progress: re-check the quotes when it ends.",
+                "Une extraction est en cours : revérifiez les citations quand elle aura fini."))
     return reverify_quotes(scenario_id)
 
 
@@ -1729,7 +3297,8 @@ def get_article_text_window(scenario_id: str, article_id: int, quote: str | None
             WHERE ars.scenario_id = :sid AND d.id = :id
         """), {"sid": scenario_id, "id": article_id}).mappings().first()
         if not row:
-            raise HTTPException(status_code=404, detail="Article not in this scenario.")
+            raise HTTPException(status_code=404, detail=say("Article not in this scenario.",
+                                                        "Article absent de ce scénario."))
         body, source, truncated = _article_text(conn, dict(row))
     hit = locate_quote(body, quote)
     if hit:
@@ -1751,10 +3320,10 @@ def get_scenario_extraction_coverage(scenario_id: str) -> dict[str, Any]:
     return extraction_digest(scenario_id)
 
 
-def _review_counts(doc_ids: list[int]) -> dict[int, dict[str, int]]:
-    """Per article: observations with a decision, rejected, and in conflict. Only the
-    articles that have any decision are read."""
-    reviews = load_reviews(doc_ids)
+def _review_counts(doc_ids: list[int], scenario_id: str) -> dict[int, dict[str, int]]:
+    """Per article: observations with a decision, rejected, and in conflict, in this
+    scenario. Only the articles that have any decision are read."""
+    reviews = load_reviews(doc_ids, scenario_id)
     with_reviews = sorted({d for d, _k in reviews})
     if not with_reviews:
         return {}
@@ -1807,7 +3376,10 @@ def list_scenario_extraction_articles(scenario_id: str, limit: int = EXTRACTION_
                    jsonb_array_length({obs}) AS n_observations,
                    (SELECT COUNT(*) FROM jsonb_array_elements({obs}) o
                      WHERE o->>'quote_verified' = 'true') AS n_quote_found,
-                   COALESCE(d.extraction_attempts, 0) AS attempts
+                   COALESCE(d.extraction_attempts, 0) AS attempts,
+                   -- Why its last call failed (`failure_text`): the kind, then the words.
+                   NULLIF(split_part(COALESCE(d.extraction_error, ''), ':', 1), '') AS error_kind,
+                   d.extraction_error AS error
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate}
@@ -1820,7 +3392,7 @@ def list_scenario_extraction_articles(scenario_id: str, limit: int = EXTRACTION_
             FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate}
         """), {"sid": scenario_id, "thr": thr}).mappings().first()
-    counts = _review_counts([int(r["id"]) for r in rows if int(r["n_observations"] or 0) > 0])
+    counts = _review_counts([int(r["id"]) for r in rows if int(r["n_observations"] or 0) > 0], scenario_id)
     for r in rows:
         r.update(counts.get(int(r["id"]), {"n_reviewed": 0, "n_rejected": 0, "n_conflict": 0}))
         r["n_observations"] = int(r["n_observations"] or 0)
@@ -1847,13 +3419,15 @@ def get_article_extraction(scenario_id: str, article_id: int) -> dict[str, Any]:
             WHERE ars.scenario_id = :sid AND d.id = :id
         """), {"sid": scenario_id, "id": article_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Article not in this scenario.")
+        raise HTTPException(status_code=404, detail=say("Article not in this scenario.",
+                                                        "Article absent de ce scénario."))
     ex = row["extraction_json"]
     stale: list[dict] = []
     if isinstance(ex, dict) and isinstance(ex.get("observations"), list):
         index = get_index(scenario_id)
         stored = [o for o in ex["observations"] if isinstance(o, dict)]
-        obs, stale = overlay_annotated(int(row["id"]), stored, index)
+        obs, stale = overlay_annotated(int(row["id"]), stored, index,
+                                       load_reviews([int(row["id"])], scenario_id))
         ex = {**ex, "observations": obs}
     return {"id": row["id"], "title": row["title"], "extracted_at": row["extraction_at"],
             "extraction": ex, "stale_reviews": stale}
@@ -1868,7 +3442,7 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
     unreviewed ones only with `include_unreviewed`."""
     _get_user_scenario_or_404(scenario_id)
     rows = [r for r in _relevant_rows(scenario_id) if isinstance(r.get("extraction_json"), dict)]
-    reviews = load_reviews([int(r["id"]) for r in rows])
+    reviews = load_reviews([int(r["id"]) for r in rows], scenario_id)
     index = get_index(scenario_id)
     lines = []
     for a in rows:
@@ -1881,7 +3455,8 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
                 continue
             eff = annotate(index, o["effective"])
             lines.append(json.dumps({
-                "article": {"id": a["id"], "title": a.get("title"), "doi": a.get("doi"), "year": a.get("year")},
+                "article": {"id": a["id"], ARTICLE_ID_COLUMN: article_ref(a["id"]), "title": a.get("title"),
+                            "doi": a.get("doi"), "year": a.get("year")},
                 "observation": {**{k: eff.get(k) for k in ("sheet", "group", "covariate", "value", "descr", "n_cases",
                                                            "pop_risk", "disease", "transmission_mode", "page_section",
                                                            "source_kind", "l1", "l2", "label_path")},
@@ -1904,7 +3479,7 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
 
 @app.get("/user-scenarios/{scenario_id}/extraction/export")
 def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
-                               id_prefix: str = Query("LR", max_length=12),
+                               id_prefix: str = Query(ARTICLE_ID_PREFIX, max_length=12),
                                include_rejected: bool = Query(False)) -> Response:
     """The extractions of ALL the relevant articles, as the template workbook (`xlsx`) or
     one flat table (`csv`). Articles not extracted yet are not in it; the README sheet and
@@ -1920,8 +3495,8 @@ def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
     note = (f"{len(done)} of the {len(rows)} relevant articles are extracted "
             f"({len(rows) - len(done)} not yet); {from_abs} of them from the abstract only; "
             f"{n_cut} read from a text cut at the size limit; {n_condensed} condensed.")
-    prefix = re.sub(r"[^A-Za-z0-9_-]", "", id_prefix) or "LR"
-    reviews = load_reviews([int(r["id"]) for r in done])
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "", id_prefix) or ARTICLE_ID_PREFIX
+    reviews = load_reviews([int(r["id"]) for r in done], scenario_id)
     if fmt == "csv":
         body, media, ext = (build_long_csv(done, prefix, get_index(scenario_id), reviews, include_rejected)
                             .encode("utf-8-sig"), "text/csv; charset=utf-8", "csv")

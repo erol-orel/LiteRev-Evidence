@@ -21,7 +21,7 @@ import pytest
 pytest.importorskip("fastapi")
 requests = pytest.importorskip("requests")
 
-from api import pipeline as P  # noqa: E402
+from api import pipeline as P
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -296,8 +296,12 @@ def test_read_bounded_honours_the_header_and_the_stream():
 
 
 def test_the_deploy_keeps_the_new_frontend_when_the_api_is_slow():
+    """A slow start is waited for, up to 10 min while its process runs without falling; only a
+    fall or a 10-minute silence brings the version before back, frontend included
+    (tests/test_the_deploy_installs_the_tested_commit_and_falls_back.py runs both)."""
     src = (ROOT / "deploy.sh").read_text(encoding="utf-8")
     wait = src[src.index("[8/8]"):]
-    assert "seq 1 90" in wait, "the deploy waits up to 180 s for the API"
-    assert 'mv "$PREVIOUS" "$NGINX_ROOT"' not in wait, "no rollback of the frontend on a slow API"
-    assert re.search(r"ÉCHEC - /health ne répond pas après 180 s", wait)
+    assert "wait_for_health 180" in wait, "the deploy waits 180 s for the API"
+    assert 'wait_for_health 600 "$RESTARTS_AT_START"' in wait, "then up to 10 min for a slow start"
+    assert 'mv "$PREVIOUS" "$NGINX_ROOT"' not in wait, "the frontend goes back through restore_previous only"
+    assert re.search(r"ÉCHEC - /health ne répond pas après \$HEALTH_WAITED s", wait)

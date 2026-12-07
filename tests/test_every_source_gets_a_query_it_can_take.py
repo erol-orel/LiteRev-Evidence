@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import search as S  # noqa: E402
+from api import search as S
 
 #: The shape that failed: many quoted phrases joined by OR, then ANDed with another block.
 #: Every term is distinct, so nothing is folded away, and the rendering is long.
@@ -92,7 +92,10 @@ def test_the_plan_says_what_each_source_will_receive():
     assert set(plan) >= {"pubmed", "europepmc", "openalex", "semantic_scholar", "doaj",
                          "openaire", "crossref"}
     assert plan["pubmed"]["how"] == "body", "a long query goes in the body, no URL limit"
-    assert plan["europepmc"]["how"] == "body"
+    # Europe PMC's engine cannot finish so long a query in its ten seconds (503, in a body
+    # as in a URL): it receives the strategy in parts, each under its limit.
+    assert plan["europepmc"]["how"] == "parts" and plan["europepmc"]["parts"] > 1
+    assert all(len(p) <= S.EPMC_MAX_QUERY_CHARS for p in plan["europepmc"]["sent"])
     assert plan["semantic_scholar"]["how"] == "parts" and plan["semantic_scholar"]["parts"] > 1
     assert plan["crossref"]["how"] == "keywords", "this API reads free text only"
     assert plan["doaj"]["limit"] == "DOAJ_MAX_QUERY_CHARS"

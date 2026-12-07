@@ -2,9 +2,12 @@ import React from "react";
 import { AlertTriangle, BookOpen, Check, CheckCheck, CheckCircle2, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import { SourceTextDrawer } from "./SourceTextDrawer";
 import { useI18n } from "../i18n/LanguageProvider";
-import { hasApiKey, reviewBulk, reviewObservation } from "../lib/api";
+import { formatDate } from "../lib/formatDate";
+import { errorText, reviewBulk, reviewObservation } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type { ArticleExtraction, ExtractionObservation, ReviewStatus } from "../lib/api";
 import { editIsValid, editPayload } from "../lib/extraction";
+import { actorLabel } from "../lib/actor";
 
 export type Detail = { loading: boolean; error?: string; data?: ArticleExtraction };
 
@@ -23,14 +26,15 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
   scenarioId: string; articleId: number; detail: Detail | undefined; reviewer: string;
   onUpdated: (updated: ExtractionObservation | null) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
   const [editing, setEditing] = React.useState<string | null>(null);
   const [form, setForm] = React.useState({ value: "", n_cases: "", pop_risk: "", covariate: "" });
   const [busy, setBusy] = React.useState(false);
   const [msg, setMsg] = React.useState<string | null>(null);
   const [viewing, setViewing] = React.useState<string | null>(null);      // the quote being read in the paper
-  const keyed = hasApiKey();
+  // A review is a write: a user key on its own scenario, or the master key.
+  const keyed = useCanWrite();
   const named = reviewer.trim().length >= 2;
   const can = keyed && named;
 
@@ -52,7 +56,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       onUpdated(out.observation);
       setEditing(null);
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -64,7 +68,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       await reviewBulk(scenarioId, articleId, reviewer.trim(), "accepted");
       onUpdated(null);                                              // the list and the row states are re-read
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -86,9 +90,9 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       {viewing && <SourceTextDrawer scenarioId={scenarioId} articleId={articleId} quote={viewing} onClose={() => setViewing(null)} />}
       {ex.ref?.description && <p className="text-[11px] text-white/60 leading-4">{ex.ref.description}</p>}
       {ex.model && (
-        <p className="text-[10px] text-white/35">
+        <p className="text-[10px] text-faint">
           {T("provenance").replace("{model}", ex.model).replace("{prompt}", ex.prompt_sha ?? "?")
-            .replace("{date}", (ex.extracted_at ?? "").slice(0, 10) || "?")}
+            .replace("{date}", formatDate(ex.extracted_at, lang, undefined, "?"))}
         </p>
       )}
       {obs.length > 0 && (
@@ -97,7 +101,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
             className="flex items-center gap-1.5 rounded-lg border border-brand-500/30 bg-brand-500/10 px-2.5 py-1 text-[10px] text-brand-300 hover:bg-brand-500/20 transition disabled:opacity-40">
             <CheckCheck size={11} />{T("review.acceptVerified").replace("{n}", String(nVerified))}
           </button>
-          {hint && <span className="text-[10px] text-white/35">{hint}</span>}
+          {hint && <span className="text-[10px] text-faint">{hint}</span>}
           {msg && <span className="text-[10px] text-rose-300">{msg}</span>}
         </div>
       )}
@@ -108,14 +112,14 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
         </p>
       )}
       {obs.length === 0 ? (
-        <p className="text-[11px] text-white/40">{T("detailEmpty")}</p>
+        <p className="text-[11px] text-muted">{T("detailEmpty")}</p>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-white/5">
           <table className="w-full text-[10px] border-collapse">
             <thead>
               <tr className="border-b border-white/5 bg-white/3">
                 {["obsSheet", "obsGroup", "obsCovariate", "obsValue", "obsCases", "obsPopulation", "obsWhere", "obsQuote", "obsReview"].map((h) => (
-                  <th key={h} className="text-left px-2.5 py-1.5 text-white/40 font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
+                  <th key={h} className="text-left px-2.5 py-1.5 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
                 ))}
               </tr>
             </thead>
@@ -128,7 +132,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                 const num = (k: "value" | "n_cases" | "pop_risk") => (
                   <span className="font-mono">
                     {eff[k] ?? "-"}
-                    {changed(k) && <span className="ml-1 text-white/30 line-through">{o[k] ?? "-"}</span>}
+                    {changed(k) && <span className="ml-1 text-faint line-through">{o[k] ?? "-"}</span>}
                   </span>
                 );
                 return (
@@ -140,7 +144,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                         ? <input aria-label={T("obsCovariate")} className={input} value={form.covariate} onChange={(e) => setForm({ ...form, covariate: e.target.value })} />
                         : <>
                             <span className={st === "rejected" ? "line-through" : ""}>{eff.covariate}</span>
-                            {st === "edited" && eff.covariate !== o.covariate && <span className="ml-1 text-white/30 line-through">{o.covariate}</span>}
+                            {st === "edited" && eff.covariate !== o.covariate && <span className="ml-1 text-faint line-through">{o.covariate}</span>}
                             {eff.label_path
                               ? <div className="text-[9px] text-brand-300/70">{eff.label_path.replace(/_/g, " ")}</div>
                               : <div className="text-[9px] text-gold-400/70">{T("unmapped")}</div>}
@@ -171,9 +175,9 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                       )}
                     </td>
                     <td className="px-2.5 py-1.5 whitespace-nowrap">
-                      <div className="mb-1 text-[9px] uppercase tracking-wider text-white/45">
+                      <div className="mb-1 text-[9px] uppercase tracking-wider text-muted">
                         {T(`review.status.${st}`)}
-                        {(o.reviews?.length ?? 0) > 0 && <span className="ml-1 normal-case tracking-normal text-white/30">{o.reviews!.map((r) => r.reviewer).join(", ")}</span>}
+                        {(o.reviews?.length ?? 0) > 0 && <span className="ml-1 normal-case tracking-normal text-faint">{o.reviews!.map((r) => { const by = actorLabel(t, r.by_name); return by ? `${r.reviewer} (${by})` : r.reviewer; }).join(", ")}</span>}
                       </div>
                       {isEdit ? (
                         <div className="flex gap-1">

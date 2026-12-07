@@ -16,6 +16,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+# Pure (the standard library only): the training job keeps a refusal in both languages.
+from api.messages import TwoLanguageError, both
+
 logger = logging.getLogger(__name__)
 
 CLF_FAMILIES = {"gradient_boosting", "lightgbm", "xgboost", "random_forest", "logistic_regression", "svm", "mlp", "knn"}
@@ -99,33 +102,122 @@ class QuantileRandomForestRegressor(_RegressorMixin, _BaseEstimator):
         self.rf_.fit(X, y)
         self.y_train_ = y
         self.train_leaves_ = self.rf_.apply(X)            # (n_train, n_trees)
+        self._leaf_weights_ = None                        # built at the first prediction
         return self
 
+    #: Non-zero weights (a test row times the training rows sharing one of its leaves) held
+    #: at once while predicting: the test rows are scored in chunks under this bound, so the
+    #: memory of a prediction does not grow with the rows asked (about 60 bytes each).
+    PREDICT_CHUNK_NNZ = 500_000
+
     def predict(self, X):
+        """The leaf-weighted `quantile` of the training targets for each row of `X`.
+
+        Vectorised (audit A6-28): it looped in Python over the rows, then the trees, and
+        added a boolean mask over EVERY training row for each pair, O(n_test x n_trees x
+        n_train) Python-level work, 25 s for 5,000 rows against 5,000. Here the weights are
+        one sparse product (the test rows' leaves, against the training rows' leaves each
+        weighted 1/size), and the quantile of each row is read on its non-zero weights only,
+        the way `_weighted_quantile` reads it, for all the rows of a chunk at once. The test
+        rows go in chunks of at most PREDICT_CHUNK_NNZ weights. The same values as the loop,
+        to rounding (tests/test_extremal_rf.py)."""
         import numpy as np
         X = np.asarray(X, dtype=float)
         test_leaves = self.rf_.apply(X)                    # (n_test, n_trees)
-        n_trees = self.train_leaves_.shape[1]
-        # Per tree, map leaf id → boolean membership of training rows (built once).
-        tree_leaf_members = []
-        for t in range(n_trees):
-            col = self.train_leaves_[:, t]
-            members: dict = {}
-            for leaf in np.unique(col):
-                members[leaf] = (col == leaf)
-            tree_leaf_members.append(members)
-        out = np.empty(X.shape[0], dtype=float)
-        for r in range(X.shape[0]):
-            w = np.zeros(self.y_train_.shape[0], dtype=float)
-            for t in range(n_trees):
-                same = tree_leaf_members[t].get(test_leaves[r, t])
-                if same is None:
-                    continue
-                c = same.sum()
-                if c:
-                    w[same] += 1.0 / c
-            out[r] = _weighted_quantile(self.y_train_, w, self.quantile)
+        n_test = test_leaves.shape[0]
+        out = np.empty(n_test, dtype=float)
+        if n_test == 0:
+            return out
+        train_w, offsets, n_cols, per_row = self._leaf_weights()
+        order = np.argsort(self.y_train_, kind="mergesort")
+        rank = np.empty_like(order)
+        rank[order] = np.arange(order.size)
+        y_sorted = self.y_train_[order]
+        chunk = max(1, int(self.PREDICT_CHUNK_NNZ) // max(1, per_row))
+        for start in range(0, n_test, chunk):
+            leaves = test_leaves[start:start + chunk]
+            out[start:start + len(leaves)] = self._chunk_quantiles(
+                leaves, train_w, offsets, n_cols, rank, y_sorted)
         return out
+
+    def _leaf_weights(self):
+        """The training side of the weights, built once per fitted forest: a sparse
+        (n_train x all leaves) matrix holding 1/size of each training row's leaf in each
+        tree, the offset of each tree's leaves, and a bound on the non-zero weights of one
+        test row (the sum over trees of the largest leaf, at most n_train)."""
+        cached = getattr(self, "_leaf_weights_", None)
+        if cached is not None:
+            return cached
+        import numpy as np
+        from scipy import sparse
+        leaves = self.train_leaves_
+        n_train, n_trees = leaves.shape
+        sizes = [np.bincount(leaves[:, t]) for t in range(n_trees)]
+        offsets = np.concatenate([[0], np.cumsum([len(z) for z in sizes])[:-1]]).astype(np.int64)
+        cols = (leaves + offsets[None, :]).ravel()
+        vals = np.concatenate([1.0 / sizes[t][leaves[:, t]] for t in range(n_trees)]).reshape(n_trees, n_train).T.ravel()
+        rows = np.repeat(np.arange(n_train), n_trees)
+        n_cols = int(offsets[-1] + len(sizes[-1])) if n_trees else 0
+        train_w = sparse.csr_matrix((vals, (rows, cols)), shape=(n_train, n_cols))
+        per_row = int(min(n_train, sum(int(z.max()) for z in sizes if len(z))))
+        self._leaf_weights_ = (train_w.T.tocsr(), offsets, n_cols, per_row)
+        return self._leaf_weights_
+
+    def _chunk_quantiles(self, leaves, train_w_t, offsets, n_cols, rank, y_sorted):
+        """The quantiles of a chunk of test rows: `_weighted_quantile` over each row's
+        non-zero weights, sorted by target, every row of the chunk at once. Each row's
+        weights are laid left-aligned in a (rows x most weights) matrix, so that its running
+        sum is the one `_weighted_quantile` takes, in the same order."""
+        import numpy as np
+        from scipy import sparse
+        q = float(self.quantile)
+        n, n_trees = leaves.shape
+        member = sparse.csr_matrix(
+            (np.ones(n * n_trees), (np.repeat(np.arange(n), n_trees), (leaves + offsets[None, :]).ravel())),
+            shape=(n, n_cols))
+        w = (member @ train_w_t).tocsr()                    # (n, n_train): row r's weight of each training row
+        w.eliminate_zeros()
+        counts = np.diff(w.indptr)
+        res = np.full(n, np.nan)
+        m = int(counts.max()) if n else 0
+        if m == 0:
+            return res
+        row_of = np.repeat(np.arange(n), counts)
+        r = rank[w.indices]
+        perm = np.lexsort((r, row_of))                      # by row, then by target value
+        col = np.arange(len(perm)) - np.repeat(w.indptr[:-1], counts)
+        wt = np.zeros((n, m))
+        vals = np.zeros((n, m))
+        wt[row_of, col] = w.data[perm]
+        vals[row_of, col] = y_sorted[r[perm]]
+        cum = np.cumsum(wt, axis=1)
+        has = counts > 0
+        total = np.where(has, cum[np.arange(n), np.maximum(counts - 1, 0)], 1.0)
+        cdf = (cum - 0.5 * wt) / total[:, None]
+        valid = np.arange(m)[None, :] < counts[:, None]
+        le = valid & (cdf <= q)
+        idx = np.arange(m)
+        lo = np.where(le, idx, -1).max(axis=1)
+        hi = np.where(valid & ~le, idx, m).min(axis=1)
+        rows = np.arange(n)
+        below = has & (lo < 0)                              # q under the first point: its value
+        above = has & ~below & (hi >= m)                    # q at or past the last: its value
+        mid = has & ~below & ~above
+        res[below] = vals[rows[below], 0]
+        res[above] = vals[rows[above], counts[above] - 1]
+        if mid.any():
+            i, j, k = rows[mid], lo[mid], hi[mid]
+            slope = (vals[i, k] - vals[i, j]) / (cdf[i, k] - cdf[i, j])
+            res[mid] = slope * (q - cdf[i, j]) + vals[i, j]
+        return res
+
+    def __getstate__(self):
+        """Pickled without the weights' cache, rebuilt at the first prediction: it is as large
+        as the forest's leaf table and would weigh on every saved model."""
+        state = super().__getstate__() if hasattr(super(), "__getstate__") else dict(self.__dict__)
+        state = dict(state)
+        state.pop("_leaf_weights_", None)
+        return state
 
 
 def _norm(s: Any) -> str:
@@ -241,7 +333,8 @@ def resolve_columns(df, spec: dict):
 
     tcol = norm_map.get(_norm(target))
     if tcol is None:
-        raise ValueError(f"Colonne cible '{target}' absente du dataset.")
+        raise TwoLanguageError(f"The target column '{target}' is not in the dataset.",
+                               f"Colonne cible '{target}' absente du dataset.")
 
     used, rename = [], {}
     for f in features:
@@ -252,11 +345,39 @@ def resolve_columns(df, spec: dict):
         used.append({"machine_name": mn, "dtype": f.get("dtype", "float"), "source_col": col})
         rename[col] = mn
     if not used:
-        raise ValueError("Aucune variable explicative du spec n'est présente dans le dataset.")
+        raise TwoLanguageError("None of the specification's explanatory variables is in the dataset.",
+                               "Aucune variable explicative du spec n'est présente dans le dataset.")
 
     X = df[[u["source_col"] for u in used]].rename(columns=rename)
     y = df[tcol]
     return X, y, used, target
+
+
+def frame_for_model(df, spec: dict, features_used: list[str] | None = None):
+    """Le cadre qu'un pipeline entraîné lit : les colonnes du fichier renommées en leur
+    machine_name comme `resolve_columns` l'a fait à l'entraînement (accents, casse et
+    ponctuation repliés), restreintes aux variables de l'entraînement (`features_used`),
+    une variable absente du fichier en NaN (l'imputeur du pipeline la remplit). Renvoie
+    (X, y) ; y vaut None quand le fichier n'a pas la cible. PUR.
+
+    Le moniteur scorait le CSV brut : un en-tête « Température max (J1) » restait tel quel,
+    le pipeline cherchait `temperature_max_j1`, et le scoring échouait (audit A6-04)."""
+    import numpy as np
+    import pandas as pd
+
+    norm_map: dict[str, Any] = {}
+    for c in df.columns:
+        norm_map.setdefault(_norm(c), c)
+    feats = [f for f in (spec.get("features") or []) if isinstance(f, dict) and f.get("machine_name")]
+    wanted = list(features_used) if features_used else [f["machine_name"] for f in feats]
+    X = pd.DataFrame(index=df.index)
+    for mn in wanted:
+        col = norm_map.get(_norm(mn))
+        X[mn] = df[col] if col is not None else np.nan
+    target = ((spec.get("outcome") or {}).get("machine_name"))
+    tcol = norm_map.get(_norm(target)) if target else None
+    y = df[tcol] if tcol is not None else None
+    return X, y
 
 
 def build_preprocessor(used: list[dict]):
@@ -539,6 +660,7 @@ def regression_diagnostics(pipe, X, y, used: list[dict]) -> dict:
         resid = yv - pred
         n = int(len(resid))
         if n < 8 or float(np.sum(resid ** 2)) < 1e-12:
+            # fr-only: the diagnostics are written in the training's thread and stored in French.
             return {"checks": [], "applies": None, "note": "résidus insuffisants pour les diagnostics"}
 
         pre = pipe.named_steps["pre"]
@@ -637,7 +759,8 @@ def regression_diagnostics(pipe, X, y, used: list[dict]) -> dict:
 # ─── Garde-fous & explicabilité (Phase 4b) ───────────────────────────────────
 
 def _bootstrap_metric_ci(pipe, Xte, yte, task_type: str, scoring: str,
-                         classes: list | None, random_state: int = 42, n_boot: int = 300) -> dict | None:
+                         classes: list | None, random_state: int = 42, n_boot: int = 300,
+                         quantile: float | None = None) -> dict | None:
     """IC 95 % de la métrique de test par bootstrap des LIGNES de test (on
     rééchantillonne les prédictions déjà calculées → aucun réentraînement). Donne une
     fourchette d'incertitude honnête sur la métrique phare. None si test trop petit."""
@@ -663,6 +786,10 @@ def _bootstrap_metric_ci(pipe, Xte, yte, task_type: str, scoring: str,
                 if scoring == "average_precision" and proba is not None and proba.shape[1] == 2:
                     return M.average_precision_score(yt, proba[idx, 1])
                 return M.accuracy_score(yt, preds[idx])
+            if scoring == "neg_pinball" and quantile is not None:
+                # La forêt extrémale vise un quantile : son intervalle est celui de la perte
+                # pinball, pas un RMSE servi sous le nom du scorer (audit A6-03).
+                return M.mean_pinball_loss(yt, preds[idx], alpha=quantile)
             if scoring == "neg_mean_absolute_error":
                 return M.mean_absolute_error(yt, preds[idx])
             if scoring == "r2":
@@ -682,12 +809,13 @@ def _bootstrap_metric_ci(pipe, Xte, yte, task_type: str, scoring: str,
     lo, hi = np.percentile(vals, [2.5, 97.5])
     name = {"neg_root_mean_squared_error": "rmse", "neg_mean_absolute_error": "mae", "r2": "r2",
             "roc_auc": "roc_auc", "roc_auc_ovr": "roc_auc", "average_precision": "average_precision",
-            "accuracy": "accuracy"}.get(scoring, scoring)
+            "accuracy": "accuracy", "neg_pinball": "pinball"}.get(scoring, scoring)
     return {"metric": name, "low": round(float(lo), 4), "high": round(float(hi), 4), "n_boot": len(vals)}
 
 
 def model_guardrails(pipe, Xtr, ytr, Xte, yte, task_type: str, cv_scores,
-                     scoring: str, classes: list | None = None, random_state: int = 42) -> dict:
+                     scoring: str, classes: list | None = None, random_state: int = 42,
+                     quantile: float | None = None) -> dict:
     """Garde-fous POST-entraînement (informatif, n'altère pas le modèle) :
       - fuite de cible : variable à association quasi parfaite avec la cible ;
       - déséquilibre de classes (classification) ;
@@ -785,7 +913,8 @@ def model_guardrails(pipe, Xtr, ytr, Xte, yte, task_type: str, cv_scores,
     except Exception as e:
         logger.warning(f"guardrails cv: {e}")
 
-    ci = _bootstrap_metric_ci(pipe, Xte, yte, task_type, scoring, classes, random_state)
+    ci = _bootstrap_metric_ci(pipe, Xte, yte, task_type, scoring, classes, random_state,
+                              quantile=quantile)
     return {"checks": checks, "metric_ci": ci}
 
 
@@ -821,6 +950,7 @@ def distribution_shift(X, used: list[dict]) -> dict:
              "status": "ok", "features": []}
     n = len(X)
     if n < 40:
+        # fr-only: the diagnostics are written in the training's thread and stored in French.
         check["detail"] = "Trop peu de lignes pour évaluer une dérive temporelle (min. 40)."
         return check
     time_col = next((u["machine_name"] for u in used
@@ -854,59 +984,13 @@ def distribution_shift(X, used: list[dict]) -> dict:
         check["status"] = "warn"
     if flagged:
         names = ", ".join(f"{c} (PSI {p:.2f})" for c, p in sorted(flagged, key=lambda x: -x[1])[:4])
-        check["detail"] = (
+        check["detail"] = (  # fr-only: written in the training's thread, stored in French
             f"Distribution décalée entre la 1re et la 2de moitié de la période : {names}. "
             "Le modèle entraîné sur le passé peut mal se généraliser au présent - "
             "envisager un ré-entraînement régulier / une fenêtre glissante.")
     else:
-        check["detail"] = "Distributions stables dans le temps (PSI < 0.25 pour toutes les variables)."
+        check["detail"] = "Distributions stables dans le temps (PSI < 0.25 pour toutes les variables)."  # fr-only
     return check
-
-
-def explain_background(Xtr, used: list[dict]) -> dict:
-    """Valeurs de « fond » par variable (médiane si numérique, mode sinon), pour
-    l'explication locale par ablation. JSON-sérialisable (persisté dans le résumé)."""
-    import pandas as pd
-    bg = {}
-    for u in used:
-        mn = u["machine_name"]
-        if mn not in Xtr.columns:
-            continue
-        col = Xtr[mn]
-        num = pd.to_numeric(col, errors="coerce")
-        if num.notna().mean() > 0.5:
-            bg[mn] = float(num.median())
-        else:
-            m = col.mode()
-            bg[mn] = (str(m.iloc[0]) if len(m) else None)
-    return bg
-
-
-def explain_prediction(pipe, X_row, used: list[dict], task_type: str, background: dict) -> dict:
-    """Explication LOCALE d'une prédiction, SANS dépendance externe : contribution de
-    chaque variable estimée par ABLATION vers la valeur de fond (on remplace la
-    variable par son fond et on mesure la variation de sortie). Trié par |contribution|."""
-    import numpy as np
-
-    def _out(dfrow):
-        if task_type == "classification" and hasattr(pipe, "predict_proba"):
-            return float(pipe.predict_proba(dfrow)[0, -1])
-        return float(np.asarray(pipe.predict(dfrow), dtype=float)[0])
-
-    base = _out(X_row)
-    contribs = []
-    for u in used:
-        mn = u["machine_name"]
-        if mn not in X_row.columns or mn not in background:
-            continue
-        row2 = X_row.copy()
-        row2[mn] = background.get(mn)
-        try:
-            contribs.append({"feature": mn, "contribution": round(float(base - _out(row2)), 5)})
-        except Exception:
-            continue
-    contribs.sort(key=lambda c: abs(c["contribution"]), reverse=True)
-    return {"base_output": round(base, 5), "contributions": contribs}
 
 
 def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test_size: float = 0.2) -> dict:
@@ -936,7 +1020,8 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
     outcome = spec.get("outcome") or {}
     task_type = (outcome.get("task_type") or "classification").strip().lower()
     if task_type == "survival":
-        raise ValueError("task_type 'survival' non supporté en Phase 3 (nécessiterait lifelines).")
+        raise TwoLanguageError("task_type 'survival' is not supported (it would need lifelines).",
+                               "task_type 'survival' non supporté en Phase 3 (nécessiterait lifelines).")
 
     algo = spec.get("algorithm") or {}
     family = _effective_family(algo.get("family", "gradient_boosting"), task_type)
@@ -978,12 +1063,15 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
             y = pd.Series(le.fit_transform(y_str))
             classes = [str(c) for c in le.classes_]
         if len(classes) < 2:
-            raise ValueError("La cible n'a qu'une seule classe : impossible d'entraîner un classifieur.")
+            raise TwoLanguageError("The target has a single class: no classifier can be trained.",
+                                   "La cible n'a qu'une seule classe : impossible d'entraîner un classifieur.")
         min_class = int(pd.Series(y).value_counts().min())
         # Une classe à un seul exemple ne peut être ni stratifiée ni validée en CV :
         # message clair plutôt qu'une erreur sklearn cryptique en aval.
         if min_class < 2:
-            raise ValueError(
+            raise TwoLanguageError(
+                "The rarest class has a single example: it cannot be stratified or "
+                "validated. Add data or merge classes.",
                 "La classe la moins représentée n'a qu'un seul exemple : impossible de "
                 "stratifier/valider. Ajoutez des données ou fusionnez des classes."
             )
@@ -994,7 +1082,8 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
         X, y = X.loc[keep.values].reset_index(drop=True), y.loc[keep.values].reset_index(drop=True)
 
     if len(X) < 20:
-        raise ValueError(f"Pas assez de lignes exploitables ({len(X)}). Minimum 20.")
+        raise TwoLanguageError(f"Not enough usable rows ({len(X)}). At least 20.",
+                               f"Pas assez de lignes exploitables ({len(X)}). Minimum 20.")
 
     scoring = _scoring(metric, task_type, n_classes=(len(classes) if classes else None))
     scoring_label = scoring if isinstance(scoring, str) else "score"
@@ -1106,7 +1195,14 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
         "family": family,
         "metric": display_metric,
         "requested_metric": metric,
-        "scoring": scoring,
+        # Le NOM du scorer, jamais l'objet : la forêt extrémale optimise un `make_scorer`
+        # (pinball), que `json.dumps` ne sait pas écrire, si bien que chaque entraînement
+        # extremal_rf échouait à la persistance (audit A6-03).
+        "scoring": scoring if isinstance(scoring, str) else scoring_label,
+        # Le score de validation croisée du meilleur modèle, sur le SEUL train, dans le sens
+        # de `metric` (positif pour rmse, mae, pinball) : c'est sur lui que la comparaison
+        # des familles classe, le holdout restant l'estimation qu'elle rapporte (A6-11).
+        "cv_score": float(cv_pretty),
         "cv_strategy": cv_strategy_effective,
         "cv_folds": folds,
         "n_total": int(len(X)),
@@ -1124,11 +1220,13 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
     if task_type in ("regression", "count"):
         # Diagnostics des hypothèses de régression (Gauss-Markov / OLS) - informatif.
         result["assumptions"] = regression_diagnostics(final, Xtr, ytr, used)
-    # Garde-fous (fuite de cible, déséquilibre, stabilité CV, IC bootstrap) +
-    # fond d'explication locale (pour /model/predict). Informatif, best-effort.
+    # Garde-fous (fuite de cible, déséquilibre, stabilité CV, IC bootstrap). Informatif,
+    # best-effort.
     try:
+        # Le NOM du scorer, pas l'objet (audit A6-03) : il sert d'étiquette et de signe.
         result["guardrails"] = model_guardrails(final, Xtr, ytr, Xte, yte, task_type,
-                                                cv_scores_arr, scoring, classes, random_state)
+                                                cv_scores_arr, scoring_label if not isinstance(scoring, str) else scoring,
+                                                classes, random_state, quantile=quantile)
     except Exception as _ge:
         logger.warning(f"model_guardrails: {_ge}")
     try:
@@ -1137,15 +1235,11 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
         result["guardrails"].setdefault("checks", []).append(_ds)
     except Exception as _de:
         logger.warning(f"distribution_shift: {_de}")
-    try:
-        result["explain_background"] = explain_background(Xtr, used)
-    except Exception:
-        pass
     return result
 
 
 def _lower_is_better(metric: str) -> bool:
-    return (metric or "").lower() in ("rmse", "mae")
+    return (metric or "").lower() in ("rmse", "mae", "pinball")
 
 
 def leaderboard_families(task_type: str) -> list[str]:
@@ -1162,10 +1256,16 @@ def leaderboard_families(task_type: str) -> list[str]:
 def compare_models(df, spec: dict, families: list[str] | None = None,
                    n_trials: int = 15, random_state: int = 42, test_size: float = 0.2) -> dict:
     """Entraîne PLUSIEURS familles sur le MÊME découpage (mêmes seeds → comparaison
-    équitable) et les classe par la métrique de holdout. Renvoie un tableau
-    comparatif + la meilleure famille (avec son pipeline entraîné). Pur/testable.
+    équitable) et les classe par leur score de VALIDATION CROISÉE sur le train
+    (`cv_score`). Renvoie un tableau comparatif + la meilleure famille (avec son pipeline
+    entraîné). Pur/testable.
 
-    Chaque entrée du classement : {family, metric, value, metrics, best_params}.
+    Le classement se faisait sur le holdout, puis ce même holdout était rapporté comme
+    la performance du gagnant : choisir sur l'échantillon qu'on publie le rend optimiste,
+    le biais que le chemin SARIMAX documente et évite (audit A6-11). Le holdout reste
+    la valeur rapportée (`value`) ; le choix se fait sur `cv_value`.
+
+    Chaque entrée du classement : {family, metric, value, cv_value, metrics, best_params}.
     Une famille qui échoue (données insuffisantes, paquet absent) apparaît avec
     `error` et n'est pas classée."""
     outcome = spec.get("outcome") or {}
@@ -1180,27 +1280,30 @@ def compare_models(df, spec: dict, families: list[str] | None = None,
         try:
             r = train_model(df, _spec, n_trials=n_trials, random_state=random_state, test_size=test_size)
         except Exception as e:
-            entries.append({"family": fam, "error": str(e)[:300]})
+            # Both languages kept (`error_i18n`): this runs in the training's thread, and
+            # /model/run serves the reason in the language of the screen that reads it.
+            entries.append({"family": fam, "error": str(e)[:300], "error_i18n": both(e, 300)})
             continue
         metric_key = r["metric"]
         val = r["metrics"].get(metric_key)
+        cv_val = r.get("cv_score")
         entries.append({
-            "family": r["family"], "metric": metric_key, "value": val,
+            "family": r["family"], "metric": metric_key, "value": val, "cv_value": cv_val,
             "metrics": r["metrics"], "best_params": r["best_params"],
             "n_train": r["n_train"], "n_test": r["n_test"],
         })
-        if val is not None:
+        if cv_val is not None:
             if best_result is None:
                 best_result = r
             else:
-                bv = best_result["metrics"].get(best_result["metric"])
-                better = (val < bv) if _lower_is_better(metric_key) else (val > bv)
+                bv = best_result.get("cv_score")
+                better = (cv_val < bv) if _lower_is_better(metric_key) else (cv_val > bv)
                 if bv is None or better:
                     best_result = r
 
-    scored = [e for e in entries if e.get("value") is not None]
-    scored.sort(key=lambda e: e["value"], reverse=not _lower_is_better(metric_key or ""))
-    failed = [e for e in entries if e.get("value") is None]
+    scored = [e for e in entries if e.get("cv_value") is not None]
+    scored.sort(key=lambda e: e["cv_value"], reverse=not _lower_is_better(metric_key or ""))
+    failed = [e for e in entries if e.get("cv_value") is None]
     for rank, e in enumerate(scored, 1):
         e["rank"] = rank
 
@@ -1208,6 +1311,7 @@ def compare_models(df, spec: dict, families: list[str] | None = None,
         "task_type": task_type,
         "metric": metric_key,
         "lower_is_better": _lower_is_better(metric_key or ""),
+        "ranked_on": "cv",
         "leaderboard": scored + failed,
         "families_tried": fams,
         "best_family": (best_result["family"] if best_result else None),
@@ -1303,7 +1407,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
         norm_map.setdefault(_norm(c), c)
     tcol = norm_map.get(_norm(target))
     if tcol is None:
-        raise ValueError(f"Colonne cible '{target}' absente du dataset.")
+        raise TwoLanguageError(f"The target column '{target}' is not in the dataset.",
+                               f"Colonne cible '{target}' absente du dataset.")
 
     # Colonne temporelle : 1re feature datetime du spec présente, sinon 1re colonne
     # réellement parsable en dates (>80 % de valeurs valides).
@@ -1317,7 +1422,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
                 time_col = c
                 break
     if time_col is None:
-        raise ValueError("La prévision temporelle exige une colonne de date (aucune trouvée dans le dataset).")
+        raise TwoLanguageError("A time-series forecast needs a date column (none found in the dataset).",
+                               "La prévision temporelle exige une colonne de date (aucune trouvée dans le dataset).")
 
     # Série propre : dates parsées + cible numérique, triée, doublons de date agrégés.
     s = pd.DataFrame({
@@ -1327,7 +1433,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
     s = s.groupby("ds", as_index=False)["y"].mean()
     n = len(s)
     if n < 16:
-        raise ValueError(f"Série trop courte pour une prévision ({n} points exploitables). Minimum 16.")
+        raise TwoLanguageError(f"The series is too short for a forecast ({n} usable points). At least 16.",
+                               f"Série trop courte pour une prévision ({n} points exploitables). Minimum 16.")
 
     # Holdout temporel : derniers H points (≥2 ; ≤1/3 de la série).
     H = int(horizon) if horizon else max(3, min(int(round(n * test_size)), 24))
@@ -1365,7 +1472,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
             except Exception as e:
                 logger.warning(f"SARIMAX {order}x{sorder}: {e}")
         if best is None:
-            raise ValueError("SARIMAX n'a convergé pour aucun ordre candidat.")
+            raise TwoLanguageError("SARIMAX converged for no candidate order.",
+                                   "SARIMAX n'a convergé pour aucun ordre candidat.")
         # Ordre choisi par AIC sur le TRAIN (et NON par le plus petit RMSE holdout de la
         # grille : sélectionner sur les points mêmes qui servent à mesurer l'erreur
         # produisait un RMSE « test » optimiste - biais de sélection sur le test). Le

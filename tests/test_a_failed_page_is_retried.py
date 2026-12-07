@@ -11,7 +11,6 @@ tentative. Ces tests pilotent la fédération réelle contre des API simulées.
 """
 import ast
 import collections
-import inspect
 import textwrap
 import time
 
@@ -20,10 +19,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
 
 QUERY ='("poultry worker" OR veterinarian) AND ("avian influenza" OR h5n1)'
 SID = "usr-retrypages001"
@@ -124,26 +122,6 @@ class _FlakySources:
         return _Resp(200, {"results": [], "totalHits": 0})
 
 
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-retry-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the retry test, long enough",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 @pytest.fixture
 def federation(db_conn, monkeypatch):
     import requests as _real_requests
@@ -151,7 +129,6 @@ def federation(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     tag = str(int(time.time() * 1000))[-7:]
     fake = _FlakySources(tag)
     monkeypatch.setattr(_real_requests, "get", fake.get)
@@ -189,9 +166,6 @@ def federation(db_conn, monkeypatch):
 
     yield run, fake, tag
     _clean()
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_a_503_then_a_200_keeps_every_page(federation):
@@ -212,13 +186,11 @@ def test_three_failures_end_in_error_and_the_reason_is_kept(federation):
     assert "503" in reasons.get("openalex", ""), reasons
 
 
-def test_a_pubmed_batch_failing_once_is_retried_not_skipped(federation):
+def test_a_pubmed_batch_failing_once_is_retried_not_skipped(federation, engine):
     run, fake, tag = federation
     job = run()
     assert fake.calls["efetch"] == 2, dict(fake.calls)
     assert (job.get("source_outcomes") or {}).get("pubmed") != "error", job.get("source_outcomes")
-    if not _ingestion_works():
-        pytest.skip("l'ingestion ne marche pas sur ce schéma : les notices ne sont pas mesurables ici")
     with main.engine.connect() as c:
         rows = c.execute(text("SELECT title, year, authors FROM literature_document WHERE title LIKE :t "
                               "AND source = 'pubmed' ORDER BY title"), {"t": f"%retry-{tag}%"}).mappings().all()
@@ -262,11 +234,11 @@ def test_no_retry_waits_past_the_federation_budget(federation, monkeypatch):
 
 
 def test_every_page_loop_goes_through_the_retry_helper():
-    """Compté sur l'arbre : chaque fetcher passe ses pages par `_with_retries` (Semantic
+    """Compté sur l'arbre : chaque fetcher passe ses pages par `run.with_retries` (Semantic
     Scholar et CORE sans les 429, qu'ils attendent à leur façon ; l'efetch de PubMed à
     travers `_efetch_once`)."""
-    from api import pipeline as P
-    tree = ast.parse(textwrap.dedent(inspect.getsource(P._run_user_scenario_populate)))
+    from conftest import populate_source
+    tree = ast.parse(textwrap.dedent(populate_source()))
     fetchers = {n.name: n for n in ast.walk(tree)
                 if isinstance(n, ast.FunctionDef) and n.name.startswith("_fetch_")}
     for name in ("_fetch_pubmed", "_fetch_openalex", "_fetch_crossref", "_fetch_europepmc",
@@ -274,4 +246,8 @@ def test_every_page_loop_goes_through_the_retry_helper():
                  "_fetch_openaire", "_fetch_core", "_fetch_semantic_scholar"):
         assert name in fetchers, name
         calls = {ast.unparse(c.func) for c in ast.walk(fetchers[name]) if isinstance(c, ast.Call)}
-        assert "_with_retries" in calls, f"{name} ne réessaie pas une page en échec"
+        # Ou passé au fetcher partagé avec le panneau en direct (`send=`, api/sources.py,
+        # WP-32), qui fait passer chacune de ses requêtes par lui.
+        sent = {ast.unparse(k.value) for c in ast.walk(fetchers[name]) if isinstance(c, ast.Call)
+                for k in c.keywords if k.arg == "send"}
+        assert "run.with_retries" in calls | sent, f"{name} ne réessaie pas une page en échec"

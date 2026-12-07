@@ -10,43 +10,15 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
 
 SID = "usr-prisma-reasons"
 IDS = list(range(9420, 9437))           # 17 articles, a range no other test seeds
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        # A fresh database, or one an earlier test left without them (several drop them).
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -60,7 +32,7 @@ def seeded(db_conn):
         # Fifteen excluded: two share "wrong population", thirteen have a reason each, and
         # one has none. Two more are kept, to show they are not counted.
         reasons = ["wrong population", "wrong population"] + [f"reason {k:02d}" for k in range(12)] + [None]
-        for i, reason in zip(IDS, reasons):
+        for i, reason in zip(IDS, reasons, strict=False):          # the last two are kept: no reason
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, "
                         "screening_status, screening_reason) VALUES (%s, %s, 0.9, 'excluded', %s)",
                         (SID, i, reason))
@@ -73,8 +45,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_listed_reasons_sum_to_the_exclusion_total(seeded):

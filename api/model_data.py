@@ -8,15 +8,17 @@ from __future__ import annotations
 import json
 import os
 import os as _os_mod
+import re
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 from fastapi import UploadFile, File
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import _msg, app, coded, engine, logger, require_api_key, say
 from .variables import _norm_col
 
 # HORS de l'arbre git. Le défaut était /opt/literev-api/uploads_datasets, c'est-à-dire
@@ -27,36 +29,7 @@ from .variables import _norm_col
 MODEL_DATA_DIR = Path(_os_mod.environ.get("MODEL_DATA_DIR", "/var/lib/literev/model_data"))
 
 
-def _ensure_model_dataset_table():
-    """Suivi des datasets uploadés par scénario pour l'entraînement du modèle."""
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS scenario_model_dataset (
-                id              BIGSERIAL PRIMARY KEY,
-                scenario_id     VARCHAR(80) NOT NULL,
-                filename        TEXT,
-                stored_path     TEXT,
-                n_rows          INTEGER,
-                n_cols          INTEGER,
-                columns_json    JSONB,
-                validation_json JSONB,
-                is_active       BOOLEAN DEFAULT TRUE,
-                created_at      TIMESTAMP DEFAULT NOW()
-            )
-        """))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_model_dataset_scenario_active "
-            "ON scenario_model_dataset (scenario_id, is_active)"
-        ))
-        # Données SYNTHÉTIQUES de démo (badge « non réel » dans l'UI) vs données réelles.
-        conn.execute(text("ALTER TABLE scenario_model_dataset ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN DEFAULT FALSE"))
-    logger.info("Table scenario_model_dataset vérifiée/créée.")
-
-
-try:
-    _ensure_model_dataset_table()
-except Exception as _e:
-    logger.warning(f"_ensure_model_dataset_table: {_e}")
+# `scenario_model_dataset` naît au démarrage : schema_boot._ensure_model_dataset_table.
 
 
 def _get_model_spec(scenario_id: str) -> dict | None:
@@ -202,16 +175,12 @@ def _dataframe_dtype_kinds(df) -> dict:
 def _maybe_autotrain(scenario_id: str, report: dict) -> bool:
     """Démarre l'entraînement si les données branchées suffisent (can_train) et
     qu'aucun entraînement n'est déjà en cours. Renvoie True si lancé."""
-    from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
-    import threading
+    from .model_training import start_training  # lazy: model_training is loaded after this module
 
     if not ((report or {}).get("readiness") or {}).get("can_train"):
         return False
-    if _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") == "running":
-        return False
-    if not _claim_model_train(scenario_id):
+    if not start_training(scenario_id, 25):
         return False   # un entraînement est déjà en cours pour ce scénario (TOCTOU fermé)
-    threading.Thread(target=_run_model_training, args=(scenario_id, 25), daemon=True).start()
     logger.info(f"Auto-entraînement déclenché pour {scenario_id} (données suffisantes).")
     return True
 
@@ -219,17 +188,8 @@ def _maybe_autotrain(scenario_id: str, report: dict) -> bool:
 # ─── PHASE 2 : Connecteurs de données publiques (auto-remplissage des variables) ─
 # Chaque connecteur récupère une source publique RÉELLE et lisible par machine et
 # renvoie une série temporelle quotidienne « tidy » joignable au dataset du modèle
-# sur la clé date - au lieu d'un upload CSV manuel. Discovery + fetch ici ; le
-# mapping variable→connecteur et l'assemblage du dataset arrivent ensuite.
-class ConnectorFetchIn(BaseModel):
-    region: str | None = None        # alias Romandie (geneva|lausanne|sion|…) ou lat+lon
-    lat: float | None = None
-    lon: float | None = None
-    start_date: str = Field(..., min_length=8)   # YYYY-MM-DD
-    end_date: str = Field(..., min_length=8)
-    limit: int = Field(default=2000, ge=1, le=20000)
-
-
+# sur la clé date - au lieu d'un upload CSV manuel. La liste ici ; la récupération et
+# l'assemblage du dataset passent par `POST /scenarios/{id}/model/data/auto-fetch`.
 @app.get("/model/connectors")
 def list_data_connectors(_: None = Depends(require_api_key)) -> dict[str, Any]:
     """Liste les connecteurs de données publiques disponibles (métadonnées : source,
@@ -237,33 +197,6 @@ def list_data_connectors(_: None = Depends(require_api_key)) -> dict[str, Any]:
     du data_template vers une source récupérable automatiquement."""
     import data_connectors
     return {"connectors": data_connectors.list_connectors()}
-
-
-@app.post("/model/connectors/{connector_id}/fetch")
-def fetch_data_connector(
-    connector_id: str, payload: ConnectorFetchIn, _: None = Depends(require_api_key),
-) -> dict[str, Any]:
-    """Récupère la série quotidienne « tidy » d'un connecteur pour une zone + période.
-    Renvoie les lignes (plafonnées à `limit`) + la provenance réelle (source, licence)."""
-    import data_connectors
-    if connector_id not in data_connectors.CONNECTORS:
-        raise HTTPException(status_code=404, detail=f"Connecteur inconnu : {connector_id}")
-    params = payload.model_dump(exclude_none=True)
-    limit = params.pop("limit", 2000)
-    try:
-        rows = data_connectors.fetch_series(connector_id, params)
-    except ValueError as _ve:
-        raise HTTPException(status_code=422, detail=str(_ve))
-    except Exception as _fe:
-        logger.warning(f"Connector {connector_id} fetch failed: {_fe}")
-        raise HTTPException(status_code=502,
-                            detail=f"Échec de récupération depuis la source publique : {_fe}")
-    meta = data_connectors.CONNECTORS[connector_id].metadata()
-    return {
-        "connector_id": connector_id, "provider": meta["provider"], "license": meta["license"],
-        "commercial_ok": meta["commercial_ok"], "variables": meta["variables"],
-        "row_count": len(rows), "rows": rows[:limit],
-    }
 
 
 def _agg_for_column(col: str) -> str:
@@ -327,6 +260,7 @@ async def upload_model_dataset(
     scenario_id: str,
     file: UploadFile = File(...),
     auto_train: bool = True,
+    lang: str | None = Query(None),
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
@@ -340,18 +274,25 @@ async def upload_model_dataset(
     import pandas as pd
     from datetime import datetime, timezone
 
+    # Les messages d'erreur dans la langue de l'interface, qui les affiche tels quels :
+    # l'interface anglaise lisait du français (audit A6-26).
     spec = _get_model_spec(scenario_id)
     if not spec:
-        raise HTTPException(status_code=400,
-                            detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.",
+            "No model specification. Generate then validate the Variables & Model first."))
     data_template = spec.get("data_template") or {}
     if not data_template.get("columns"):
-        raise HTTPException(status_code=400, detail="data_template absent du model_spec. Relancez la génération des variables.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "data_template absent du model_spec. Relancez la génération des variables.",
+            "The model specification has no data template. Run the variables generation again."))
 
     filename = file.filename or ""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ("csv", "xlsx", "xls"):
-        raise HTTPException(status_code=400, detail="Seuls les fichiers CSV et Excel (.xlsx, .xls) sont acceptés.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Seuls les fichiers CSV et Excel (.xlsx, .xls) sont acceptés.",
+            "Only CSV and Excel files (.xlsx, .xls) are accepted."))
 
     # Plafond d'octets AVANT de tout charger en mémoire : lit au plus MAX+1 octets
     # (borne la RAM face à un upload démesuré / malveillant). 25 Mo couvrent largement
@@ -359,20 +300,26 @@ async def upload_model_dataset(
     _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
     content = await file.read(_MAX_UPLOAD_BYTES + 1)
     if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413,
-                            detail=f"Fichier trop volumineux (> {_MAX_UPLOAD_BYTES // (1024 * 1024)} Mo).")
+        _mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=_msg(
+            lang, f"Fichier trop volumineux (> {_mb} Mo).", f"File too large (> {_mb} MB)."))
     try:
         if ext in ("xlsx", "xls"):
             df = pd.read_excel(io.BytesIO(content))
         else:
-            df = pd.read_csv(io.BytesIO(content))
+            # The blank template's description block (lines starting with #) may still head
+            # the file: it is read past, never taken for the header.
+            df = pd.read_csv(io.BytesIO(without_leading_comments(content)))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Lecture du fichier impossible : {e}")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, f"Lecture du fichier impossible : {e}", f"The file cannot be read: {e}")) from e
 
     if len(df) == 0:
-        raise HTTPException(status_code=400, detail="Le fichier ne contient aucune ligne.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Le fichier ne contient aucune ligne.", "The file has no row."))
     if len(df) > 500_000:
-        raise HTTPException(status_code=400, detail="Fichier trop volumineux (> 500 000 lignes).")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Fichier trop volumineux (> 500 000 lignes).", "File too large (> 500,000 rows)."))
 
     report = _validate_dataset_against_template(list(df.columns), data_template, _dataframe_dtype_kinds(df), n_rows=len(df))
 
@@ -390,8 +337,9 @@ async def upload_model_dataset(
     # Échec de stockage → NE PAS activer un dataset au chemin NULL (il paraîtrait
     # « prêt » mais tout entraînement/monitoring échouerait faute de fichier).
     if stored_path is None:
-        raise HTTPException(status_code=500,
-                            detail="Échec du stockage du dataset (espace disque ?). Réessayez.")
+        raise HTTPException(status_code=500, detail=_msg(
+            lang, "Échec du stockage du dataset (espace disque ?). Réessayez.",
+            "The dataset could not be stored (disk space?). Try again."))
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -428,13 +376,21 @@ class AutoFetchMapping(BaseModel):
     connector_variable: str         # variable fournie par le connecteur (ex. temp_mean)
 
 
+#: Les grilles de dates que l'assemblage des connecteurs sait produire.
+AUTO_FETCH_FREQUENCIES = ("D", "W", "MS")
+AUTO_FETCH_FREQUENCY_PATTERN = "^(" + "|".join(AUTO_FETCH_FREQUENCIES) + ")$"
+
+
 class AutoFetchIn(BaseModel):
     region: str | None = None       # alias Romandie OU lat+lon
     lat: float | None = None
     lon: float | None = None
     start_date: str = Field(..., min_length=8)
     end_date: str = Field(..., min_length=8)
-    frequency: str = Field(default="W")     # W (hebdo, défaut épidémio) | D | MS
+    # W (hebdo, défaut épidémio) | D | MS. Une autre valeur faisait échouer chaque
+    # rééchantillonnage en silence, et la réponse disait « aucune donnée » avec des
+    # `fetch_errors` vides (audit A6-25) : elle est refusée ici, nommée.
+    frequency: str = Field(default="W", pattern=AUTO_FETCH_FREQUENCY_PATTERN)
     # Pas de min_length : un scénario dont TOUTES les colonnes dérivent du sous-modèle
     # SEIR (source="seir") n'a aucun mapping à fournir - le code ci-dessous les ajoute
     # automatiquement. Exiger au moins un mapping rejetait à la porte le cas que la
@@ -460,10 +416,13 @@ def auto_fetch_model_dataset(
     spec = _get_model_spec(scenario_id)
     if not spec:
         raise HTTPException(status_code=400,
-                            detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
+                            detail=say("No model specification. Generate then validate the "
+                                       "Variables & Model first.",
+                                       "Aucune spécification de modèle. Générez puis validez les "
+                                       "Variables & Modèle d'abord."))
     data_template = spec.get("data_template") or {}
     if not data_template.get("columns"):
-        raise HTTPException(status_code=400, detail="data_template absent du model_spec. Relancez la génération des variables.")
+        raise HTTPException(status_code=400, detail=coded("no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
 
     base_params = {"start_date": payload.start_date, "end_date": payload.end_date}
     if payload.region:
@@ -486,7 +445,9 @@ def auto_fetch_model_dataset(
                 "connector_variable": _c["seir_column"],
             })
     if not mapping_dicts:
-        raise HTTPException(status_code=422, detail=(
+        raise HTTPException(status_code=422, detail=say(
+            "Nothing to fetch: no mapping was given and the data template has no column "
+            "derived from the SEIR sub-model.",
             "Rien à récupérer : aucun mapping fourni et aucune colonne dérivée du "
             "sous-modèle SEIR dans le data_template."))
 
@@ -523,7 +484,9 @@ def auto_fetch_model_dataset(
         frames, mapping_dicts, freq, _dt_col)
     if assembled is None or assembled.empty:
         raise HTTPException(status_code=422, detail={
-            "message": "Aucune donnée assemblée depuis les connecteurs (mappings/fenêtre à vérifier).",
+            "message": say("No data could be assembled from the connectors (check the mappings "
+                           "and the window).",
+                           "Aucune donnée assemblée depuis les connecteurs (mappings/fenêtre à vérifier)."),
             "fetch_errors": fetch_errors,
         })
 
@@ -553,6 +516,12 @@ def auto_fetch_model_dataset(
     # écrasent leurs homonymes (l'utilisateur vient de les demander), toutes les autres
     # colonnes du dataset précédent sont CONSERVÉES.
     merged_from, preserved_cols = None, []
+    # La clé de la fusion : la colonne de dates du data_template, sinon `date`, celle que
+    # l'assemblage des connecteurs écrit toujours. Sans colonne de dates au template, la
+    # fusion était sautée et le dataset de l'utilisateur, outcome compris, remplacé par
+    # les seules covariables (audit A6-25).
+    if not (_dt_col and _dt_col in assembled.columns) and "date" in assembled.columns:
+        _dt_col = "date"
     if _dt_col and _dt_col in assembled.columns:
         try:
             with engine.begin() as _c:
@@ -562,6 +531,11 @@ def auto_fetch_model_dataset(
                     {"sid": scenario_id}).mappings().first()
             if _prev and _prev["stored_path"] and os.path.exists(_prev["stored_path"]):
                 _pdf = pd.read_csv(_prev["stored_path"])
+                # La colonne de dates du dataset précédent, au nom près (« Date », « date ») :
+                # le même repli que l'appariement des en-têtes au data_template.
+                _pcol = next((c for c in _pdf.columns if _norm_col(c) == _norm_col(_dt_col)), None)
+                if _pcol is not None and _pcol != _dt_col:
+                    _pdf = _pdf.rename(columns={_pcol: _dt_col})
                 if _dt_col in _pdf.columns and not _pdf.empty:
                     _keep = [c for c in _pdf.columns
                              if c == _dt_col or c not in assembled.columns]
@@ -592,7 +566,7 @@ def auto_fetch_model_dataset(
     except Exception as _e:
         logger.error(f"Stockage auto-fetch {scenario_id}: {_e}", exc_info=True)
     if stored_path is None:
-        raise HTTPException(status_code=500, detail="Échec du stockage du dataset auto-récupéré.")
+        raise HTTPException(status_code=500, detail=coded("dataset_store_failed", "Échec du stockage du dataset auto-récupéré."))
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -647,7 +621,9 @@ def get_model_dataset(scenario_id: str, _: None = Depends(require_api_key)) -> d
         """), {"sid": scenario_id}).mappings().first()
 
     if not row:
-        return {"status": "empty", "message": "Aucun jeu de données branché. Uploadez un CSV/XLSX correspondant au data_template."}
+        return {"status": "empty", "message": say(
+            "No dataset connected. Upload a CSV or XLSX that matches the data template.",
+            "Aucun jeu de données branché. Uploadez un CSV/XLSX correspondant au data_template.")}
 
     return {
         "status": "ready",
@@ -660,6 +636,219 @@ def get_model_dataset(scenario_id: str, _: None = Depends(require_api_key)) -> d
         "is_synthetic": bool(row["is_synthetic"]),
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }
+
+
+# ─── The blank data template, to download and fill ──────────────────────────
+# The upload wants the spec's `data_template` headers exactly, and nothing could be
+# downloaded: the screen listed the columns, and a user retyped them. The template is a file
+# with those headers and nothing else to type, and says what each column is: in CSV, a block
+# of lines starting with # above the header (the upload reads past it,
+# `without_leading_comments`); in Excel, a second sheet. The meaning and the unit come from
+# the variables' detail (the outcome's definition and unit, each predictor's definition).
+
+#: The formats of `GET /scenarios/{id}/model/data/template`. Excel needs openpyxl, which
+#: requirements.txt installs; without it the route says so (501) and CSV still works.
+DATA_TEMPLATE_FORMATS = ("csv", "xlsx")
+
+_TEMPLATE_TEXT: dict[str, dict[str, str]] = {
+    "en": {
+        "intro": "LiteRev data template: {scenario}. The header line below is what the upload "
+                 "expects, exactly: one row per observation, under it.",
+        "ignored": "Lines starting with # are read past at upload: keep or delete them.",
+        "outcome": "outcome (predicted)", "feature": "predictor", "datetime": "date",
+        "required": "required", "optional": "optional",
+        "float": "decimal number", "int": "whole number", "bool": "true or false (or 1 / 0)",
+        "category": "a label (text)", "datetime_fmt": "date, YYYY-MM-DD",
+        "user": "your data", "public_api": "public data, the auto-fetch panel fills it ({provider}): "
+                "leave it empty or delete the column",
+        "seir": "derived by the epidemic submodel: leave it empty or delete the column",
+        "unit": "unit", "data_sheet": "data", "columns_sheet": "columns",
+        "h_column": "Column", "h_label": "Variable", "h_role": "Role", "h_required": "Required",
+        "h_type": "Type", "h_unit": "Unit", "h_meaning": "Meaning", "h_source": "Source",
+        "sheet_note": "Fill the sheet \"{sheet}\": one row per observation under its header, "
+                      "which is the one the upload expects exactly.",
+    },
+    "fr": {
+        "intro": "Modèle de données LiteRev : {scenario}. La ligne d'en-tête ci-dessous est celle "
+                 "que le dépôt attend, exactement : une ligne par observation, en dessous.",
+        "ignored": "Les lignes qui commencent par # sont ignorées au dépôt : gardez-les ou "
+                   "supprimez-les.",
+        "outcome": "issue (à prédire)", "feature": "variable explicative", "datetime": "date",
+        "required": "obligatoire", "optional": "facultative",
+        "float": "nombre décimal", "int": "nombre entier", "bool": "vrai ou faux (ou 1 / 0)",
+        "category": "une modalité (texte)", "datetime_fmt": "date, AAAA-MM-JJ",
+        "user": "vos données", "public_api": "donnée publique, le panneau de récupération la "
+                "remplit ({provider}) : laissez-la vide ou supprimez la colonne",
+        "seir": "dérivée du sous-modèle épidémique : laissez-la vide ou supprimez la colonne",
+        "unit": "unité", "data_sheet": "donnees", "columns_sheet": "colonnes",
+        "h_column": "Colonne", "h_label": "Variable", "h_role": "Rôle", "h_required": "Obligatoire",
+        "h_type": "Type", "h_unit": "Unité", "h_meaning": "Signification", "h_source": "Source",
+        "sheet_note": "Remplissez la feuille « {sheet} » : une ligne par observation sous son "
+                      "en-tête, qui est celui que le dépôt attend exactement.",
+    },
+}
+
+
+def data_template_columns(data_template: dict, variables: dict | None, lang: str = "en") -> list[dict]:
+    """Each column of the template, in its order, with what it is: its exact name, its role,
+    whether it is required, its type and the format a cell takes, its unit, its meaning and
+    who fills it. The label, meaning and unit come from the variables' detail (`variables`:
+    the outcome by its role, a predictor by its machine name). PURE."""
+    T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
+    variables = variables if isinstance(variables, dict) else {}
+    po = variables.get("primary_outcome") if isinstance(variables.get("primary_outcome"), dict) else {}
+    pvs = {str(pv.get("machine_name")): pv for pv in (variables.get("predictor_variables") or [])
+           if isinstance(pv, dict) and pv.get("machine_name")}
+    out = []
+    for col in data_template.get("columns") or []:
+        if not isinstance(col, dict) or not col.get("name"):
+            continue
+        name, role, dtype = str(col["name"]), str(col.get("role") or "feature"), str(col.get("dtype") or "float")
+        detail = po if role == "outcome" else pvs.get(name, {})
+        source = str(col.get("source") or "user")
+        meaning = str(detail.get("definition") or "").strip()
+        if role == "outcome" and str(po.get("measurement") or "").strip():
+            meaning = f"{meaning} {str(po['measurement']).strip()}".strip()
+        out.append({
+            "name": name,
+            "label": str(detail.get("name") or col.get("description") or "").strip(),
+            "role": T.get(role, role),
+            "required": T["required"] if col.get("required") else T["optional"],
+            "type": dtype,
+            "format": T["datetime_fmt"] if dtype == "datetime" else T.get(dtype, dtype),
+            "unit": str(detail.get("unit") or "").strip(),
+            "meaning": meaning,
+            "source": T.get(source, T["user"]).format(provider=col.get("public_provider") or "-"),
+        })
+    return out
+
+
+def data_template_csv(columns: list[dict], scenario: str, lang: str = "en") -> str:
+    """The CSV template: the description block, each line one quoted cell starting with #
+    (a spreadsheet keeps it in column A, and never reads it as a formula) and held on one
+    line, then the header. PURE."""
+    import csv
+    import io
+    T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    notes = [T["intro"].format(scenario=scenario), T["ignored"], ""]
+    for c in columns:
+        parts = [f"{c['role']}, {c['required']}", f"{c['format']}"]
+        if c["unit"]:
+            parts.append(f"{T['unit']}: {c['unit']}")
+        sentences = [f"{c['name']}: " + "; ".join(parts)]
+        if c["label"] and c["label"] != c["name"]:
+            sentences.append(c["label"])
+        if c["meaning"]:
+            sentences.append(c["meaning"])
+        sentences.append(f"{T['h_source']}: {c['source']}")
+        notes.append(" ".join(s if s.endswith((".", "!", "?")) else s + "." for s in sentences))
+    for note in notes:
+        # One physical line per note: a newline inside a meaning or a label made the cell a
+        # multi-line quoted one, whose second line does not start with #, and the upload
+        # (`without_leading_comments`) took it for the header. All whitespace is collapsed.
+        w.writerow([" ".join(f"# {note}".split())])
+    w.writerow([c["name"] for c in columns])
+    return "﻿" + buf.getvalue()
+
+
+def data_template_xlsx(columns: list[dict], scenario: str, lang: str = "en") -> bytes:
+    """The Excel template: a first sheet with the header row alone (the one the upload
+    reads), a second describing each column. Text is kept as text (`xlsx_cell`)."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+    from .exports import _xlsx_safe
+    T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
+
+    def put(ws, row: int, col: int, value, bold: bool = False):
+        cell = ws.cell(row=row, column=col, value=_xlsx_safe(value))
+        if isinstance(cell.value, str) and cell.value.startswith("="):
+            cell.data_type = "s"                       # a definition, never a formula
+        if bold:
+            cell.font = Font(bold=True)
+        return cell
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = T["data_sheet"]
+    for j, c in enumerate(columns, 1):
+        put(ws, 1, j, c["name"], bold=True)
+        ws.column_dimensions[get_column_letter(j)].width = max(12, len(c["name"]) + 4)
+    ws.freeze_panes = "A2"
+    doc = wb.create_sheet(T["columns_sheet"])
+    put(doc, 1, 1, T["intro"].format(scenario=scenario), bold=True)
+    put(doc, 2, 1, T["sheet_note"].format(sheet=T["data_sheet"]))
+    heads = ("h_column", "h_label", "h_role", "h_required", "h_type", "h_unit", "h_meaning", "h_source")
+    keys = ("name", "label", "role", "required", "format", "unit", "meaning", "source")
+    for j, h in enumerate(heads, 1):
+        put(doc, 4, j, T[h], bold=True)
+    for i, c in enumerate(columns, 5):
+        for j, k in enumerate(keys, 1):
+            put(doc, i, j, c[k])
+    for j, width in enumerate((22, 28, 20, 12, 22, 14, 60, 40), 1):
+        doc.column_dimensions[get_column_letter(j)].width = width
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def without_leading_comments(content: bytes) -> bytes:
+    """A CSV's bytes without the lines before its header that start with # (or with a quote
+    then #, as a spreadsheet saves a cell), and without the blank lines among them: the
+    description block of the downloaded template. Read on the bytes, whatever the encoding
+    the spreadsheet saved; unchanged when there is no such line. PURE."""
+    bom = b"\xef\xbb\xbf"
+    body = content[len(bom):] if content.startswith(bom) else content
+    pos = 0
+    while pos < len(body):
+        end = body.find(b"\n", pos)
+        end = len(body) if end < 0 else end + 1
+        line = body[pos:end].strip().lstrip(b'"')
+        if line and not line.startswith(b"#"):
+            break
+        pos = end
+    return content if pos == 0 else body[pos:]
+
+
+@app.get("/scenarios/{scenario_id}/model/data/template")
+def download_model_data_template(scenario_id: str, format: str = Query("csv"),
+                                 lang: str | None = Query(None),
+                                 _: None = Depends(require_api_key)) -> Response:
+    """The blank data template of the scenario's model: the exact headers the upload
+    (`POST /scenarios/{id}/model/data`) expects, and what each column is, as `csv` (a block
+    of # lines above the header, read past at upload) or `xlsx` (a second sheet).
+    Authenticated, as the dataset summary is: it gives the data's schema."""
+    fmt = (format or "csv").lower()
+    if fmt not in DATA_TEMPLATE_FORMATS:
+        raise HTTPException(status_code=422, detail=f"format must be one of {', '.join(DATA_TEMPLATE_FORMATS)}")
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
+        ), {"sid": scenario_id}).mappings().first()
+    variables = dict(row["variables_json"]) if row and row["variables_json"] else {}
+    data_template = (variables.get("model_spec") or {}).get("data_template") or {}
+    if not data_template.get("columns"):
+        raise HTTPException(status_code=400, detail=coded(
+            "no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
+    language = "fr" if str(lang or "").lower().startswith("fr") else "en"
+    scenario = str(((variables.get("primary_outcome") or {}).get("name")) or scenario_id)
+    columns = data_template_columns(data_template, variables, language)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", scenario_id)
+    if fmt == "csv":
+        data = data_template_csv(columns, scenario, language).encode("utf-8")
+        media = "text/csv; charset=utf-8"
+    else:
+        try:
+            data = data_template_xlsx(columns, scenario, language)
+        except ModuleNotFoundError:
+            raise HTTPException(status_code=501, detail=coded(
+                "excel_unavailable", "Export Excel indisponible (openpyxl absent) : prenez le CSV.")) from None
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(content=data, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="data_template_{safe}.{fmt}"'})
 
 
 @app.post("/scenarios/{scenario_id}/model/data/synthetic")
@@ -678,9 +867,12 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
     spec = _get_model_spec(scenario_id)
     if not spec:
         raise HTTPException(status_code=400,
-                            detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
+                            detail=say("No model specification. Generate then validate the "
+                                       "Variables & Model first.",
+                                       "Aucune spécification de modèle. Générez puis validez les "
+                                       "Variables & Modèle d'abord."))
     if not (spec.get("data_template") or {}).get("columns"):
-        raise HTTPException(status_code=400, detail="data_template absent du model_spec. Relancez la génération des variables.")
+        raise HTTPException(status_code=400, detail=coded("no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
 
     n_rows = max(50, min(int(n_rows or 400), 5000))
     try:
@@ -689,7 +881,7 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
         logger.error(f"Synthetic gen {scenario_id}: {e}", exc_info=True)
         # Message générique côté client : l'exception (chemins/internes) est journalisée
         # serveur, pas renvoyée à l'appelant.
-        raise HTTPException(status_code=500, detail="Génération synthétique impossible.")
+        raise HTTPException(status_code=500, detail=coded("synthetic_failed", "Génération synthétique impossible.")) from e
 
     report = _validate_dataset_against_template(list(df.columns), spec["data_template"], _dataframe_dtype_kinds(df))
 
@@ -710,9 +902,11 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
     # qu'après l'écriture du fichier.
     if stored_path is None:
         raise HTTPException(status_code=500,
-                            detail="Échec du stockage du dataset synthétique "
-                                   "(espace disque, ou répertoire de données absent). "
-                                   "Le dataset précédent est conservé.")
+                            detail=say("The synthetic dataset could not be stored (disk space, "
+                                       "or a missing data directory). The previous dataset is kept.",
+                                       "Échec du stockage du dataset synthétique "
+                                       "(espace disque, ou répertoire de données absent). "
+                                       "Le dataset précédent est conservé."))
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -741,5 +935,7 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
         "stored": stored_path is not None,
         "validation": report,
         "training_started": _maybe_autotrain(scenario_id, report) if auto_train else False,
-        "note": "Données synthétiques de démonstration - à remplacer par des données réelles pour un usage opérationnel.",
+        "note": say("Synthetic demonstration data: replace it with real data for operational use.",
+                    "Données synthétiques de démonstration - à remplacer par des données réelles "
+                    "pour un usage opérationnel."),
     }

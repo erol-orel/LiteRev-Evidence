@@ -28,11 +28,12 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (_build_where, _prisma_identification_figures,  # noqa: E402
+import main
+from api.search import (_build_where, _prisma_identification_figures,
                         _reconcile_prisma_identification, excludes_preprints, preprint_sql)
+from frontend_sources import scenario_page_source, search_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -107,9 +108,8 @@ def test_the_reconciled_figures_count_the_preprints_among_the_removals():
 # ── the federation (source pinned) ───────────────────────────────────────────
 
 def _populate_source() -> str:
-    import inspect
-    from api.pipeline import _run_user_scenario_populate
-    return inspect.getsource(_run_user_scenario_populate)
+    from conftest import populate_source
+    return populate_source()
 
 
 def test_biorxiv_and_medrxiv_are_no_longer_searched_directly():
@@ -129,15 +129,15 @@ def test_biorxiv_and_medrxiv_are_no_longer_searched_directly():
 
 def test_the_preprint_facet_ranks_by_relevance_and_says_its_total():
     src = _populate_source()
-    body = src[src.index("def _fetch_preprints"):src.index("def _ingest_parsed")]
+    body = src[src.index("def _fetch_preprints"):src.index("def _fetch_semantic_scholar")]
     assert "P_PDATE_D" not in body and '"sort"' not in body, "the facet still sorts by date"
-    assert '_note_total("preprints"' in body
+    assert 'run.note_total("preprints"' in body
 
 
 # ── the interface (source pinned) ────────────────────────────────────────────
 
 def test_the_search_form_has_the_toggle_and_sends_it():
-    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+    app = search_page_source()
     assert "checked={excludePreprints}" in app
     # Plus aucun plafond ni mode : la recherche est exhaustive, et le serveur applique son
     # plafond.
@@ -146,7 +146,7 @@ def test_the_search_form_has_the_toggle_and_sends_it():
     assert '"bioRxiv", "medRxiv"' not in app
     api_ts = (ROOT / "frontend" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
     assert "params.set('exclude_preprints'" in api_ts
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "ident.removed_preprints" in page and "ident.preprints_excluded" in page
 
 
@@ -288,37 +288,14 @@ class _FakeSources:
         return [(u, p) for u, p in self.calls if needle in u]
 
 
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-nopreprints-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the preprint exclusion test",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 @pytest.fixture
-def federation(monkeypatch):
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: nothing to measure here")
+def federation(monkeypatch, engine):
     import requests as _real_requests
 
     from api import pipeline as P
     from api import relevance as R
     from api import sources as S
 
-    main._ensure_user_scenarios_table()
     tag = str(int(time.time() * 1000))[-8:]
     fake = _FakeSources(tag)
     monkeypatch.setattr(_real_requests, "get", fake.get)

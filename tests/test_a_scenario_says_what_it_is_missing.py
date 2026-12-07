@@ -31,8 +31,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.outputs import (  # noqa: E402
+import main
+from api.outputs import (
     ARTEFACT,
     COVERAGE,
     EMPTY,
@@ -53,7 +53,8 @@ from api.outputs import (  # noqa: E402
     WHY_NOT_MEASURED,
     scenario_outputs,
 )
-from api.scenario_store import CAP_MODEL  # noqa: E402
+from api.scenario_store import CAP_MODEL
+from conftest import WRITE_HEADERS as HDR
 
 SID = "usr-outputs-test"
 IDS = (9951, 9952, 9953)
@@ -83,14 +84,9 @@ def test_every_output_is_well_formed():
 def test_every_stage_is_a_real_pipeline_step():
     """An output whose stage is not in the pipeline is an output nothing produces. The one
     exception is declared as `on_demand`, which says so out loud."""
-    import inspect
+    from api.scenario_store import STEP_ORDER
 
-    import api.pipeline as pipeline
-
-    source = inspect.getsource(pipeline)
-    start = source.index("STEP_ORDER = [")
-    steps = set(json.loads(source[start + len("STEP_ORDER = "):source.index("]", start) + 1]
-                           .replace("'", '"')))
+    steps = set(STEP_ORDER)
     assert "extraction" in steps and "evidence" in steps, steps
     for o in OUTPUTS:
         assert o["stage"] in steps or o["stage"] == "on_demand", (
@@ -111,11 +107,13 @@ def test_every_rebuild_route_exists():
 def test_every_stored_json_column_is_classified():
     """THE enforcement. A new JSON column on scenario_settings is either an output someone
     can see the absence of, or explicitly not one, with a reason. Nothing in between: the
-    whole bug class begins with a thing that is stored and never asked about."""
-    import api.model_spec as model_spec
+    whole bug class begins with a thing that is stored and never asked about. The columns
+    of scenario_settings are created at startup by api/schema_boot.py, every one of them
+    (WP-17: api/model_spec.py and api/codebook.py created theirs at import)."""
+    import api.schema_boot as schema_boot
     import inspect
 
-    ddl = inspect.getsource(model_spec)
+    ddl = inspect.getsource(schema_boot)
     columns = set()
     for line in ddl.splitlines():
         if "scenario_settings ADD COLUMN IF NOT EXISTS" in line and "JSONB" in line:
@@ -157,40 +155,12 @@ def test_the_costly_outputs_are_the_ones_that_read_every_paper():
 
 
 # ── Over the database ───────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Three papers: two relevant, one below the threshold. One of the relevant two has
     been extracted and has a country; neither has a PICO. No artefact at all."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
 
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("country", "TEXT"),
-                         ("has_fulltext", "BOOLEAN"), ("pico_json", "JSONB"),
-                         ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),
-                         ("epi_params_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION"),
-                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -232,8 +202,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _by_key(out: dict) -> dict:
@@ -287,16 +255,31 @@ def test_an_artefact_built_before_the_corpus_moved_is_stale_not_ready(seeded):
     """The rule that matters for trust: an output older than the corpus is reported as
     old, with the reason, instead of being served as current."""
     with seeded.cursor() as cur:
-        # Built two days ago, and a paper arrived yesterday.
+        # Built two days ago, and the relevant subset moved yesterday.
         cur.execute("UPDATE scenario_settings SET clustering_json = %s::jsonb, "
-                    "clustering_generated_at = NOW() - INTERVAL '2 days' "
+                    "clustering_generated_at = NOW() - INTERVAL '2 days', "
+                    "corpus_moved_at = NOW() - INTERVAL '1 day' "
                     "WHERE scenario_id = %s", (json.dumps({"clusters": []}), SID))
-        cur.execute("UPDATE article_scenarios SET assigned_at = NOW() - INTERVAL '1 day' "
-                    "WHERE scenario_id = %s AND document_id = 9952", (SID,))
     o = _by_key(scenario_outputs(SID, lang="en"))
     assert o["clustering"]["state"] == STALE
     assert o["clustering"]["why"] == WHY_CORPUS_MOVED
     assert o["clustering"]["generated_at"], "and it says when it was built"
+
+
+def test_an_arrival_or_a_resaved_decision_does_not_stale_an_artefact(seeded):
+    """A3-18: any new link, an off-gate one included, and any decision saved again as it
+    was, dated every paid artefact stale. Only a move of the relevant subset
+    (`corpus_moved_at`, which every path that moves the gate writes) or a threshold set
+    does."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET clustering_json = %s::jsonb, "
+                    "clustering_generated_at = NOW() - INTERVAL '2 days' "
+                    "WHERE scenario_id = %s", (json.dumps({"clusters": [1]}), SID))
+        cur.execute("UPDATE article_scenarios SET assigned_at = NOW() - INTERVAL '1 day', "
+                    "screened_at = NOW() - INTERVAL '1 day' "
+                    "WHERE scenario_id = %s AND document_id = 9952", (SID,))
+    o = _by_key(scenario_outputs(SID, lang="en"))
+    assert o["clustering"]["state"] == READY, o["clustering"]
 
 
 def test_an_artefact_built_after_the_last_change_is_ready(seeded):
@@ -362,10 +345,15 @@ def test_a_bounded_coverage_declares_how_the_work_is_proven():
         assert o["done"] is None or "d." in o["done"], (
             f"{o['key']} proves its work with something that reads no column of the "
             f"article: {o['done']!r}")
-        if o["key"] in ("scores", "fulltext"):
-            assert o["done"] is None, (
-                f"{o['key']} writes a row for every paper it reads, so carrying the fact "
-                f"already proves the work")
+    # A3-15: the scores row proves its work by what the scoring CAN score: a record with
+    # too little text for a chunk will never carry a score. A3-16: the full-text row
+    # reads the stored text, and the work is the attempt (`fulltext_checked_at`), done once
+    # its outcome is definitive: the same rule the extraction waits on (Cost PR C).
+    assert by_key["scores"]["done"] == (
+        f"ars.similarity_score IS NOT NULL OR NOT ({main.semantic_scorable_sql('d')})")
+    assert by_key["fulltext"]["expr"] == main.has_fulltext_chunk_sql("d")
+    assert by_key["fulltext"]["done"] == main.fulltext_settled_sql("d")
+    assert "d.fulltext_checked_at IS NOT NULL" in by_key["fulltext"]["done"]
 
 
 def test_a_paper_that_measures_no_parameter_is_read_not_missing(seeded):
@@ -394,7 +382,9 @@ def test_a_paper_the_pass_never_reached_is_still_missing(seeded):
         cur.execute("UPDATE literature_document SET epi_params_json = %s::jsonb, "
                     "epi_params_at = NOW() WHERE id = 9951", (json.dumps({"v": 1}),))
     o = _by_key(scenario_outputs(SID, lang="en"))
-    assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (1, 1)
+    # An empty cached extraction is a paper read, not a paper with a value (audit A6-17):
+    # it counts in `n_done`, never in `n`.
+    assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (0, 1)
     assert o["epi_params"]["state"] == PARTIAL
     assert "epi_params" in scenario_outputs(SID, lang="en")["todo"]
 
@@ -580,6 +570,8 @@ def test_the_endpoint_is_read_only_and_spends_nothing(seeded, monkeypatch):
         raise AssertionError("the readiness panel spent a model call")
 
     monkeypatch.setattr(llm_usage, "MeteredOpenAI", _explode)
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET corpus_moved_at = NOW() WHERE scenario_id = %s", (SID,))
     r = TestClient(main.app).get(f"/user-scenarios/{SID}/outputs", params={"lang": "en"})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -596,9 +588,6 @@ def test_an_unknown_scenario_is_a_404():
 
 
 # ── Rebuilding what is missing ──────────────────────────────────────────────
-HDR = {"X-API-Key": "test-write-key"}
-
-
 @pytest.fixture(autouse=True)
 def _no_job_left_behind():
     """Les travaux de rebuild vivent en mémoire : un test qui en laisse un « en cours »
@@ -641,10 +630,13 @@ def test_a_free_rebuild_refuses_what_costs_a_model_call_and_says_so(seeded, monk
     body = r.json()
     costly = {x["key"]: x for x in body["refused"]}
     assert "brief_report" in costly and costly["brief_report"]["cost"] == ONE_CALL
-    assert "concept_graph" in costly and costly["concept_graph"]["cost"] == ONE_PASS
+    assert "clustering" in costly and costly["clustering"]["cost"] == ONE_CALL
+    # The concept map is a free recount of the annotations stored on each article (the
+    # annotation itself is the `concepts` coverage, with its own route): it is rebuilt.
+    assert "concept_graph" not in costly
     assert all(x["why"] for x in body["refused"]), "a refusal with no reason teaches nothing"
     # The free ones did start, and nothing else.
-    assert started and set(started[0]) <= {"brief_portrait", "knowledge_graph"}
+    assert started and set(started[0]) <= {"brief_portrait", "knowledge_graph", "concept_graph"}
 
 
 def test_a_rebuild_never_touches_a_coverage(seeded, monkeypatch):
@@ -756,3 +748,46 @@ def test_the_rebuild_calls_one_function_per_artefact():
     for o in OUTPUTS:
         if o["shape"] == ARTEFACT:
             assert callable(steps.get(o["key"])), f"{o['key']} has no rebuild"
+
+
+# ── WP-13: the scores and full-text rows say what is true ───────────────────
+
+def test_a_record_too_short_to_score_does_not_hold_the_scores_row(seeded):
+    """A3-15: a corpus with one 10-character record and every other record scored reads
+    READY: no scoring pass can give that record a score, so it is not work left."""
+    with seeded.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE document_id = 9959")
+        cur.execute("DELETE FROM literature_document WHERE id = 9959")
+        cur.execute("INSERT INTO literature_document (id, title, abstract, source, is_duplicate,"
+                    " project_context) VALUES (9959, 'Ten chars.', NULL, 'pubmed', FALSE, 'literev')")
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
+                    " VALUES (%s, 9959, NULL)", (SID,))
+    try:
+        o = _by_key(scenario_outputs(SID, lang="en"))["scores"]
+        assert (o["n"], o["of"], o["n_done"]) == (3, 4, 4), o
+        assert o["state"] == READY
+    finally:
+        with seeded.cursor() as cur:
+            cur.execute("DELETE FROM article_scenarios WHERE document_id = 9959")
+            cur.execute("DELETE FROM literature_document WHERE id = 9959")
+
+
+def test_the_fulltext_row_reads_the_stored_text_and_the_attempts(seeded):
+    """A3-16: the row measured the Unpaywall flag, which says a link exists, not that a
+    text is held, and had no "tried" marker: a paper with no open access stayed a gap."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET has_fulltext = TRUE WHERE id = 9951")
+        cur.execute("DELETE FROM document_chunk WHERE document_id IN (9951, 9952)")
+    o = _by_key(scenario_outputs(SID, lang="en"))["fulltext"]
+    assert (o["n"], o["n_done"], o["state"]) == (0, 0, MISSING), "a flag is not a text"
+    with seeded.cursor() as cur:
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type)"
+                    " VALUES (9952, 0, 'Methods. Results. References.', 'fulltext_section')")
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id = 9951")
+    try:
+        o = _by_key(scenario_outputs(SID, lang="en"))["fulltext"]
+        assert (o["n"], o["of"]) == (1, 2), "the text held"
+        assert o["n_done"] == 2 and o["state"] == READY, "and the one tried without a text is done"
+    finally:
+        with seeded.cursor() as cur:
+            cur.execute("DELETE FROM document_chunk WHERE document_id IN (9951, 9952)")

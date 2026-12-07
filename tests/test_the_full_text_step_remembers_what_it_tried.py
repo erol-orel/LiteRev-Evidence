@@ -21,10 +21,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-import main  # noqa: E402
-from api import additions as A  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api import additions as A
+from api import pipeline as P
+from conftest import WRITE_HEADERS
 
 SID = "usr-wp10-fulltext-memory"
 IDS = (9861, 9862, 9863)
@@ -32,45 +32,12 @@ _LONG = ("Seroprevalence of H5N1 antibodies among exposed poultry workers was me
          "followed for two seasons, long enough to be scored.")
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
+def seeded(db_conn, monkeypatch, engine):
     """Three papers linked to a scenario, none with a full-text chunk; two without an
     abstract but with a DOI, each carrying a title-only chunk and a score."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     from api import relevance as R
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"), ("external_id", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE"), ("fulltext_checked_at", "TIMESTAMP"),
-                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"), ("open_access", "BOOLEAN"),
-                         # What the enrichment panel's counts read beside the full text.
-                         ("pico_attempts", "INTEGER DEFAULT 0"), ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"),
-                         ("metadata_attempts", "INTEGER DEFAULT 0")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        for col, typ in (("created_at", "TIMESTAMP DEFAULT now()"), ("chunk_index", "INTEGER DEFAULT 0"),
-                         ("content", "TEXT"), ("chunk_type", "TEXT"), ("chunk_weight", "DOUBLE PRECISION"),
-                         ("metadata_json", "JSONB")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -103,8 +70,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _checked(conn) -> dict:
@@ -126,7 +91,7 @@ def _later(conn, secs: int) -> None:
 def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, monkeypatch):
     asked: list = []
 
-    def _nothing(row):
+    def _nothing(row, accept=None):
         asked.append(row["id"])
         return None, None, ["unpaywall:not_oa(is_oa=False)"]
     monkeypatch.setattr(P, "_fulltext_of", _nothing)
@@ -150,7 +115,7 @@ def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, mo
 
 # ── A5-26: a service failure is an error, a missing open-access text is not ─────
 def test_a_service_failure_is_an_error_and_a_missing_text_is_not(seeded, monkeypatch):
-    def _fail(row):
+    def _fail(row, accept=None):
         if row["id"] == 9861:
             raise RuntimeError("unpaywall: connection reset")
         return None, None, ["pmcid:not_resolved"]
@@ -204,7 +169,7 @@ def _services(monkeypatch, answer) -> list:
     nothing answered (a timeout, a reset, three 429s). Returns the URLs asked."""
     asked: list = []
 
-    def _get(url, params=None, timeout=20, headers=None):
+    def _get(url, params=None, timeout=20, headers=None, **_kw):
         asked.append(str(url))
         return answer(str(url))
 
@@ -265,7 +230,7 @@ def test_a_service_that_does_not_answer_is_an_error_and_is_asked_again(seeded, m
     asked = _services(monkeypatch, _outage)
     assert P.rows_without_fulltext(SID, "all") == []
     rows = [{"id": i, "external_id": f"crossref:wp10-{n}", "doi": f"10.5555/wp10.{n}", "pmid": None}
-            for i, n in zip(IDS, ("one", "two", "three"))]
+            for i, n in zip(IDS, ("one", "two", "three"), strict=True)]
     out = P.download_fulltext(rows)
     assert (out["fetched"], out["failed"], out["errors"], out["skipped_recent"]) == (0, 0, 0, 3)
     assert asked == []
@@ -333,7 +298,8 @@ def test_a_known_copy_whose_host_does_not_answer_is_an_error_and_comes_back(seed
     pdfs.clear()
     monkeypatch.setattr(requests, "get", lambda url, **kw: pdfs.append(url) or _Host(200, b"%PDF-1.7\n" + b"x" * 2000))
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(
-        returncode=0, stdout="Avian influenza persists in the environment of poultry farms. " * 40))
+        returncode=0, stdout=("Avian influenza persists in the environment of poultry farms. " * 40
+                              + "Methods. Litter was sampled. Results. 12 of 40 positive. References. 1. Smith J. 2020.")))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["fetched"], rep["errors"], rep["not_available"], rep["total"]) == (2, 0, 0, 2)
     assert sorted(pdfs) == ["https://oa.example.org/one.pdf", "https://oa.example.org/two.pdf"]
@@ -352,7 +318,7 @@ def test_retry_recent_is_offered_on_the_endpoint_behind_the_key(monkeypatch):
         seen.append(kw)
         return {"fetched": 0, "not_available": 0, "errors": 0, "message": "0"}
     patch_app(monkeypatch, "fetch_fulltext_batch", _batch)
-    client, hdr = TestClient(main.app), {"X-API-Key": "test-write-key"}
+    client, hdr = TestClient(main.app), WRITE_HEADERS
     asked = {"scenario_id": SID, "wait": "true", "retry_recent": "true"}
     assert client.post("/fulltext/fetch", params=asked, headers=hdr).status_code == 200
     assert client.post("/fulltext/fetch", params={"scenario_id": SID, "wait": "true"}, headers=hdr).status_code == 200
@@ -395,7 +361,7 @@ def test_the_panel_counts_to_do_what_the_batch_takes(seeded, monkeypatch):
     taken = [r["id"] for r in P.rows_without_fulltext(SID, "all")]
     assert taken == [9862, 9863] and status["fulltext"]["todo"] == len(taken)
     assert P.fulltext_todo_sql() in main._scope_counts_sql()
-    monkeypatch.setattr(P, "_fulltext_of", lambda row: (None, None, ["unpaywall:http_404"]))
+    monkeypatch.setattr(P, "_fulltext_of", lambda row, accept=None: (None, None, ["unpaywall:http_404"]))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["total"], rep["not_available"]) == (2, 2)
     assert main.get_enrichment_status(scenario_id=SID, scope="all")["fulltext"]["todo"] == 0
@@ -449,8 +415,13 @@ def test_the_pipeline_row_is_written_on_transitions_and_every_fifteen_seconds():
     assert P.PIPELINE_STEP_WRITE_EVERY_S == 15.0
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     assert "if not step_write_due(_step_write_state, step, status, _hb.time()):" in src
-    # The in-memory job, which the interface reads, is updated before the gate.
-    assert src.index('job["steps"][step] = _step_record(') < src.index("step_write_due(")
+    # The in-memory job, which the interface reads, is updated before the gate. Since the
+    # admin monitor (#421) the step's state is built by `_step_record` (its status and fields,
+    # plus `held_at` for a refusal of the ceiling or the brake), no longer written inline.
+    assert src.index('job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, '
+                     'job["heartbeat"])') < src.index("step_write_due(")
+    assert P._step_record(None, "running", {"done": 3, "total": 9}, 100.0) == \
+        {"status": "running", "done": 3, "total": 9}, "the status and every field, as before"
 
 
 # ── A1-26: Retry-After honoured up to the cap ─────────────────────────────────────
@@ -479,19 +450,25 @@ def test_a_rate_limited_full_text_call_sleeps_the_capped_time(monkeypatch):
 
 # ── A1-12: source-union links written in batches, under the lock ─────────────────
 def test_source_union_links_are_written_in_batches_under_the_lock():
-    src = inspect.getsource(P._run_user_scenario_populate)
-    unlocked = src[src.index("def _link_to_scenario_unlocked("):src.index("def _inc(")]
+    # The search and its federation (`FederationRun`, whose methods the links are since WP-38).
+    from conftest import populate_source
+    src = populate_source()
+    unlocked = src[src.index("def link_unlocked("):src.index("def inc(")]
     assert "engine.begin(" not in unlocked, "one transaction per record under the corpus lock"
-    assert "_pending_links.append(int(doc_id))" in unlocked and "_flush_links_unlocked()" in unlocked
-    flush = src[src.index("def _flush_links_unlocked("):src.index("def _flush_links(")]
+    assert "self.pending_links.append(int(doc_id))" in unlocked and "self.flush_links_unlocked()" in unlocked
+    flush = src[src.index("def flush_links_unlocked("):src.index("def flush_links(")]
     assert "ANY(CAST(:ids AS bigint[]))" in flush and "ON CONFLICT (document_id, scenario_id) DO NOTHING" in flush
     # Flushed at the end of each source, after the cache replay, and before the freeze.
-    run_fetcher = src[src.index("def _run_fetcher("):src.index("_pending_links: list[int] = []")]
-    assert "_flush_links()" in run_fetcher
-    freeze_at = src.index("_corpus_frozen[0] = True")
-    assert "_flush_links_unlocked()" in src[freeze_at - 300:freeze_at]
+    run_fetcher = src[src.index("def run_fetcher("):src.index("def pubmed_term(")]
+    assert "self.flush_links()" in run_fetcher
+    # The assembly's freeze, the last one: the stop of a deleted scenario freezes too, and
+    # drops what waits instead of flushing it (WP-11, A4-19).
+    freeze_at = src.rindex("fed.frozen = True")
+    assert "fed.flush_links_unlocked()" in src[freeze_at - 300:freeze_at]
+    stop = src[src.index("def _stop_for_deleted_scenario("):src.index("_previous_links: list[int] | None = None")]
+    assert "fed.pending_links.clear()" in stop and "flush_links" not in stop
     replay = src[src.index("for _fname, _entry in _cached.items():"):src.index("_to_run = [fn for fn in source_funcs")]
-    assert "_flush_links()" in replay
+    assert "fed.flush_links()" in replay
     assert P.LINK_FLUSH_EVERY >= 50 and 0 < P.LINK_FLUSH_INTERVAL_S <= 5
 
 
@@ -686,7 +663,8 @@ def test_openalex_is_asked_for_a_page_of_dois_in_one_call(monkeypatch):
 # ── A4-36: no abstract invented from the first 1,500 characters of a PDF ─────────
 def test_a_pdf_without_a_recognisable_abstract_gets_none(monkeypatch):
     body = "Avian influenza among poultry workers\n\n" + "Exposure was measured. " * 60
-    monkeypatch.setattr(A, "pdf_text", lambda data, first_pages=None: body)
+    # One reading of the file gives the whole text and its first pages (WP-19).
+    monkeypatch.setattr(A, "pdf_text_and_head", lambda data, head_pages=2: (body, body))
     monkeypatch.setattr(A, "guess_pdf_metadata", lambda text_: {
         "title": "Avian influenza among poultry workers", "abstract": None, "doi": None, "pmid": None,
         "year": 2021, "authors": None, "journal": None})

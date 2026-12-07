@@ -7,36 +7,56 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 
-from fastapi import Depends, HTTPException, Query, Request
+from fastapi import Body, Depends, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
-from .core import (_msg, _norm_lang, app, client_ip, engine, logger,
-                   require_api_key)
+from .core import (SCENARIO_OWNER, _msg, _norm_lang, app, caller_of, client_ip, engine, logger,
+                   redact_keys, require_api_key, register_job_registry, say, scenario_role,
+                   visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
+    CORPUS_IDS_MAX,
+    CORPUS_LANGUAGE_FILTERS,
     CORPUS_PAGE_DEFAULT,
     CORPUS_PAGE_MAX,
+    KIND_PREDICTIVE,
+    KIND_REVIEW,
     KINDS,
-    _get_scenario_threshold,
+    NEW_SCENARIO_KIND,
+    STEP_ORDER,
     _get_user_scenario_or_404,
     capabilities_for,
     corpus_search_ids_sql,
     corpus_search_terms,
+    corpus_filter_conditions,
+    cross_encoder_enabled,
+    delete_scenario_children,
     has_abstract_sql,
+    has_fulltext_chunk_sql,
+    human_work_sql,
+    mark_scenario_deleted,
     normalise_kind,
+    pending_embedding_sql,
+    pending_steps,
+    pipeline_enrich_gate,
     relevance_order_sql,
     relevant_gate_sql,
     scenario_counts,
     scenario_threshold_info,
     screening_status_sql,
     set_scenario_exclude_preprints,
+    unmark_scenario_deleted,
 )
 from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_decision_sql,
-                          budget_resume_sql, relaunch_new_scenario_hours)
+                          budget_resume_sql, interrupted_message, record_tombstone,
+                          relaunch_new_scenario_hours)
 from .search import (
     LIVE_MAX_PER_SOURCE,
     _combined_query_text,
@@ -47,8 +67,11 @@ from .search import (
     _normalize_sub_queries,
     _strategy_to_store,
     excludes_preprints,
+    source_counters,
 )
 from .alerts import _clean_email, _ensure_alert_subscription
+from .concept_table import (check_concept_mode, concept_filter_sql, ensure_scenario_concepts,
+                            parse_concept_param, scenario_synonyms)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # USER SCENARIOS : Recherches sauvegardées persistées en base
@@ -59,51 +82,15 @@ from .alerts import _clean_email, _ensure_alert_subscription
 #   - un ID de la forme "usr-<uuid4_court>"
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Schéma de `article_scenarios` - le lien N-N document ↔ scénario.
-#
-# Cette table est interrogée PARTOUT dans main.py (≈100 références) mais AUCUN fichier du
-# dépôt ne la créait : ni schema.sql, ni les migrations Alembic (qui se contentent de lui
-# AJOUTER des colonnes et se sautent elles-mêmes si la table est absente), ni le DDL de
-# démarrage (qui l'ALTER directement). Elle n'existait qu'en production, posée
-# historiquement par un script ad hoc. Conséquence : sur une base neuve, l'ALTER échouait
-# et faisait annuler la création de `user_scenarios` (cf. _exec_ddl_isolated).
-#
-# Les colonnes sont reconstruites à partir de l'usage RÉEL :
-#   • scenario_id / document_id / similarity_score : clé et score de rattachement
-#     (confirmés par les deux fixtures de tests d'intégration, qui déclarent explicitement
-#     refléter la production, et par les INSERT/UPDATE de main.py) ;
-#   • cluster_id / cluster_label / rerank_score : ajoutées par le DDL de démarrage ;
-#   • screening_* : migration c8d4e2f1a9b3 ; reviewer_*/kappa_* : migration e2f6a8b3c5d7.
-# Les types reprennent ceux de ces migrations, à l'identique.
-_ARTICLE_SCENARIOS_DDL = """
-    CREATE TABLE IF NOT EXISTS article_scenarios (
-        scenario_id        TEXT   NOT NULL,
-        document_id        BIGINT NOT NULL,
-        similarity_score   DOUBLE PRECISION,
-        rerank_score       FLOAT,
-        cluster_id         INTEGER,
-        cluster_label      TEXT,
-        screening_status   TEXT,
-        screening_reason   TEXT,
-        screening_notes    TEXT,
-        screened_at        TIMESTAMP,
-        reviewer_1_status  VARCHAR(20),
-        reviewer_1_reason  TEXT,
-        reviewer_2_status  VARCHAR(20),
-        reviewer_2_reason  TEXT,
-        kappa_resolved     BOOLEAN DEFAULT FALSE,
-        kappa_final_status VARCHAR(20),
-        assigned_at        TIMESTAMP,
-        PRIMARY KEY (scenario_id, document_id)
-    )
-"""
+# `article_scenarios`, le lien N-N document ↔ scénario, naît au démarrage, en tête du DDL
+# de api/schema_boot.py (ARTICLE_SCENARIOS_DDL), avant les colonnes que ses blocs lui
+# ajoutent : sur une base neuve, ces blocs la trouvaient absente et se sautaient.
 
 
 def _ensure_user_scenarios_table() -> None:
-    """Crée la table user_scenarios et user_scenario_folders si elles n'existent pas."""
-    # `article_scenarios` d'ABORD, et hors du bloc transactionnel ci-dessous : les ALTER
-    # plus bas la visent, et sur une base neuve son absence annulait tout le reste.
-    _exec_ddl_isolated([_ARTICLE_SCENARIOS_DDL], "_ensure_user_scenarios_table")
+    """Crée la table user_scenarios et user_scenario_folders si elles n'existent pas.
+    `article_scenarios`, que les ALTER plus bas visent aussi, existe déjà : elle naît en tête
+    du DDL de api/schema_boot.py, qui précède ce module."""
     with engine.begin() as conn:
         # Table des dossiers
         conn.execute(text("""
@@ -184,6 +171,15 @@ def _ensure_user_scenarios_table() -> None:
             # fin (une recherche relancée, dont la transaction de liens finit après la sienne)
             # est ainsi un mouvement que le passage n'a pas lu (revue de l'intégration de WP-08).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_read_at TIMESTAMP",
+            # The record of the last pass (pipeline._run_user_scenario_full_pipeline): its steps
+            # and what it read, written at each of its steps. A resume reads it after a restart,
+            # when the job in memory has gone with the process (scenario_store.resume_point).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_pass JSONB",
+            # The resume a pass owes ({from, why, at, fruitless}), or NULL: cut by a restart
+            # (`restart`, written at shutdown) or by the AI provider (`provider`, written at its
+            # end), it resumes by itself from that step (schema_boot._relaunch_orphans,
+            # schema_boot.resume_cut_pipelines). Cleared by the next pass and by every launch.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_resume JSONB",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
@@ -221,14 +217,8 @@ def _ensure_user_scenarios_table() -> None:
             # documenté dans `_process_alert_digests`).
             "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP",
             "ALTER TABLE article_scenarios ALTER COLUMN assigned_at SET DEFAULT now()",
-            # Même borne que `embedding_attempts` plus bas, mais pour le score sémantique
-            # d'un article DANS UN SCÉNARIO : un article que l'API d'embedding refuse ou
-            # omet n'était compté nulle part, donc il était re-sélectionné à chaque
-            # passage, et la carte des scores affichait « 5 en cours… » indéfiniment.
-            # Au-delà de SCORE_MAX_ATTEMPTS essais il sort de la sélection automatique,
-            # et l'écran dit qu'il n'a PAS pu être scoré, avec la raison.
-            "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS score_attempts INTEGER DEFAULT 0",
-            "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS score_failed_reason TEXT",
+            # Les essais du score sémantique (`score_attempts`, `score_failed_reason`)
+            # naissent avec la table des balayages de score : schema_boot._ensure_scoring_tables.
             # Borne anti « lot empoisonné » : nb d'échecs d'embedding pour un chunk.
             # Au-delà de 3, il est exclu du worker / du compteur « en attente » / de
             # /admin/embed-pending - sinon un chunk que l'API refuse (contenu invalide)
@@ -264,15 +254,66 @@ def _ensure_user_scenarios_table() -> None:
             # colonne, gardée pour les bases et les scripts qui l'ont. La carte PRISMA de
             # chaque recherche porte son propre mode.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_mode VARCHAR(16)",
+            # The scenario a copy was made from (`POST /user-scenarios/{id}/duplicate`), kept
+            # after the original is deleted: a copy shares its original's query by design, and
+            # neither may be taken for a repeat of the same search (the purge of duplicate
+            # searches, the upsert of a search run again, the list's grouping).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS duplicated_from VARCHAR(40)",
             "CREATE INDEX IF NOT EXISTS ix_user_scenarios_owner ON user_scenarios (owner_email)",
-            # Scénarios GESICA : _list_db_gesica_scenarios (main.py:3720-3727) filtre sur
-            # is_system / hidden et trie sur title, SANS qualificatif de table. Ces
-            # colonnes n'étaient créées nulle part : sur une base neuve
-            # GET /gesica/scenarios renvoyait 500 et l'interface affichait
-            # « Failed to load scenarios ».
-            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS is_system BOOLEAN DEFAULT FALSE",
-            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS hidden BOOLEAN DEFAULT FALSE",
-            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS title TEXT",
+            # Les trois colonnes du catalogue des scénarios intégrés (`is_system`, `hidden`,
+            # `title`) ne sont plus créées : le catalogue a été retiré le 7 novembre 2026, et
+            # rien ne les lit. Une base qui les a les garde (aucun DROP), sans effet.
+            # Les clés par utilisateur (api/core.py, `access_refusal`) : le propriétaire d'un
+            # scénario et d'un dossier. NULL : la clé maîtresse seule les voit, ce que sont
+            # tous les scénarios d'avant les clés, jusqu'à ce que le panneau d'administration
+            # en donne un à un utilisateur.
+            """CREATE TABLE IF NOT EXISTS api_users (
+                id           VARCHAR(40)  PRIMARY KEY,
+                name         VARCHAR(255) NOT NULL,
+                email        VARCHAR(255),
+                key_hash     CHAR(64)     NOT NULL UNIQUE,
+                key_prefix   VARCHAR(16)  NOT NULL,
+                created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                last_used_at TIMESTAMPTZ,
+                revoked_at   TIMESTAMPTZ
+            )""",
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(40)",
+            "ALTER TABLE user_scenario_folders ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(40)",
+            "CREATE INDEX IF NOT EXISTS ix_user_scenarios_owner_user ON user_scenarios (owner_user_id)",
+            # Une clé qui ne fait que lire (la visite publique de démonstration) : toute
+            # requête autre qu'une lecture est refusée 403 (api/core.py, `access_refusal`).
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE",
+            # Les aperçus qu'une clé essaie avant tout le monde (api/core.py, `KNOWN_PREVIEWS`) :
+            # ce que l'interface montre, jamais ce que le serveur permet.
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS previews TEXT[] NOT NULL DEFAULT '{}'",
+            # Les rôles d'une revue (api/core.py, `scenario_role` ; api/members.py) : une clé
+            # reçue par invitation (`guest`) ne travaille que dans les revues où elle est
+            # invitée, et garde qui l'a invitée.
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS guest BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS invited_by VARCHAR(40)",
+            """CREATE TABLE IF NOT EXISTS scenario_members (
+                scenario_id  VARCHAR(40)  NOT NULL,
+                user_id      VARCHAR(40)  NOT NULL,
+                role         VARCHAR(16)  NOT NULL CHECK (role IN ('reviewer', 'viewer')),
+                added_by     VARCHAR(40),
+                created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (scenario_id, user_id)
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_scenario_members_user ON scenario_members (user_id)",
+            """CREATE TABLE IF NOT EXISTS scenario_invitations (
+                id           BIGSERIAL    PRIMARY KEY,
+                scenario_id  VARCHAR(40)  NOT NULL,
+                token_hash   CHAR(64)     NOT NULL UNIQUE,
+                role         VARCHAR(16)  NOT NULL CHECK (role IN ('reviewer', 'viewer')),
+                label        VARCHAR(120),
+                created_by   VARCHAR(40),
+                created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                expires_at   TIMESTAMPTZ  NOT NULL,
+                accepted_by  VARCHAR(40),
+                accepted_at  TIMESTAMPTZ,
+                revoked_at   TIMESTAMPTZ
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_scenario_invitations_scenario ON scenario_invitations (scenario_id)",
         )
         # Cache PERSISTANT des stratégies booléennes : même requête (clé normalisée) →
         # MÊME booléen, de façon déterministe, à travers les requêtes, les redémarrages
@@ -297,7 +338,8 @@ def _ensure_user_scenarios_table() -> None:
 
 
 #: Les artefacts que dépose un pipeline fini, lus par le rattrapage de `pipeline_done_at`
-#: quand ils existent (une base neuve n'a pas encore `scenario_settings` à cet instant).
+#: quand ils existent (`scenario_settings` et ses colonnes naissent avant, dans
+#: api/schema_boot.py ; une base plus ancienne peut ne pas les avoir toutes).
 #: Ceux qu'écrit seulement un passage payant (le pipeline, ou la même génération demandée
 #: depuis son onglet) : le rapport narratif, les actions recommandées, les variables.
 #: Preuve d'un pipeline allé au bout, quel que soit l'âge du scénario.
@@ -437,14 +479,23 @@ def _truncate_display_name(v: Any, limit: int = 255) -> Any:
     return v
 
 
+#: Les bornes des champs, celles des colonnes qui les reçoivent : au-delà, la base levait
+#: et l'API répondait 500 au lieu de dire quel champ était refusé (audit A4-26).
+_MODE_MAX = 20                  # user_scenarios.mode VARCHAR(20)
+_FOLDER_ID_MAX = 40             # user_scenario_folders.id VARCHAR(40)
+_COLOR_MAX = 20                 # user_scenario_folders.color VARCHAR(20)
+_INT4_MAX = 2_147_483_647       # INTEGER
+_SORT_ORDER_BOUND = 1_000_000
+
+
 class UserScenarioIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     query: str = Field(..., min_length=1)
-    mode: str = Field(default="hybrid")
+    mode: str = Field(default="hybrid", max_length=_MODE_MAX)
     filters: dict[str, Any] = Field(default_factory=dict)
-    result_count: int = Field(default=0, ge=0)
+    result_count: int = Field(default=0, ge=0, le=_INT4_MAX)
     pinned: bool = Field(default=False)
-    folder_id: str | None = None
+    folder_id: str | None = Field(default=None, max_length=_FOLDER_ID_MAX)
     # Stratégie booléenne (générée par LLM) déjà calculée côté recherche. Si
     # fournie, on la persiste telle quelle pour que le corpus utilise EXACTEMENT
     # la même requête booléenne que celle affichée/comptée à la recherche.
@@ -453,7 +504,7 @@ class UserScenarioIn(BaseModel):
     # combinée par `combinator` ("union"=OU par défaut, "intersection"=ET explicite).
     # < 2 entrées valides → None (on retombe sur la recherche mono-requête query/mode).
     sub_queries: list[dict[str, Any]] | None = None
-    combinator: str = Field(default="union")
+    combinator: str = Field(default="union", max_length=_MODE_MAX)
     # Propriétaire (email) : relie le scénario à un utilisateur pour la living review
     # et les alertes email. Optionnel (les scénarios restent utilisables sans compte).
     owner_email: str | None = None
@@ -465,11 +516,27 @@ class UserScenarioIn(BaseModel):
     scoring_question: str | None = Field(default=None, max_length=2000)
     #: `model` (proposée telle quelle) ou `reviewer` (réécrite avant de chercher).
     scoring_question_by: str | None = Field(default=None, max_length=16)
+    #: The nature of a NEW scenario, `review` or `predictive`; absent, `NEW_SCENARIO_KIND` (a
+    #: literature review). A scenario the creation finds and returns instead (a search run
+    #: again, a recent search promoted by a pin) keeps its own: only the INSERT writes this.
+    kind: str | None = Field(default=None, max_length=_MODE_MAX)
 
     @field_validator("name", mode="before")
     @classmethod
     def _cap_name(cls, v: Any) -> Any:
         return _truncate_display_name(v)
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _known_kind(cls, v: Any) -> Any:
+        # Refused (422) rather than stored: an unknown nature reads as predictive, as NULL
+        # does, while the caller believed it had chosen.
+        if v is None:
+            return None
+        value = str(v).strip().lower()
+        if value not in KINDS:
+            raise ValueError(f"unknown nature {v!r} (expected: {', '.join(KINDS)})")
+        return value
 
     @model_validator(mode="after")
     def _clean_sub_queries(self) -> "UserScenarioIn":
@@ -482,15 +549,31 @@ class UserScenarioIn(BaseModel):
 
 
 class UserScenarioPatch(BaseModel):
-    name: str | None = None
+    # A blank name is refused (422) rather than stored: the card and the page had nothing left
+    # to show, nor to click to rename it again.
+    name: str | None = Field(default=None, min_length=1)
     pinned: bool | None = None
-    mode: str | None = None
+    mode: str | None = Field(default=None, max_length=_MODE_MAX)
     # La nature de la question : « review » ou « predictive ». Modifiable à tout
     # moment et dans les deux sens ; rien n'est supprimé en passant de l'une à
     # l'autre, une spec déjà produite attend simplement qu'on rouvre l'onglet.
-    kind: str | None = None
+    kind: str | None = Field(default=None, max_length=_MODE_MAX)
     filters: dict[str, Any] | None = None
-    folder_id: str | None = None  # Assigner à un dossier (None = hors dossier)
+    # Assigner à un dossier (None = hors dossier, "" = retirer du dossier)
+    folder_id: str | None = Field(default=None, max_length=_FOLDER_ID_MAX)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _cap_name(cls, v: Any) -> Any:
+        return _truncate_display_name(v)
+
+
+class ScenarioDuplicateIn(BaseModel):
+    """`POST /user-scenarios/{id}/duplicate`. Without a name, the copy is called "<name> (copy)"
+    in the caller's language. `copy_decisions`: the screening decisions, double-blind votes and
+    extraction reviews come with the copy; off, its reviewer screens from scratch."""
+    name: str | None = Field(default=None, min_length=1)
+    copy_decisions: bool = False
 
     @field_validator("name", mode="before")
     @classmethod
@@ -500,114 +583,136 @@ class UserScenarioPatch(BaseModel):
 
 class FolderIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
-    color: str = Field(default='#6366f1')
-    sort_order: int = Field(default=0)
+    color: str = Field(default='#6366f1', max_length=_COLOR_MAX)
+    sort_order: int = Field(default=0, ge=-_SORT_ORDER_BOUND, le=_SORT_ORDER_BOUND)
 
 
-def _user_scenario_to_gesica_format(
-    row: dict[str, Any], counts_map: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Convertit une ligne user_scenarios au format GesicaScenario (liste).
+def _check_folder(conn, folder_id: str | None) -> None:
+    """Un dossier nommé par un scénario doit exister : sa clé étrangère levait, et l'API
+    répondait 500 à un identifiant de dossier inconnu (audit A4-26). None et "" ne nomment
+    aucun dossier."""
+    if not folder_id:
+        return
+    if conn.execute(text("SELECT 1 FROM user_scenario_folders WHERE id = :id"),
+                    {"id": folder_id}).first() is None:
+        raise HTTPException(status_code=422, detail=say(f"Unknown folder: {folder_id!r}",
+                                                        f"Dossier inconnu : {folder_id!r}"))
 
-    Si counts_map est fourni (chemin liste), on y lit les compteurs déjà agrégés
-    au lieu d'exécuter la requête d'agrégation une fois PAR scénario (évite le N+1).
-    Les appels unitaires (création / lecture d'un seul scénario) le laissent à None
-    et interrogent la base normalement."""
-    if counts_map is not None:
-        counts = counts_map.get(str(row["id"]))
-    else:
-        with engine.connect() as conn:
-            counts = conn.execute(text(f"""
-                SELECT
-                    COUNT(DISTINCT ars.document_id) AS article_count,
-                    COUNT(DISTINCT ars.document_id) FILTER (
-                        WHERE {screening_status_sql('d', 'ars')} = 'included'
-                    ) AS included_count,
-                    COUNT(DISTINCT ars.document_id) FILTER (
-                        WHERE {screening_status_sql('d', 'ars')} = 'excluded'
-                    ) AS excluded_count
-                FROM article_scenarios ars
-                JOIN literature_document d ON d.id = ars.document_id
-                WHERE ars.scenario_id = :sid
-                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-            """), {"sid": row["id"]}).mappings().first()
 
-    article_count = int(counts["article_count"] or 0) if counts else 0
-    included = int(counts["included_count"] or 0) if counts else 0
-    excluded = int(counts["excluded_count"] or 0) if counts else 0
+def _model_summary(m: Any) -> dict[str, Any]:
+    """The card's line on the active model of a scenario: its family and its headline
+    metric (the one the run names, else the first it reports)."""
+    if not m:
+        return {"has_model": False}
+    mj = m["metrics_json"] or {}
+    mv = mj.get(m["metric"]) if m["metric"] else (list(mj.values())[0] if mj else None)
+    return {"has_model": True, "family": m["family"], "metric": m["metric"],
+            "metric_value": (float(mv) if isinstance(mv, (int, float)) else None)}
 
-    # Actions recommandées (cache) + résumé du modèle entraîné, pour la carte
-    # généralisée du tableau de bord (mêmes blocs que les scénarios GESICA).
-    actions: list = []
-    model_summary: dict[str, Any] = {"has_model": False}
+
+def _scenario_card_extras(conn, ids: list[str] | None = None) -> tuple[dict[str, dict], dict[str, dict]]:
+    """The two set-based reads behind the scenario cards: the reviewers' decisions
+    (included, excluded) and the active model, for EVERY scenario of the list at once
+    (`ids` None) or for the named ones. The list ran two more queries PER scenario after
+    aggregating every link of every scenario (audit A4-18), 3.5 to 7 s per page open.
+
+    The decisions are read from the decided links only (the partial index
+    `ix_ars_decided`, a few thousand of the links), each joined to its document by its
+    primary key to leave the duplicates out, as `scenario_counts` does: a decision lives
+    on the link (`screening_status_sql`), but an article flagged a duplicate after it was
+    decided leaves the scenario's corpus, its page and the stored `article_count` the
+    card divides by. Counted here, it showed "1 included" on the card and 0 on the page,
+    with no row left on the page to find or undo it. The article count is NOT recomputed
+    here: the card reads the stored `user_scenarios.article_count`, which the search
+    writes and the scenario page heals (`_heal_stored_article_count`).
+
+    The recommended actions are no longer read: they are cached per language as a dict,
+    which the card never could use from here, and the card reads them from their own
+    route (`GET /scenarios/{id}/recommended-actions`) when it is opened.
+
+    A database without the model table (a fresh one, before any training) gives every card
+    "no model" rather than an error."""
+    params: dict[str, Any] = {} if ids is None else {"ids": [str(i) for i in ids]}
+
+    def scope(alias: str) -> str:
+        return "" if ids is None else f" AND {alias}.scenario_id = ANY(:ids)"
+
+    status = screening_status_sql("d", "ars")
+    decided = {
+        str(r["scenario_id"]): dict(r)
+        for r in conn.execute(text(f"""
+            SELECT ars.scenario_id,
+                   COUNT(*) FILTER (WHERE {status} = 'included') AS included_count,
+                   COUNT(*) FILTER (WHERE {status} = 'excluded') AS excluded_count
+            FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id AND d.is_duplicate IS NOT TRUE
+            WHERE {status} IN ('included', 'excluded'){scope("ars")}
+            GROUP BY ars.scenario_id
+        """), params).mappings().all()
+    }
+    models: dict[str, dict] = {}
     try:
-        with engine.connect() as _c2:
-            _a = _c2.execute(text(
-                "SELECT recommended_actions_json FROM scenario_settings WHERE scenario_id = :sid"
-            ), {"sid": row["id"]}).scalar()
-            if isinstance(_a, list):
-                actions = _a
-            _m = _c2.execute(text("""
-                SELECT family, metric, metrics_json FROM scenario_model_run
-                WHERE scenario_id = :sid AND is_active = TRUE
-                ORDER BY created_at DESC LIMIT 1
-            """), {"sid": row["id"]}).mappings().first()
-            if _m:
-                mj = _m["metrics_json"] or {}
-                mv = mj.get(_m["metric"]) if _m["metric"] else (list(mj.values())[0] if mj else None)
-                model_summary = {
-                    "has_model": True, "family": _m["family"], "metric": _m["metric"],
-                    "metric_value": (float(mv) if isinstance(mv, (int, float)) else None),
-                }
-    except Exception as _e_card:
-        logger.warning(f"Card extras {row['id']}: {_e_card}")
+        for m in conn.execute(text(f"""
+            SELECT DISTINCT ON (mr.scenario_id) mr.scenario_id, mr.family, mr.metric, mr.metrics_json
+            FROM scenario_model_run mr
+            WHERE mr.is_active = TRUE{scope("mr")}
+            ORDER BY mr.scenario_id, mr.created_at DESC
+        """), params).mappings().all():
+            models[str(m["scenario_id"])] = _model_summary(m)
+    except Exception as _e:                                  # noqa: BLE001 - table absente
+        logger.warning(f"scenario cards, model summaries: {_e}")
+    return decided, models
 
-    # Recherche multi-facettes : l'expression COMPLÈTE (« (A) AND (B) ») est ce que
-    # la carte et l'indicateur d'activité doivent montrer ; `query` reste la facette
-    # principale (identité du scénario, stratégie booléenne live).
+
+def _user_scenario_card(
+    row: dict[str, Any], decided: dict[str, Any] | None = None,
+    models: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One scenario as its card on the dashboard reads it, and nothing else.
+
+    The list sent every field a scenario page might want, three of them the full query
+    text again (`combined_query`, `description` and the title, for a boolean strategy of
+    three thousand characters), plus `living_evidence_note`, `recommended_actions` and
+    `relevant_articles` that no screen read: 264 KB for the list on every page open (audit
+    A0-04). The query text now travels ONCE, in `query`, with `sub_queries` and
+    `combinator`, from which the client composes the full expression of a multi-facet
+    search (`scenarioQueryText`, frontend/src/lib/searchText.ts), as it already did for a
+    replayed search. `title` is the client's copy of `name`, and a user scenario's
+    cluster is always "user": the client sets both.
+
+    `decided` and `models` come from `_scenario_card_extras` (the list reads them once for
+    every scenario). A single card (creation, patch) reads its own, by the same two
+    queries restricted to it."""
+    if decided is None or models is None:
+        with engine.connect() as conn:
+            decided, models = _scenario_card_extras(conn, [str(row["id"])])
+    counts = decided.get(str(row["id"])) or {}
     _sub_clean = _normalize_sub_queries(row.get("sub_queries"))
-    _combined = _combined_query_text(row["query"], _sub_clean, row.get("combinator"))
     return {
         "id": row["id"],
         "name": row["name"],
-        "title": row["name"],
-        "description": f"Recherche sauvegardée : {_combined}",
-        "cluster": "user",
-        "article_count": article_count,
-        "included_count": included,
-        "excluded_count": excluded,
-        "kappa_score": None,
-        "hidden": False,
-        "recommended_actions": actions,
-        "model": model_summary,
-        "relevant_articles": [],
-        "living_evidence_note": (
-            f"Living Evidence Review · {article_count} articles indexés. Mis à jour automatiquement à chaque ingestion."
-            if article_count > 0
-            else "Aucun article indexé. Lancez l'ingestion multi-sources pour construire le corpus."
-        ),
+        "article_count": int(row.get("article_count") or 0),
+        "included_count": int(counts.get("included_count") or 0),
+        "excluded_count": int(counts.get("excluded_count") or 0),
+        "model": models.get(str(row["id"])) or {"has_model": False},
         "pinned": bool(row.get("pinned", False)),
         "query": row["query"],
-        "combined_query": _combined,
         "sub_queries": _sub_clean if len(_sub_clean) >= 2 else None,
         "combinator": (row.get("combinator") if len(_sub_clean) >= 2 else None),
         "mode": row["mode"],
         "kind": normalise_kind(row.get("kind")),
-        "capabilities": sorted(capabilities_for(row.get("kind"))),
         "filters": row.get("filters") or {},
         "result_count": row.get("result_count", 0),
         "folder_id": row.get("folder_id"),
+        # The scenario this one is a copy of, or None: the list does not group a copy with
+        # its original as two runs of the same search.
+        "duplicated_from": row.get("duplicated_from"),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         # Never `created_ip`: the creator's address is read through the admin key only, in
         # the monitor (api/admin.py). This card is served to anyone.
-        "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "is_user_scenario": True,
         "populate_status": row.get("populate_status", "idle"),
         "pipeline_status": row.get("pipeline_status", "idle"),
-        "pipeline_step": row.get("pipeline_step"),
-        "pipeline_progress": row.get("pipeline_progress", 0),
-        # Le dernier pipeline complet fini ; vide pour un scénario qui n'en a jamais fini.
-        "pipeline_done_at": _iso_or_none(row.get("pipeline_done_at")),
         # Le pipeline ou la recherche, interrompus par un redémarrage et non relancés
         # (scénario existant) : la carte le dit, et son bouton « Tout recalculer » les
         # relance. Chacun par sa marque : `pipeline_step` pour le pipeline,
@@ -629,7 +734,21 @@ def _user_scenario_to_gesica_format(
         # frein du panneau d'administration (reprise quand il est relâché). La carte le dit.
         "pipeline_budget_paused_by": ((row.get("pipeline_budget_paused_by") or "ceiling")
                                       if row.get("pipeline_budget_paused_at") else None),
+        # The AI provider refused paid steps of its last pass (credit, quota, outage): it resumes
+        # by itself from `pipeline_resume_from` once the provider answers again
+        # (schema_boot.resume_cut_pipelines). Read by the list only (null elsewhere).
+        **_provider_wait_fields(row),
     }
+
+
+def _provider_wait_fields(row: dict) -> dict[str, Any]:
+    """`pipeline_waiting_provider` and `pipeline_resume_from` of a card, from the resume its last
+    pass owes (`pipeline_resume`) when the provider cut it and it is not running. Pure."""
+    mark = row.get("pipeline_resume")
+    waiting = (isinstance(mark, dict) and mark.get("why") == "provider"
+               and row.get("pipeline_status") not in ("running", "starting"))
+    return {"pipeline_waiting_provider": bool(waiting),
+            "pipeline_resume_from": mark.get("from") if waiting else None}
 
 
 def _iso_or_none(value: Any) -> str | None:
@@ -638,7 +757,109 @@ def _iso_or_none(value: Any) -> str | None:
 
 # ── CRUD ──────────────────────────────────────────────────────────────────────
 
-def _purge_duplicate_searches(conn) -> int:
+#: Un identifiant de scénario qui peut nommer un dossier sur le disque.
+_SAFE_SCENARIO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+
+
+def _scenario_files(conn, scenario_id: str) -> list[str]:
+    """Les fichiers qu'un scénario a laissés sur le disque : ses jeux de données téléversés
+    et les artefacts de ses modèles. Lus AVANT que leurs lignes soient supprimées."""
+    paths: list[str] = []
+    for sql in ("SELECT stored_path FROM scenario_model_dataset WHERE scenario_id = :sid",
+                "SELECT artifact_path FROM scenario_model_run WHERE scenario_id = :sid"):
+        try:
+            with conn.begin_nested():
+                paths += [str(p) for p in conn.execute(text(sql), {"sid": scenario_id}).scalars().all() if p]
+        except Exception as e:                               # noqa: BLE001 - table absente selon la version
+            logger.debug(f"_scenario_files {scenario_id}: {e}")
+    return paths
+
+
+def _remove_scenario_files(scenario_id: str, paths: list[str]) -> int:
+    """Efface les fichiers d'un scénario supprimé, puis son dossier `MODEL_DATA_DIR/<id>`.
+    Rien qui ne soit SOUS ce dossier : un chemin enregistré ailleurs (un jeu de données de
+    démonstration lu dans le dépôt, par exemple) n'est jamais touché, et un identifiant qui
+    ne peut pas nommer un dossier n'en efface aucun. Appelé APRÈS la validation de la
+    transaction qui a supprimé les lignes. Renvoie le nombre de fichiers effacés."""
+    import shutil
+    from pathlib import Path
+    try:
+        from .model_data import MODEL_DATA_DIR               # lazy: model_data se charge après
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_remove_scenario_files {scenario_id}: {e}")
+        return 0
+    sid = str(scenario_id or "")
+    if not _SAFE_SCENARIO_ID.match(sid) or ".." in sid:
+        return 0
+    root = Path(MODEL_DATA_DIR).resolve()
+    base = (root / sid).resolve()
+    if base.parent != root:
+        return 0
+    removed = 0
+    for p in paths or []:
+        try:
+            rp = Path(p).resolve()
+            if base in rp.parents and rp.is_file():
+                rp.unlink()
+                removed += 1
+        except OSError as e:
+            logger.warning(f"_remove_scenario_files {sid}: {e}")
+    if base.is_dir():
+        removed += sum(1 for f in base.rglob("*") if f.is_file())
+        shutil.rmtree(base, ignore_errors=True)
+    return removed
+
+
+def _seeded_scenario_ids() -> set[str]:
+    """Les scénarios que le démarrage sème (la démonstration)."""
+    try:
+        import demo_seed
+        return {str(demo_seed.DEMO_SCENARIO_ID)}
+    except Exception:                                        # noqa: BLE001
+        return set()
+
+
+def _scenario_job_active(scenario_id: str) -> bool:
+    """Une recherche ou un pipeline tourne pour ce scénario dans ce processus."""
+    from .core import _job_is_active
+    with _populate_jobs_lock:
+        if _job_is_active(_user_scenario_populate_jobs.get(scenario_id), stale_after=POPULATE_STALE_S):
+            return True
+    with _pipeline_jobs_lock:
+        return _pipeline_job_active(_user_scenario_pipeline_jobs.get(scenario_id))
+
+
+def _cancel_scenario_jobs(scenario_id: str) -> list[str]:
+    """La recherche et le pipeline en cours de ce scénario, marqués annulés. Leurs fils
+    lisent `scenario_deleted` à l'étape suivante et s'arrêtent ; l'interface lit ici
+    qu'ils l'ont été. Appelée une fois la suppression validée : un fil qui a lu le drapeau
+    pendant la transaction s'est déjà arrêté et l'a dit (`cancelled`), il compte aussi.
+    Renvoie ce qui a été annulé."""
+    cancelled: list[str] = []
+    with _pipeline_jobs_lock:
+        job = _user_scenario_pipeline_jobs.get(scenario_id)
+        if job is not None and job.get("overall_status") in ("running", "starting"):
+            job["cancelled"] = True
+            job["message"] = say("Scenario deleted: the pipeline stops at its next step.",
+                                 "Scénario supprimé : le pipeline s'arrête à son étape suivante.")
+            job["overall_status"] = "cancelled"
+            cancelled.append("pipeline")
+        elif job is not None and job.get("cancelled"):
+            cancelled.append("pipeline")
+    with _populate_jobs_lock:
+        job = _user_scenario_populate_jobs.get(scenario_id)
+        if job is not None and job.get("status") == "running":
+            job["cancelled"] = True
+            job["message"] = say("Scenario deleted: the search stops.",
+                                 "Scénario supprimé : la recherche s'arrête.")
+            job["status"] = "cancelled"
+            cancelled.append("search")
+        elif job is not None and job.get("cancelled"):
+            cancelled.append("search")
+    return cancelled
+
+
+def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
     """Supprime les recherches récentes qui doublonnent une autre, AVEC leurs enfants.
 
     Cette purge vivait dans le GET qui liste les scénarios. Une lecture, sans clé d'API,
@@ -651,83 +872,119 @@ def _purge_duplicate_searches(conn) -> int:
     plus ancienne de sa recherche la perdait au rechargement suivant.
 
     Elle est désormais appelée depuis la CRÉATION d'un scénario, là où la clé est déjà
-    exigée et où l'on sait quelle recherche vient d'arriver, et elle nettoie les mêmes
-    tables que la route DELETE."""
+    exigée et où l'on sait quelle recherche vient d'arriver, et elle nettoie les tables de
+    `SCENARIO_CHILD_TABLES`, les mêmes que la route DELETE (audit A4-19). Une recherche
+    dont la recherche ou le pipeline tourne encore n'est pas purgée : elle le sera à la
+    création suivante. Renvoie [(id, fichiers sur le disque)] : l'appelant efface les
+    fichiers et note les suppressions APRÈS la validation de la transaction.
+
+    Only a search that carries no one's work is a repeat (`human_work_sql`): a decision or a
+    double-blind vote, an article added by hand, an extraction review, a threshold chosen, a
+    codebook written, a scoring question rewritten, a copy. The purge deleted the older of two
+    identical unpinned searches, decisions included; a copy (`duplicate_user_scenario`) and
+    its original share their query by design, so the copy, or its original, went at the next
+    search its owner ran. A copy and its original are not counted as anyone's twin either
+    (`searches`)."""
     doomed = [r[0] for r in conn.execute(text("""
-        SELECT id FROM user_scenarios
+        WITH searches AS (
+            SELECT * FROM user_scenarios s
+            WHERE s.duplicated_from IS NULL
+              AND NOT EXISTS (SELECT 1 FROM user_scenarios c WHERE c.duplicated_from = s.id)
+        )
+        SELECT id FROM searches
         WHERE pinned = false AND folder_id IS NULL
           AND id NOT IN (
-            SELECT DISTINCT ON (query, mode, sub_queries, combinator) id
-            FROM user_scenarios
+            SELECT DISTINCT ON (owner_user_id, query, mode, sub_queries, combinator) id
+            FROM searches
             WHERE pinned = false AND folder_id IS NULL
-            ORDER BY query, mode, sub_queries, combinator, created_at DESC
+            ORDER BY owner_user_id, query, mode, sub_queries, combinator, created_at DESC
           )
         UNION
-        SELECT u.id FROM user_scenarios u
+        SELECT u.id FROM searches u
         WHERE u.pinned = false AND u.folder_id IS NULL
           AND EXISTS (
-            SELECT 1 FROM user_scenarios p
+            SELECT 1 FROM searches p
             WHERE p.pinned = true AND p.query = u.query AND p.mode = u.mode
+              AND p.owner_user_id IS NOT DISTINCT FROM u.owner_user_id
               AND p.sub_queries IS NOT DISTINCT FROM u.sub_queries
               AND COALESCE(p.combinator, '') = COALESCE(u.combinator, '')
           )
     """))]
+    if doomed:
+        # Read for these few only: on a large search the decisions clause reads its links.
+        doomed = [r[0] for r in conn.execute(text(
+            f"SELECT us.id FROM user_scenarios us WHERE us.id = ANY(:ids) AND NOT {human_work_sql('us')}"),
+            {"ids": doomed})]
+    doomed = [d for d in doomed if not _scenario_job_active(d)]
     if not doomed:
-        return 0
-    for _t in ("article_scenarios", "scenario_settings", "scenario_question",
-               "scenario_model_dataset", "scenario_model_run"):
-        try:
-            conn.execute(text(f"DELETE FROM {_t} WHERE scenario_id = ANY(:ids)"), {"ids": doomed})
-        except Exception as _e:                      # table absente selon la version
-            logger.debug(f"purge {_t}: {_e}")
+        return []
+    files = {d: _scenario_files(conn, d) for d in doomed}
+    delete_scenario_children(conn, doomed)
     conn.execute(text("DELETE FROM user_scenarios WHERE id = ANY(:ids)"), {"ids": doomed})
     logger.info(f"Purge des recherches en double : {len(doomed)} supprimées avec leurs enfants.")
-    return len(doomed)
+    return [(d, files[d]) for d in doomed]
 
 
 @app.get("/user-scenarios")
-def list_user_scenarios() -> list[dict[str, Any]]:
-    """Liste tous les scénarios utilisateur (recherches sauvegardées).
+def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
+    """Liste tous les scénarios utilisateur (recherches sauvegardées), au format de leur
+    carte (`_user_scenario_card`).
 
-    LECTURE PURE. Elle dédupliquait au passage, c'est-à-dire qu'elle supprimait des
-    lignes : voir `_purge_duplicate_searches`, qui s'exécute maintenant à la création."""
-    with engine.begin() as conn:
+    LECTURE PURE, sous `engine.connect()`. Elle dédupliquait au passage, c'est-à-dire
+    qu'elle supprimait des lignes : voir `_purge_duplicate_searches`, qui s'exécute
+    maintenant à la création.
+
+    THREE statements, whatever the number of scenarios: the rows (with who shares each,
+    api/members.py), the decisions and the models (`_scenario_card_extras`). The article count is the stored one: the list
+    aggregated every link of every scenario, joined to the documents, on each page open,
+    and then ran two more queries per scenario (audit A4-18)."""
+    # Une clé d'utilisateur ne voit que ses scénarios ; la clé maîtresse, tous (api/core.py,
+    # `visible_scenarios_sql`). Les décisions et les modèles des cartes sont lus pour ces
+    # scénarios-là seulement, et non pour tous ceux du serveur.
+    visible, vparams = visible_scenarios_sql(request, owner="us.owner_user_id", id_column="us.id")
+    with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
-                us.pinned, us.folder_id, us.created_at, us.updated_at,
-                us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
-                us.pipeline_done_at, us.pipeline_budget_paused_at, us.pipeline_budget_paused_by,
-                us.populate_interrupted_at,
-                {budget_resume_sql('us')} AS budget_resumes_alone,
+                us.pinned, us.folder_id, us.duplicated_from, us.created_at,
+                us.populate_status, us.pipeline_status, us.pipeline_step,
+                us.pipeline_budget_paused_at, us.pipeline_budget_paused_by, us.populate_interrupted_at,
+                {budget_resume_sql('us')} AS budget_resumes_alone, us.pipeline_resume,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
-                us.is_system, us.sub_queries, us.combinator
+                us.sub_queries, us.combinator,
+                -- Who shares it (api/members.py): read here, not in a statement of its own.
+                us.owner_user_id AS _owner_id,
+                (SELECT ou.name FROM api_users ou WHERE ou.id = us.owner_user_id) AS _owner_name,
+                (SELECT COALESCE(json_object_agg(m.user_id, m.role), '{{}}'::json)
+                   FROM scenario_members m WHERE m.scenario_id = us.id) AS _members
             FROM user_scenarios us
+            WHERE {visible}
             ORDER BY us.pinned DESC, us.created_at DESC
-        """), {"new_hours": relaunch_new_scenario_hours()}).mappings().all()
+        """), {"new_hours": relaunch_new_scenario_hours(), **vparams}).mappings().all()
+        decided, models = _scenario_card_extras(
+            conn, None if visible == "TRUE" else [str(r["id"]) for r in rows])
+    caller = caller_of(request)
+    return [_with_role(_user_scenario_card(dict(r), decided, models), dict(r), caller) for r in rows]
 
-        # Compteurs (articles / inclus / exclus) de TOUS les scénarios en UNE
-        # requête, puis lookup par scénario → évite une requête d'agrégation par
-        # ligne (N+1). Même forme que sql_counts dans /gesica/scenarios.
-        counts_map: dict[str, Any] = {
-            str(cr["scenario_id"]): dict(cr)
-            for cr in conn.execute(text(f"""
-                SELECT ars.scenario_id,
-                       COUNT(DISTINCT ars.document_id) AS article_count,
-                       COUNT(DISTINCT ars.document_id) FILTER (
-                           WHERE {screening_status_sql('d', 'ars')} = 'included'
-                       ) AS included_count,
-                       COUNT(DISTINCT ars.document_id) FILTER (
-                           WHERE {screening_status_sql('d', 'ars')} = 'excluded'
-                       ) AS excluded_count
-                FROM article_scenarios ars
-                JOIN literature_document d ON d.id = ars.document_id
-                WHERE (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-                GROUP BY ars.scenario_id
-            """)).mappings().all()
-        }
-    return [_user_scenario_to_gesica_format(dict(r), counts_map) for r in rows]
+
+def _with_role(card: dict[str, Any], row: dict[str, Any], caller) -> dict[str, Any]:
+    """The card as this caller reads it: its role in the review (`my_role`), how many people it
+    is shared with, and, for a review shared with it, its owner's name and no folder (the
+    folder is its owner's, which the member does not see). Never the members' ids."""
+    members = row.get("_members") or {}
+    if isinstance(members, str):
+        members = json.loads(members)
+    card["members"] = len(members)
+    owner_id = row.get("_owner_id")
+    if caller.kind == "master" or (owner_id and owner_id == caller.user_id):
+        card["my_role"] = SCENARIO_OWNER
+        return card
+    card["my_role"] = members.get(caller.user_id or "") or SCENARIO_OWNER
+    if card["my_role"] != SCENARIO_OWNER:
+        card["owner_name"] = row.get("_owner_name")
+        card["folder_id"] = None
+    return card
 
 
 @app.post("/user-scenarios", status_code=201)
@@ -736,6 +993,8 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     """Crée ou met à jour un scénario utilisateur depuis une recherche sauvegardée.
     Pour les recherches récentes (non épinglées, sans dossier), upsert par query+mode
     afin d'éviter l'accumulation de doublons lors des relances de recherche."""
+    # Le scénario est à la clé qui le crée (api/core.py) ; la clé maîtresse : à personne.
+    _uid = caller_of(request).user_id
     import uuid
     # Une correction proposée en attente ne vaut que pour l'écran de recherche : elle n'est
     # jamais enregistrée avec la stratégie du scénario (le choix a déjà été fait).
@@ -747,13 +1006,25 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     # vient d'arriver, donc c'est le moment exact où un doublon peut apparaître.
     try:
         with engine.begin() as _pc:
-            _purge_duplicate_searches(_pc)
+            _purged = _purge_duplicate_searches(_pc)
+        # Après la validation : une transaction annulée ne doit effacer aucun fichier.
+        for _sid_p, _files_p in _purged:
+            mark_scenario_deleted(_sid_p)
+            _remove_scenario_files(_sid_p, _files_p)
     except Exception as _e_purge:                    # la purge ne doit jamais bloquer
         logger.warning(f"purge des doublons à la création : {_e_purge}")
+    # Un dossier nommé doit exister : sa clé étrangère levait, d'où un 500 (audit A4-26).
+    if payload.folder_id:
+        # Et il doit être à la clé qui range : celui d'un autre utilisateur n'existe pas.
+        _require_folder_access(request, payload.folder_id)
+        with engine.connect() as _fc:
+            _check_folder(_fc, payload.folder_id)
     # For unpinned auto-saved searches: upsert by query+mode to avoid duplicates.
     # Skip the upsert for multi-sub-query searches: they share the synthesized
     # display `query` yet are distinct searches, so query+mode dedup would wrongly
-    # merge them - always insert a fresh row instead.
+    # merge them - always insert a fresh row instead. A copy (`duplicated_from`) is never
+    # the search run again: it shares the query of its original by design, and finding it
+    # here renamed it, or sent the search into another reviewer's copy.
     if not payload.pinned and not payload.folder_id and not payload.sub_queries:
         with engine.begin() as conn:
             # Un scénario SAUVEGARDÉ (épinglé) est UNIQUE : si CE query l'est déjà, une
@@ -763,15 +1034,21 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             pinned_existing = conn.execute(text("""
                 SELECT id FROM user_scenarios
                 WHERE query = :query AND mode = :mode AND pinned = true AND folder_id IS NULL
+                  AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
+                  AND duplicated_from IS NULL
                 ORDER BY created_at DESC LIMIT 1
-            """), {"query": payload.query, "mode": payload.mode}).scalar()
+            """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if pinned_existing:
-                return _user_scenario_to_gesica_format(_get_user_scenario_or_404(pinned_existing))
-            existing = conn.execute(text("""
-                SELECT id FROM user_scenarios
-                WHERE query = :query AND mode = :mode AND pinned = false AND folder_id IS NULL
-                ORDER BY created_at DESC LIMIT 1
-            """), {"query": payload.query, "mode": payload.mode}).scalar()
+                return _user_scenario_card(_get_user_scenario_or_404(pinned_existing))
+            # Overwritten below (name, filters, strategy, date): never a search that carries
+            # someone's work (`human_work_sql`); the search run again gets a row of its own.
+            existing = conn.execute(text(f"""
+                SELECT us.id FROM user_scenarios us
+                WHERE us.query = :query AND us.mode = :mode AND us.pinned = false AND us.folder_id IS NULL
+                  AND us.owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
+                  AND NOT {human_work_sql('us')}
+                ORDER BY us.created_at DESC LIMIT 1
+            """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if existing:
                 conn.execute(text("""
                     UPDATE user_scenarios
@@ -787,7 +1064,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     "strategy": json.dumps(payload.search_strategy) if payload.search_strategy else None,
                 })
                 row = _get_user_scenario_or_404(existing)
-                return _user_scenario_to_gesica_format(row)
+                return _user_scenario_card(row)
     # « Enregistrer comme scénario » (épinglage) : ne PAS créer un doublon vide qui
     # relancerait tout le populate (→ un scénario épinglé « 0 article, ingestion… »
     # EN PLUS de la recherche récente déjà peuplée). On PROMEUT plutôt la recherche
@@ -801,8 +1078,10 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                 WHERE query = :query AND mode = :mode AND pinned = false AND folder_id IS NULL
                   AND sub_queries IS NOT DISTINCT FROM CAST(:sub_queries AS jsonb)
                   AND COALESCE(combinator, '') = COALESCE(:combinator, '')
+                  AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
+                  AND duplicated_from IS NULL
                 ORDER BY created_at DESC LIMIT 1
-            """), {"query": payload.query, "mode": payload.mode,
+            """), {"query": payload.query, "mode": payload.mode, "uid": _uid,
                    "sub_queries": json.dumps(payload.sub_queries) if payload.sub_queries else None,
                    "combinator": payload.combinator}).scalar()
             if existing:
@@ -828,14 +1107,17 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     _launch_full_pipeline(existing, lang=lang, only_if_changed=True)
                 except Exception as _e:
                     logger.warning(f"auto full-pipeline on pin {existing}: {_e}")
-                return _user_scenario_to_gesica_format(row)
+                return _user_scenario_card(row)
     new_id = "usr-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip)
-            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip)
+            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id, kind)
+            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id, :kind)
         """), {
             "id": new_id,
+            # A new search is a literature review unless the caller says otherwise: the paid
+            # steps that only serve a forecast wait until the scenario is made predictive.
+            "kind": payload.kind or NEW_SCENARIO_KIND,
             "name": payload.name,
             "query": payload.query,
             "mode": payload.mode,
@@ -848,6 +1130,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             "combinator": payload.combinator if payload.sub_queries else None,
             "owner_email": payload.owner_email,
             "created_ip": client_ip(request) if request is not None else None,
+            "owner_user_id": _uid,
         })
         # La question lue à la recherche suit le scénario NEUF, pour que ce sur quoi les
         # scores jugeront soit ce que l'utilisateur a vu et accepté. Sur ce chemin
@@ -911,7 +1194,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
         except Exception as _e:
             logger.warning(f"auto full-pipeline on new pin {new_id}: {_e}")
     row = _get_user_scenario_or_404(new_id)
-    return _user_scenario_to_gesica_format(row)
+    return _user_scenario_card(row)
 
 
 class ScenarioOwnerIn(BaseModel):
@@ -927,7 +1210,7 @@ def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn,
     propres scénarios (notification des nouveaux articles à son email)."""
     email = _clean_email(payload.email)
     if not email:
-        raise HTTPException(status_code=400, detail="Adresse email invalide.")
+        raise HTTPException(status_code=400, detail=say("Invalid email address.", "Adresse email invalide."))
     freq = payload.frequency if payload.frequency in ("daily", "weekly", "immediate") else "weekly"
     _get_user_scenario_or_404(scenario_id)
     with engine.begin() as conn:
@@ -939,7 +1222,8 @@ def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn,
 
 
 @app.get("/user-scenarios/by-owner")
-def list_user_scenarios_by_owner(email: str, _: None = Depends(require_api_key)) -> list[dict[str, Any]]:
+def list_user_scenarios_by_owner(email: str, request: Request = None,
+                                 _: None = Depends(require_api_key)) -> list[dict[str, Any]]:
     """Liste les scénarios appartenant à un email (« mes scénarios »).
 
     Protégé par clé API : à la différence du listing GLOBAL (public, sans email),
@@ -950,38 +1234,65 @@ def list_user_scenarios_by_owner(email: str, _: None = Depends(require_api_key))
     e = _clean_email(email)
     if not e:
         return []
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id")
     with engine.connect() as conn:
         rows = conn.execute(text(
             "SELECT id, name, query, created_at, article_count FROM user_scenarios "
-            "WHERE owner_email = :e ORDER BY created_at DESC"
-        ), {"e": e}).mappings().all()
+            f"WHERE owner_email = :e AND {visible} "
+            "ORDER BY created_at DESC"
+        ), {"e": e, **vparams}).mappings().all()
     return [dict(r) for r in rows]
 
 
 @app.delete("/user-scenarios/{scenario_id}", status_code=200)
 def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Supprime un scénario (utilisateur OU GESICA) et ses associations."""
+    """Supprime un scénario, toutes ses lignes et ses fichiers, et arrête ce qui tourne pour lui.
+
+    La route ne nettoyait que quatre tables, laissait les jeux de données et les
+    modèles sur le disque, et un pipeline en cours continuait d'écrire liens, réglages et
+    scores pour un scénario qui n'existait plus (audit A4-19). Les tables sont celles de
+    `SCENARIO_CHILD_TABLES` ; la recherche et le pipeline en cours sont marqués annulés,
+    s'arrêtent à leur étape suivante et effacent ce qu'ils auraient réécrit entre-temps.
+
+    Le drapeau est levé AVANT la transaction, pour que ce qui tourne cesse d'écrire pendant
+    qu'elle efface, et baissé si elle échoue : le scénario existe alors toujours, et le
+    drapeau resté levé arrêtait chacun de ses pipelines et de ses recherches jusqu'au
+    redémarrage. Les jobs ne sont marqués annulés qu'une fois la suppression validée : un
+    job marqué annulé ne compte plus comme en cours, et une recherche aurait pu être
+    relancée à côté de celle qui continuait."""
     _get_user_scenario_or_404(scenario_id)
-    # Les scénarios GESICA (is_system) sont désormais des scénarios ordinaires :
-    # supprimables comme les autres (généralisation). On nettoie aussi les tables
-    # liées (datasets/runs de modèle) pour ne pas laisser d'orphelins.
-    with engine.begin() as conn:
-        conn.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :sid"), {"sid": scenario_id})
-        conn.execute(text("DELETE FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id})
-        for _t in ("scenario_model_dataset", "scenario_model_run"):
-            try:
-                conn.execute(text(f"DELETE FROM {_t} WHERE scenario_id = :sid"), {"sid": scenario_id})
-            except Exception:
-                pass
-        conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
-    return {"deleted": True, "id": scenario_id}
+    mark_scenario_deleted(scenario_id)
+    try:
+        with engine.begin() as conn:
+            files = _scenario_files(conn, scenario_id)
+            removed = delete_scenario_children(conn, [scenario_id])
+            conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
+            # Le scénario de démonstration que le démarrage sème : supprimé, il le reste
+            # (audit A6-13, décision 6). Il revenait à chaque redémarrage.
+            if scenario_id in _seeded_scenario_ids():
+                record_tombstone(conn, scenario_id)
+    except Exception:
+        unmark_scenario_deleted(scenario_id)
+        raise
+    cancelled = _cancel_scenario_jobs(scenario_id)
+    n_files = _remove_scenario_files(scenario_id, files)
+    return {"deleted": True, "id": scenario_id, "jobs_cancelled": cancelled,
+            "rows_removed": {k: v for k, v in removed.items() if v}, "files_removed": n_files}
 
 
 @app.patch("/user-scenarios/{scenario_id}")
 def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str | None = Query(None),
+                        request: Request = None,
                         _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Met à jour le nom, le pin, le mode ou les filtres d'un scénario utilisateur."""
-    _get_user_scenario_or_404(scenario_id)
+    """Met à jour le nom, le pin, le mode ou les filtres d'un scénario utilisateur.
+
+    A review made predictive starts at once the two paid steps its pipeline skipped
+    (`start_predictive_steps`), and the answer says, under `predictive_steps`, what became of
+    each: never silently left out."""
+    before = _get_user_scenario_or_404(scenario_id)
+    if payload.folder_id:
+        # Le dossier d'un autre utilisateur n'existe pas pour une clé d'utilisateur (404).
+        _require_folder_access(request, payload.folder_id)
     updates = []
     params: dict[str, Any] = {"id": scenario_id}
     if payload.name is not None:
@@ -996,8 +1307,9 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
     if payload.kind is not None:
         if payload.kind not in KINDS:
             raise HTTPException(status_code=400,
-                                detail=f"Nature inconnue : {payload.kind!r} "
-                                       f"(attendu : {', '.join(KINDS)})")
+                                detail=say(f"Unknown kind: {payload.kind!r} (expected: {', '.join(KINDS)})",
+                                           f"Nature inconnue : {payload.kind!r} "
+                                           f"(attendu : {', '.join(KINDS)})"))
         updates.append("kind = :kind")
         params["kind"] = payload.kind
     if payload.filters is not None:
@@ -1009,9 +1321,11 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
         params["folder_id"] = payload.folder_id if payload.folder_id != "" else None
     if not updates:
         row = _get_user_scenario_or_404(scenario_id)
-        return _user_scenario_to_gesica_format(row)
+        return _user_scenario_card(row)
     updates.append("updated_at = NOW()")
     with engine.begin() as conn:
+        # Un dossier inconnu est un 422 qui le nomme, et non le 500 de la clé étrangère.
+        _check_folder(conn, params.get("folder_id"))
         conn.execute(text(f"""
             UPDATE user_scenarios SET {', '.join(updates)} WHERE id = :id
         """), params)
@@ -1022,24 +1336,218 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
             _launch_full_pipeline(scenario_id, lang=lang, only_if_changed=True)
         except Exception as _e:
             logger.warning(f"auto full-pipeline on patch-pin {scenario_id}: {_e}")
+    # After the pin: a pipeline it started reaches the two steps itself, and says so.
+    predictive = None
+    if payload.kind == KIND_PREDICTIVE and normalise_kind((before or {}).get("kind")) == KIND_REVIEW:
+        predictive = start_predictive_steps(scenario_id, lang)
     row = _get_user_scenario_or_404(scenario_id)
-    return _user_scenario_to_gesica_format(row)
+    out = _user_scenario_card(row)
+    if predictive is not None:
+        out["predictive_steps"] = predictive
+    return out
+
+
+def start_predictive_steps(scenario_id: str, lang: str | None = None) -> dict[str, Any]:
+    """Start the two paid steps a review's pipeline skipped, on its switch to predictive: the
+    variables and model spec, and the recommended actions. Each only when it is missing: what
+    a predictive past produced is kept, as the switch to review kept it.
+
+    Never silently skipped: the answer says what became of each, and the header shows it.
+    `status` is
+    - `started`: at least one of them runs now (`variables` and `actions` each say `started`,
+      `already_running`, `present` or `not_started`, with the job's last error in `reason`);
+    - `present`: both were already there;
+    - `in_pipeline`: a full pipeline runs and has not reached them: it reads the nature at that
+      step and makes them itself;
+    - `waiting`: the relevance threshold is not chosen and the default keeps more papers than
+      the pipeline's paid steps take without one (`enrich_gate`): `reason` says it, and the
+      Variables tab generates them once the threshold is set;
+    - `empty`: no relevant paper to build them on;
+    - `error`: a read failed (`reason`). The switch itself is saved either way."""
+    out: dict[str, Any] = {"status": None, "variables": None, "actions": None, "reason": None}
+    try:
+        gate = pipeline_enrich_gate(scenario_id, "relevant")
+        # A search that runs (its pipeline follows it) or a pipeline that has not reached the
+        # variables reads the nature at that step and makes them itself: starting them here
+        # too would pay twice, on the corpus of before. Unless that step will wait for a
+        # threshold, as it would here: then the answer is `waiting`, not a promise.
+        with _pipeline_jobs_lock:
+            job = _user_scenario_pipeline_jobs.get(scenario_id)
+            pipeline_past_variables = _pipeline_job_active(job) and (
+                ((job or {}).get("steps") or {}).get("variables") or {}).get("status", "pending") != "pending"
+        if _scenario_job_active(scenario_id) and not pipeline_past_variables:
+            if gate["waits"]:
+                return {**out, "status": "waiting", "reason": gate["reason"]}
+            return {**out, "status": "in_pipeline", "variables": "in_pipeline", "actions": "in_pipeline"}
+        if gate["waits"]:
+            return {**out, "status": "waiting", "reason": gate["reason"]}
+        if int(gate.get("relevant") or 0) == 0:
+            return {**out, "status": "empty"}
+        # Lazy: both modules are loaded after this one.
+        from .actions import _ACTIONS_JOBS, _actions_by_lang, _maybe_generate_actions
+        from .variables import generate_scenario_variables
+        lang_norm = _norm_lang(lang) or "fr"
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT variables_json, recommended_actions_json, recommended_actions_lang "
+                "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).mappings().first()
+        spec = (row or {}).get("variables_json")
+        if isinstance(spec, dict) and spec.get("model_spec"):
+            out["variables"] = "present"
+        else:
+            out["variables"] = generate_scenario_variables(scenario_id, lang=lang_norm).get("status")
+        if row and _actions_by_lang(row["recommended_actions_json"],
+                                    row["recommended_actions_lang"]).get(lang_norm):
+            out["actions"] = "present"
+        elif _maybe_generate_actions(scenario_id, lang=lang_norm):
+            out["actions"] = "started"
+        else:
+            last = _ACTIONS_JOBS.get(f"{scenario_id}:{lang_norm}") or {}
+            out["actions"] = "already_running" if last.get("status") == "running" else "not_started"
+            if out["actions"] == "not_started":
+                out["reason"] = last.get("error")
+        states = (out["variables"], out["actions"])
+        out["status"] = ("present" if states == ("present", "present")
+                         else "started" if any(s in ("started", "already_running") for s in states)
+                         else "not_started")
+    except Exception as e:                                   # noqa: BLE001 - the switch is saved
+        logger.warning(f"start_predictive_steps {scenario_id}: {redact_keys(str(e))}")
+        return {**out, "status": "error", "reason": redact_keys(str(e))[:300]}
+    logger.info(f"Scénario {scenario_id} passé en prédictif : {out}")
+    return out
+
+
+# ── Copie d'un scénario ───────────────────────────────────────────────────────
+
+#: Each column of `user_scenarios` as a copy writes it: "copy" the original's value,
+#: "default" the value of a new row (left out of the INSERT), or the SQL it takes over `src`,
+#: the original's row, and the parameters of `duplicate_user_scenario`. What the copy's
+#: children receive is decided in api/scenario_store.py (SCENARIO_COPY_PLAN).
+SCENARIO_ROW_COPY: dict[str, str] = {
+    "id": ":dst", "name": ":name", "owner_user_id": ":owner", "created_ip": ":ip",
+    "folder_id": ":folder", "duplicated_from": "src.id",
+    # A saved scenario: never purged nor hidden as a recent search, whatever the original is.
+    "pinned": "TRUE",
+    "query": "copy", "mode": "copy", "filters": "copy", "kind": "copy", "sub_queries": "copy",
+    "combinator": "copy", "search_strategy": "copy", "search_mode": "copy",
+    "scoring_question": "copy", "scoring_question_by": "copy",
+    "prisma_identification": "copy", "result_count": "copy", "article_count": "copy",
+    # Ready, and never running: a restart relaunches only what reads running or starting
+    # (schema_boot._relaunch_orphans), so a copy is never taken for a new scenario whose search
+    # or pipeline was cut. A copy that never had either keeps saying so.
+    "populate_status": ("CASE WHEN src.populate_status IS NULL OR src.populate_status IN ('idle', 'done', 'unranked') "
+                        "THEN src.populate_status ELSE 'done' END"),
+    "pipeline_status": ("CASE WHEN src.pipeline_status IS NULL OR src.pipeline_status = 'idle' "
+                        "THEN src.pipeline_status ELSE 'done' END"),
+    "created_at": "default", "updated_at": "default",
+    # The original's runs, none of them the copy's. `pipeline_done_at` and `pipeline_done_sha`
+    # empty: the copy has none of its original's outputs, so pinning it again later runs its own
+    # pipeline instead of answering "up to date", and the relaunch of an unranked search, which
+    # needs a finished pipeline, never picks it.
+    "pipeline_step": "default", "pipeline_progress": "default", "pipeline_started_at": "default",
+    "pipeline_lang": "default", "pipeline_restarts": "default",
+    "pipeline_budget_paused_at": "default", "pipeline_budget_paused_by": "default",
+    "pipeline_budget_resumes_alone": "default", "populate_interrupted_at": "default",
+    "pipeline_done_at": "default", "pipeline_done_sha": "default", "pipeline_done_read_at": "default",
+    "pipeline_pass": "default", "pipeline_resume": "default",
+    # A person's address for the original's alerts.
+    "owner_email": "default",
+    # LEGACY: the flags and title of the built-in catalogue, removed on 7 November 2026. No
+    # code creates or reads these columns any more, but a database made before (production)
+    # still has them, and a copy leaves them to their default there. A database without them
+    # never meets these rules: the copy walks the live columns only.
+    "is_system": "default", "hidden": "default", "title": "default",
+}
+
+
+@app.post("/user-scenarios/{scenario_id}/duplicate", status_code=201)
+def duplicate_user_scenario(scenario_id: str, payload: ScenarioDuplicateIn | None = Body(None),
+                            request: Request = None, lang: str | None = Query(None),
+                            _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """A copy of the scenario, the caller's own, usable at once: the same question, strategy,
+    filters, settings and codebook, and the same article set with its scores, so that nothing
+    is searched, embedded or paid again. Two reviewers with different needs work on the same
+    search independently (the ISS team, 5 November 2026: the articles of one task are not
+    those of another).
+
+    The screening decisions, double-blind votes and extraction reviews are the original
+    reviewer's: copied only with `copy_decisions`. What the original computed from its own
+    subset (briefs, clustering, models, the assistant's answers) is left absent, as in a new
+    scenario. The column and table rules are SCENARIO_ROW_COPY here and SCENARIO_COPY_PLAN in
+    api/scenario_store.py.
+
+    One transaction at REPEATABLE READ, so that every table is copied from the same instant,
+    and one INSERT ... SELECT per table (a scenario holds up to 450,000 links). The access gate
+    has already refused a scenario the caller cannot read (404) and a read-only key (403).
+    Refused 409 while a search or a pipeline runs for the original: the copy would hold a
+    half-built article set. Answers the new scenario as the list does."""
+    import uuid
+    from .core import coded
+    from .scenario_store import copy_scenario_children, live_columns
+    payload = payload or ScenarioDuplicateIn()
+    src = _get_user_scenario_or_404(scenario_id)
+    if _scenario_job_active(scenario_id):
+        raise HTTPException(status_code=409, detail=coded(
+            "scenario_busy", "Une recherche ou un pipeline tourne pour ce scénario : dupliquez-le "
+                             "quand il aura fini, pour que la copie en ait tous les articles."))
+    caller = caller_of(request)
+    name = payload.name or _truncate_display_name(f"{src['name']} {_msg(lang, '(copie)', '(copy)')}")
+    # The original's folder, if the caller may file in it (a user key, only its own folders).
+    folder = src.get("folder_id")
+    if folder and caller.kind == "user":
+        with engine.connect() as conn:
+            owner = conn.execute(text("SELECT owner_user_id FROM user_scenario_folders WHERE id = :id"),
+                                 {"id": folder}).scalar()
+        folder = folder if owner == caller.user_id else None
+    new_id = "usr-" + uuid.uuid4().hex[:12]
+    params = {"src": scenario_id, "dst": new_id, "name": name, "owner": caller.user_id, "folder": folder,
+              "ip": client_ip(request) if request is not None else None}
+    with engine.connect() as conn:
+        conn.execution_options(isolation_level="REPEATABLE READ")
+        with conn.begin():
+            cols, exprs = [], []
+            for col, _generated in live_columns(conn, "user_scenarios"):
+                rule = SCENARIO_ROW_COPY.get(col)
+                if rule is None:
+                    logger.warning(f"duplicate {scenario_id}: user_scenarios.{col} is in no copy plan, "
+                                   f"left to its default")
+                if rule in (None, "default"):
+                    continue
+                cols.append(f'"{col}"')
+                exprs.append(f'src."{col}"' if rule == "copy" else rule)
+            inserted = conn.execute(text(
+                f"INSERT INTO user_scenarios ({', '.join(cols)}) "
+                f"SELECT {', '.join(exprs)} FROM user_scenarios src WHERE src.id = :src"), params).rowcount
+            if not inserted:                                 # deleted meanwhile
+                raise HTTPException(status_code=404, detail=say(
+                    f"User scenario '{scenario_id}' not found",
+                    f"Scénario utilisateur '{scenario_id}' non trouvé"))
+            copied = copy_scenario_children(conn, scenario_id, new_id, decisions=payload.copy_decisions)
+    logger.info(f"duplicate {scenario_id} -> {new_id} (decisions: {payload.copy_decisions}): "
+                f"{ {k: v for k, v in copied.items() if v} }")
+    return _user_scenario_card(_get_user_scenario_or_404(new_id))
 
 
 # ── Dossiers (folders) ────────────────────────────────────────────────────────
 
 @app.get("/user-scenario-folders")
-def list_folders() -> list[dict[str, Any]]:
-    """Liste tous les dossiers de scénarios utilisateur."""
+def list_folders(request: Request = None) -> list[dict[str, Any]]:
+    """Liste les dossiers de scénarios utilisateur : tous pour la clé maîtresse, les siens pour
+    une clé d'utilisateur (api/core.py). Le nombre de scénarios d'un dossier ne compte, lui
+    aussi, que ceux que la clé voit : la clé maîtresse peut ranger n'importe quel scénario
+    dans n'importe quel dossier."""
+    folders, fparams = visible_scenarios_sql(request, owner="f.owner_user_id")
+    scenarios, sparams = visible_scenarios_sql(request, owner="s.owner_user_id", param="visible_uid_s")
     with engine.connect() as conn:
-        rows = conn.execute(text("""
+        rows = conn.execute(text(f"""
             SELECT f.id, f.name, f.color, f.sort_order, f.created_at,
                    COUNT(s.id) AS scenario_count
             FROM user_scenario_folders f
-            LEFT JOIN user_scenarios s ON s.folder_id = f.id
+            LEFT JOIN user_scenarios s ON s.folder_id = f.id AND {scenarios}
+            WHERE {folders}
             GROUP BY f.id, f.name, f.color, f.sort_order, f.created_at
             ORDER BY f.sort_order ASC, f.created_at DESC
-        """)).mappings().all()
+        """), {**fparams, **sparams}).mappings().all()
     return [
         {
             "id": r["id"],
@@ -1054,15 +1562,17 @@ def list_folders() -> list[dict[str, Any]]:
 
 
 @app.post("/user-scenario-folders", status_code=201)
-def create_folder(payload: FolderIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def create_folder(payload: FolderIn, request: Request = None,
+                  _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Crée un nouveau dossier."""
     import uuid
     new_id = "fld-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenario_folders (id, name, color, sort_order)
-            VALUES (:id, :name, :color, :sort_order)
-        """), {"id": new_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order})
+            INSERT INTO user_scenario_folders (id, name, color, sort_order, owner_user_id)
+            VALUES (:id, :name, :color, :sort_order, :uid)
+        """), {"id": new_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order,
+               "uid": caller_of(request).user_id})
     with engine.connect() as conn:
         row = conn.execute(text("SELECT id, name, color, sort_order, created_at FROM user_scenario_folders WHERE id = :id"), {"id": new_id}).mappings().first()
     # Réponse construite sur les valeurs connues (insérées) : robuste même si le
@@ -1074,9 +1584,23 @@ def create_folder(payload: FolderIn, _: None = Depends(require_api_key)) -> dict
     }
 
 
+def _require_folder_access(request: Request, folder_id: str) -> None:
+    """Le dossier d'un autre utilisateur n'existe pas pour une clé d'utilisateur : 404."""
+    caller = caller_of(request)
+    if caller.kind != "user":
+        return
+    with engine.connect() as conn:
+        owner = conn.execute(text("SELECT owner_user_id FROM user_scenario_folders WHERE id = :id"),
+                             {"id": folder_id}).first()
+    if owner is None or owner[0] != caller.user_id:
+        raise HTTPException(status_code=404, detail=say("Folder not found", "Dossier non trouvé"))
+
+
 @app.patch("/user-scenario-folders/{folder_id}")
-def patch_folder(folder_id: str, payload: FolderIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def patch_folder(folder_id: str, payload: FolderIn, request: Request = None,
+                 _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Renomme ou recolore un dossier."""
+    _require_folder_access(request, folder_id)
     with engine.begin() as conn:
         result = conn.execute(text("""
             UPDATE user_scenario_folders
@@ -1084,15 +1608,16 @@ def patch_folder(folder_id: str, payload: FolderIn, _: None = Depends(require_ap
             WHERE id = :id
         """), {"id": folder_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order})
         if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Dossier non trouvé")
+            raise HTTPException(status_code=404, detail=say("Folder not found", "Dossier non trouvé"))
+    scenarios, sparams = visible_scenarios_sql(request, owner="s.owner_user_id")
     with engine.connect() as conn:
-        row = conn.execute(text("""
+        row = conn.execute(text(f"""
             SELECT f.id, f.name, f.color, f.sort_order, f.created_at, COUNT(s.id) AS scenario_count
             FROM user_scenario_folders f
-            LEFT JOIN user_scenarios s ON s.folder_id = f.id
+            LEFT JOIN user_scenarios s ON s.folder_id = f.id AND {scenarios}
             WHERE f.id = :id
             GROUP BY f.id, f.name, f.color, f.sort_order, f.created_at
-        """), {"id": folder_id}).mappings().first()
+        """), {"id": folder_id, **sparams}).mappings().first()
     return {
         "id": row["id"], "name": row["name"], "color": row["color"],
         "sort_order": row["sort_order"], "scenario_count": row["scenario_count"],
@@ -1101,21 +1626,24 @@ def patch_folder(folder_id: str, payload: FolderIn, _: None = Depends(require_ap
 
 
 @app.delete("/user-scenario-folders/{folder_id}")
-def delete_folder(folder_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def delete_folder(folder_id: str, request: Request = None,
+                  _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Supprime un dossier (les scénarios sont conservés, leur folder_id devient NULL)."""
+    _require_folder_access(request, folder_id)
     with engine.begin() as conn:
         # Désassocier les scénarios
         conn.execute(text("UPDATE user_scenarios SET folder_id = NULL WHERE folder_id = :id"), {"id": folder_id})
         result = conn.execute(text("DELETE FROM user_scenario_folders WHERE id = :id"), {"id": folder_id})
         if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Dossier non trouvé")
+            raise HTTPException(status_code=404, detail=say("Folder not found", "Dossier non trouvé"))
     return {"deleted": True, "id": folder_id}
 
 
 # ── Detail (compatible ScenarioDetail frontend) ───────────────────────────────
 
 @app.get("/user-scenarios/{scenario_id}/detail")
-def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dict[str, Any]:
+def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None),
+                             request: Request = None) -> dict[str, Any]:
     """
     Retourne les informations enrichies d'un scénario utilisateur au format ScenarioDetail.
     Compatible avec ScenarioDetailPage (boolean_queries, nl_queries, corpus_stats, etc.)
@@ -1197,9 +1725,16 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
         "mode": row["mode"],
         "kind": normalise_kind(row.get("kind")),
         "capabilities": sorted(capabilities_for(row.get("kind"))),
+        # This key's role in the review (api/core.py, `scenario_role`): what the page shows it.
+        "my_role": scenario_role(caller_of(request), scenario_id) or SCENARIO_OWNER,
         "filters": row.get("filters") or {},
         "pinned": bool(row.get("pinned", False)),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+        # L'interrupteur du cross-encoder, lu À LA LECTURE (cf. scenario_store) : la page
+        # du scénario en tire tout ce qu'elle montre du rerank. Éteint, elle n'en montre
+        # rien, ni ligne, ni colonne, ni curseur. Elle le devinait d'un champ de
+        # `/rerank/status`, une seconde lecture qui arrivait après le reste de la page.
+        "cross_encoder_enabled": cross_encoder_enabled(),
     }
 
 
@@ -1220,6 +1755,13 @@ def get_user_scenario_corpus(
     abstract_chars: int | None = Query(None, ge=0, le=20000),
     sort: str = "relevance",
     no_abstract: bool = False,
+    page_only: bool = False,
+    with_abstract: bool = False,
+    language: str | None = None,
+    no_fulltext: bool = False,
+    concepts: str | None = None,
+    concept_mode: str = "any",
+    ids_only: bool = False,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1233,6 +1775,25 @@ def get_user_scenario_corpus(
     `no_abstract` ne liste que les notices SANS résumé : gardées au corpus, hors du
     sous-ensemble pertinent tant qu'un relecteur ne les inclut pas, elles se jugent sur
     leur titre. Chaque article porte `has_abstract`.
+
+    The corpus filters on a record's own properties (api/bulk_screening.py counts each of
+    their values): `no_abstract` / `with_abstract`, `language` (`en`, `other`, `unknown`:
+    api/languages.py) and `fulltext_only` / `no_fulltext`. Read through the conditions the
+    bulk exclusion reads (`corpus_filter_conditions`), so that the list shows exactly the
+    records a confirmation counts. Each article carries `language_iso` and
+    `language_source`.
+
+    `concepts` (`type:label` items separated by `|`, the label being the concept map's
+    canonical English one, a place its ISO2 code) keeps the records carrying at least one of
+    them (`concept_mode=any`) or every one (`all`), read in the concept table
+    (api/concept_table.py) with the key of the map and of its export; the bulk exclusion
+    reads the same condition. The scenario's relevant records are indexed before the list is
+    read; `concepts_pending` says how many of its other records wait for the background
+    worker.
+
+    `ids_only=true` answers the ids of the whole filtered view, in its order, instead of a
+    page (at most CORPUS_IDS_MAX, `truncated` beyond): the export of exactly the records the
+    list shows goes through them (POST .../articles/export).
 
     `abstract_chars` tronque le résumé de chaque article à N caractères : la page de
     résultats de recherche n'affiche qu'un extrait (600 caractères) et lit le résumé
@@ -1249,11 +1810,39 @@ def get_user_scenario_corpus(
 
     Ces deux paramètres filtrent la VUE : `total` reste la taille du corpus et
     `filtered_total` dit combien d'articles la vue retient.
+
+    A LATER PAGE asked with `page_only=true` (`offset > 0`, "load more") carries its
+    articles and nothing it shares with the first one: the counters (`scenario_counts`),
+    the filtered total and the two distributions are those of the first page, which the
+    screen keeps, and they were recomputed over the whole scenario for every page (audit
+    A4-20). Such an answer says so (`page_only: true`) and omits those keys, so that
+    merging it over the first page keeps them. The slim answer is asked for, never
+    assumed: a later page without the flag is answered whole, as before, because a
+    screen loaded before this change replaces its data with the page it receives, and
+    without `total` or the distributions its corpus tab threw on the next render. The
+    flag is ignored on the first page, which always carries everything.
     """
     from .relevance import _maybe_autorerank, _rerank_job_active  # lazy: relevance is loaded after this module
     if sort not in ("relevance", "year_desc", "year_asc"):
         raise HTTPException(status_code=422,
-                            detail="sort doit valoir relevance, year_desc ou year_asc")
+                            detail=say("sort must be relevance, year_desc or year_asc",
+                                       "sort doit valoir relevance, year_desc ou year_asc"))
+    # A direct caller (another route that delegates here) leaves these to their defaults.
+    with_abstract = with_abstract is True
+    no_fulltext = no_fulltext is True
+    language = language if isinstance(language, str) and language else None
+    if language is not None and language not in CORPUS_LANGUAGE_FILTERS:
+        raise HTTPException(status_code=422,
+                            detail=f"language must be one of {', '.join(CORPUS_LANGUAGE_FILTERS)}")
+    if (no_abstract and with_abstract) or (fulltext_only and no_fulltext):
+        raise HTTPException(status_code=422,
+                            detail=say("no_abstract and with_abstract, or fulltext_only and no_fulltext, "
+                                       "exclude each other",
+                                       "no_abstract et with_abstract, ou fulltext_only et no_fulltext, "
+                                       "s'excluent l'un l'autre"))
+    concept_refs = parse_concept_param(concepts if isinstance(concepts, str) else None)
+    concept_mode = check_concept_mode(concept_mode)
+    ids_only = ids_only is True
     row = _get_user_scenario_or_404(scenario_id)
     # Endpoint ouvert : la page est bornée par `Query(..., le=CORPUS_PAGE_MAX)`, donc un
     # `?limit=100000` répond 422 avant d'arriver ici. L'ancienne borne (100 000, « couvre
@@ -1305,18 +1894,27 @@ def get_user_scenario_corpus(
     if source:
         conditions.append("d.source = :source")
         params["source"] = source
-    if fulltext_only:
-        conditions.append("""EXISTS (
-            SELECT 1 FROM document_chunk c
-            WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-        )""")
+    # The record's own properties: an abstract or none, a language, a full text held (the
+    # stored flag `has_fulltext_chunk`, legacy `full_text` chunks included, as the extraction
+    # and the readiness panel read it) or none. The bulk exclusion reads the same conditions.
+    conditions.extend(corpus_filter_conditions(
+        abstract=False if no_abstract else (True if with_abstract else None),
+        language=language,
+        fulltext=True if fulltext_only else (False if no_fulltext else None)))
     # Lié une fois pour toutes : la porte de pertinence et le tri le lisent, et les
     # requêtes de distribution partagent le même WHERE.
     params["threshold"] = eff_threshold
     if relevant_only:
         conditions.append(relevant_gate_sql(doc="d", link="ars", thr=":threshold"))
-    if no_abstract:
-        conditions.append(f"NOT {has_abstract_sql('d')}")
+    # The concepts a record carries, in the concept table, brought up to date first for the
+    # scenario's relevant records at the threshold of the view.
+    concepts_pending = None
+    if concept_refs:
+        concepts_pending = ensure_scenario_concepts(scenario_id, eff_threshold)["pending"]
+        _concept_sql, _concept_params = concept_filter_sql(
+            concept_refs, concept_mode, synonyms=scenario_synonyms(scenario_id))
+        conditions.append(_concept_sql)
+        params.update(_concept_params)
     # Recherche DANS le corpus : tous les termes doivent apparaître. Les articles qui les
     # portent sont trouvés UNE fois, parmi ceux du scénario qui passent déjà les filtres
     # ci-dessus, puis les quatre requêtes de la vue les lisent par identifiant
@@ -1326,7 +1924,16 @@ def get_user_scenario_corpus(
     _term_params = {f"cq_{_i}": _term for _i, _term in enumerate(_terms)}
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
-                     or no_abstract)
+                     or no_abstract or with_abstract or language or no_fulltext or concept_refs)
+    # The whole answer, unless a later page asks for its articles only (`page_only`). A
+    # direct caller gets the plain default, False.
+    whole = not (offset > 0 and page_only is True)
+    counts: dict[str, Any] = {}
+    filtered_total = None
+    unscored = 0
+    year_dist: list = []
+    source_dist: list = []
+    source_breakdown: dict[str, int] = {}
     with engine.connect() as conn:
         if _terms:
             _hits = conn.execute(
@@ -1336,21 +1943,31 @@ def get_user_scenario_corpus(
             conditions.append("d.id = ANY(CAST(:cq_ids AS bigint[]))")
             params["cq_ids"] = [int(i) for i in _hits]
         where = " AND ".join(conditions)
+        if ids_only:
+            # The whole view, its ids only, in the list's order: what an export of "the
+            # records listed" reads, never more than the export by ids takes.
+            _ids = [int(i) for i in conn.execute(text(f"""
+                SELECT d.id
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+                WHERE {where}
+                ORDER BY {_year_order}{relevance_order_sql('d', 'ars', ':threshold')}
+                LIMIT :ids_cap
+            """), {**{k: v for k, v in params.items() if k not in ('limit', 'offset')},
+                   "ids_cap": CORPUS_IDS_MAX + 1}).scalars().all()]
+            return {"scenario_id": scenario_id, "threshold": eff_threshold,
+                    "ids": _ids[:CORPUS_IDS_MAX], "truncated": len(_ids) > CORPUS_IDS_MAX,
+                    "max": CORPUS_IDS_MAX,
+                    **({"concepts_pending": concepts_pending} if concept_refs else {})}
         # Les compteurs du corpus viennent du comptage COMMUN (scenario_counts) : une
         # instruction, un instantané, les mêmes nombres que /detail et /embedding-status.
         # Les filtres de la vue (année, source, texte intégral) ne changent PAS la
         # taille du corpus ; quand il y en a, on compte à part la vue filtrée et on
         # renvoie les deux - `total` reste le corpus, `filtered_total` la vue.
-        counts = scenario_counts(scenario_id, threshold=eff_threshold, conn=conn)
-        total = counts["total"]
-        above_threshold = counts["above_threshold"]
-        relevant = counts["relevant"]
-        unscored = counts["unscored"]
-        newly_fetched = counts["newly_fetched"] if _screated else None
-        from_local = counts["from_local"] if _screated else None
-        with_fulltext = counts["with_fulltext"]
-        filtered_total = None
-        if _filtered:
+        if whole:
+            counts = scenario_counts(scenario_id, threshold=eff_threshold, conn=conn)
+            unscored = counts["unscored"]
+        if whole and _filtered:
             filtered_total = int(conn.execute(text(f"""
                 SELECT COUNT(*)
                 FROM literature_document d
@@ -1362,10 +1979,13 @@ def get_user_scenario_corpus(
                 d.id, d.title, {_abstract_sql} AS abstract, {_abstract_cut_sql} AS abstract_cut,
                 d.year, d.source, d.url,
                 d.authors, d.doi, d.journal, d.keywords, d.language,
+                d.language_iso, d.language_source,
                 d.study_design, d.sample_size, d.country, d.citation_count,
                 d.open_access, d.pmid, d.publication_type, d.quality_score,
                 {screening_status_sql('d', 'ars')} AS screening_status,
-                COALESCE(ars.reviewer_1_status, d.reviewer_1_status) AS reviewer_1_status,
+                -- Le vote de CETTE revue, et lui seul : le repli sur la colonne globale du
+                -- document montrait le vote d'une autre revue (audit A4-27).
+                ars.reviewer_1_status AS reviewer_1_status,
                 -- NULL quand l'article n'est pas encore scoré : l'afficher 0.00 le
                 -- confondait avec un vrai zéro. La porte le compte 0, l'écran dit « non scoré ».
                 ars.similarity_score AS similarity_score,
@@ -1377,10 +1997,7 @@ def get_user_scenario_corpus(
                 -- is_new : ingéré pendant CE scénario (vs déjà présent en base).
                 -- Donne un sens au badge "Nouveau" vs "Base locale" côté UI.
                 (:screated IS NOT NULL AND d.created_at >= :screated) AS is_new,
-                EXISTS (
-                    SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                ) AS has_fulltext
+                {has_fulltext_chunk_sql('d')} AS has_fulltext
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
             WHERE {where}
@@ -1391,81 +2008,18 @@ def get_user_scenario_corpus(
             LIMIT :limit OFFSET :offset
         """), {**params, 'threshold': eff_threshold, 'screated': _screated,
                **({'abstract_chars': int(abstract_chars)} if abstract_chars is not None else {})}).mappings().all()
-        year_dist = conn.execute(text(f"""
-            SELECT d.year, COUNT(*) AS cnt
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-            WHERE {where}
-              AND d.year >= 1800 AND d.year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
-            GROUP BY d.year ORDER BY d.year DESC
-        """), {k: v for k, v in params.items() if k not in ('limit', 'offset')}).mappings().all()
-        # Répartition par source, en distinguant la base locale (docs déjà en base
-        # avant ce scénario) des références ramenées en direct par les APIs pendant
-        # la construction du corpus (docs créés après la création du scénario).
-        # PAS de LIMIT SQL : un ancien « LIMIT 12 » coupait les sources classées #13+
-        # (arXiv, bioRxiv, medRxiv, OpenAIRE…) → la SOMME des badges était inférieure au
-        # compteur d'en-tête (p.ex. 5758 badges vs 6031 total). On récupère TOUTES les
-        # sources et on regroupe la traîne dans « Autres » ci-dessous, si bien que la
-        # somme des badges = le total du corpus.
-        source_dist = conn.execute(text(f"""
-            SELECT d.source,
-                   COUNT(*) AS cnt,
-                   COUNT(*) FILTER (WHERE :screated IS NULL OR d.created_at < :screated) AS local_cnt,
-                   COUNT(*) FILTER (WHERE :screated IS NOT NULL AND d.created_at >= :screated) AS live_cnt
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-            WHERE {where}
-            GROUP BY d.source ORDER BY cnt DESC
-        """), {**{k: v for k, v in params.items() if k not in ('limit', 'offset')},
-               'screated': _screated}).mappings().all()
-        # Dict {source: n_local, "source (live)": n_live} pour le panneau de recherche.
-        # On détaille les 12 plus grosses sources ; le reste est regroupé dans « Autres »
-        # (local + live) → les badges totalisent EXACTEMENT le compteur du corpus.
-        source_breakdown: dict[str, int] = {}
-        _TOP_SOURCES = 12
-        _tail_local = _tail_live = 0
-        for _i, r in enumerate(source_dist):
-            _src = r["source"] or "Autre"
-            _lc, _vc = int(r["local_cnt"] or 0), int(r["live_cnt"] or 0)
-            if _i < _TOP_SOURCES:
-                if _lc > 0:
-                    source_breakdown[_src] = _lc
-                if _vc > 0:
-                    source_breakdown[f"{_src} (live)"] = _vc
-            else:
-                _tail_local += _lc
-                _tail_live += _vc
-        if _tail_local > 0:
-            source_breakdown["Autres"] = _tail_local
-        if _tail_live > 0:
-            source_breakdown["Autres (live)"] = _tail_live
+        if whole:
+            year_dist, source_dist, source_breakdown = _corpus_distributions(
+                conn, where, {k: v for k, v in params.items() if k not in ('limit', 'offset')}, _screated)
 
     # Auto-score : si des articles ne sont pas encore scorés, on lance le rerank
-    # en arrière-plan (une fois). Le seuil devient alors exploitable.
+    # en arrière-plan (une fois). Le seuil devient alors exploitable. La première page
+    # l'a déjà demandé : une page suivante (`page_only`) ne relit pas les compteurs pour le savoir.
     rerank_running = _maybe_autorerank(scenario_id) if unscored > 0 else False
 
-    return {
+    out: dict[str, Any] = {
         "scenario_id": scenario_id,
         "scenario_title": row["name"],
-        "total": total,
-        "above_threshold": above_threshold,
-        "below_threshold": counts["below_threshold"],
-        "unscored": unscored,
-        # Les notices sans résumé, à juger sur leur titre (`no_abstract=true` les liste) :
-        # above + below + unscored + no_abstract = total.
-        "no_abstract": counts["no_abstract"],
-        # Ce que les extractions lisent VRAIMENT : la porte commune, comptée. Distinct de
-        # `above_threshold`, qui n'est qu'un partage par le score.
-        "relevant": relevant,
-        "from_local": from_local,
-        "newly_fetched": newly_fetched,
-        "docs_with_fulltext": with_fulltext,
-        "docs_abstract_only": max(0, total - with_fulltext),
-        # Le corpus COMPLET quand la vue est filtrée par année / source / texte
-        # intégral : `total` reste la taille du corpus, pas celle de la vue.
-        "filtered_total": filtered_total,
-        "counts": counts,
-        "source_breakdown": source_breakdown,
         # Lu sur le signe de vie du job : une entrée « en cours » laissée par un fil tué
         # au redémarrage faisait afficher un scoring en cours pour toujours.
         "rerank_running": rerank_running or _rerank_job_active(scenario_id),
@@ -1476,17 +2030,105 @@ def get_user_scenario_corpus(
         "limit": limit,
         "abstract_truncated": abstract_chars is not None,
         "articles": [dict(a) for a in articles],
-        "year_distribution": [{"year": r["year"], "count": int(r["cnt"])} for r in year_dist],
-        "source_distribution": [{"source": r["source"], "count": int(r["cnt"])} for r in source_dist],
+        "page_only": not whole,
         "is_user_scenario": True,
     }
+    if concept_refs:
+        out["concepts_pending"] = concepts_pending
+    if not whole:
+        return out
+    total = counts["total"]
+    with_fulltext = counts["with_fulltext"]
+    out.update({
+        "total": total,
+        "above_threshold": counts["above_threshold"],
+        "below_threshold": counts["below_threshold"],
+        "unscored": unscored,
+        # Les notices sans résumé, à juger sur leur titre (`no_abstract=true` les liste) :
+        # above + below + unscored + no_abstract = total.
+        "no_abstract": counts["no_abstract"],
+        # Ce que les extractions lisent VRAIMENT : la porte commune, comptée. Distinct de
+        # `above_threshold`, qui n'est qu'un partage par le score.
+        "relevant": counts["relevant"],
+        "from_local": counts["from_local"] if _screated else None,
+        "newly_fetched": counts["newly_fetched"] if _screated else None,
+        "docs_with_fulltext": with_fulltext,
+        "docs_abstract_only": max(0, total - with_fulltext),
+        # Le corpus COMPLET quand la vue est filtrée par année / source / texte
+        # intégral : `total` reste la taille du corpus, pas celle de la vue.
+        "filtered_total": filtered_total,
+        "counts": counts,
+        "source_breakdown": source_breakdown,
+        "year_distribution": [{"year": r["year"], "count": int(r["cnt"])} for r in year_dist],
+        "source_distribution": [{"source": r["source"], "count": int(r["cnt"])} for r in source_dist],
+    })
+    return out
+
+
+def _corpus_distributions(conn, where: str, params: dict[str, Any],
+                          screated: Any) -> tuple[list, list, dict[str, int]]:
+    """The two distributions of the corpus view (by year, by source) and the source badges
+    of the search page, over the view's WHERE (`params` binds it, without the page's
+    `limit` and `offset`). Not read for a later page asked with `page_only` (cf.
+    get_user_scenario_corpus)."""
+    year_dist = conn.execute(text(f"""
+        SELECT d.year, COUNT(*) AS cnt
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+        WHERE {where}
+          AND d.year >= 1800 AND d.year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
+        GROUP BY d.year ORDER BY d.year DESC
+    """), params).mappings().all()
+    # Répartition par source, en distinguant la base locale (docs déjà en base
+    # avant ce scénario) des références ramenées en direct par les APIs pendant
+    # la construction du corpus (docs créés après la création du scénario).
+    # PAS de LIMIT SQL : un ancien « LIMIT 12 » coupait les sources classées #13+
+    # (arXiv, bioRxiv, medRxiv, OpenAIRE…) → la SOMME des badges était inférieure au
+    # compteur d'en-tête (p.ex. 5758 badges vs 6031 total). On récupère TOUTES les
+    # sources et on regroupe la traîne dans « Autres » ci-dessous, si bien que la
+    # somme des badges = le total du corpus.
+    source_dist = conn.execute(text(f"""
+        SELECT d.source,
+               COUNT(*) AS cnt,
+               COUNT(*) FILTER (WHERE :screated IS NULL OR d.created_at < :screated) AS local_cnt,
+               COUNT(*) FILTER (WHERE :screated IS NOT NULL AND d.created_at >= :screated) AS live_cnt
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+        WHERE {where}
+        GROUP BY d.source ORDER BY cnt DESC
+    """), {**params, 'screated': screated}).mappings().all()
+    # Dict {source: n_local, "source (live)": n_live} pour le panneau de recherche.
+    # On détaille les 12 plus grosses sources ; le reste est regroupé dans « Autres »
+    # (local + live) → les badges totalisent EXACTEMENT le compteur du corpus.
+    source_breakdown: dict[str, int] = {}
+    _TOP_SOURCES = 12
+    _tail_local = _tail_live = 0
+    for _i, r in enumerate(source_dist):
+        _src = r["source"] or "Autre"
+        _lc, _vc = int(r["local_cnt"] or 0), int(r["live_cnt"] or 0)
+        if _i < _TOP_SOURCES:
+            if _lc > 0:
+                source_breakdown[_src] = _lc
+            if _vc > 0:
+                source_breakdown[f"{_src} (live)"] = _vc
+        else:
+            _tail_local += _lc
+            _tail_live += _vc
+    if _tail_local > 0:
+        source_breakdown["Autres"] = _tail_local
+    if _tail_live > 0:
+        source_breakdown["Autres (live)"] = _tail_live
+    return year_dist, source_dist, source_breakdown
+
 
 # Verrous pour protéger l'accès concurrent aux états de jobs en mémoire (H-4)
 _populate_jobs_lock = threading.Lock()
 _pipeline_jobs_lock = threading.Lock()
 
 _user_scenario_populate_jobs: dict[str, dict] = {}
+register_job_registry("search", _user_scenario_populate_jobs, lock=_populate_jobs_lock)
 _user_scenario_pipeline_jobs: dict[str, dict] = {}
+register_job_registry("pipeline", _user_scenario_pipeline_jobs, lock=_pipeline_jobs_lock)
 #: Un pipeline qui a fini ses étapes en laissant son extraction tourner en arrière-plan :
 #: son job (`job`, le dict de ce passage-là), ce qu'il a lu (`sha`) et depuis quand
 #: (`read_from`), jusqu'à ce que la fin de l'extraction écrive sa date et son empreinte
@@ -1494,6 +2136,35 @@ _user_scenario_pipeline_jobs: dict[str, dict] = {}
 #: (`_pipeline_awaits_its_extraction`), sous `_pipeline_jobs_lock`. À côté du job et non
 #: dedans : la route de statut sert le job tel quel.
 _pipelines_awaiting_extraction: dict[str, dict] = {}
+
+
+def _job_snapshot(jobs: dict, lock, key: str) -> dict | None:
+    """Une COPIE profonde du job, prise sous son verrou. La réponse se sérialise hors de
+    tout verrou pendant que le fil du travail écrit encore dans le dict vivant et dans ses
+    sous-dicts (`steps`, `sources`) : itérer le dict vivant pouvait lever « dictionary
+    changed size during iteration », et la route de statut répondait 500 (audit A3-14).
+    Un écrivain qui ne prend pas le verrou peut encore changer la taille d'un dict pendant
+    la copie : elle est alors refaite."""
+    import copy
+    with lock:
+        job = jobs.get(key)
+        if job is None:
+            return None
+        for _ in range(8):
+            try:
+                return copy.deepcopy(job)
+            except RuntimeError:
+                continue
+        # Toujours en mouvement : chaque champ copié seul, à partir d'une liste prise d'un
+        # coup (`list(dict.items())` ne lève pas), et un champ qui bouge encore est omis.
+        out: dict = {}
+        for k, v in list(job.items()):
+            try:
+                out[k] = copy.deepcopy(v)
+            except RuntimeError:
+                continue
+        return out
+
 
 #: Silence au-delà duquel une entrée « en cours » est tenue pour morte : un fil tué ou
 #: pendu sur une socket répondait « already_running » jusqu'au redémarrage suivant (audit
@@ -1554,9 +2225,7 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
         _user_scenario_populate_jobs[scenario_id] = {
             "status": "running", "started_at": _now, "heartbeat": _now,
             "ingested": 0, "errors": 0, "total_found": 0,
-            "sources": {"db_cache": 0, "pubmed": 0, "openalex": 0, "crossref": 0,
-                        "europepmc": 0, "preprint": 0, "semantic_scholar": 0, "doaj": 0,
-                        "clinicaltrials": 0, "core": 0, "arxiv": 0, "openaire": 0},
+            "sources": source_counters(),
         }
     # Persister l'état « en cours » : la liste des scénarios et l'indicateur global
     # (/activity) le lisent en base - une recherche lancée puis quittée (autre page,
@@ -1642,7 +2311,8 @@ def populate_user_scenario(
         return {
             "scenario_id": scenario_id,
             "status": "already_running",
-            "message": "Une ingestion est déjà en cours pour ce scénario.",
+            "message": say("An ingestion is already running for this scenario.",
+                           "Une ingestion est déjà en cours pour ce scénario."),
             "ingested": job.get("ingested", 0),
         }
 
@@ -1653,14 +2323,22 @@ def populate_user_scenario(
         "max_results": max_results,
         "search_mode": "exhaustive",
         "exclude_preprints": excludes_preprints(row.get("filters")),
-        "message": f"Ingestion multi-sources lancée en arrière-plan pour '{row['name']}' "
-                   + ("(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + "
-                      "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + OpenAIRE ; "
-                      "préprints exclus). "
-                      if excludes_preprints(row.get("filters")) else
-                      "(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + Préprints Europe PMC + "
-                      "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + arXiv + OpenAIRE). ")
-                   + "Utilisez /user-scenarios/{id}/populate/status pour suivre la progression.",
+        "message": say(f"Multi-source ingestion started in the background for '{row['name']}' "
+                       + ("(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + OpenAIRE; "
+                          "preprints excluded). "
+                          if excludes_preprints(row.get("filters")) else
+                          "(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + Europe PMC preprints + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + arXiv + OpenAIRE). ")
+                       + "Follow its progress with /user-scenarios/{id}/populate/status.",
+                       f"Ingestion multi-sources lancée en arrière-plan pour '{row['name']}' "
+                       + ("(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + OpenAIRE ; "
+                          "préprints exclus). "
+                          if excludes_preprints(row.get("filters")) else
+                          "(DB Cache + PubMed + OpenAlex + Crossref + EuropePMC + Préprints Europe PMC + "
+                          "Semantic Scholar + DOAJ + ClinicalTrials.gov + CORE + arXiv + OpenAIRE). ")
+                       + "Utilisez /user-scenarios/{id}/populate/status pour suivre la progression."),
     }
 
 
@@ -1747,22 +2425,27 @@ def retry_user_scenario_failed_sources(
     row = _get_user_scenario_or_404(scenario_id)
     state = get_user_scenario_failed_sources(scenario_id)
     if state["search_running"]:
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     if not state["failed"]:
         raise HTTPException(status_code=422,
-                            detail="Aucune source en échec dans la dernière recherche de ce scénario.")
+                            detail=say("No source failed in this scenario's last search.",
+                                       "Aucune source en échec dans la dernière recherche de ce scénario."))
     status = _launch_populate_job(scenario_id, row["query"], row.get("filters") or {}, LIVE_MAX_PER_SOURCE,
                                   include_live=True, lang=_norm_lang(lang), force_live=False,
                                   auto_pipeline=auto_pipeline)
     if status == "already_running":
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     return {
         "scenario_id": scenario_id,
         "status": "started",
         "retrying": state["failed"],
         "replayed_from_cache": state["replayed_from_cache"],
-        "message": "Les sources en échec sont interrogées de nouveau ; les autres sont rejouées "
-                   "depuis le cache des réponses. Suivre /user-scenarios/{id}/populate/status.",
+        "message": say("The failed sources are queried again; the others are replayed "
+                       "from the answer cache. Follow /user-scenarios/{id}/populate/status.",
+                       "Les sources en échec sont interrogées de nouveau ; les autres sont rejouées "
+                       "depuis le cache des réponses. Suivre /user-scenarios/{id}/populate/status."),
     }
 
 
@@ -1797,11 +2480,14 @@ def rerun_user_scenario_source(
     name = _source_label((source or "").strip().lower())
     if name not in FEDERATION_SOURCES:
         raise HTTPException(status_code=404,
-                            detail=f"Source inconnue : {source!r} "
-                                   f"(attendu : {', '.join(FEDERATION_SOURCES)})")
+                            detail=say(f"Unknown source: {source!r} "
+                                       f"(expected: {', '.join(FEDERATION_SOURCES)})",
+                                       f"Source inconnue : {source!r} "
+                                       f"(attendu : {', '.join(FEDERATION_SOURCES)})"))
     job = _user_scenario_populate_jobs.get(scenario_id) or {}
     if job.get("status") == "running":
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     from .pipeline import (_clear_fetch_cursor, _clear_source_cache,  # lazy: a later module
                            _load_source_cache)
     from .search import scenario_source_hash
@@ -1815,7 +2501,8 @@ def rerun_user_scenario_source(
                                   include_live=True, lang=_norm_lang(lang), force_live=False,
                                   auto_pipeline=auto_pipeline)
     if status == "already_running":
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     return {
         "scenario_id": scenario_id,
         "status": "started",
@@ -1825,22 +2512,114 @@ def rerun_user_scenario_source(
         "forgot_cached_answer": bool(forgotten),
         "resume": bool(resume),
         "replayed_from_cache": replayed,
-        "message": f"{name} est interrogée de nouveau ; les autres sources sont rejouées depuis "
-                   "le cache des réponses. Suivre /user-scenarios/{id}/populate/status.",
+        "message": say(f"{name} is queried again; the other sources are replayed from "
+                       "the answer cache. Follow /user-scenarios/{id}/populate/status.",
+                       f"{name} est interrogée de nouveau ; les autres sources sont rejouées depuis "
+                       "le cache des réponses. Suivre /user-scenarios/{id}/populate/status."),
     }
+
+
+# ── The status of a run the process no longer holds ──────────────────────────────────
+# The status routes served the in-memory job, and answered `not_started` without one: after
+# a restart, and once `prune_finished_jobs` forgot a finished record, a scenario whose
+# pipeline had finished read as never run, and its search as never launched (audit A1-18).
+# Every run writes its state to the scenario's row as it goes (`populate_status`,
+# `pipeline_status`, `pipeline_step`, the budget and interruption marks), so without a job
+# the routes answer from those columns, and say so (`from_database`): the detail of each
+# step and each source lived in memory only, and is not invented.
+
+def _stored_run_state(scenario_id: str) -> dict | None:
+    """The columns of the scenario's row the two status routes fall back on, or None when
+    they cannot be read (the routes then answer `not_started`, as before)."""
+    try:
+        with engine.connect() as _c:
+            row = _c.execute(text(f"""
+                SELECT populate_status, pipeline_status, pipeline_step, pipeline_progress,
+                       pipeline_started_at, pipeline_done_at, pipeline_lang, article_count,
+                       pipeline_budget_paused_at, pipeline_budget_paused_by,
+                       {budget_resume_sql()} AS budget_resumes_alone, pipeline_resume,
+                       populate_interrupted_at, prisma_identification, filters
+                FROM user_scenarios WHERE id = :sid
+            """), {"sid": scenario_id, "new_hours": relaunch_new_scenario_hours()}).mappings().first()
+    except Exception as _e:                                  # noqa: BLE001 - the route still answers
+        logger.warning(f"stored run state {scenario_id}: {_e}")
+        return None
+    return dict(row) if row else None
+
+
+def populate_status_from_row(row: dict | None) -> dict[str, Any]:
+    """The search's status as the scenario's row tells it, for a search no job in memory
+    describes. `not_started` when the row names none. Pure."""
+    status = (row or {}).get("populate_status")
+    if not status or status == "idle":
+        return {"status": "not_started",
+                "message": say("No ingestion started. Call POST /user-scenarios/{id}/populate.",
+                               "Aucune ingestion lancée. Appelez POST /user-scenarios/{id}/populate.")}
+    out: dict[str, Any] = {"status": status, "from_database": True}
+    if status in ("done", "unranked"):
+        out["phase"] = "done"
+        out["corpus_total"] = int(row.get("article_count") or 0)
+        out["exclude_preprints"] = excludes_preprints(row.get("filters"))
+        figures = row.get("prisma_identification")
+        if isinstance(figures, str):
+            try:
+                figures = json.loads(figures)
+            except ValueError:
+                figures = None
+        if isinstance(figures, dict) and figures:
+            out["prisma_identification"] = figures
+            if figures.get("search_mode"):
+                out["search_mode"] = figures["search_mode"]
+    elif status == "error" and row.get("populate_interrupted_at") is not None:
+        out.update(interrupted=True, error=interrupted_message(row.get("pipeline_lang")))
+    return out
+
+
+def pipeline_status_from_row(row: dict | None) -> dict[str, Any]:
+    """The full pipeline's status as the scenario's row tells it, for a pipeline no job in
+    memory describes: `failed` reads `error`, the in-memory word, and a pipeline a restart
+    cut and did not relaunch says so; one the daily ceiling or the brake stopped says what
+    it waits for, as the card does (`waiting_budget`, `waiting_for`). The steps are empty:
+    their detail lived in memory. `not_started` when the row names no pipeline. Pure."""
+    status = (row or {}).get("pipeline_status")
+    if not status or status == "idle":
+        return {"overall_status": "not_started",
+                "message": say("No pipeline started. Call POST /user-scenarios/{id}/pipeline.",
+                               "Aucun pipeline lancé. Appelez POST /user-scenarios/{id}/pipeline."),
+                "steps": {}}
+    lang = row.get("pipeline_lang")
+    out: dict[str, Any] = {
+        "overall_status": "error" if status == "failed" else status,
+        "current_step": row.get("pipeline_step"),
+        "progress": row.get("pipeline_progress"),
+        "lang": lang,
+        "pipeline_started_at": _iso_or_none(row.get("pipeline_started_at")),
+        "pipeline_done_at": _iso_or_none(row.get("pipeline_done_at")),
+        "steps": {},
+        "from_database": True,
+    }
+    if status == "failed" and row.get("pipeline_step") == INTERRUPTED_STEP:
+        why = interrupted_message(lang)
+        out.update(interrupted=True, error=why, message=why)
+    if row.get("pipeline_budget_paused_at") is not None:
+        out["waiting_budget"] = "auto" if row.get("budget_resumes_alone") else "manual"
+        out["waiting_for"] = row.get("pipeline_budget_paused_by") or "ceiling"
+    _wait = _provider_wait_fields(row)
+    if _wait["pipeline_waiting_provider"]:
+        out["waiting_provider"] = True
+        out["resume_from"] = _wait["pipeline_resume_from"]
+    return out
 
 
 @app.get("/user-scenarios/{scenario_id}/populate/status")
 def get_user_scenario_populate_status(scenario_id: str) -> dict[str, Any]:
-    """Retourne l'état de l'ingéstion multi-sources en cours pour un scénario utilisateur."""
+    """Retourne l'état de l'ingéstion multi-sources en cours pour un scénario utilisateur :
+    le job en mémoire, et sans lui (un redémarrage, un job fini oublié), ce que la ligne du
+    scénario en dit (`populate_status_from_row`)."""
     _get_user_scenario_or_404(scenario_id)
-    job = _user_scenario_populate_jobs.get(scenario_id)
+    job = _job_snapshot(_user_scenario_populate_jobs, _populate_jobs_lock, scenario_id)
     if not job:
-        return {
-            "scenario_id": scenario_id,
-            "status": "not_started",
-            "message": "Aucune ingestion lancée. Appelez POST /user-scenarios/{id}/populate.",
-        }
+        return {"scenario_id": scenario_id, **populate_status_from_row(_stored_run_state(scenario_id))}
     return {"scenario_id": scenario_id, **job}
 
 
@@ -1939,7 +2718,8 @@ def _pipeline_awaits_its_extraction(scenario_id: str, query: str | None, lang: s
 
 
 def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOURCE,
-                          lang: str | None = None, only_if_changed: bool = False) -> str:
+                          lang: str | None = None, only_if_changed: bool = False,
+                          resume: dict | None = None) -> str:
     """Démarre le pipeline COMPLET d'enrichissement en arrière-plan (un seul à la fois
     par scénario). Renvoie 'started' | 'already_running' | 'no_query' | 'up_to_date'.
     Partagé par l'endpoint POST /pipeline, l'auto-déclenchement à l'ÉPINGLAGE (« scénario
@@ -1957,7 +2737,11 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     nature, et produit ses sorties, sur un corpus qui n'a pas bougé (audit A4-22), et
     aussi quand ce dernier pipeline a fini ses étapes et que seule son extraction tourne
     encore, sur ce même état (`_pipeline_awaits_its_extraction`). Un POST /pipeline
-    explicite relance toujours."""
+    explicite relance toujours.
+
+    `resume` (schema_boot.resume_cut_pipelines): the pass resumes the one the provider cut, from
+    its first unfinished step (`pipeline._run_user_scenario_full_pipeline`). Every launch clears
+    the resume a pass owed (`pipeline_resume`): this pass is the one that goes on."""
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
     import threading
     try:
@@ -1987,11 +2771,9 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
             "overall_status": "starting",
             "current_step": "ingest",
             "started_at": _now, "heartbeat": _now,
-            "steps": {k: {"status": "pending"} for k in (
-                "ingest", "fulltext", "embed", "rerank", "pico", "metadata",
-                "extraction", "clustering", "knowledge_graph", "evidence", "variables",
-                "actions")},
+            "steps": pending_steps(),
             "lang": _norm_lang(lang) or "fr",
+            **({"resumed_from": resume.get("from") or "end", "resume_why": resume.get("why")} if resume else {}),
         }
     # Persister l'état « démarre » et la langue : un redémarrage du serveur relance le
     # pipeline interrompu dans la même langue (schema_boot.startup_event), si le scénario
@@ -2013,12 +2795,24 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
                             "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL"), {"sid": scenario_id})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"pipeline_budget_paused_at {scenario_id}: {_e}")
+    # Ce lancement est aussi la reprise qu'un passage devait (un redémarrage, un refus du
+    # fournisseur) : la marque s'efface, et la fin de ce passage posera la sienne s'il le faut.
+    # Le relevé du passage d'avant aussi, sauf pour une reprise, qui l'emporte avec elle : un
+    # redémarrage avant le premier pas de celui-ci ne reprendrait pas ce passage-là, fini.
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET pipeline_resume = NULL"
+                            + ("" if resume else ", pipeline_pass = NULL") + " WHERE id = :sid"),
+                       {"sid": scenario_id})
+    except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+        logger.warning(f"pipeline_resume {scenario_id}: {_e}")
     # Le pipeline refait la recherche (son étape 1) : une recherche interrompue par un
     # redémarrage l'est par lui.
     _clear_populate_interrupted(scenario_id)
     threading.Thread(
         target=_run_user_scenario_full_pipeline,
         args=(scenario_id, query, row.get("filters") or {}, max_results, _norm_lang(lang) or "fr"),
+        kwargs={"resume": resume} if resume else {},
         daemon=True,
     ).start()
     return "started"
@@ -2045,7 +2839,8 @@ def start_user_scenario_pipeline(
         return {
             "scenario_id": scenario_id,
             "status": "already_running",
-            "message": "Un pipeline est déjà en cours pour ce scénario.",
+            "message": say("A pipeline is already running for this scenario.",
+                           "Un pipeline est déjà en cours pour ce scénario."),
             "current_step": job.get("current_step"),
         }
 
@@ -2054,31 +2849,32 @@ def start_user_scenario_pipeline(
         "status": "started",
         "query": row["query"],
         "max_results": max_results,
-        "message": f"Pipeline complet lancé pour '{row['name']}' "
-                   "(ingest → embeddings → score sémantique → cross-encoder → texte intégral → PICO → métadonnées → "
-                   "clustering → knowledge graph → evidence brief → variables & modèle → "
-                   "actions recommandées). "
-                   "Suivez la progression via GET /user-scenarios/{id}/pipeline/status.",
-        # MÊME liste que STEP_ORDER côté pipeline : elle s'arrêtait à « variables » alors
+        "message": say(f"Full pipeline started for '{row['name']}' "
+                       "(ingest → embeddings → semantic score → cross-encoder → full text → PICO → metadata → "
+                       "clustering → knowledge graph → evidence brief → variables & model → "
+                       "recommended actions). "
+                       "Follow its progress with GET /user-scenarios/{id}/pipeline/status.",
+                       f"Pipeline complet lancé pour '{row['name']}' "
+                       "(ingest → embeddings → score sémantique → cross-encoder → texte intégral → PICO → métadonnées → "
+                       "clustering → knowledge graph → evidence brief → variables & modèle → "
+                       "actions recommandées). "
+                       "Suivez la progression via GET /user-scenarios/{id}/pipeline/status."),
+        # STEP_ORDER, la liste du pipeline : une copie s'arrêtait à « variables » alors
         # que l'étape « actions » tourne, donc la barre de progression annonçait un
         # scénario terminé pendant que les actions recommandées se généraient encore.
-        "steps": ["ingest", "embed", "semantic_scoring", "cross_encoder", "fulltext", "pico", "metadata",
-                  "extraction", "clustering", "knowledge_graph", "evidence", "variables", "actions"],
+        "steps": list(STEP_ORDER),
     }
 
 
 @app.get("/user-scenarios/{scenario_id}/pipeline/status")
 def get_user_scenario_pipeline_status(scenario_id: str) -> dict[str, Any]:
-    """Retourne l'état détaillé du pipeline d'enrichissement pour un scénario utilisateur."""
+    """Retourne l'état détaillé du pipeline d'enrichissement pour un scénario utilisateur :
+    le job en mémoire, et sans lui (un redémarrage, un job fini oublié), ce que la ligne du
+    scénario en dit (`pipeline_status_from_row`)."""
     _get_user_scenario_or_404(scenario_id)
-    job = _user_scenario_pipeline_jobs.get(scenario_id)
+    job = _job_snapshot(_user_scenario_pipeline_jobs, _pipeline_jobs_lock, scenario_id)
     if not job:
-        return {
-            "scenario_id": scenario_id,
-            "overall_status": "not_started",
-            "message": "Aucun pipeline lancé. Appelez POST /user-scenarios/{id}/pipeline.",
-            "steps": {},
-        }
+        return {"scenario_id": scenario_id, **pipeline_status_from_row(_stored_run_state(scenario_id))}
     return {"scenario_id": scenario_id, **job}
 
 
@@ -2110,12 +2906,18 @@ def _counts_consistency(counts: dict) -> tuple[bool, list[dict]]:
 def _heal_stored_article_count(scenario_id: str, ref: int) -> bool:
     """Remet la copie stockée du nombre d'articles au compte réel du corpus.
 
-    `user_scenarios.article_count` est un cache écrit par la recherche. Un article ajouté
-    ou retiré à la main depuis ne le touche pas, et l'écart s'affichait en rouge sur la
-    page du scénario : six articles importés à la main donnaient « 52 759, attendu
-    52 765 », à charge pour le relecteur de deviner lequel des deux nombres croire. Aucun
-    panneau n'a besoin de cette copie (la liste comme l'en-tête comptent en direct), donc
-    hors recherche en cours on la remet d'aplomb, sans bannière.
+    `user_scenarios.article_count` est un cache écrit par la recherche, et c'est lui que
+    les cartes AFFICHENT : la liste des scénarios (`GET /user-scenarios`) et la carte
+    qu'une création ou une modification renvoie le lisent tel quel au lieu de compter les
+    liens (WP-14, audit A4-18). Rien d'autre ne l'écrit : ni les ajouts à la main
+    (api/additions.py), ni l'ingestion en direct (`ingest_live_records`, api/sources.py),
+    ni la purge des doublons (api/corpus.py). Cette réparation, que fait `/counts` (la
+    page du scénario l'appelle à l'ouverture, puis après un changement du corpus fait
+    depuis la page), est donc ce qui remet les cartes d'aplomb après eux : la retirer
+    laisserait chaque carte sur un compte périmé. L'écart s'affichait aussi en rouge sur
+    la page du scénario : six articles importés à la main donnaient « 52 759, attendu
+    52 765 », à charge pour le relecteur de deviner lequel des deux nombres croire. Hors
+    recherche en cours, la copie est donc remise au compte réel, sans bannière.
 
     `updated_at` n'est PAS touché : ouvrir la page d'un scénario ne doit pas le faire
     remonter en tête de la liste, qui est triée par cette colonne.
@@ -2221,7 +3023,7 @@ def get_user_scenario_counts(scenario_id: str) -> dict[str, Any]:
 
 
 @app.get("/activity")
-def get_activity() -> dict[str, Any]:
+def get_activity(request: Request = None) -> dict[str, Any]:
     """Recherches et pipelines EN COURS, tous scénarios utilisateur confondus - pour
     l'indicateur global de l'interface, visible sur toutes les pages.
 
@@ -2234,15 +3036,19 @@ def get_activity() -> dict[str, Any]:
     failed / error, marqués interrompus, pour un scénario existant, qui sort donc d'ici
     (cf. schema_boot._relaunch_orphans)."""
     from datetime import datetime as _dt, timezone as _tz
+    # Une clé d'utilisateur : ses scénarios et ceux où elle est invitée (api/core.py,
+    # `visible_scenarios_sql`).
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id", id_column="id")
     with engine.connect() as conn:
-        rows = conn.execute(text("""
+        rows = conn.execute(text(f"""
             SELECT id, name, query, pinned, populate_status, pipeline_status, pipeline_step,
                    COALESCE(article_count, 0) AS article_count, sub_queries, combinator
             FROM user_scenarios
-            WHERE pipeline_status IN ('running', 'starting') OR populate_status = 'running'
+            WHERE (pipeline_status IN ('running', 'starting') OR populate_status = 'running')
+              AND {visible}
             ORDER BY updated_at DESC
             LIMIT 30
-        """)).mappings().all()
+        """), vparams).mappings().all()
     items: list[dict[str, Any]] = []
     for r in rows:
         pipeline_running = r["pipeline_status"] in ("running", "starting")
@@ -2273,6 +3079,97 @@ def _score_failures_for(scenario_id: str) -> dict[str, Any]:
         return {"failed": 0, "failed_reason": None}
 
 
+def embedding_status_sql() -> str:
+    """The RAG indexing of ONE scenario's corpus, in one statement (`:sid`).
+
+    - Only the scenario's chunks are read, and once: its non-duplicate documents joined
+      to their summary and full-text chunks (`ix_doc_chunk_doc_type (document_id,
+      chunk_type)`). The full-text aggregate ran over every full-text chunk of the
+      library, then kept the scenario's.
+    - `chunk` reduces each chunk to four narrow values (its document, summary or not,
+      embedded or not, pending or not) BEFORE anything is grouped: `OFFSET 0` keeps the
+      planner from folding it into the aggregate, so the content (about 1.3 KB a chunk)
+      never reaches a sort or a hash. `per_doc` then makes ONE row per document over both
+      chunk types, and every figure is a count over those rows. The first version
+      grouped the two types apart and joined the two aggregates by a FULL JOIN, which the
+      planner could not estimate (10 to 13 million rows for 8k to 41k documents): a cost
+      of 0.7 to 1.4 million, so full JIT compilation on every call, sorts on disk with the
+      content inside, and the whole chunk table read twice on a large scenario. Measured
+      on a seeded copy (300k documents, 600k chunks of production width): 0.6 to 0.8 s
+      and 2.3 to 3.1 s for the 8k and the 41k scenarios, 0.12 s and 0.36 to 0.45 s in
+      this form, which reads document_chunk by index only. Its estimate (39k and 125k
+      there) can still cross `jit_above_cost` on a large scenario, so the route runs it
+      with JIT off.
+    - Abstract-only means a summary and no full-text section: a flag of the document's
+      row, where a correlated NOT EXISTS was evaluated for every summary chunk.
+    - "Pending" is the worker's rule (`scenario_store.pending_embedding_sql`, the background
+      worker and `/admin/embed-pending`): no vector yet, content long enough to carry one, fewer
+      than three refusals. The summary chunk of a full-text document is pending like any
+      other, since the worker embeds it (it is the document's constant vector for the
+      clustering); it was left out here, and a chunk refused three times was kept in, so
+      the counter disagreed with the worker both ways. What the worker gives up on is
+      counted apart: `given_up_chunks`, and `given_up_docs`, the documents left with no
+      vector at all and nothing pending, which are neither indexed nor in progress.
+    - A document is complete in full text (`ft_docs_complete`, served as
+      `docs_fully_embedded`) when nothing of its full text is pending AND at least one of
+      its sections carries a vector. "Nothing pending" alone counted a document whose
+      sections were all given up, none searchable, as complete in full text. A section
+      given up beside embedded ones does not hold the document back: too short to carry
+      a vector (20 characters or fewer), it never will, and the full text is searchable
+      through the others.
+      Pure."""
+    return f"""
+        WITH chunk AS (
+            SELECT c.document_id,
+                   c.chunk_type = 'title_abstract' AS ta,
+                   c.embedding IS NOT NULL AS embedded,
+                   ({pending_embedding_sql('c')}) IS TRUE AS todo
+            FROM article_scenarios ars
+            JOIN literature_document ld ON ld.id = ars.document_id
+            JOIN document_chunk c ON c.document_id = ars.document_id
+                                 AND c.chunk_type IN ('title_abstract', 'fulltext_section')
+            WHERE ars.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
+            OFFSET 0
+        ),
+        per_doc AS (
+            SELECT document_id,
+                   bool_or(ta) AS has_ta,
+                   bool_or(NOT ta) AS has_ft,
+                   bool_or(ta AND embedded) AS ta_embedded,
+                   bool_or(ta AND todo) AS ta_pending,
+                   COUNT(*) FILTER (WHERE ta AND todo) AS ta_pending_chunks,
+                   COUNT(*) FILTER (WHERE NOT ta) AS ft_chunks,
+                   COUNT(*) FILTER (WHERE NOT ta AND todo) AS ft_pending_chunks,
+                   COUNT(*) FILTER (WHERE NOT ta AND embedded) AS ft_embedded_chunks,
+                   COUNT(*) FILTER (WHERE embedded) AS embedded_chunks,
+                   COUNT(*) FILTER (WHERE todo) AS pending_chunks,
+                   COUNT(*) FILTER (WHERE NOT embedded AND NOT todo) AS given_up_chunks
+            FROM chunk
+            GROUP BY document_id
+        )
+        SELECT
+            COUNT(*) FILTER (WHERE has_ta) AS ta_total_docs,
+            COUNT(*) FILTER (WHERE ta_embedded) AS ta_embedded_docs,
+            COUNT(*) FILTER (WHERE ta_pending) AS ta_pending_docs,
+            COALESCE(SUM(ta_pending_chunks), 0) AS ta_pending_chunks,
+            COUNT(*) FILTER (WHERE has_ta AND NOT has_ft) AS abstract_only_docs,
+            COUNT(*) FILTER (WHERE has_ta AND NOT has_ft AND ta_pending) AS abstract_only_pending,
+            COUNT(*) FILTER (WHERE has_ta AND NOT has_ft AND ta_embedded) AS abstract_only_embedded,
+            COUNT(*) FILTER (WHERE has_ft) AS ft_total_docs,
+            COUNT(*) FILTER (WHERE has_ft AND ft_pending_chunks = 0
+                               AND ft_embedded_chunks > 0) AS ft_docs_complete,
+            COUNT(*) FILTER (WHERE ft_pending_chunks > 0) AS ft_docs_pending,
+            COALESCE(SUM(ft_chunks), 0) AS ft_total_chunks,
+            COALESCE(SUM(ft_pending_chunks), 0) AS ft_pending_chunks,
+            COALESCE(SUM(ft_embedded_chunks), 0) AS ft_embedded_chunks,
+            COUNT(*) FILTER (WHERE pending_chunks > 0) AS docs_pending,
+            COALESCE(SUM(given_up_chunks), 0) AS given_up_chunks,
+            COUNT(*) FILTER (WHERE given_up_chunks > 0 AND embedded_chunks = 0
+                               AND pending_chunks = 0) AS given_up_docs
+        FROM per_doc
+    """
+
+
 @app.get("/user-scenarios/{scenario_id}/embedding-status")
 def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     """
@@ -2280,71 +3177,34 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     Reports separately:
     - title+abstract docs pending (1 chunk each)
     - fulltext papers pending (N chunks each)
+
+    The chunk figures come from one statement over the scenario's own chunks
+    (`embedding_status_sql`), and "pending" is the worker's rule. It took 5 to 10 s on
+    every scenario page (audit A0-05, A4-23): a correlated NOT EXISTS per summary chunk,
+    an aggregate over every full-text chunk of the library, and a pending rule of its
+    own, which left the panel "in progress" over chunks the worker would never take.
+    The page reads it only when its panel is on screen, every 15 s while work is pending.
     """
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         # Corpus, scorés et rerankés : le comptage COMMUN, donc un seul instantané.
         # Comptés séparément, « scorés » pouvait dépasser « total » (441 sur 433) :
         # en READ COMMITTED, deux instructions d'une même connexion voient deux états
-        # de la base, et le pipeline écrivait entre les deux.
-        counts = scenario_counts(scenario_id, conn=conn)
+        # de la base, et le pipeline écrivait entre les deux. The documents the chunker
+        # will never cut are counted in that same statement, and only here: the other
+        # routes of a page open do not read them.
+        counts = scenario_counts(scenario_id, conn=conn, with_uncuttable=True)
         # Ce que le rerank PEUT couvrir : les articles qui ont un résumé exploitable.
         from .relevance import _rerank_coverage  # lazy: relevance is loaded after this module
         rerank_cov = _rerank_coverage(scenario_id, conn=conn)
 
-        # Title+abstract: one chunk per doc. Un chunk title_abstract n'est "en
-        # attente" QUE s'il sera réellement embeddé par le worker - qui IGNORE
-        # (a) les chunks trop courts (length <= 20) et (b) le title_abstract d'un
-        # doc qui possède aussi du plein texte (on embed alors le plein texte). Sans
-        # ces deux filtres, le compteur restait bloqué à un petit nombre "en cours".
-        ta = conn.execute(text("""
-            SELECT
-                COUNT(DISTINCT ars.document_id) AS total_docs,
-                COUNT(DISTINCT CASE WHEN c.embedding IS NOT NULL THEN ars.document_id END) AS embedded_docs,
-                COUNT(DISTINCT CASE
-                    WHEN c.embedding IS NULL
-                     AND length(c.content) > 20
-                     AND NOT EXISTS (
-                         SELECT 1 FROM document_chunk c2
-                         WHERE c2.document_id = ars.document_id
-                           AND c2.chunk_type = 'fulltext_section'
-                     )
-                    THEN ars.document_id END) AS pending_docs
-            FROM article_scenarios ars
-            JOIN document_chunk c ON c.document_id = ars.document_id
-                AND c.chunk_type = 'title_abstract'
-            JOIN literature_document ld ON ld.id = ars.document_id
-            WHERE ars.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
-        """), {"sid": scenario_id}).mappings().first()
-
-        # Full-text: multiple chunks per doc
-        ft = conn.execute(text("""
-            SELECT
-                COUNT(DISTINCT d.document_id) AS total_ft_docs,
-                COUNT(DISTINCT CASE WHEN ft_emb.pending_chunks = 0 THEN d.document_id END) AS ft_docs_complete,
-                COUNT(DISTINCT CASE WHEN ft_emb.pending_chunks > 0 THEN d.document_id END) AS ft_docs_pending,
-                COALESCE(SUM(ft_emb.total_chunks), 0) AS total_ft_chunks,
-                COALESCE(SUM(ft_emb.pending_chunks), 0) AS pending_ft_chunks,
-                COALESCE(SUM(ft_emb.embedded_chunks), 0) AS embedded_ft_chunks
-            FROM (
-                SELECT DISTINCT ars.document_id
-                FROM article_scenarios ars
-                JOIN document_chunk c ON c.document_id = ars.document_id
-                    AND c.chunk_type = 'fulltext_section'
-                JOIN literature_document ld ON ld.id = ars.document_id
-                WHERE ars.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
-            ) d
-            JOIN (
-                SELECT
-                    c.document_id,
-                    COUNT(*) AS total_chunks,
-                    COUNT(*) FILTER (WHERE c.embedding IS NULL) AS pending_chunks,
-                    COUNT(*) FILTER (WHERE c.embedding IS NOT NULL) AS embedded_chunks
-                FROM document_chunk c
-                WHERE c.chunk_type = 'fulltext_section'
-                GROUP BY c.document_id
-            ) ft_emb ON ft_emb.document_id = d.document_id
-        """), {"sid": scenario_id}).mappings().first()
+        # L'indexation RAG du corpus, en UNE instruction (`embedding_status_sql`), sans JIT :
+        # un comptage court ne rembourse jamais la compilation (0,45 à 1,3 s mesurées sur
+        # la forme précédente, encore 57 ms sur celle-ci pour un scénario de 41k, dont
+        # l'estimation dépasse jit_above_cost). SET LOCAL ne vaut que pour la transaction
+        # de cette connexion, annulée quand elle retourne au pool.
+        conn.execute(text("SET LOCAL jit = off"))
+        ch = conn.execute(text(embedding_status_sql()), {"sid": scenario_id}).mappings().first()
 
     # Scores de pertinence (RANKING) - INDÉPENDANT de l'indexation RAG ci-dessus.
     # Le similarity_score affiché est calculé EN LIGNE pendant la phase "scoring"
@@ -2358,22 +3218,32 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     ranking = {"total": counts["total"] - counts["no_abstract"], "scored": counts["scored"],
                "reranked": counts["reranked"], "no_abstract": counts["no_abstract"]}
 
-    ta_total = int(ta["total_docs"] or 0)
-    ta_embedded = int(ta["embedded_docs"] or 0)
-    ta_pending = int(ta["pending_docs"] or 0)
+    ta_total = int(ch["ta_total_docs"] or 0)
+    ta_embedded = int(ch["ta_embedded_docs"] or 0)
+    ta_pending = int(ch["ta_pending_docs"] or 0)
 
     corpus_total = counts["total"]
     chunkless = counts["chunkless"]
-    ft_total = int(ft["total_ft_docs"] or 0)
-    ft_pending_docs = int(ft["ft_docs_pending"] or 0)
-    ft_total_chunks = int(ft["total_ft_chunks"] or 0)
-    ft_pending_chunks = int(ft["pending_ft_chunks"] or 0)
-    ft_embedded_chunks = int(ft["embedded_ft_chunks"] or 0)
+    # A document without a chunk waits only if the chunker can still cut it
+    # (`title_abstract_cuttable_sql`): 'Erratum.' with no abstract never gets a chunk, and
+    # counted as pending it kept the indexing card in progress, read every 15 s, for good.
+    chunkless_uncuttable = min(chunkless, counts.get("chunkless_uncuttable", 0))
+    chunkless_pending = chunkless - chunkless_uncuttable
+    ft_total = int(ch["ft_total_docs"] or 0)
+    ft_pending_docs = int(ch["ft_docs_pending"] or 0)
+    ft_total_chunks = int(ch["ft_total_chunks"] or 0)
+    ft_pending_chunks = int(ch["ft_pending_chunks"] or 0)
+    ft_embedded_chunks = int(ch["ft_embedded_chunks"] or 0)
 
-    # Docs without any fulltext = abstract-only
-    abstract_only_total = ta_total - ft_total
-    # Total pending embedding work
-    total_pending_chunks = ta_pending + ft_pending_chunks
+    # Les documents sans texte intégral, comptés par la jointure sur les documents à
+    # texte intégral (et non plus par une soustraction, qui pouvait devenir négative).
+    abstract_only_total = int(ch["abstract_only_docs"] or 0)
+    abstract_only_pending = int(ch["abstract_only_pending"] or 0)
+    # Counted, not subtracted: a summary the worker gave up on is neither pending nor
+    # embedded, and the subtraction counted it as indexed.
+    abstract_only_embedded = int(ch["abstract_only_embedded"] or 0)
+    # Total pending embedding work: the chunks the worker WILL embed.
+    total_pending_chunks = int(ch["ta_pending_chunks"] or 0) + ft_pending_chunks
 
     # ── Pertinence (ranking) : honnête, découplé de l'indexation RAG ────────────
     rank_total = int(ranking["total"] or 0)
@@ -2408,9 +3278,9 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     # Ce qui change, c'est qu'aucun bouton ne suit : `cohere_disabled` dit pourquoi.
     cohere_partial = cohere_configured and rank_reranked > 0 and not cohere_ready
 
-    if chunkless > 0:
+    if chunkless_pending > 0:
         status = "partial"
-        status_label = f"{chunkless} document(s) pas encore découpé(s) (sans chunk) - invisibles à la recherche"
+        status_label = f"{chunkless_pending} document(s) pas encore découpé(s) (sans chunk) - invisibles à la recherche"
     elif total_pending_chunks == 0 and ta_total > 0:
         status = "complete"
         status_label = "All embeddings complete"
@@ -2419,19 +3289,24 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         status_label = "No embeddings yet - only lexical search available"
     else:
         status = "partial"
-        status_label = f"{ta_pending} abstract-only docs + {ft_pending_chunks} fulltext chunks still to embed"
+        status_label = f"{ta_pending} title+abstract chunks + {ft_pending_chunks} fulltext chunks still to embed"
 
     return {
         "scenario_id": scenario_id,
         "status": status,
         "status_label": status_label,
         "corpus_total": corpus_total,
+        # Every document without a chunk, then split: those the chunker will still cut
+        # (pending, the card waits for them) and those it never will (too little text,
+        # or outside the literev context), counted apart like `given_up_docs`.
         "chunkless": chunkless,
+        "chunkless_pending": chunkless_pending,
+        "chunkless_uncuttable": chunkless_uncuttable,
         "counts": counts,
         "abstract_only": {
             "total_docs": abstract_only_total,
-            "embedded_docs": max(0, abstract_only_total - ta_pending),
-            "pending_docs": ta_pending,
+            "embedded_docs": abstract_only_embedded,
+            "pending_docs": abstract_only_pending,
         },
         "title_abstract_chunks": {
             "total_docs": ta_total,
@@ -2440,13 +3315,24 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         },
         "fulltext": {
             "total_docs": ft_total,
-            "docs_fully_embedded": int(ft["ft_docs_complete"] or 0),
+            "docs_fully_embedded": int(ch["ft_docs_complete"] or 0),
             "docs_pending": ft_pending_docs,
             "total_chunks": ft_total_chunks,
             "embedded_chunks": ft_embedded_chunks,
             "pending_chunks": ft_pending_chunks,
         },
         "total_pending_chunks": total_pending_chunks,
+        # The documents with at least one chunk still to embed, each counted once: a
+        # full-text document whose summary and sections both wait is one document.
+        "docs_pending": int(ch["docs_pending"] or 0),
+        # The chunks the worker will NOT embed (refused three times, or too short to
+        # carry a vector): neither pending nor indexed, and never waited for.
+        "given_up_chunks": int(ch["given_up_chunks"] or 0),
+        # The documents those leave with no vector at all and nothing pending: the
+        # Assistant's search cannot reach them, so the indexing card counts them apart,
+        # neither indexed nor in progress (corpus_total = indexed + docs_pending +
+        # chunkless_pending + given_up_docs + chunkless_uncuttable).
+        "given_up_docs": int(ch["given_up_docs"] or 0),
         # ── Pertinence (ranking) : compteurs réels du classement affiché ─────────
         # Découplé de l'indexation RAG : `scored`/`reranked` portent sur les scores
         # effectivement présents sur article_scenarios (ce que l'utilisateur voit).
@@ -2519,7 +3405,41 @@ def get_user_scenario_model_status(scenario_id: str, lang: str | None = Query(No
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
-@app.post("/user-scenarios/{scenario_id}/model-run")
-def run_user_scenario_model(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Re-run du modèle pour un scénario utilisateur (retourne le statut neutre)."""
-    return get_user_scenario_model_status(scenario_id)
+
+# ─── Les doublons d'une même réponse : 307 vers la route qui reste ───────────
+# `/pico` servait `/pico-bulk` à l'octet près, `/screening` `/screening-progress`, et
+# `/clustering/status` le résultat de `/clustering` une fois le calcul fini (audit A0-13).
+# Aucun écran ni script du dépôt ne les appelle plus. Pendant UNE version, chacune répond
+# 307 vers la route qui reste, avec la même requête, le temps qu'un onglet ouvert sur
+# l'ancienne interface se recharge ; la version suivante les supprime. (Elles vivaient dans
+# api/gesica_routes.py, retiré avec les scénarios intégrés le 7 novembre 2026.)
+#: Each path that answers 307: the reference it sends the client to, and the parameters it
+#: adds. RELATIVE to the request's own path, never absolute: nginx serves the API under
+#: `/api/`, which uvicorn never sees, so `Location: /user-scenarios/...` would land on the
+#: single-page app instead of the API.
+REDIRECTED_ALIASES: dict[str, tuple[str, dict[str, str]]] = {
+    "/user-scenarios/{scenario_id}/pico": ("pico-bulk", {}),
+    "/user-scenarios/{scenario_id}/screening": ("screening-progress", {}),
+    "/user-scenarios/{scenario_id}/clustering/status": ("../clustering", {"poll": "true"}),
+}
+
+
+def _redirect_307(request: Request, target: str, extra: dict[str, str]) -> RedirectResponse:
+    """307 to `target`, relative to the request's own path, with the request's query
+    string (and `extra`, which replaces a parameter of the same name)."""
+    params = [(k, v) for k, v in parse_qsl(request.url.query, keep_blank_values=True) if k not in extra]
+    params += list(extra.items())
+    return RedirectResponse(f"{target}?{urlencode(params)}" if params else target, status_code=307)
+
+
+def _alias_redirect(target: str, extra: dict[str, str]):
+    def redirect_alias(scenario_id: str, request: Request) -> RedirectResponse:
+        """307 vers la route qui reste (une version, puis supprimée)."""
+        return _redirect_307(request, target, extra)
+    return redirect_alias
+
+
+for _alias_path, (_alias_target, _alias_extra) in REDIRECTED_ALIASES.items():
+    app.add_api_route(_alias_path, _alias_redirect(_alias_target, _alias_extra), methods=["GET"],
+                      response_class=RedirectResponse, include_in_schema=False)
+del _alias_path, _alias_target, _alias_extra

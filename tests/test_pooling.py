@@ -12,9 +12,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import pooling as P  # noqa: E402
-from test_extraction import SID, extracted, seeded  # noqa: E402,F401
+import main
+from api import pooling as P
+from test_extraction import SID, extracted, seeded  # noqa: F401
 
 # 13 trials: cases and non-cases in the vaccinated, then in the controls.
 BCG = [(4, 119, 11, 128), (6, 300, 29, 274), (3, 228, 11, 209), (62, 13536, 248, 12619), (33, 5036, 47, 5761),
@@ -23,7 +23,7 @@ BCG = [(4, 119, 11, 128), (6, 300, 29, 274), (3, 228, 11, 209), (62, 13536, 248,
 
 
 def _bcg_effects():
-    return zip(*(P.log_odds_ratio(a, a + b, c, c + d) for a, b, c, d in BCG))
+    return zip(*(P.log_odds_ratio(a, a + b, c, c + d) for a, b, c, d in BCG), strict=True)
 
 
 # ── The statistics, against reference values ────────────────────────────────
@@ -561,7 +561,7 @@ def test_the_exports_say_which_pool_each_row_went_to(spelt_corpus):
     expected = {i: ("A(H5N1)" if i < 9753 else "A(H9N2)", s) for s, i in SPELT + H9N2}
     # The flat CSV: the disease as the paper wrote it, and the key it is pooled under.
     rows = list(csv.DictReader(io.StringIO(c.get(f"/user-scenarios/{SID}/extraction/export?format=csv").text.lstrip(chr(0xFEFF)))))
-    got = {int(r["id"][2:]): (r["disease_key"], r["disease"]) for r in rows if int(r["id"][2:]) in expected}
+    got = {int(r["ID"][2:]): (r["disease_key"], r["disease"]) for r in rows if int(r["ID"][2:]) in expected}
     assert got == expected
     # The dataset (JSONL), one observation per line.
     lines = [json.loads(x) for x in c.get(f"/user-scenarios/{SID}/extraction/dataset?include_unreviewed=true").text.splitlines()]
@@ -643,7 +643,7 @@ def composition_corpus(extracted):
     """Five avian influenza papers whose male and female rows split one sample (SPLIT). Each has
     an abstract: a record without one is relevant only when a reviewer includes it."""
     with extracted.cursor() as cur:
-        for i, (men, women, n) in zip(SPLIT_IDS, SPLIT):
+        for i, (men, women, n) in zip(SPLIT_IDS, SPLIT, strict=True):
             cur.execute("INSERT INTO literature_document (id, title, abstract, authors, year, source, is_duplicate, project_context, "
                         "extraction_json) VALUES (%s,%s,'Who was tested, by sex, among people exposed to infected poultry.',"
                         "'Whitlow K; Doe A',2025,'pubmed',false,'literev',%s::jsonb)",
@@ -671,7 +671,7 @@ def test_a_comparison_beside_them_keeps_its_real_contrasts_and_counts_what_it_le
     cmp_ = next(c for c in body["comparisons"] if c["disease"] == "A(H5N1)")
     assert (cmp_["a"], cmp_["b"], cmp_["k"], cmp_["excluded_composition"]) == ("male", "female", 6, 5)
     assert sorted(s["article_id"] for s in cmp_["studies"]) == EXTRA
-    ref = P.pool_odds_ratios([dict(x1=m[0], n1=m[1], x2=f[0], n2=f[1]) for m, f in zip(MALE, FEMALE)])
+    ref = P.pool_odds_ratios([dict(x1=m[0], n1=m[1], x2=f[0], n2=f[1]) for m, f in zip(MALE, FEMALE, strict=True)])
     assert cmp_["pooled"]["or"] == pytest.approx(ref["pooled"]["or"])
     male = _group(body, "male", "A(H5N1)")
     assert (male["k"], male["k_composition"]) == (11, 5)
@@ -694,7 +694,7 @@ def spelt_split_corpus(extracted):
             {"sheet": "human_susc", "group": "sex", "covariate": lab, "value": None, "n_cases": x, "pop_risk": n,
              "disease": disease, "quote": f"{lab} {x} of {n} study {i}", "quote_verified": True} for lab, x, n, disease in rows]})
     with extracted.cursor() as cur:
-        for k, (i, (men, women, n), (m_spelt, f_spelt)) in enumerate(zip(SPLIT_SPELT_IDS, SPLIT, SPLIT_SPELT)):
+        for k, (i, (men, women, n), (m_spelt, f_spelt)) in enumerate(zip(SPLIT_SPELT_IDS, SPLIT, SPLIT_SPELT, strict=True)):
             rows = [("Males", men, n, m_spelt), ("Females", women, n, f_spelt)]
             rows += [("Males", 3, men, "Influenza A(H5N1)")] if k == 0 else []
             cur.execute("INSERT INTO literature_document (id, title, abstract, authors, year, source, is_duplicate, project_context, "

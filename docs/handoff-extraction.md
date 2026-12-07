@@ -10,6 +10,13 @@ A partner-facing write-up of the same material, with the field-by-field comparis
 reading of one paper, is in `docs/hpai-report-italian-team.md`. Test steps are in
 `docs/test-checklist.md`.
 
+> **Checked against the code on 4 November 2026.** The figures of the run are those of 12 October
+> and stay as they were. What changed since: every route needs a key, reads included
+> (docs/ops-runbook.md, section 22); a paper is read up to `EXTRACTION_MAX_CHARS` characters,
+> 300 000 by default and a setting of the admin panel, no longer 150 000; the report says how many
+> papers were read from a cut text and how many countries its table leaves out. The defects below
+> say which are fixed. The open ones are also in docs/ops-runbook.md, section 27 ("Known issues").
+
 ## Goal
 
 Fill the partner team's Excel extraction template (`DATA_Extraction_Template_scenario_xxxx.xlsx`) from
@@ -24,8 +31,8 @@ that check.
 ## The run, as it stands
 
 Scenario `usr-b1e16a5d9c38` (HPAI_last), exhaustive search of 2026-10-12, threshold 0.5201 on the
-similarity of the title and abstract, extraction version 1. Papers are read up to
-150 000 characters.
+similarity of the title and abstract, extraction version 1. Papers were read up to
+150 000 characters, the limit of the day (300 000 by default since, `EXTRACTION_MAX_CHARS`).
 
 | | |
 |---|---|
@@ -89,10 +96,11 @@ original label, quote-found flag) and per article (version, source, truncated, n
 
 ### Endpoints
 
-Reads, no key needed:
+Reads, any valid key (the master key, or a user key on its own scenario):
 
     GET  /user-scenarios/{sid}/extraction/status
     GET  /user-scenarios/{sid}/extraction/coverage
+    GET  /user-scenarios/{sid}/extraction/coverage/export
     GET  /user-scenarios/{sid}/extraction/articles
     GET  /user-scenarios/{sid}/extraction/pooled
     GET  /user-scenarios/{sid}/extraction/geography
@@ -117,7 +125,7 @@ Reads, no key needed:
     GET  /geo/nuts/status
     GET  /geo/resolve
 
-Writes, `X-API-Key` required:
+Writes, the master key or the owner's user key (`require_api_key`):
 
     POST   /user-scenarios/{sid}/extraction/run
     POST   /user-scenarios/{sid}/outputs/rebuild     (?spend=free|one_call|one_pass, never searches)
@@ -136,32 +144,49 @@ Writes, `X-API-Key` required:
 
 - No em dash (U+2014) anywhere; `tests/test_no_em_dashes.py` fails CI on the first one.
 - Every extraction reads ALL relevant papers (map once, cache on the row; reduce in SQL). Caps default
-  to 0. `EXTRACTION_MAX_ARTICLES == 0` is pinned at `tests/test_full_corpus_digest.py:150`.
-- `main.py` shares one namespace: a later module overrides a same-named top-level name. Keep names
-  unique. `tests/test_namespace.py` guards it (a `to_markdown` clash already broke CI once).
+  to 0. `EXTRACTION_MAX_ARTICLES == 0` is pinned in `tests/test_full_corpus_digest.py`.
+- `main.py` re-exports every module of `api/` into one namespace: a later module overrides a
+  same-named top-level name there. Keep names unique. `tests/test_namespace.py` guards it (a
+  `to_markdown` clash already broke CI once).
 - CI runs Python 3.10: no backslash and no same-quote reuse inside an f-string field.
 - i18n: `frontend/src/i18n/locales/{fr,en}.ts` need identical keys and identical `{placeholders}`.
 - Tailwind opacity classes like `/3` and `/8` are invalid.
 - Every merge to `main` deploys and restarts the API, cutting searches, pipelines and extraction runs
   in flight. Never merge during a presentation or a run.
-- Integration tests truncate the tables of `DB_URL`.
+- Integration tests run on a throwaway database the session creates next to the one `DB_URL`
+  names, and drop it at the end (WP-36): still never point `DB_URL` at a server whose data
+  matters.
 
 ## Running it
 
 Server (root@literev-app-01), API on localhost:8000, key in `/etc/literev-api.env` (`WRITE_API_KEY`):
 
     curl -X POST "http://localhost:8000/user-scenarios/usr-b1e16a5d9c38/extraction/run" -H "X-API-Key: <key>"
-    curl http://localhost:8000/user-scenarios/usr-b1e16a5d9c38/extraction/status
+    curl -H "X-API-Key: <key>" http://localhost:8000/user-scenarios/usr-b1e16a5d9c38/extraction/status
 
-Add `?max_articles=5` for a trial. A full run costs model credits. In the browser, click the header
-badge to store the write key; without it the app is read-only, and the five write actions each show an
-explanatory line rather than a dead button.
+Add `?max_articles=5` for a trial. A full run costs model credits. In the browser, the access key
+screen asks for a key before anything shows; a user key acts on its own scenarios only.
 
-Note: the run endpoint has no `force` parameter and skips any row already at the current extraction
-version, so a re-run will not revisit extracted papers unless the version changes. `?retry_given_up=true`
-gives back their attempts to the relevant articles given up after three failures, once their cause
-is fixed. A paper whose answer overflows the 8 000-token ceiling is asked once more for a condensed
-answer (at most 50 rows) and is marked `condensed`.
+Note: a paper is read ONCE (docs/ops-runbook.md, section 19). It is extracted when the outcome of its
+full text is definitive (a text stored, or the full-text step settled that none will come); until then
+it waits, and the run started by the button first fetches the texts it waits for. A source that did not
+answer settles nothing until it fails again six hours later (the same outage, asked again at once, is
+not counted): the background worker asks it again then, and reads it. A re-run skips any
+row already extracted at the current version, unless its text was cut under a smaller limit; a paper
+read from its abstract is NOT read again by itself when its full text arrives later: that re-read is
+`?reread_fulltext=true`, priced beforehand (`n_upgradable`, `upgrade_estimate_usd` in the status).
+`?retry_given_up=true` gives back their attempts to the relevant articles given up after three
+failures, once their cause is fixed. An answer cut at the 24 000-token ceiling keeps its complete rows
+(`salvaged`); only one cut before its coverage, or looping, is asked once more for a condensed answer
+(at most 50 rows, marked `condensed`). Each paid call first claims the article and checks it is still
+relevant and still needed, so two runs never pay for the same paper and a rescore during a run never
+pays for an article it dropped. A scoring question saved on a scored corpus rescores nothing: until a
+full score pass answers it, the subset is the old question's, so no call is paid (a run in flight
+stops, `stopped: scores_stale`; a new one answers `status: scores_stale`). A screening decision or a
+threshold change during a run stops nothing: the run lists the subset once more when its list is read,
+and a start asked while it runs is queued on it. A job calls an article at most once, and two read
+timeouts in a row (a billed answer that did not come in time) give it up (`n_given_up_timeout`); a
+connect timeout or a gateway's 504 costs the article nothing.
 
 ## Not done yet
 
@@ -207,15 +232,19 @@ answer (at most 50 rows) and is marked `condensed`.
   scenario), and the report's method line says so. Because the extraction version did not change
   and the run endpoint has no force flag, this cannot be backfilled without a code change and a paid
   re-run.
-- **14 papers had their text cut**, at 150 000 characters (192 at 60 000 on the earlier scenario). The fact is in the interface and in
-  `/extraction/articles`, and in none of the deliverables: not the report, not the workbook, not the
-  CSV, not the JSONL.
+- **14 papers had their text cut**, at 150 000 characters (192 at 60 000 on the earlier scenario).
+  Fixed since: the report's limitations count the papers read from a cut text, the workbook's REF
+  sheet says it per paper (`Text cut at the size limit (Y/N)`), and a paper cut under a smaller limit
+  than the one in force is read again at the next run.
 - **The labelled dataset download returns 0 bytes** because nothing is reviewed and the interface does
   not pass the flag for unreviewed rows.
-- **`ref.first_author` is filled on 115 of 601 rows (19.1%)**, so some report citations read "? 2013".
+- **`ref.first_author` was filled on 115 of 601 rows (19.1%)**, so some report citations read "? 2013".
+  The first author now comes from the library's author field (`extraction._first_author`); a record
+  that carries none still reads "?".
 - **The pooled panel lists at most 120 groups** (`api/pooling.py`), now flagged as capped in the
   payload. On HPAI_last 2 580 labels exist and 45 reach the minimum of three studies.
-- **The report's country table stops at 25** of the 41 countries.
+- **The report's country table stops at 25** of the 41 countries. Fixed in part: the report now says
+  how many countries are left out and that the Excel export lists them all.
 - **The Excel export is not byte-reproducible.** Successive downloads differ by a byte or two and have
   different checksums, since openpyxl writes a zip with varying metadata. Never quote an exact size;
   say about 1.6 MB. The CSV is byte-stable.

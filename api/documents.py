@@ -13,7 +13,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, engine, logger, require_api_key, say
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -182,7 +182,9 @@ def _strategy_is_degraded(strategy: object, query: str | None = None) -> bool:
 # Ce que la correction change, concrètement : une revue systématique n'est plus « Forte »
 # par sa seule forme. Sur un corpus réel, 108 revues d'études observationnelles
 # s'affichaient comme preuves fortes alors qu'il ne contenait que 2 essais randomisés.
-from .study_design import design_case as _design_case, grade_case as _grade_case
+from .study_design import design_case as _design_case, grade_case as _grade_case  # noqa: E402
+from .study_design import (LEVEL_HIGH, LEVEL_LOW, LEVEL_MODERATE, LEVEL_VERY_LOW,  # noqa: E402
+                           classify as _classify_design, grade_level as _grade_level)
 
 _STUDY_DESIGN_CASE = _design_case("d")
 _GRADE_LEVEL_CASE = _grade_case("d")
@@ -427,10 +429,13 @@ def _normalize_title(title: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
 
 
-# Hiérarchie des devis d'étude (evidence pyramid) → score 0–1.
+# Hiérarchie des devis d'étude (evidence pyramid) → score 0–1, pour les études PRIMAIRES.
+# Une synthèse (revue systématique, méta-analyse) n'est plus classée par sa forme : son
+# palier vient de son niveau GRADE (`_SYNTHESIS_TIERS`, cf. `_design_tier_score`). Toute
+# « systematic » valait 0.92, au sommet de la pyramide, quoi qu'elle synthétise, alors que
+# le profil de preuve la range en certitude faible tant qu'elle ne dit pas synthétiser des
+# essais (audit A5-14).
 _STUDY_DESIGN_TIERS = (
-    (("meta-analysis", "méta-analyse", "metaanalysis"), 1.00),
-    (("systematic review", "revue systématique", "systematic"), 0.92),
     # ⚠ « non-randomi… » AVANT « randomi… » : "non-randomized" CONTIENT "randomized",
     # donc sans ce garde-fou un essai NON randomisé serait surclassé au rang d'ECR.
     # Quasi-expérimental → certitude intermédiaire, cohérent avec _GRADE_LEVEL_CASE
@@ -477,10 +482,36 @@ def _llm_lang_directive(lang: str | None) -> str:
             "et valeurs de chaîne JSON que tu produis doivent être en français.")
 
 
+#: Le palier d'une SYNTHÈSE, par le niveau GRADE qu'elle hérite de ce qu'elle synthétise
+#: (`study_design.grade_level`) : une synthèse d'essais garde le sommet ; une synthèse
+#: d'études observationnelles, ou qui ne dit pas ce qu'elle synthétise, vaut le meilleur
+#: palier de ce niveau (la cohorte), et non plus celui d'une méta-analyse d'essais.
+_SYNTHESIS_TIERS = {LEVEL_HIGH: 1.00, LEVEL_MODERATE: 0.68, LEVEL_LOW: 0.62, LEVEL_VERY_LOW: 0.28}
+
+
+#: Le devis brut que le recalcul lit, en SQL : la colonne, puis le type de l'extraction.
+_RAW_DESIGN_FOR_QUALITY = ("lower(coalesce(study_design, '') || ' ' || "
+                           "coalesce(metadata_json->>'study_type', ''))")
+
+#: Les mots des deux paliers de FORME qu'A5-14 a retirés (méta-analyse 1.00, revue
+#: systématique 0.92). Un devis qui les portait a pu changer de palier sans se lire comme
+#: une synthèse : « systematic literature review » valait 0.92 par le seul mot
+#: « systematic », et `classify` la range en revue narrative, sans palier (plafonnée à
+#: 0.55). Le recalcul ciblé (`designs=synthesis`) les relit donc avec les synthèses.
+_FORMER_SYNTHESIS_TIER_WORDS = ("meta-analysis", "méta-analyse", "metaanalysis",
+                                "systematic review", "revue systématique", "systematic")
+
+
 def _design_tier_score(study_design: str | None) -> float | None:
-    """Score 0–1 du devis d'étude d'après la pyramide des preuves, ou None si inconnu."""
+    """Score 0–1 du devis d'étude d'après la pyramide des preuves, ou None si inconnu.
+
+    Une synthèse prend le palier de son niveau GRADE (`_SYNTHESIS_TIERS`) : le même
+    classement que le profil de preuve et la notation des affirmations, et non la seule
+    forme du mot « systematic » (audit A5-14)."""
     if not study_design:
         return None
+    if _classify_design(study_design) == "synthesis":
+        return _SYNTHESIS_TIERS.get(_grade_level(study_design), _SYNTHESIS_TIERS[LEVEL_LOW])
     s = study_design.strip().lower()
     for keywords, score in _STUDY_DESIGN_TIERS:
         if any(k in s for k in keywords):
@@ -675,7 +706,7 @@ def create_document(
             :scenario_type, :geographic_scope, :evidence_category,
             :doi, :pmid, :authors, :journal, :open_access
         )
-        ON CONFLICT (doi) WHERE doi IS NOT NULL DO NOTHING
+        ON CONFLICT DO NOTHING
         RETURNING id
     """)
     params = doc.model_dump()
@@ -683,11 +714,19 @@ def create_document(
         new_id = conn.execute(sql, params).scalar()
         deduplicated = False
         if new_id is None:
-            # DOI already present (UNIQUE(doi) partial index) - return the existing row
-            new_id = conn.execute(
-                text("SELECT id FROM literature_document WHERE doi = :doi ORDER BY id LIMIT 1"),
-                {"doi": params.get("doi")},
-            ).scalar()
+            # A unique index refused the row: the DOI (uq_literature_document_doi) or the same
+            # notice of the same source in the same project (uq_litdoc_ctx_external_source,
+            # api/schema_boot.py). `ON CONFLICT (doi)` named the first only, so the second
+            # raised a 500. Return the row that holds the key, never a marked duplicate.
+            new_id = conn.execute(text("""
+                SELECT id FROM literature_document
+                WHERE (CAST(:doi AS text) IS NOT NULL AND doi = :doi)
+                   OR (NULLIF(CAST(:external_id AS text), '') IS NOT NULL
+                       AND external_id = :external_id AND source = :source
+                       AND project_context = :project_context
+                       AND (is_duplicate IS NULL OR is_duplicate = FALSE))
+                ORDER BY (doi = :doi) IS TRUE DESC, id LIMIT 1
+            """), params).scalar()
             deduplicated = True
     return {"id": new_id, "deduplicated": deduplicated}
 
@@ -766,7 +805,7 @@ def get_document_detail(document_id: int) -> dict[str, Any]:
     with engine.connect() as conn:
         doc = conn.execute(sql_doc, {"document_id": document_id}).mappings().first()
         if not doc:
-            raise HTTPException(status_code=404, detail="Document not found")
+            raise HTTPException(status_code=404, detail=say("Document not found", "Document introuvable"))
         chunks = conn.execute(
             sql_chunks, {"document_id": document_id}
         ).mappings().all()
@@ -898,7 +937,7 @@ def get_evidence_summary(document_id: int) -> dict[str, Any]:
     with engine.connect() as conn:
         doc_row = conn.execute(sql_doc, {"document_id": document_id}).mappings().first()
         if not doc_row:
-            raise HTTPException(status_code=404, detail="Document not found")
+            raise HTTPException(status_code=404, detail=say("Document not found", "Document introuvable"))
         chunk_rows = conn.execute(
             sql_chunks, {"document_id": document_id}
         ).mappings().all()
@@ -928,6 +967,8 @@ def recompute_quality_scores(
     limit: int = 5000,
     only_missing: bool = True,
     scenario_id: str | None = None,
+    after_id: int = 0,
+    designs: str | None = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
@@ -937,25 +978,45 @@ def recompute_quality_scores(
     (quality_score NULL ou 0). À appeler par lots (`limit`) pour le backfill.
     `scenario_id` borne le calcul aux articles d'un scénario, pour réparer celui-là
     sans toucher au reste de la bibliothèque.
+
+    `after_id` : le curseur d'un lot à l'autre (`next_after_id` de la réponse). Sans lui,
+    `only_missing=false` relisait toujours les mêmes premières lignes, et « relancez tant
+    que scanned == limit » ne finissait jamais. `designs=synthesis` borne le calcul aux
+    articles dont le palier a pu changer quand une synthèse est passée par le niveau
+    GRADE (audit A5-14) : ceux dont le devis se lit comme une synthèse, ET ceux qui
+    portaient un mot des deux paliers retirés (`_FORMER_SYNTHESIS_TIER_WORDS`). Les
+    seconds manquaient : une « systematic literature review » gardait son ancien score de
+    0.92, et avec lui son poids dans la mise en commun, quand le même devis arrivé après
+    le déploiement recevait le nouveau. Un lot s'écrit en UNE transaction.
     """
+    if designs not in (None, "", "synthesis"):
+        raise HTTPException(status_code=422, detail=say("designs: 'synthesis' or nothing.",
+                                                        "designs : 'synthesis' ou rien."))
+    from .study_design import design_words_sql, synthesis_design_sql
     where_missing = "AND (quality_score IS NULL OR quality_score = 0)" if only_missing else ""
     where_scenario = ("AND id IN (SELECT document_id FROM article_scenarios WHERE scenario_id = :sid)"
                       if scenario_id else "")
+    where_design = (f"AND ({synthesis_design_sql(_RAW_DESIGN_FOR_QUALITY)}"
+                    f" OR {design_words_sql(_RAW_DESIGN_FOR_QUALITY, _FORMER_SYNTHESIS_TIER_WORDS)})"
+                    if designs == "synthesis" else "")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT id, year, citation_count, open_access, study_design, sample_size,
                    metadata_json
             FROM literature_document
             WHERE project_context = 'literev'
+              AND id > :after
               {where_missing}
               {where_scenario}
+              {where_design}
             ORDER BY id
             LIMIT :limit
-        """), {"limit": max(1, min(limit, 50000)),
+        """), {"limit": max(1, min(limit, 50000)), "after": int(after_id or 0),
                **({"sid": scenario_id} if scenario_id else {})}).mappings().fetchall()
 
     updated = 0
     skipped_no_signal = 0
+    batch: list[dict] = []
     for r in rows:
         meta = r["metadata_json"] if isinstance(r["metadata_json"], dict) else {}
         study_design = r["study_design"] or (meta.get("study_type") if meta else None)
@@ -971,6 +1032,10 @@ def recompute_quality_scores(
         if score is None:
             skipped_no_signal += 1
             continue
+        batch.append({"score": score, "study_design": study_design,
+                      "sample_size": sample_size, "id": r["id"]})
+        updated += 1
+    if batch:
         with engine.begin() as conn:
             conn.execute(text("""
                 UPDATE literature_document
@@ -978,15 +1043,18 @@ def recompute_quality_scores(
                     study_design = COALESCE(:study_design, study_design),
                     sample_size = COALESCE(:sample_size, sample_size)
                 WHERE id = :id
-            """), {"score": score, "study_design": study_design,
-                   "sample_size": sample_size, "id": r["id"]})
-        updated += 1
+            """), batch)
 
     return {
         "scanned": len(rows),
         "updated": updated,
         "skipped_no_signal": skipped_no_signal,
         "only_missing": only_missing,
+        "designs": designs or None,
         "limit": limit,
-        "message": "Relancez l'endpoint tant que 'scanned' == 'limit' pour traiter tout le corpus.",
+        "next_after_id": int(rows[-1]["id"]) if rows else None,
+        "message": say("Call the endpoint again with after_id=next_after_id while 'scanned' == "
+                       "'limit' to go through the whole corpus.",
+                       "Relancez l'endpoint avec after_id=next_after_id tant que 'scanned' == "
+                       "'limit' pour traiter tout le corpus."),
     }

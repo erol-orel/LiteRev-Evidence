@@ -1,14 +1,43 @@
 import { describe, expect, it } from "vitest";
 import {
   combinedQueryText,
-  csvEscape,
+  compactQueryText,
   effectiveKind,
   looksBoolean,
   scenarioDisplayName,
+  scenarioQueryText,
+  searchQuestionText,
   yearBoundsFilter,
   yearRangeOf,
   yearSliderBounds,
 } from "./searchText";
+
+describe("scenarioQueryText", () => {
+  // The list of scenarios no longer sends the full expression ready-made: the card
+  // composes it from the row's query, facets and combinator, as the server did
+  // (api/search.py: _combined_query_text, pinned in tests/test_pure.py).
+  it("is the query of a single-query search, trimmed", () => {
+    expect(scenarioQueryText({ query: "  A AND B ", sub_queries: null, combinator: null })).toBe("A AND B");
+    expect(scenarioQueryText({ query: "flu" })).toBe("flu");
+    expect(scenarioQueryText({})).toBe("");
+  });
+
+  it("is the full expression of a multi-facet search, with its operators", () => {
+    const sub = [{ kind: "boolean" as const, text: "A AND B" }, { kind: "natural" as const, text: "C OR D" }];
+    expect(scenarioQueryText({ query: "A AND B", sub_queries: sub, combinator: "union" }))
+      .toBe("(A AND B) OR (C OR D)");
+    expect(scenarioQueryText({ query: "A AND B", sub_queries: sub, combinator: "intersection" }))
+      .toBe("(A AND B) AND (C OR D)");
+    const three = [{ kind: "auto" as const, text: "A" }, { kind: "auto" as const, text: "B" },
+                   { kind: "auto" as const, text: "C", op: "and" as const }];
+    expect(scenarioQueryText({ query: "A", sub_queries: three, combinator: "union" })).toBe("((A) OR (B)) AND (C)");
+  });
+
+  it("falls back to the query when fewer than two facets carry text", () => {
+    const sub = [{ kind: "auto" as const, text: "A" }, { kind: "auto" as const, text: "  " }];
+    expect(scenarioQueryText({ query: "A", sub_queries: sub, combinator: "intersection" })).toBe("A");
+  });
+});
 
 describe("combinedQueryText", () => {
   it("returns the only facet unchanged", () => {
@@ -146,11 +175,62 @@ describe("yearRangeOf", () => {
   });
 });
 
-describe("csvEscape", () => {
-  it("quotes values and turns null into an empty string", () => {
-    expect(csvEscape('a "b"')).toBe('"a \\"b\\""');
-    expect(csvEscape(null)).toBe('""');
-    expect(csvEscape(undefined)).toBe('""');
-    expect(csvEscape(42)).toBe("42");
+// The ISS team's MPOX search: four facets joined by AND, the first a pasted strategy of
+// thousands of characters. Its card read "Saved search: (((((((("risk perception"..." and
+// nothing else: the whole expression was there, clamped after the first facet.
+const RISK = "((((((((\"risk perception\" [tiab] OR 'Sex Behavior' [tiab] OR "
+  + Array.from({ length: 80 }, (_, i) => `"risk term ${i}"[tiab]`).join(" OR ") + "))))))))";
+const MPOX_FACETS = [
+  { kind: "boolean" as const, text: RISK },
+  { kind: "boolean" as const, text: "(\"Disease Transmission, Infectious\"[MH] OR superspreading[tiab])", op: "and" as const },
+  { kind: "boolean" as const, text: "(\"contact tracing\"[tiab] OR fomite*[tiab])", op: "and" as const },
+  { kind: "boolean" as const, text: "(Mpox[tiab] OR 'Monkey Pox*'[tiab] OR 'Monkeypox virus'[mh])", op: "and" as const },
+];
+
+describe("compactQueryText", () => {
+  it("keeps every facet and every operator of a long multi-facet search in view", () => {
+    const s = { query: RISK, sub_queries: MPOX_FACETS, combinator: "union" };
+    expect(scenarioQueryText(s).length).toBeGreaterThan(2000);
+    const compact = compactQueryText(s, 240);
+    expect(compact.length).toBeLessThanOrEqual(260);
+    expect(compact.match(/ AND /g)).toHaveLength(3);
+    for (const marker of ["risk perception", "Transmission", "contact tracing", "Mpox"]) {
+      expect(compact).toContain(marker);
+    }
+    // A cut facet gives its characters to its words, not to its opening parentheses.
+    expect(compact).not.toContain("((((((");
+  });
+
+  it("leaves a short multi-facet search whole, and cuts a single query as the name did", () => {
+    const sub = [{ kind: "auto" as const, text: "A" }, { kind: "auto" as const, text: "B", op: "and" as const }];
+    expect(compactQueryText({ query: "A", sub_queries: sub, combinator: "union" })).toBe("(A) AND (B)");
+    const long = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
+    expect(compactQueryText({ query: long })).toBe(scenarioDisplayName(long));
+    expect(compactQueryText({ query: " flu " })).toBe("flu");
+  });
+
+  it("gives the spare characters of a short facet to the long ones", () => {
+    const sub = [
+      { kind: "auto" as const, text: "x".repeat(400) },
+      { kind: "auto" as const, text: "mpox", op: "and" as const },
+    ];
+    const compact = compactQueryText({ query: sub[0].text, sub_queries: sub, combinator: "union" }, 140);
+    expect(compact.endsWith(") AND (mpox)")).toBe(true);
+    expect(compact.length).toBeGreaterThan(120);
+    expect(compact.length).toBeLessThanOrEqual(141);
+  });
+});
+
+describe("searchQuestionText", () => {
+  it("is the whole expression of the facets on screen", () => {
+    const extra = MPOX_FACETS.slice(1);
+    const text = searchQuestionText(RISK, extra, "union");
+    expect(text).toBe(combinedQueryText(MPOX_FACETS, "union"));
+    expect(text).toContain("Mpox");
+  });
+
+  it("is the query alone when no other facet has text", () => {
+    expect(searchQuestionText(" flu AND RSV ", [], "union")).toBe("flu AND RSV");
+    expect(searchQuestionText("flu", [{ kind: "auto", text: "  " }], "intersection")).toBe("flu");
   });
 });

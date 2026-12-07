@@ -12,7 +12,6 @@ APIs, as `test_a_failed_page_is_retried.py` does.
 """
 import ast
 import collections
-import inspect
 import json
 import textwrap
 import time
@@ -22,10 +21,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
 
 QUERY = ('("poultry worker" OR veterinarian OR "farm worker" OR "abattoir worker") '
          'AND ("avian influenza" OR h5n1 OR hpai OR "highly pathogenic")')
@@ -119,26 +117,6 @@ class _Sources:
         return _Resp(200, {"results": [], "totalHits": 0})
 
 
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-resume-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the resume test, long enough",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 @pytest.fixture
 def federation(db_conn, monkeypatch):
     import requests as _real_requests
@@ -146,23 +124,6 @@ def federation(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    with db_conn.cursor() as cur:
-        # A suite-built table may have no sequence on `id`; the ingestion lets the base
-        # number the new row (the same completion as tests/test_one_work_counts_once.py).
-        cur.execute("SELECT column_default FROM information_schema.columns "
-                    "WHERE table_name = 'literature_document' AND column_name = 'id'")
-        row = cur.fetchone()
-        if row is not None and row[0] is None:
-            cur.execute("CREATE SEQUENCE IF NOT EXISTS literature_document_onework_seq START 900000000")
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id "
-                        "SET DEFAULT nextval('literature_document_onework_seq')")
-        # The columns the ingestion writes on the title_abstract chunk, which a minimal
-        # suite-built `document_chunk` lacks (then every record failed to ingest and the
-        # federation could not be measured on a fresh database).
-        for col, typ in (("token_count", "INTEGER"), ("chunk_weight", "DOUBLE PRECISION"),
-                         ("metadata_json", "JSONB")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
     tag = str(int(time.time() * 1000))[-7:]
     fake = _Sources(tag)
     monkeypatch.setattr(_real_requests, "get", fake.get)
@@ -192,7 +153,7 @@ def federation(db_conn, monkeypatch):
         except Exception:                                # noqa: BLE001 - a schema without document_chunk
             pass
 
-    P._ensure_source_fetch_cursor()
+    main._ensure_source_fetch_cursor()      # created at startup (api/schema_boot.py)
     _clean()
     with main.engine.begin() as c:
         c.execute(text("INSERT INTO user_scenarios (id, name, query, article_count) "
@@ -207,9 +168,6 @@ def federation(db_conn, monkeypatch):
 
     yield run, fake, tag
     _clean()
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _cursor_rows() -> dict:
@@ -225,12 +183,10 @@ def _cache_records(fetcher: str) -> list:
                          {"f": fetcher}).scalars().all()
 
 
-def test_a_saved_openalex_position_that_names_no_pass_reads_from_the_start(federation, monkeypatch):
+def test_a_saved_openalex_position_that_names_no_pass_reads_from_the_start(federation, monkeypatch, engine):
     """The position named a pass of another round. Before: every pass skipped as already
     read, OpenAlex `empty` without an error, and that nothing cached for twelve hours."""
     from api import pipeline as P
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: the records cannot be measured here")
     run, fake, _tag = federation
     foreign = {"kind": "scoped", "q": '("another question") AND (h5n1)', "cursor": "AoJ4", "page": 1,
                "fetched_pass": 400}
@@ -242,13 +198,11 @@ def test_a_saved_openalex_position_that_names_no_pass_reads_from_the_start(feder
     assert _cache_records("_fetch_openalex") == [2], "what is cached is the real answer, never an empty one"
 
 
-def test_a_two_part_clinicaltrials_query_cut_after_part_one_reads_part_two_on_resume(federation):
+def test_a_two_part_clinicaltrials_query_cut_after_part_one_reads_part_two_on_resume(federation, engine):
     """Round one is cut by the budget while reading the first part (its page 1 answered, its
     page 2 never asked); the position kept names that part and its token. Round two resumes
     the first part from the token and then reads the second part, which the single token of
     before used to corrupt."""
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: the records cannot be measured here")
     run, fake, tag = federation
     fake.ct_pages = {PART_1: [([_study(tag, 1)], "page-1"), ([_study(tag, 2)], None)],
                      PART_2: [([_study(tag, 3)], None)]}
@@ -272,8 +226,8 @@ def test_every_part_reading_source_checks_its_position_against_this_rounds_parts
     through `resume_within`, OpenAlex through `openalex_resume_within`, ClinicalTrials.gov
     notes a position per part named by its query, and the preprint facet's cap counts the
     earlier rounds (A2-26)."""
-    from api import pipeline as P
-    tree = ast.parse(textwrap.dedent(inspect.getsource(P._run_user_scenario_populate)))
+    from conftest import populate_source
+    tree = ast.parse(textwrap.dedent(populate_source()))
     fetchers = {n.name: n for n in ast.walk(tree)
                 if isinstance(n, ast.FunctionDef) and n.name.startswith("_fetch_")}
     for name in ("_fetch_semantic_scholar", "_fetch_doaj", "_fetch_clinicaltrials", "_fetch_arxiv",
@@ -282,8 +236,18 @@ def test_every_part_reading_source_checks_its_position_against_this_rounds_parts
         assert "resume_within" in calls, f"{name} resumes from a position it does not check"
     oa_calls = {ast.unparse(c.func) for c in ast.walk(fetchers["_fetch_openalex"]) if isinstance(c, ast.Call)}
     assert "openalex_resume_within" in oa_calls
-    assert "_oa_total = [_resume_fetched() if _oa_skip else 0]" in ast.unparse(fetchers["_fetch_openalex"])
-    assert "_pp_fetched = _resume_fetched()" in ast.unparse(fetchers["_fetch_preprints"])
+    assert "_oa_total = [run.resume_fetched() if _oa_skip else 0]" in ast.unparse(fetchers["_fetch_openalex"])
+    # Europe PMC and its preprint facet read through one reader, part by part: it checks the
+    # position against this round's parts, and its cap counts the earlier rounds.
+    import inspect
+
+    from api import pipeline as P
+    for name in ("_fetch_europepmc", "_fetch_preprints"):
+        assert "_read_europepmc" in {ast.unparse(c.func) for c in ast.walk(fetchers[name])
+                                     if isinstance(c, ast.Call)}, name
+    reader = ast.parse(textwrap.dedent(inspect.getsource(P._read_europepmc)))
+    assert "resume_within" in {ast.unparse(c.func) for c in ast.walk(reader) if isinstance(c, ast.Call)}
+    assert "total = run.resume_fetched() if skip else 0" in ast.unparse(reader)
     ct_src = ast.unparse(fetchers["_fetch_clinicaltrials"])
     assert "'q': _ctq" in ct_src and "'fetched_part': _ct_fetched" in ct_src
-    assert "_resume(None)" not in ct_src, "one token for every part"
+    assert "run.resume(None)" not in ct_src, "one token for every part"

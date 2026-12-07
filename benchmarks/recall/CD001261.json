@@ -1,0 +1,595 @@
+{
+ "id": "CD001261",
+ "title": "Vaccines for preventing typhoid fever",
+ "kind": "Intervention",
+ "reference_query": "typhoid*.ti,ab,kw\n\"typhoid fever\".ti,ab,kw\nexp \"Typhoid Fever\"/\nsalmonell*.ti,ab,kw\n1 or 2 or 3 or 4\nvaccin*.ti,ab,kw\n5 and 6\nexp \"Typhoid-Paratyphoid Vaccines\"/\n7 or 8\n((randomized controlled trial or controlled clinical trial).pt. or drug therapy.fs. or (randomized or randomised or placebo or randomly or trial or groups).ab.) not (exp animals/ not humans/)\n9 and 10\nlimit 11 to ed = \"19480101-20180214\"",
+ "reference_query_syntax": "ovid",
+ "search_window": {
+  "start": "1948-01-01",
+  "end": "2018-02-14",
+  "field": "ed"
+ },
+ "candidates": 571,
+ "included": [
+  {
+   "pmid": "26901576",
+   "doi": "10.1080/21645515.2015.1117715",
+   "title": "Efficacy and safety of vi-tetanus toxoid conjugated typhoid vaccine (PedaTyph™) in Indian children: School based cluster randomized study.",
+   "year": 2016
+  },
+  {
+   "pmid": "2890805",
+   "doi": "10.1016/s0140-6736(87)91316-x",
+   "title": "Protective activity of Vi capsular polysaccharide vaccine against typhoid fever.",
+   "year": 1987
+  },
+  {
+   "pmid": "3657877",
+   "doi": "10.1056/nejm198710293171801",
+   "title": "Prevention of typhoid fever in Nepal with the Vi capsular polysaccharide of Salmonella typhi. A preliminary report.",
+   "year": 1987
+  },
+  {
+   "pmid": "2883393",
+   "doi": "10.1016/s0140-6736(87)90480-6",
+   "title": "Large-scale field trial of Ty21a live oral typhoid vaccine in enteric-coated capsule formulation.",
+   "year": 1987
+  },
+  {
+   "pmid": "1634818",
+   "doi": "10.1093/infdis/166.2.451",
+   "title": "Safety and immunogenicity of Salmonella typhi Ty21a liquid formulation vaccine in 4- to 6-year-old Thai children.",
+   "year": 1992
+  },
+  {
+   "pmid": "7037982",
+   "doi": "10.1093/infdis/145.3.292",
+   "title": "A controlled field trial of live Salmonella typhi strain Ty 21a oral vaccine against typhoid: three-year results.",
+   "year": 1982
+  },
+  {
+   "pmid": "1681365",
+   "doi": "10.1016/0140-6736(91)91910-m",
+   "title": "Oral immunisation against typhoid fever in Indonesia with Ty21a vaccine.",
+   "year": 1991
+  },
+  {
+   "pmid": "8165850",
+   "doi": "10.1016/0264-410x(94)90194-5",
+   "title": "Clinical and serological responses following primary and booster immunization with Salmonella typhi Vi capsular polysaccharide vaccines.",
+   "year": 1994
+  },
+  {
+   "pmid": "6998594",
+   "doi": null,
+   "title": "A controlled field trial of liver oral typhoid vaccine Ty21a.",
+   "year": 1980
+  },
+  {
+   "pmid": "9812477",
+   "doi": null,
+   "title": "[Efficacy and side effects following immunization with Salmonella typhi Vi capsular polysaccharide vaccine].",
+   "year": 1997
+  },
+  {
+   "pmid": "2180234",
+   "doi": "10.1016/0264-410x(90)90183-m",
+   "title": "Efficacy of one or two doses of Ty21a Salmonella typhi vaccine in enteric-coated capsules in a controlled field trial. Chilean Typhoid Committee.",
+   "year": 1990
+  },
+  {
+   "pmid": "8735556",
+   "doi": "10.1016/0264-410x(95)00186-5",
+   "title": "Immunogenicity, efficacy and serological correlate of protection of Salmonella typhi Vi capsular polysaccharide vaccine three years after immunization.",
+   "year": 1996
+  },
+  {
+   "pmid": "11477965",
+   "doi": null,
+   "title": "Efficacy trial of Vi polysaccharide vaccine against typhoid fever in south-western China.",
+   "year": 2001
+  },
+  {
+   "pmid": "8432597",
+   "doi": "10.1128/iai.61.3.1149-1151.1993",
+   "title": "Safety and immunogenicity of Salmonella typhi Ty21a vaccine in young Thai children.",
+   "year": 1993
+  },
+  {
+   "pmid": "11320385",
+   "doi": "10.1056/nejm200104263441701",
+   "title": "The efficacy of a Salmonella typhi Vi conjugate vaccine in two-to-five-year-old children.",
+   "year": 2001
+  },
+  {
+   "pmid": "17582564",
+   "doi": "10.1086/518141",
+   "title": "Ty21a live oral typhoid vaccine and prevention of paratyphoid fever caused by Salmonella enterica Serovar Paratyphi B.",
+   "year": 2007
+  },
+  {
+   "pmid": "16098635",
+   "doi": "10.1016/j.vaccine.2005.06.035",
+   "title": "Efficacy of a locally produced, Chinese Vi polysaccharide typhoid fever vaccine during six years of follow-up.",
+   "year": 2005
+  },
+  {
+   "pmid": "1976928",
+   "doi": "10.1016/0140-6736(90)92266-k",
+   "title": "Comparison of enteric-coated capsules and liquid formulation of Ty21a typhoid vaccine in randomised controlled field trial.",
+   "year": 1990
+  },
+  {
+   "pmid": "17984806",
+   "doi": "10.1097/inf.0b013e31812565bc",
+   "title": "Revaccination with locally-produced vi typhoid polysaccharide vaccine among chinese school-aged children: safety and immunogenicity findings.",
+   "year": 2007
+  },
+  {
+   "pmid": "10506405",
+   "doi": "10.1016/s0264-410x(99)00231-5",
+   "title": "Duration of efficacy of Ty21a, attenuated Salmonella typhi live oral vaccine.",
+   "year": 1999
+  },
+  {
+   "pmid": "19625715",
+   "doi": "10.1056/nejmoa0807521",
+   "title": "A cluster-randomized effectiveness trial of Vi typhoid vaccine in India.",
+   "year": 2009
+  },
+  {
+   "pmid": "22721899",
+   "doi": "10.1016/j.vaccine.2012.06.015",
+   "title": "Effectiveness of Vi capsular polysaccharide typhoid vaccine among children: a cluster randomized trial in Karachi, Pakistan.",
+   "year": 2012
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "26901576",
+   "doi": "10.1080/21645515.2015.1117715",
+   "title": "Efficacy and safety of vi-tetanus toxoid conjugated typhoid vaccine (PedaTyph™) in Indian children: School based cluster randomized study.",
+   "year": 2016
+  },
+  {
+   "pmid": "5296128",
+   "doi": null,
+   "title": "Controlled field trials and laboratory studies on the effectiveness of typhoid vaccines in Poland, 1961-64.",
+   "year": 1966
+  },
+  {
+   "pmid": "2890805",
+   "doi": "10.1016/s0140-6736(87)91316-x",
+   "title": "Protective activity of Vi capsular polysaccharide vaccine against typhoid fever.",
+   "year": 1987
+  },
+  {
+   "pmid": "9987143",
+   "doi": "10.1016/s0264-410x(98)00160-1",
+   "title": "Persistence of antibodies to the Salmonella typhi Vi capsular polysaccharide vaccine in South African school children ten years after immunization.",
+   "year": 1999
+  },
+  {
+   "pmid": "21939716",
+   "doi": "10.1016/j.vaccine.2011.09.027",
+   "title": "Impact of Vi vaccination on spatial patterns of typhoid fever in the slums of Kolkata, India.",
+   "year": 2011
+  },
+  {
+   "pmid": "3657877",
+   "doi": "10.1056/nejm198710293171801",
+   "title": "Prevention of typhoid fever in Nepal with the Vi capsular polysaccharide of Salmonella typhi. A preliminary report.",
+   "year": 1987
+  },
+  {
+   "pmid": "1937790",
+   "doi": "10.1128/iai.59.11.4291-4293.1991",
+   "title": "Immunogenicity of Salmonella typhi Ty21a vaccine for young children.",
+   "year": 1991
+  },
+  {
+   "pmid": "2883393",
+   "doi": "10.1016/s0140-6736(87)90480-6",
+   "title": "Large-scale field trial of Ty21a live oral typhoid vaccine in enteric-coated capsule formulation.",
+   "year": 1987
+  },
+  {
+   "pmid": "1730487",
+   "doi": "10.1128/iai.60.2.536-541.1992",
+   "title": "Comparison of the safety and immunogenicity of delta aroC delta aroD and delta cya delta crp Salmonella typhi strains in adult volunteers.",
+   "year": 1992
+  },
+  {
+   "pmid": "11754630",
+   "doi": "10.2165/00063030-200115001-00002",
+   "title": "Comparative tolerability and immunogenicity of Typherix or Typhim Vi in healthy adults: 0, 12-month and 0, 24-month administration.",
+   "year": 2001
+  },
+  {
+   "pmid": "10678926",
+   "doi": "10.1128/iai.68.3.1196-1201.2000",
+   "title": "Phase 2 clinical trial of attenuated Salmonella enterica serovar typhi oral live vector vaccine CVD 908-htrA in U.S. volunteers.",
+   "year": 2000
+  },
+  {
+   "pmid": "2647863",
+   "doi": "10.1093/infdis/159.4.766",
+   "title": "Comparative efficacy of two, three, or four doses of TY21a live oral typhoid vaccine in enteric-coated capsules: a field trial in an endemic area.",
+   "year": 1989
+  },
+  {
+   "pmid": "17412462",
+   "doi": "10.1016/j.vaccine.2007.03.007",
+   "title": "Ability of SPI2 mutant of S. typhi to effectively induce antibody responses to the mucosal antigen enterotoxigenic E. coli heat labile toxin B subunit after oral delivery to humans.",
+   "year": 2007
+  },
+  {
+   "pmid": "24599532",
+   "doi": "10.1128/cvi.00791-13",
+   "title": "Immune responses to Vi capsular polysaccharide typhoid vaccine in children 2 to 16 years old in Karachi, Pakistan, and Kolkata, India.",
+   "year": 2014
+  },
+  {
+   "pmid": "8648213",
+   "doi": "10.1093/infdis/173.6.1408",
+   "title": "phoP/phoQ-deleted Salmonella typhi (Ty800) is a safe and immunogenic single-dose typhoid fever vaccine in volunteers.",
+   "year": 1996
+  },
+  {
+   "pmid": "764996",
+   "doi": null,
+   "title": "Controlled field trial on the effectiveness of one and two doses of acetone-inactivated and dried typhoid vaccine.",
+   "year": 1975
+  },
+  {
+   "pmid": "20604110",
+   "doi": null,
+   "title": "A controlled field trial of the effectiveness of phenol and alcohol typhoid vaccines: Final report.",
+   "year": 1962
+  },
+  {
+   "pmid": "821803",
+   "doi": null,
+   "title": "Controlled field trials of killed oral typhoid and paratyphoid B vaccines and cell-free, chemical aerosol typhoid vaccine.",
+   "year": 1976
+  },
+  {
+   "pmid": "21411598",
+   "doi": "10.1128/cvi.00532-10",
+   "title": "The Vi conjugate typhoid vaccine is safe, elicits protective levels of IgG anti-Vi, and is compatible with routine infant vaccines.",
+   "year": 2011
+  },
+  {
+   "pmid": "1634818",
+   "doi": "10.1093/infdis/166.2.451",
+   "title": "Safety and immunogenicity of Salmonella typhi Ty21a liquid formulation vaccine in 4- to 6-year-old Thai children.",
+   "year": 1992
+  },
+  {
+   "pmid": "23593253",
+   "doi": "10.1371/journal.pone.0060583",
+   "title": "Head-to-head comparison of humoral immune responses to Vi capsular polysaccharide and Salmonella Typhi Ty21a typhoid vaccines--a randomized trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "15904514",
+   "doi": "10.1186/1471-2458-5-49",
+   "title": "A mass vaccination campaign targeting adults and children to prevent typhoid fever in Hechi; expanding the use of Vi polysaccharide vaccine in southeast China: a cluster-randomized trial.",
+   "year": 2005
+  },
+  {
+   "pmid": "7037982",
+   "doi": "10.1093/infdis/145.3.292",
+   "title": "A controlled field trial of live Salmonella typhi strain Ty 21a oral vaccine against typhoid: three-year results.",
+   "year": 1982
+  },
+  {
+   "pmid": "11738748",
+   "doi": "10.1016/s0264-410x(01)00391-7",
+   "title": "Safety and immunogenicity of live recombinant Salmonella enterica serovar Typhi Ty21a expressing urease A and B from Helicobacter pylori in human volunteers.",
+   "year": 2001
+  },
+  {
+   "pmid": "6307787",
+   "doi": null,
+   "title": "Immunogenicity of Ty21a attenuated \"Salmonella typhi\" given with sodium bicarbonate or in enteric-coated capsules.",
+   "year": 1983
+  },
+  {
+   "pmid": "8488716",
+   "doi": "10.1016/0264-410x(93)90237-r",
+   "title": "Clinical and immunological response to typhoid vaccination with parenteral or oral vaccines in two groups of 30 recruits.",
+   "year": 1993
+  },
+  {
+   "pmid": "20668668",
+   "doi": "10.1371/journal.pone.0011778",
+   "title": "A randomised trial evaluating the safety and immunogenicity of the novel single oral dose typhoid vaccine M01ZH09 in healthy Vietnamese children.",
+   "year": 2010
+  },
+  {
+   "pmid": "13472436",
+   "doi": null,
+   "title": "FIELD and laboratory studies with typhoid vaccines: a preliminary report: Yugoslav Typhoid Commission.",
+   "year": 1957
+  },
+  {
+   "pmid": "1681365",
+   "doi": "10.1016/0140-6736(91)91910-m",
+   "title": "Oral immunisation against typhoid fever in Indonesia with Ty21a vaccine.",
+   "year": 1991
+  },
+  {
+   "pmid": "8165850",
+   "doi": "10.1016/0264-410x(94)90194-5",
+   "title": "Clinical and serological responses following primary and booster immunization with Salmonella typhi Vi capsular polysaccharide vaccines.",
+   "year": 1994
+  },
+  {
+   "pmid": "6998594",
+   "doi": null,
+   "title": "A controlled field trial of liver oral typhoid vaccine Ty21a.",
+   "year": 1980
+  },
+  {
+   "pmid": "9066045",
+   "doi": "10.1016/s0264-410x(96)00168-5",
+   "title": "Efficacy of Salmonella typhi Vi capsular polysaccharide vaccine in South Africa.",
+   "year": 1997
+  },
+  {
+   "pmid": "9812477",
+   "doi": null,
+   "title": "[Efficacy and side effects following immunization with Salmonella typhi Vi capsular polysaccharide vaccine].",
+   "year": 1997
+  },
+  {
+   "pmid": "2180234",
+   "doi": "10.1016/0264-410x(90)90183-m",
+   "title": "Efficacy of one or two doses of Ty21a Salmonella typhi vaccine in enteric-coated capsules in a controlled field trial. Chilean Typhoid Committee.",
+   "year": 1990
+  },
+  {
+   "pmid": "8735556",
+   "doi": "10.1016/0264-410x(95)00186-5",
+   "title": "Immunogenicity, efficacy and serological correlate of protection of Salmonella typhi Vi capsular polysaccharide vaccine three years after immunization.",
+   "year": 1996
+  },
+  {
+   "pmid": "4168536",
+   "doi": "10.1016/s0140-6736(67)90335-2",
+   "title": "A seven-year field trial of two typhoid vaccines in Guyana.",
+   "year": 1967
+  },
+  {
+   "pmid": "21146460",
+   "doi": "10.1016/j.clim.2010.11.006",
+   "title": "Oral priming with Salmonella Typhi vaccine strain CVD 909 followed by parenteral boost with the S. Typhi Vi capsular polysaccharide vaccine induces CD27+IgD-S. Typhi-specific IgA and IgG B memory cells in humans.",
+   "year": 2011
+  },
+  {
+   "pmid": "11477965",
+   "doi": null,
+   "title": "Efficacy trial of Vi polysaccharide vaccine against typhoid fever in south-western China.",
+   "year": 2001
+  },
+  {
+   "pmid": "338191",
+   "doi": null,
+   "title": "Controlled field trial of a high-dose oral killed typhoid vaccine in India.",
+   "year": 1977
+  },
+  {
+   "pmid": "9009296",
+   "doi": "10.1128/iai.65.2.452-456.1997",
+   "title": "Safety of live oral Salmonella typhi vaccine strains with deletions in htrA and aroC aroD and immune response in humans.",
+   "year": 1997
+  },
+  {
+   "pmid": "11754633",
+   "doi": "10.2165/00063030-200115001-00005",
+   "title": "Evaluation of a new Vi polysaccharide typhoid vaccine in children aged 2-5 years.",
+   "year": 2001
+  },
+  {
+   "pmid": "4948415",
+   "doi": null,
+   "title": "Effectiveness of oral killed typhoid vaccine.",
+   "year": 1971
+  },
+  {
+   "pmid": "8432597",
+   "doi": "10.1128/iai.61.3.1149-1151.1993",
+   "title": "Safety and immunogenicity of Salmonella typhi Ty21a vaccine in young Thai children.",
+   "year": 1993
+  },
+  {
+   "pmid": "14198745",
+   "doi": null,
+   "title": "A CONTROLLED FIELD TRIAL OF ACETONE-DRIED AND INACTIVATED AND HEAT-PHENOL-INACTIVED TYPHOID VACCINES IN BRITISH GUIANA.",
+   "year": 1964
+  },
+  {
+   "pmid": "11320385",
+   "doi": "10.1056/nejm200104263441701",
+   "title": "The efficacy of a Salmonella typhi Vi conjugate vaccine in two-to-five-year-old children.",
+   "year": 2001
+  },
+  {
+   "pmid": "5296393",
+   "doi": null,
+   "title": "A controlled field trial and laboratory study of five typhoid vaccines in the USSR.",
+   "year": 1966
+  },
+  {
+   "pmid": "15501790",
+   "doi": "10.1128/iai.72.11.6586-6588.2004",
+   "title": "Effect of dosage on immunogenicity of a Vi conjugate vaccine injected twice into 2- to 5-year-old Vietnamese children.",
+   "year": 2004
+  },
+  {
+   "pmid": "20188175",
+   "doi": "10.1016/j.vaccine.2010.02.017",
+   "title": "In a randomized, double-blinded, placebo-controlled trial, the single oral dose typhoid vaccine, M01ZH09, is safe and immunogenic at doses up to 1.7 x 10(10) colony-forming units.",
+   "year": 2010
+  },
+  {
+   "pmid": "14455590",
+   "doi": null,
+   "title": "A controlled field trial of the typhoid component of polyvalent enteric vaccine (NIISI polyvaccine).",
+   "year": 1962
+  },
+  {
+   "pmid": "5307603",
+   "doi": null,
+   "title": "A controlled field trial to evaluate the protective capacity of a single dose of acetone-killed agar-grown and heat-killed broth-grown typhoid vaccines.",
+   "year": 1969
+  },
+  {
+   "pmid": "1397669",
+   "doi": "10.1177/030006059202000306",
+   "title": "Typhoid Vi: a less reactogenic vaccine.",
+   "year": 1992
+  },
+  {
+   "pmid": "1082383",
+   "doi": null,
+   "title": "Controlled field trial of a typhoid vaccine prepared with a nonmotile mutant of Salmonella typhi Ty2.",
+   "year": 1975
+  },
+  {
+   "pmid": "21980445",
+   "doi": "10.1371/journal.pone.0025398",
+   "title": "Safety, immunogenicity and dose ranging of a new Vi-CRM₁₉₇ conjugate vaccine against typhoid fever: randomized clinical testing in healthy adults.",
+   "year": 2011
+  },
+  {
+   "pmid": "17582564",
+   "doi": "10.1086/518141",
+   "title": "Ty21a live oral typhoid vaccine and prevention of paratyphoid fever caused by Salmonella enterica Serovar Paratyphi B.",
+   "year": 2007
+  },
+  {
+   "pmid": "15122049",
+   "doi": null,
+   "title": "Comparison of the immunogenicity and safety of two different brands of Salmonella typhi Vi capsular polysaccharide vaccine.",
+   "year": 2004
+  },
+  {
+   "pmid": "14196811",
+   "doi": null,
+   "title": "A CONTROLED FIELD TRIAL OF THE EFFECTIVENESS OF ACETONE-DRIED AND INACTIVATED AND HEAT-PHENOL-INACTIVATED TYPHOID VACCINES IN YUGOSLAVIA.",
+   "year": 1964
+  },
+  {
+   "pmid": "16098635",
+   "doi": "10.1016/j.vaccine.2005.06.035",
+   "title": "Efficacy of a locally produced, Chinese Vi polysaccharide typhoid fever vaccine during six years of follow-up.",
+   "year": 2005
+  },
+  {
+   "pmid": "54336",
+   "doi": "10.1128/iai.12.6.1290-1294.1975",
+   "title": "Vi antigen from Salmonella typhosa and immunity against typhoid fever. 11. Safety and antigenicity in humans.",
+   "year": 1975
+  },
+  {
+   "pmid": "4594320",
+   "doi": null,
+   "title": "Ineffectiveness of an oral killed typhoid vaccine in a field trial.",
+   "year": 1973
+  },
+  {
+   "pmid": "1976928",
+   "doi": "10.1016/0140-6736(90)92266-k",
+   "title": "Comparison of enteric-coated capsules and liquid formulation of Ty21a typhoid vaccine in randomised controlled field trial.",
+   "year": 1990
+  },
+  {
+   "pmid": "27533046",
+   "doi": "10.1371/journal.pntd.0004926",
+   "title": "Using a Human Challenge Model of Infection to Measure Vaccine Efficacy: A Randomised, Controlled Trial Comparing the Typhoid Vaccines M01ZH09 with Placebo and Ty21a.",
+   "year": 2016
+  },
+  {
+   "pmid": "782977",
+   "doi": null,
+   "title": "Controlled field trials of three different oral killed typhoid vaccines in India.",
+   "year": 1976
+  },
+  {
+   "pmid": "24290843",
+   "doi": "10.1016/s1473-3099(13)70241-x",
+   "title": "Immunogenicity and safety of the Vi-CRM197 conjugate vaccine against typhoid fever in adults, children, and infants in south and southeast Asia: results from two randomised, observer-blind, age de-escalation, phase 2 trials.",
+   "year": 2014
+  },
+  {
+   "pmid": "17984806",
+   "doi": "10.1097/inf.0b013e31812565bc",
+   "title": "Revaccination with locally-produced vi typhoid polysaccharide vaccine among chinese school-aged children: safety and immunogenicity findings.",
+   "year": 2007
+  },
+  {
+   "pmid": "10506405",
+   "doi": "10.1016/s0264-410x(99)00231-5",
+   "title": "Duration of efficacy of Ty21a, attenuated Salmonella typhi live oral vaccine.",
+   "year": 1999
+  },
+  {
+   "pmid": "16140433",
+   "doi": "10.1016/j.vaccine.2005.08.008",
+   "title": "Evaluation of Salmonella enterica serovar Typhi (Ty2 aroC-ssaV-) M01ZH09, with a defined mutation in the Salmonella pathogenicity island 2, as a live, oral typhoid vaccine in human volunteers.",
+   "year": 2006
+  },
+  {
+   "pmid": "19625715",
+   "doi": "10.1056/nejmoa0807521",
+   "title": "A cluster-randomized effectiveness trial of Vi typhoid vaccine in India.",
+   "year": 2009
+  },
+  {
+   "pmid": "7890391",
+   "doi": "10.1128/iai.63.4.1336-1339.1995",
+   "title": "Safety and immunogenicity of a live oral bivalent typhoid fever (Salmonella typhi Ty21a)-cholera (Vibrio cholerae CVD 103-HgR) vaccine in healthy adults.",
+   "year": 1995
+  },
+  {
+   "pmid": "25870324",
+   "doi": "10.1093/cid/civ295",
+   "title": "Safety and immunogenicity of a Vi polysaccharide-tetanus toxoid conjugate vaccine (Typbar-TCV) in healthy infants, children, and adults in typhoid endemic areas: a multicenter, 2-cohort, open-label, double-blind, randomized controlled phase 3 study.",
+   "year": 2015
+  },
+  {
+   "pmid": "17120972",
+   "doi": null,
+   "title": "The feasibility of a school-based VI polysaccharide vaccine mass immunization campaign in Hue City, central Vietnam: streamlining a typhoid fever preventive strategy.",
+   "year": 2006
+  },
+  {
+   "pmid": "7719181",
+   "doi": "10.1136/bmj.310.6984.908",
+   "title": "Safety and efficacy of combined meningococcal and typhoid vaccine.",
+   "year": 1995
+  },
+  {
+   "pmid": "22721899",
+   "doi": "10.1016/j.vaccine.2012.06.015",
+   "title": "Effectiveness of Vi capsular polysaccharide typhoid vaccine among children: a cluster randomized trial in Karachi, Pakistan.",
+   "year": 2012
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, testing set, Intervention",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Testing/Intervention/topics/CD001261",
+   "2019-TAR/Task2/Testing/Intervention/qrels/full.test.intervention.abs.2019.qrels",
+   "2019-TAR/Task2/Testing/Intervention/qrels/full.test.intervention.content.2019.qrels"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}

@@ -13,10 +13,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (  # noqa: E402
+import main
+from api.search import (
     OPENALEX_MAX_OPERATORS,
     OPENALEX_SPLIT_MAX_PARTS,
     URL_QUERY_MAX_ENCODED,
@@ -26,8 +26,7 @@ from api.search import (  # noqa: E402
     _split_boolean,
     _url_encoded_len,
 )
-from search_tables import ensure_search_tables  # noqa: E402
-from test_a_long_query_is_split_not_cut import _EmptySources, _Resp  # noqa: E402
+from test_a_long_query_is_split_not_cut import _EmptySources, _Resp
 
 #: Sixty exposures and a virus block: about 63 operators, short enough for one URL.
 _EXP = [f"exposure{i:02d}" for i in range(60)]
@@ -88,7 +87,6 @@ def picky(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     monkeypatch.setenv("CORE_API_KEY", "test-core-key")
     monkeypatch.setattr(R, "_run_semantic_rerank_inline", lambda *a, **k: 0)
     monkeypatch.setattr(R, "_run_cross_encoder_rerank", lambda *a, **k: {})
@@ -116,9 +114,6 @@ def picky(db_conn, monkeypatch):
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": SID})
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
         c.execute(text("DELETE FROM source_query_cache"))
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_a_query_that_fits_the_url_but_has_too_many_operators_is_split(picky):

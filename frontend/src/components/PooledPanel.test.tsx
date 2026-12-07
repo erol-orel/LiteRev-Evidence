@@ -52,7 +52,7 @@ describe("PooledPanel composition", () => {
     expect(screen.getByText(/3 papers, 2 left out as the composition of one sample/)).toBeInTheDocument();
     // The studies are named under the forest plot of the label.
     fireEvent.click(screen.getByText(/sex gender > male/));
-    expect(screen.getByText("Give the composition of their sample, not a group with its cases: Whitlow 2025, Charania 2025.")).toBeInTheDocument();
+    expect(screen.getByText("Give the composition of their sample, not a group with its cases: Whitlow 2025 [LR1], Charania 2025 [LR2].")).toBeInTheDocument();
   });
 
   it("says nothing of the kind where no row gives the composition of a sample", async () => {
@@ -159,7 +159,7 @@ describe("PooledPanel composition and diseases together", () => {
     expect(screen.getByText(new RegExp(`${P.excl.composition} 5\\.`))).toBeInTheDocument();
     // Opened, the label names the studies that split a sample and gives its spellings again.
     fireEvent.click(screen.getByText(/sex gender > male/));
-    expect(screen.getByText("Give the composition of their sample, not a group with its cases: Whitlow 2025, Charania 2025.")).toBeInTheDocument();
+    expect(screen.getByText("Give the composition of their sample, not a group with its cases: Whitlow 2025 [LR1], Charania 2025 [LR2].")).toBeInTheDocument();
     expect(screen.getAllByText("As written: HPAI H5N1 (2) · H5N1 (1)")).toHaveLength(2);
     // Opened, the comparison gives its own spellings under its forest plot.
     fireEvent.click(screen.getByText(/3 papers, 2 left out/));

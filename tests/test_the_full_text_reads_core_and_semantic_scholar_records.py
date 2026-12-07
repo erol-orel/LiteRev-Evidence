@@ -15,8 +15,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import pipeline as P  # noqa: E402
-from conftest import patch_app  # noqa: E402
+from api import pipeline as P
+from conftest import patch_app
 
 CORE_PDF = "https://core.ac.uk/download/144159216.pdf"
 TEXT = "Highly pathogenic avian influenza in poultry workers. " * 40
@@ -26,7 +26,7 @@ TEXT = "Highly pathogenic avian influenza in poultry workers. " * 40
 def calls(monkeypatch):
     seen: dict[str, list] = {"get": [], "pdf": []}
 
-    def fake_get(url, params=None, timeout=20, headers=None):
+    def fake_get(url, params=None, timeout=20, headers=None, **_kw):
         seen["get"].append((str(url), dict(params or {}), dict(headers or {})))
         return None
 
@@ -53,7 +53,7 @@ def _core_answers(monkeypatch, calls, answers):
     """CORE's API answering `answers` (the end of a URL -> its JSON body); everything else None."""
     monkeypatch.setenv("CORE_API_KEY", "core-test-key-0123456789")
 
-    def fake_get(url, params=None, timeout=20, headers=None):
+    def fake_get(url, params=None, timeout=20, headers=None, **_kw):
         calls["get"].append((str(url), dict(params or {}), dict(headers or {})))
         return next((_Answer(body) for end, body in answers.items() if str(url).endswith(end)), None)
     patch_app(monkeypatch, "_ft_get", fake_get)
@@ -125,4 +125,7 @@ def test_a_semantic_scholar_record_is_looked_up_by_its_own_paper_id(calls, monke
 
 
 def test_the_rows_to_download_carry_the_record_link():
-    assert "ld.url" in inspect.getsource(P.rows_without_fulltext)
+    # The columns are written once for every selection of the batch (with the title and the
+    # abstract a downloaded page is checked against, Cost PR C).
+    assert "FULLTEXT_ROW_COLUMNS" in inspect.getsource(P.rows_without_fulltext)
+    assert "ld.url" in P.FULLTEXT_ROW_COLUMNS

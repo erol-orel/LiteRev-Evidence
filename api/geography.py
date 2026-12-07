@@ -57,18 +57,11 @@ from typing import Any, NamedTuple
 from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import TwoLanguageError, app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
-from .schema_boot import _exec_ddl_isolated
 
-_GEO_DDL = ["""CREATE TABLE IF NOT EXISTS geo_nuts (
-            code TEXT PRIMARY KEY, level INTEGER NOT NULL, country TEXT NOT NULL, name TEXT NOT NULL,
-            alt_name TEXT, source TEXT NOT NULL DEFAULT 'eurostat')"""]
-try:
-    _exec_ddl_isolated(_GEO_DDL, "_ensure_geo_nuts")
-except Exception as _e:                                       # noqa: BLE001 - never blocks startup
-    logger.warning(f"_ensure_geo_nuts: {_e}")
+# `geo_nuts` is created at startup (schema_boot._ensure_geo_nuts).
 
 
 def fold(s: Any) -> str:
@@ -346,6 +339,26 @@ _LIST_WORDS = frozenset({"and", "or", "versus", "vs", "plus", "with", "between",
 #: A country's name that leaves its territories out: never the address of one.
 _MAINLAND = frozenset({"mainland china", "chinese mainland"})
 
+#: The names of two capital letters the tables give ("US", "UK", "HK", "NZ", "EU"): read only
+#: when the place writes them in capitals too. Folded, "US" is the word "us", and "data shared
+#: with us" or "most of us" resolved to the United States (audit A7-46). Each is marked before
+#: the fold, in the tables and in the place alike (`_key`), so its lower-case twin matches
+#: nothing; "U.S." and "USA" are other names and read as before.
+_CAPITALS_ONLY = frozenset(
+    n for names in ([n for _iso, name, alts in _COUNTRIES for n in (name, *alts)],
+                    [n for _parent, names in _COUNTED_IN.values() for n in names],
+                    [n for names in _SUBDIVISIONS.values() for n in names],
+                    _AREAS, _HOMONYMS, _NOT_PLACES)
+    for n in names if re.fullmatch(r"[A-Z]{2}", n))
+_CAPITALS_RE = re.compile(r"\b(" + "|".join(sorted(_CAPITALS_ONLY)) + r")\b")
+
+
+def _key(name: Any) -> str:
+    """A table's name, or a place, folded (`fold`) with its two-capital names marked
+    (`_CAPITALS_ONLY`): "US" folds to "us0caps", which "us" never does."""
+    return fold(_CAPITALS_RE.sub(r"\g<1>0caps", str(name or "")))
+
+
 #: folded name -> (kind, iso): kind is "country", "subdivision", "homonym" (see _HOMONYMS), "area"
 #: (no country) or "none" (not a place). Built once from the tables above.
 _LEXICON: dict[str, tuple[str, str | None]] = {}
@@ -355,7 +368,7 @@ _CLAIMED_TWICE: list[str] = []
 
 def _claim(names: Iterable[str], kind: str, iso: str | None, reserved: frozenset[str] = frozenset()) -> None:
     for n in names:
-        key = fold(n)
+        key = _key(n)
         if key in reserved:
             continue
         if _LEXICON.setdefault(key, (kind, iso)) != (kind, iso):
@@ -364,7 +377,7 @@ def _claim(names: Iterable[str], kind: str, iso: str | None, reserved: frozenset
 
 _claim(_NOT_PLACES, "none", None)
 _claim(_HOMONYMS, "homonym", None)
-_RESERVED = frozenset(fold(n) for n in (*_NOT_PLACES, *_HOMONYMS))
+_RESERVED = frozenset(_key(n) for n in (*_NOT_PLACES, *_HOMONYMS))
 for _iso, _name, _alts in _COUNTRIES:
     _claim((_name, *_alts), "country", _iso, _RESERVED)
 for _iso, (_parent, _names) in _COUNTED_IN.items():
@@ -372,7 +385,7 @@ for _iso, (_parent, _names) in _COUNTED_IN.items():
 for _iso, _names in _SUBDIVISIONS.items():
     _claim(_names, "subdivision", _iso)
 _claim(_AREAS, "area", None)
-_HOMONYM_ISO = {fold(n): isos for n, isos in _HOMONYMS.items()}
+_HOMONYM_ISO = {_key(n): isos for n, isos in _HOMONYMS.items()}
 _COUNTED_IN_ISO = {iso: parent for iso, (parent, _n) in _COUNTED_IN.items()}
 #: Every name of a country, folded -> ISO code.
 _NAME_TO_ISO = {name: iso for name, (kind, iso) in _LEXICON.items() if kind == "country"}
@@ -435,7 +448,7 @@ def _countries_named(folded: str, hint: str | None) -> tuple[set[str], frozenset
             h = h._replace(kind="country", iso=iso or default)
         taken.append(h)
     # "Hong Kong, China": the country after a territory is its address, unless a list says otherwise.
-    address = {k + 1 for k, (a, b) in enumerate(zip(taken, taken[1:]))
+    address = {k + 1 for k, (a, b) in enumerate(zip(taken, taken[1:], strict=False))
                if a.kind == b.kind == "country" and _ADDRESS_PARENT.get(a.iso) == b.iso
                and b.name not in _MAINLAND and _LIST_WORDS.isdisjoint(words[a.end:b.start])}
     return {h.iso for k, h in enumerate(taken) if h.kind in ("country", "subdivision") and k not in address}, area
@@ -604,7 +617,7 @@ UNRESOLVED_REASONS = ("no_place", "several_countries", "multi_country_area", "no
 #: and it fell into "no country", so the European count read as a floor without saying so.
 #: An area that straddles the edge of Europe (Mediterranean, Black Sea, Caucasus, Eurasia) is NOT
 #: here: it answers "cannot say", which is the honest answer, not "not Europe".
-_EUROPEAN_AREAS = frozenset(fold(n) for n in (
+_EUROPEAN_AREAS = frozenset(_key(n) for n in (
     "Europe", "European Union", "EU", "EEA", "European Economic Area",
     "Scandinavia", "Fennoscandia", "Baltic states", "Benelux", "British Isles",
     "Iberian Peninsula", "Wadden Sea", "North Sea",
@@ -637,7 +650,7 @@ def resolve_location(place: Any, article_country: Any = None, index: NutsIndex |
 def _resolve_place(place: Any, article_country: Any = None, index: NutsIndex | None = None) -> dict[str, Any]:
     """The place to a country and a NUTS code, before `resolve_location` reads Europe off it."""
     index = index or get_nuts_index()
-    folded = fold(place)
+    folded = _key(place)
     folded = "" if folded in _NO_PLACE else folded                 # "Not reported" states no place
     hint = str(article_country or "").strip().upper()[:2]
     hint = _COUNTED_IN_ISO.get(hint, hint)                         # Reunion (RE) is counted in France
@@ -696,11 +709,13 @@ def parse_nuts_csv(content: str) -> list[tuple[str, int, str, str, str | None]]:
     (NUTS_ID, LEVL_CODE, CNTR_CODE, NAME_LATN, NUTS_NAME), or from a plain `code,level,name`."""
     reader = csv.DictReader(io.StringIO(content.lstrip("﻿")))
     if not reader.fieldnames:
-        raise ValueError("the file has no header row")
+        raise TwoLanguageError("the file has no header row", "le fichier n'a pas de ligne d'en-tête")
     cols = {re.sub(r"[^a-z0-9]", "", f.lower()): f for f in reader.fieldnames}
     code_c = cols.get("nutsid") or cols.get("code")
     if not code_c or not (cols.get("nutsname") or cols.get("namelatn") or cols.get("name")):
-        raise ValueError("the file needs the columns NUTS_ID (or code) and NUTS_NAME (or NAME_LATN, or name)")
+        raise TwoLanguageError(
+            "the file needs the columns NUTS_ID (or code) and NUTS_NAME (or NAME_LATN, or name)",
+            "le fichier demande les colonnes NUTS_ID (ou code) et NUTS_NAME (ou NAME_LATN, ou name)")
     out = []
     for row in reader:
         code = (row.get(code_c) or "").strip().upper()
@@ -715,10 +730,12 @@ def parse_nuts_csv(content: str) -> list[tuple[str, int, str, str, str | None]]:
         if lc and (row.get(lc) or "").strip().isdigit():
             level = int(row[lc])
         if level not in (1, 2, 3) or level != len(code) - 2:
-            raise ValueError(f"{code}: level {level} does not match the code")
+            raise TwoLanguageError(f"{code}: level {level} does not match the code",
+                                   f"{code} : le niveau {level} ne correspond pas au code")
         out.append((code, level, iso_of_nuts0(code[:2]), name, alt))
     if not out:
-        raise ValueError("no NUTS 1, 2 or 3 row found in the file")
+        raise TwoLanguageError("no NUTS 1, 2 or 3 row found in the file",
+                               "aucune ligne NUTS 1, 2 ou 3 dans le fichier")
     return out
 
 

@@ -25,10 +25,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api import sources as S  # noqa: E402
+import main
+from api import sources as S
 
 # 23,000 records from 1950 to 2026, more each decade, as a real literature grows. Every
 # 25th record of a year (but the last) is also dated the next year: e-published in one,
@@ -146,7 +146,7 @@ def test_a_query_announcing_23000_is_read_whole_in_slices_under_the_ceiling():
     assert all(s["count"] <= 10_000 and s["kept"] == s["count"] and not s["capped"] for s in slices), slices
     # The slices cover every year once, oldest first, from an open past to an open future.
     assert slices[0]["from"] is None and slices[-1]["to"] is None
-    for a, b in zip(slices, slices[1:]):
+    for a, b in zip(slices, slices[1:], strict=False):
         assert a["to"] + 1 == b["from"], (a, b)
     # The sum of the slices counts the records that answer two years twice: it is NOT the
     # total, which stays the count of the whole query.
@@ -327,36 +327,13 @@ class _FakeFederation:
         return [str(p.get("term", "")) for p in self.esearch]
 
 
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-yearsplit-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the PubMed year split test",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 @pytest.fixture
-def federation(monkeypatch):
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: nothing to measure here")
+def federation(monkeypatch, engine):
     import requests as _real_requests
 
     from api import pipeline as P
     from api import relevance as R
 
-    main._ensure_user_scenarios_table()
     tag = str(int(time.time() * 1000))[-8:]
     state: dict = {}
 
@@ -370,7 +347,7 @@ def federation(monkeypatch):
         return fake
 
     monkeypatch.setenv("CORE_API_KEY", "")
-    monkeypatch.setattr(P, "_NCBI_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(S, "_NCBI_MIN_INTERVAL", 0.0)          # the efetch spaces its start in api/sources.py
     monkeypatch.setattr(P, "FETCH_RETRY_BACKOFF_S", (0.0, 0.0, 0.0))
     # The production value: LIVE_MAX_PER_SOURCE set very high to lift the standard cap (the
     # populate brings `max_results` down to it).
@@ -462,11 +439,14 @@ def test_every_slice_keeps_the_preprint_exclusion_and_long_terms_travel_by_post(
     terms = fake.terms()
     assert len(terms) > 3 and all(t.endswith("NOT preprint[pt]") for t in terms), terms
     # Each slice goes through `_ncbi_get`, which posts what does not fit in a URL.
-    from api import pipeline as P
     import inspect
-    src = inspect.getsource(P._run_user_scenario_populate)
+
+    from conftest import populate_source
+    src = populate_source()
     body = src[src.index("def _fetch_pubmed"):src.index("def _fetch_openalex")]
-    assert "pubmed_esearch_by_years(" in body and "_ncbi_get(" in body
+    # Through the esearch the live panel shares (`pubmed_esearch`, WP-32), handed `_ncbi_get`.
+    assert "pubmed_esearch_by_years(" in body and "pubmed_esearch(" in body and "ncbi_get=_ncbi_get" in body
+    assert "_ncbi_get" in inspect.getsource(S.pubmed_esearch)
 
 
 def test_the_scenario_years_reach_pubmed_and_bound_the_slices(federation):

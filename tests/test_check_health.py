@@ -5,8 +5,8 @@ healthy response passes; it is that each broken one is REJECTED, and rejected wi
 message someone reading a failed deploy log at 22:41 can act on.
 
 The case this exists for: the startup DDL fails open by design, so a database missing a
-table answers /health with `status: ok` while /user-scenarios, /gesica/scenarios and
-/corpus/fulltext-stats return 500. That is the fresh-database bug fixed in e060f3a, and a
+table answers /health with `status: ok` while /user-scenarios, the built-in list (since
+removed) and /corpus/fulltext-stats return 500. That is the fresh-database bug fixed in e060f3a, and a
 deploy onto it would have gone green on the old `grep '"status":"ok"'`.
 """
 import json
@@ -19,7 +19,7 @@ import pytest
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
-import check_health  # noqa: E402
+import check_health
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "scripts", "check_health.py")

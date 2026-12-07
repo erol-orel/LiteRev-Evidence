@@ -146,13 +146,30 @@ export function useResolvedTheme(): ResolvedTheme {
  * présentation (`stroke="..."`) n'accepte pas `var()`, donc les graphiques choisissent
  * leur valeur en JavaScript, à partir du thème appliqué.
  *
- * `ink` est le liseré d'une sélection, `edge` un lien entre deux noeuds, `noise` le groupe
- * des restes. Les couleurs des séries, elles, ne changent pas : ce sont des nuances
- * moyennes, lisibles sur fond sombre comme sur fond clair, et les changer casserait la
+ * `ink` est le premier plan d'un graphique : le liseré d'une sélection, le texte, les
+ * graduations et la série observée, à doser par `fillOpacity` ou `strokeOpacity` comme
+ * l'était le blanc écrit en dur dans les attributs, resté blanc sur le fond blanc du thème clair.
+ * `surface` est le fond d'une infobulle dessinée dans le SVG, `edge` un lien entre deux
+ * noeuds, `noise` le groupe des restes.
+ *
+ * `forecast` et `holdout` sont les deux traits pointillés de la prévision : le bleu ciel et
+ * l'ambre 400, à peine 2:1 sur fond blanc, passent à la nuance 600 en clair, celle que
+ * `bg-sky-400` et `bg-amber-400` y prennent aussi, donc la légende reste la même couleur que
+ * le trait. `highlight` est l'anneau ambre de « nouveau cette année ». `critical` est le trait
+ * du seuil critique d'une prévision (rose 600 en clair, 400 en sombre), `holdout` celui du seuil
+ * de tension.
+ *
+ * Les couleurs des séries catégorielles (clusters, types de concepts) ne changent pas : des
+ * nuances moyennes pleines, lisibles sur les deux fonds, et les changer casserait la
  * correspondance avec les légendes déjà publiées.
  */
 export function chartColors(theme: ResolvedTheme) {
   return theme === "light"
-    ? { ink: "#0b1a12", edge: "#2d7a52", noise: "#64748b" }
-    : { ink: "#ffffff", edge: "#9be7c4", noise: "#94a3b8" };
+    ? { ink: "#0b1a12", surface: "#ffffff", edge: "#2d7a52", noise: "#64748b",
+        forecast: "#0284c7", holdout: "#d97706", highlight: "#d97706", critical: "#e11d48" }
+    : { ink: "#ffffff", surface: "#070f0a", edge: "#9be7c4", noise: "#94a3b8",
+        forecast: "#38bdf8", holdout: "#fbbf24", highlight: "#fbbf24", critical: "#fb7185" };
 }
+
+/** The type of what `chartColors` returns, for a helper that takes it. */
+export type ChartColors = ReturnType<typeof chartColors>;

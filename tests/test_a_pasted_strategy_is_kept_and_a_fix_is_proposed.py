@@ -30,13 +30,11 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import search as S  # noqa: E402
-
-KEY = {"X-API-Key": "test-write-key"}
-
+import main
+from api import search as S
+from conftest import WRITE_HEADERS as KEY
 
 def _long_strategy(target: int = 5000) -> str:
     """A PubMed strategy in the shape reviewers write: three concept groups, each a long OR
@@ -248,6 +246,12 @@ def test_without_the_model_an_unbalanced_strategy_is_still_flagged(monkeypatch):
     ('« avian influenza » AND poultry', ["typographic_quotes"], '"avian influenza" AND poultry'),
     ('"influenza A(H5N1" AND poultry', [], None),        # a parenthesis inside a phrase is a character
     ('(h5n1[tiab] OR "bird flu"[tiab]) AND poultry[Mesh]', [], None),
+    # Embase's single-quoted phrases, and a quote left alone at the edge of a word
+    ("'Monkey Pox*'[tiab] OR Mpox[tiab]", ["single_quotes"], '"Monkey Pox*"[tiab] OR Mpox[tiab]'),
+    ("(Monkeypox' [mh] OR 'Mpox' [tiab])", ["single_quotes", "unpaired_single_quote"],
+     '(Monkeypox [mh] OR "Mpox" [tiab])'),
+    ("Men's health AND 'Women's Health'[tiab]", ["single_quotes"], 'Men\'s health AND "Women\'s Health"[tiab]'),
+    ("Men's health AND women's health", [], None),         # apostrophes inside words are letters
 ])
 def test_the_check_without_a_model(query, kinds, fixed):
     out = S._boolean_syntax_check(query)
@@ -256,13 +260,14 @@ def test_the_check_without_a_model(query, kinds, fixed):
 
 
 def test_the_check_reads_the_parentheses_as_the_search_does():
-    """An extra closing parenthesis stops the search's parser: what follows is IGNORED. That
-    is why it must be flagged even when the model misses it."""
-    ast = S._parse_boolean_ast(S._tokenize_boolean("(a OR b)) AND c"))
-    assert ast == ("or", [("term", "a"), ("term", "b")])       # c is gone
+    """An extra closing parenthesis used to stop the search's parser, and what followed was
+    ignored ("c is gone"). It now closes a group opened at the head of the query: nothing
+    is lost, and the proposed fix reads exactly as the search reads the query as typed. It
+    is still flagged, so the reviewer checks the grouping."""
+    expected = ("and", [("or", [("term", "a"), ("term", "b")]), ("term", "c")])
+    assert S._parse_boolean_ast(S._tokenize_boolean("(a OR b)) AND c")) == expected
     fixed = S._boolean_syntax_check("(a OR b)) AND c")["fixed"]
-    assert S._parse_boolean_ast(S._tokenize_boolean(fixed)) == ("and", [("or", [("term", "a"), ("term", "b")]),
-                                                                        ("term", "c")])
+    assert S._parse_boolean_ast(S._tokenize_boolean(fixed)) == expected
 
 
 def test_a_strategy_is_cached_under_its_exact_text_and_a_long_one_under_its_digest():
@@ -275,7 +280,6 @@ def test_a_strategy_is_cached_under_its_exact_text_and_a_long_one_under_its_dige
 
 
 def test_a_scenario_never_stores_a_pending_proposal(db_conn):
-    main._ensure_user_scenarios_table()
     strategy = {"general": "(a OR b) AND c", "pubmed": "(a OR b) AND c", "entered_query": "(a OR b) AND c",
                 "input_kind": "boolean", "proposed_query": "(a OR b) AND (c)",
                 "proposal_reason": "x", "proposal_reasons": {"en": "x", "fr": "x"},

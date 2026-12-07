@@ -227,7 +227,10 @@ def main() -> int:
         import urllib.request
 
         def get(path: str):
-            req = urllib.request.Request(args.base.rstrip("/") + path, headers={"Accept": "application/json"})
+            # Every route needs a key since 31 October 2026 (api/core.py, `access_refusal`).
+            key = os.environ.get("LITEREV_API_KEY") or os.environ.get("WRITE_API_KEY") or ""
+            req = urllib.request.Request(args.base.rstrip("/") + path,
+                                         headers={"Accept": "application/json", **({"X-API-Key": key} if key else {})})
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
                     return r.status, json.loads(r.read().decode("utf-8") or "null")
@@ -237,7 +240,7 @@ def main() -> int:
         sys.path.insert(0, ROOT)
         os.environ.setdefault("OPENAI_API_KEY", "")
         os.environ.setdefault("ANTHROPIC_API_KEY", "")
-        import main as app_main                            # noqa: E402
+        import main as app_main
         from fastapi.testclient import TestClient
         client = TestClient(app_main.app)
 

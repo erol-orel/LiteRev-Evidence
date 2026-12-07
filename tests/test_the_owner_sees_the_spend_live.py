@@ -25,16 +25,16 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import admin as AD  # noqa: E402
-from api import core as C  # noqa: E402
-from api import extraction as EX  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import llm_usage
+import main
+from api import admin as AD
+from api import core as C
+from api import extraction as EX
+from api import pipeline as P
+from api import scenarios as SC
+from api import schema_boot as SB
+from conftest import app_client as _client
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = secrets.token_hex(32)
@@ -51,10 +51,6 @@ def admin_key(monkeypatch):
     yield KEY
     C.admin_failures.clear()
     AD.bust_monitor_cache()
-
-
-def _client() -> TestClient:
-    return TestClient(main.app)
 
 
 # ── The key ──────────────────────────────────────────────────────────────────
@@ -440,7 +436,7 @@ def _insert(conn, purpose, model, prompt, completion, ts_sql, *params):
                                                                prompt + completion))
 
 
-def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
+def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows, day_started_two_hours_ago):
     conn = usage_rows
     day_start = llm_usage.budget_day_start()
     # A: three minutes ago, a million input tokens of gpt-5.6-luna: $0.20 (last 5, 15, 60 min).
@@ -486,7 +482,7 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
 
 
 def test_the_bar_and_the_projection_read_the_chat_spend_and_the_embeddings_are_shown_apart(
-        admin_key, usage_rows, monkeypatch):
+        admin_key, usage_rows, monkeypatch, day_started_two_hours_ago):
     """The owner's decision of 29 October 2026: the ceiling counts the chat models only. The bar
     compares the chat spend with the ceiling, the projection follows the chat rate, and the
     day's embeddings are reported beside it, never capped; the last quarter of an hour and the
@@ -531,7 +527,8 @@ def test_the_bar_and_the_projection_read_the_chat_spend_and_the_embeddings_are_s
     assert body["pauses"]["ceiling_refusing"] is False and body["pauses"]["calls_allowed"] is True
 
 
-def test_the_embeddings_are_not_said_to_go_through_while_a_pause_holds_them(admin_key, usage_rows, monkeypatch):
+def test_the_embeddings_are_not_said_to_go_through_while_a_pause_holds_them(
+        admin_key, usage_rows, monkeypatch, day_started_two_hours_ago):
     """The ceiling refusing chat ($10.50 of $10) beside a pause that holds the embedding writers:
     the panel said "the embeddings go through" because `embeddings_allowed` read the switch and
     the brake alone. A pause of the embedding role (a 404 on EMBEDDING_MODEL) or the common one
@@ -578,7 +575,7 @@ def test_the_ceilings_pause_shows_as_the_chat_roles_and_the_panel_lifts_it(admin
     assert C._openai_role_pauses() == {}
 
 
-def test_the_by_purpose_list_keeps_the_dozen_dearest(admin_key, usage_rows):
+def test_the_by_purpose_list_keeps_the_dozen_dearest(admin_key, usage_rows, day_started_two_hours_ago):
     for i in range(15):
         _insert(usage_rows, f"p{i:02d}:chat", "gpt-5.6-luna", 0, (i + 1) * 10_000, "now() - interval '1 minute'")
     body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
@@ -604,7 +601,6 @@ def test_the_payload_is_cached_a_few_seconds(admin_key, monkeypatch):
 
 @pytest.fixture()
 def a_scenario(db_conn):
-    main._ensure_user_scenarios_table()                     # idempotent: the columns read below too
     SC._ensure_pipeline_done_at()
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -693,8 +689,8 @@ def test_the_paid_work_after_a_search_appears_in_processes(admin_key, a_scenario
     monkeypatch.setattr(R, "_run_cross_encoder_rerank",
                         lambda s, q, only_missing=False, progress=None: _phase() or {"scored": 0})
     monkeypatch.setattr(S, "_launch_full_pipeline", lambda s, lang=None: _phase() or "started")
-    monkeypatch.setattr(P, "_run_clustering_background", lambda s, force, lang: _phase())
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: _phase())
+    monkeypatch.setattr(P, "_run_clustering_background", lambda s, lang: _phase())
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s, **_k: _phase())
     P._post_search_background("usr-admin-post-search", "q", "en", follow_with_pipeline=True)
     assert seen == ["rerank", "auto_pipeline", "clustering", "knowledge_graph"]
     assert "usr-admin-post-search" not in P._POST_SEARCH_JOBS
@@ -775,8 +771,9 @@ def test_the_background_worker_keeps_a_state_record_the_monitor_reads(admin_key,
         with SB._WORKER_STATE_LOCK:
             SB._WORKER_STATE.clear()
             SB._WORKER_STATE.update(saved)
-    # The worker itself writes it: each phase, then the cycle's summary and its pause.
-    src = inspect.getsource(SB.startup_event)
+    # The worker itself writes it: each phase, then the cycle's summary and its pause. Its
+    # cycle and its loop live beside the startup since WP-17 (`_enrichment_cycle`).
+    src = inspect.getsource(SB._enrichment_cycle) + inspect.getsource(SB._background_enrichment_worker)
     for phase in ("relaunch", "abstract_backfill", "embedding", "pico", "sleeping", "no_openai_key"):
         assert f'phase="{phase}"' in src, phase
     # Its pause: the common one, else either role it calls (embeddings, the PICO's "bulk").
@@ -802,7 +799,8 @@ def test_the_deploy_writes_the_admin_key_like_the_other_keys_of_the_environment(
     assert 'echo "$target: read from ${n#*_}"' in pick
     # Sent and written by the same two loops as the source keys.
     loops = re.findall(r"for name in ([A-Z_ ]+); do", step)
-    assert loops[:2] == ["SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY"] * 2, loops
+    assert loops[:2] == ["SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY "
+                         "CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS"] * 2, loops
     # What the step echoes names keys, never their values.
     for said in re.findall(r'echo "([^"]*)"', step):
         assert "${!" not in said and "$ADMIN_API_KEY" not in said and "A1_ADMIN" not in said, said

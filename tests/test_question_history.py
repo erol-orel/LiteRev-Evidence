@@ -12,7 +12,6 @@ import json
 import zipfile
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
 
 from api.questions import (
     describe_scope,
@@ -189,7 +188,6 @@ def test_the_pdf_is_a_real_pdf():
 
 # ── contre une vraie base ────────────────────────────────────────────────────
 def _seed(db_conn):
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "
@@ -262,12 +260,50 @@ def test_a_proposal_only_becomes_the_scenarios_when_a_reviewer_accepts_it(db_con
         # Rien n'a bougé tant que personne n'a décidé.
         assert main._current_parameters(SID)["r0"]["value"] == 2.1
 
-        main.decide_proposal(SID, saved["id"],
-                             main.ProposalDecision(key="r0", decision="accepted"))
+        decided = main.decide_proposal(SID, saved["id"],
+                                       main.ProposalDecision(key="r0", decision="accepted"))
         now = main._current_parameters(SID)["r0"]
         assert now["value"] == 3.6
         # La provenance accompagne la valeur, sinon ce n'est qu'un nombre.
         assert now["source"] == "assistant_answer" and now["question_id"] == saved["id"]
+        # Et qui l'a adoptée (WP-39) : la clé maîtresse ici, sans contrôle d'accès.
+        assert now["adopted_by"] == "master" and decided["proposals"][0]["decided_by"] == "master"
+    finally:
+        _cleanup(db_conn)
+
+
+def test_an_accepted_interval_reaches_the_projection_and_stales_its_cache(db_conn):
+    """A7-33: the acceptance reads and writes the spec in one locked transaction, writes
+    the interval under the names the SEIR reads (`ci_low`, `ci_high`), and drops the
+    cached projection, which was computed on the old value."""
+    import inspect
+    src = inspect.getsource(main.decide_proposal)
+    assert "FOR UPDATE" in src, "the spec is read and rewritten without a row lock"
+    _seed(db_conn)
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute("""INSERT INTO scenario_settings (scenario_id, variables_json,
+                               seir_projection_json, seir_projection_generated_at)
+                           VALUES (%s, %s, '{"applicable": true}', NOW())""",
+                        (SID, json.dumps({"model_spec": {
+                            "version": 4, "features": [{"machine_name": "kept"}],
+                            "epidemic_parameters": {"applicable": True, "disease": "flu",
+                                                    "params": {"r0": {"value": 2.1}}}}})))
+        saved = main.save_scenario_question(SID, main.QuestionIn(
+            question="R0?", answer="R0 was estimated at 3.6 (95% CI 3.1 to 4.2)."))
+        proposal = saved["proposals"][0]
+        assert proposal["key"] == "r0"
+        main.decide_proposal(SID, saved["id"],
+                             main.ProposalDecision(key="r0", decision="accepted"))
+        now = main._current_parameters(SID)["r0"]
+        assert now["value"] == proposal["value"]
+        assert (now.get("ci_low"), now.get("ci_high")) == (now.get("low"), now.get("high"))
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT seir_projection_json, variables_json FROM scenario_settings"
+                        " WHERE scenario_id = %s", (SID,))
+            cached, blob = cur.fetchone()
+        assert cached is None, "the projection computed on the old R0 was still served"
+        assert blob["model_spec"]["version"] == 4 and blob["model_spec"]["features"] == [{"machine_name": "kept"}]
     finally:
         _cleanup(db_conn)
 

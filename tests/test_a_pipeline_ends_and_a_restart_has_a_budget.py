@@ -16,10 +16,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+from api import pipeline as P
+from api import scenarios as SC
+from api import schema_boot as SB
 
 SID = "usr-wp06-ends"
 
@@ -48,21 +47,7 @@ class _SyncThread(_NoThread):
 @pytest.fixture()
 def scenario(db_conn):
     """A user scenario row with a query, the tables the pipeline reads, no corpus."""
-    from conftest import ensure_document_columns
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_restarts INTEGER DEFAULT 0")
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        ensure_document_columns(cur)
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP")
-        cur.execute("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -115,6 +100,17 @@ def test_a_populate_that_raised_reads_error_in_the_database(scenario, monkeypatc
     # The sections before the final assembly each swallow their own errors with a warning;
     # the fatal handler covers the assembly, and the dedup is its first call.
     monkeypatch.setattr(P, "_dedup_scenario_links", _boom)
+    # No source is reached: every one fails at once, as offline. The search went out to the
+    # eleven live databases and waited for each to answer or time out, six minutes of a run
+    # for a test about what happens after them.
+    import requests
+
+    def _offline(*a, **k):
+        raise requests.ConnectionError("offline in the tests")
+    monkeypatch.setattr(requests, "get", _offline)
+    monkeypatch.setattr(requests, "post", _offline)
+    monkeypatch.setattr(P, "_ncbi_get", _offline)
+    monkeypatch.setattr(P, "FETCH_RETRY_BACKOFF_S", (0.0, 0.0, 0.0))
     # A search alone, as the launcher leaves it: the row says the search runs, no pipeline.
     with scenario.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', populate_status = 'running' "
@@ -170,6 +166,40 @@ def test_a_first_restart_relaunches_and_counts(scenario, monkeypatch):
     status, restarts = _row(scenario, "pipeline_status, pipeline_restarts")
     assert status == "running" and restarts == 1
     assert SC._user_scenario_pipeline_jobs[SID]["auto_restarted"] is True
+
+
+def test_a_relaunched_pipeline_still_says_it_was_relaunched_once_it_runs(scenario, monkeypatch):
+    """A1-16: the pipeline replaced the launcher's job dict whole at its first step, and the
+    `auto_restarted` and `restarts` the startup wrote there were gone before anyone read them.
+    The entry is now completed, never replaced: the run keeps them, and the launcher's start."""
+    monkeypatch.setattr(P, "_run_user_scenario_populate", lambda *a, **k: 0)
+    ran: list = []
+
+    def _run_now(oid, query, filters, lang, resume=None, delay_s=0.0):
+        ran.append(oid)
+        P._run_user_scenario_full_pipeline(oid, query, filters, lang=lang, resume=resume)
+    monkeypatch.setattr(SB, "_start_pipeline_thread", _run_now)
+    monkeypatch.setattr(SB, "_start_populate_job", lambda *a, **k: None)
+    with scenario.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'running', pipeline_restarts = 0 WHERE id = %s", (SID,))
+    SB._relaunch_orphans(only=SID)
+    assert ran == [SID]
+    job = SC._user_scenario_pipeline_jobs[SID]
+    assert job["overall_status"] == "done", job
+    assert job["auto_restarted"] is True and job["restarts"] == 1
+    assert job["started_at"] <= job["heartbeat"]
+
+
+def test_a_finished_runs_entry_is_not_carried_into_the_next_run(scenario, monkeypatch):
+    """Completed only when it is the launcher's entry of THIS run: a finished run's message,
+    error or waiting marks are not carried into a run started without a launcher."""
+    monkeypatch.setattr(P, "_run_user_scenario_populate", lambda *a, **k: 0)
+    SC._user_scenario_pipeline_jobs[SID] = {"overall_status": "error", "error": "the run before",
+                                            "waiting_threshold": True, "started_at": 1.0}
+    P._run_user_scenario_full_pipeline(SID, "nothing matches this", {})
+    job = SC._user_scenario_pipeline_jobs[SID]
+    assert job["overall_status"] == "done"
+    assert "error" not in job and "waiting_threshold" not in job and job["started_at"] > 1.0
 
 
 def test_a_pipeline_that_ends_resets_the_budget(scenario, monkeypatch):
@@ -293,7 +323,6 @@ def test_the_extraction_marks_its_start_and_its_end(scenario, monkeypatch):
 
 def test_a_training_opens_its_run_at_running_and_a_restart_marks_it_interrupted(scenario):
     from api import model_training as MT
-    MT._ensure_model_run_table()
     run_id = MT._open_model_run(SID, None)
     with scenario.cursor() as cur:
         cur.execute("SELECT status, is_active FROM scenario_model_run WHERE id = %s", (run_id,))

@@ -1,8 +1,24 @@
 # GESICA - Base Scientifique Complète par Scénario
 
+> **Document historique (7 novembre 2026).** Les scénarios intégrés que ce document décrit
+> (le catalogue GESICA : `user_scenarios.is_system`, le dossier `fld-gesica-main`, les routes
+> `/gesica/...` et les préréglages de la revue vivante) ont été retirés du code le 7 novembre
+> 2026 ; la production n'en avait plus aucun. Tout scénario est désormais un scénario
+> utilisateur. Le document est conservé comme trace ; l'application telle qu'elle est se lit
+> dans `docs/ARCHITECTURE.md`.
+
 **Version :** 1.0 - 31 mai 2026
 **Auteur :** LiteRev-Evidence (génération automatique)  
 **Objectif :** Pour chaque scénario GESICA, définir les queries d'exhaustivité, les données disponibles, les algorithmes optimaux, les outcomes clés et la feuille de route d'implémentation.
+
+> **Statut (4 novembre 2026) : document de conception.** Les algorithmes, les données et les
+> feuilles de route ci-dessous sont des propositions tirées de la littérature, pas l'état de
+> l'application : aucun de ces modèles n'est entraîné d'office, et les sources opérationnelles
+> nommées (SAMU, registres, OSRM...) ne sont pas câblées. Les requêtes que la revue vivante
+> lançait pour ces scénarios étaient les préréglages de `living_review_scheduler.py`, retirés
+> avec eux ; ce que fait
+> l'application est décrit dans `docs/ARCHITECTURE.md`, et les sources réellement interrogées,
+> avec leurs limites, dans `docs/SOURCE_LIMITS.md`.
 
 ---
 

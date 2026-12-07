@@ -1,4 +1,5 @@
-import type { ExtractionArticle } from "./api";
+import type { ExtractionArticle, ExtractionStatus } from "./api";
+import { matchesArticleRef } from "./articleId";
 
 /** What a paper can report on, in the order the screen shows it. Same keys as the API. */
 export const COVERAGE_KEYS = [
@@ -15,7 +16,7 @@ export function share(n: number, d: number): number {
   return Math.max(0, Math.min(100, Math.round((n / d) * 100)));
 }
 
-export type ExtractionFilter = "all" | "extracted" | "pending" | "quote_missing" | "to_review" | "conflict";
+export type ExtractionFilter = "all" | "extracted" | "pending" | "failed" | "quote_missing" | "to_review" | "conflict";
 export type ItemMode = "reports" | "missing";
 export type ExtractionSort = "year" | "rows" | "quotes";
 
@@ -38,10 +39,13 @@ export function filterArticles(articles: ExtractionArticle[], v: ExtractionView)
   return articles.filter((a) => {
     if (v.filter === "extracted" && !a.has_extraction) return false;
     if (v.filter === "pending" && a.has_extraction) return false;
+    // Failed: its last call failed (a reason is recorded), whether it has attempts left or not.
+    if (v.filter === "failed" && !a.error_kind) return false;
     if (v.filter === "quote_missing" && quotesToCheck(a) === 0) return false;
     if (v.filter === "to_review" && !(a.has_extraction && a.n_observations > (a.n_reviewed ?? 0))) return false;
     if (v.filter === "conflict" && !((a.n_conflict ?? 0) > 0)) return false;
-    if (q && !(a.title || "").toLowerCase().includes(q)) return false;
+    // A title, or the article's ID as the chips and the exports write it (`LR123`).
+    if (q && !(a.title || "").toLowerCase().includes(q) && !matchesArticleRef(q, a.id)) return false;
     if (v.item) {
       if (!a.has_extraction || !a.coverage) return false;
       const reports = a.coverage[v.item] === true;
@@ -85,4 +89,20 @@ export function editIsValid(f: { value: string; n_cases: string; pop_risk: strin
   const p = editPayload(f);
   return f.covariate.trim().length > 0
     && (["value", "n_cases", "pop_risk"] as const).every((k) => p[k] === null || Number.isFinite(p[k] as number));
+}
+
+/** What the article list shows of a run's progress: the papers extracted and the papers the run
+ *  has read (a re-read changes a row without changing the first). The list is fetched again only
+ *  when this moved: it is every relevant article, in pages of 5,000 (audit A9-21). */
+export function listProgressKey(st: Pick<ExtractionStatus, "n_extracted" | "job">): string {
+  return `${st.n_extracted}:${st.job?.done ?? 0}:${st.job?.failed ?? 0}`;
+}
+
+/** Whether a poll of a running extraction refetches the article list and the digest: always once
+ *  the run has ended; while it runs, at most every `every`-th tick (as before), and only when the
+ *  progress moved since the list was last fetched. */
+export function shouldReloadList(lastKey: string | null, st: Pick<ExtractionStatus, "n_extracted" | "job" | "running">,
+                                 tick: number, every = 3): boolean {
+  if (!st.running) return true;
+  return tick % every === 0 && listProgressKey(st) !== lastKey;
 }

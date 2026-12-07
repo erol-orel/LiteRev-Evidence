@@ -16,19 +16,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.sources import _live_dedup_key  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api.sources import _live_dedup_key
+from conftest import patch_app, WRITE_HEADERS
 
 
 @pytest.fixture()
 def tables(db_conn):
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     yield db_conn
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_live_panel_merges_only_long_titles_or_equal_dois():
@@ -93,7 +88,7 @@ def test_the_facet_preview_says_when_its_match_was_capped(tables, monkeypatch):
                         "2024, 'crossref', 'literev', false)", (doc_id, f"Quollpox report {doc_id}"))
     try:
         body = TestClient(main.app).post(
-            "/search-facets", headers={"X-API-Key": "test-write-key"},
+            "/search-facets", headers=WRITE_HEADERS,
             json={"sub_queries": [{"kind": "boolean", "text": "quollpox"},
                                   {"kind": "boolean", "text": "quollpox AND wild", "op": "or"}],
                   "combinator": "union"}).json()
@@ -103,13 +98,14 @@ def test_the_facet_preview_says_when_its_match_was_capped(tables, monkeypatch):
             cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9895 AND 9899")
 
 
-def test_the_federation_budget_defaults_to_ten_minutes():
+def test_the_federation_budget_defaults_to_ten_minutes(monkeypatch):
     from api import core
-    src = inspect.getsource(core)
-    assert 'os.getenv("POPULATE_FEDERATION_BUDGET", "600")' in src
-    assert "POPULATE_FEDERATION_BUDGET = 600.0" in src
     if os.getenv("POPULATE_FEDERATION_BUDGET") is None:
         assert core.POPULATE_FEDERATION_BUDGET == 600.0
+    assert 'POPULATE_FEDERATION_BUDGET = _env_float("POPULATE_FEDERATION_BUDGET", 600.0)' \
+        in inspect.getsource(core)
+    monkeypatch.delenv("POPULATE_FEDERATION_BUDGET", raising=False)
+    assert core._env_float("POPULATE_FEDERATION_BUDGET", 600.0) == 600.0
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = open(os.path.join(root, ".env.example"), encoding="utf-8").read()
     assert "POPULATE_FEDERATION_BUDGET=600" in env and "POPULATE_FEDERATION_BUDGET=180" not in env

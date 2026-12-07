@@ -14,7 +14,6 @@ Ce fichier épingle aussi le défaut que cette recherche de contrôle a mis au j
 `per_page` au lieu de `per-page` dans l'appel OpenAlex du populate, seul des trois appels
 du dépôt à l'écrire ainsi, et justement celui qui construit le corpus.
 """
-import inspect
 import pathlib
 import re
 
@@ -22,11 +21,13 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.pipeline import _run_user_scenario_populate  # noqa: E402
-from api.search import _prisma_identification_figures  # noqa: E402
+from api.search import _prisma_identification_figures
+from conftest import populate_source
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = inspect.getsource(_run_user_scenario_populate)
+# La recherche et sa fédération (`FederationRun`, les fetchers : du module depuis WP-38).
+SRC = populate_source()
 
 
 # ── La raison voyage ─────────────────────────────────────────────────────────
@@ -34,31 +35,31 @@ SRC = inspect.getsource(_run_user_scenario_populate)
 def test_every_source_failure_passes_its_reason():
     """Douze `except` marquent une source en échec (treize avant que le fetcher natif
     bioRxiv/medRxiv quitte la fédération) ; aucun ne doit le faire en silence."""
-    bare = SRC.count("_mark_source_error()")
+    bare = SRC.count("mark_source_error()")
     assert bare == 0, (
         f"{bare} site(s) marquent encore un échec sans sa raison ; la carte PRISMA dira "
         "« échec » sans dire de quoi")
-    with_reason = len(re.findall(r"_mark_source_error\(_e[_a-z]*\)", SRC))
+    with_reason = len(re.findall(r"run\.mark_source_error\(_e[_a-z]*\)", SRC))
     assert with_reason >= 12, (
         f"seulement {with_reason} sites passent la raison, 12 attendus")
 
 
 def test_the_reasons_are_kept_by_source_not_counted():
     """Un ensemble ne retient pas de raison : il fallait un dictionnaire."""
-    assert "_fetcher_errors: dict[str, str] = {}" in SRC, (
+    assert "self.fetcher_errors: dict[str, str] = {}" in SRC, (
         "_fetcher_errors est encore un ensemble, qui ne peut porter aucune raison")
-    assert "_fetcher_errors.add(" not in SRC
+    assert "fetcher_errors.add(" not in SRC
     # La future en échec, dans la boucle as_completed, porte aussi sa raison, sans clé :
     # une erreur de requests cite son URL, et celle d'OpenAlex porte sa clé (`redact_keys`).
     assert "_fetcher_errors[_fname] = redact_keys(_fe)[:200]" in SRC
 
 
 def test_a_second_failure_on_the_same_source_does_not_erase_the_first_reason():
-    """`_mark_source_error()` sans argument existe encore pour les appels internes :
+    """`mark_source_error()` sans argument existe encore pour les appels internes :
     il ne doit pas remplacer une raison déjà connue par une chaîne vide."""
-    _i = SRC.index("def _mark_source_error")
+    _i = SRC.index("def mark_source_error")
     body = SRC[_i:_i + 1000]
-    assert "_fetcher_errors.get(_f)" in body, (
+    assert "self.fetcher_errors.get(_f)" in body, (
         "un marquage sans raison écrase la raison déjà enregistrée")
 
 
@@ -98,7 +99,7 @@ def test_the_reason_is_bounded():
 # ── La carte l'affiche, et le rapport peut le recopier ───────────────────────
 
 def test_the_card_shows_the_reason_in_the_tooltip_and_in_the_text():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert page.count("source_error_reasons") >= 2, (
         "la raison doit être à la fois dans l'infobulle et dans le paragraphe : une "
         "infobulle ne se recopie pas dans un rapport")

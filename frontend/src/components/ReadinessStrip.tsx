@@ -1,10 +1,17 @@
 import React from "react";
 import { AlertTriangle, Check, Clock, HelpCircle, Loader2, Minus, RefreshCw } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
+import { formatDate } from "../lib/formatDate";
 import {
-  fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
+  errorText, fetchRebuildStatus, fetchScenarioOutputs, rebuildScenarioOutputs,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
+import { outputsShown, useCrossEncoderOn } from "../lib/crossEncoder";
+import { pollJob, type PollHandle } from "../lib/poll";
+import { CostHint, type CostPart } from "./CostHint";
+
+const REBUILD_POLL_MS = 4000;
 
 /** Ce que ce scénario devrait contenir, et ce qu'il contient.
  *
@@ -15,7 +22,7 @@ import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
  *  partenaires, ce qui est le détecteur le plus cher qui soit.
  *
  *  Une pastille par résultat, son état, et pour une couverture le nombre d'articles sur
- *  le nombre attendu. Lecture seule : rien n'est lancé d'ici, et ce qui manque est chiffré
+ *  le nombre attendu. L'ouvrir ne lance rien (seuls ses boutons « Refaire » le font), et ce qui manque est chiffré
  *  par classe (gratuit, un appel, un appel PAR ARTICLE) pour que la décision de dépenser
  *  soit prise en connaissance de cause. */
 export function ReadinessStrip({ scenarioId, onGoTo }: {
@@ -25,20 +32,30 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
 }) {
   const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.readiness.${k}`);
+  const crossEncoderOn = useCrossEncoderOn();
+  // A rebuild writes: a user key on its own scenario, the master key; never a read-only key.
+  const keyed = useCanWrite();
   const [data, setData] = React.useState<ScenarioOutputs | null>(null);
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [note, setNote] = React.useState<string | null>(null);
+  // The rebuild being followed: it stops with the strip.
+  const follow = React.useRef<PollHandle<unknown> | null>(null);
+  React.useEffect(() => () => follow.current?.cancel(), []);
 
   const load = React.useCallback(() => (
     fetchScenarioOutputs(scenarioId, currentLang()).then(setData).catch(() => {})
   ), [scenarioId]);
 
+  // The scenario whose strip is on screen. Another scenario's strip goes at once; a change of
+  // language reads the strip again behind the one on screen, which no longer disappears and
+  // comes back (WP-26, audit A8-11).
+  const shownFor = React.useRef<string | null>(null);
   React.useEffect(() => {
     let alive = true;
-    setData(null);
+    if (shownFor.current !== scenarioId) setData(null);
     fetchScenarioOutputs(scenarioId, currentLang())
-      .then((d) => { if (alive) setData(d); })
+      .then((d) => { if (alive) { setData(d); shownFor.current = scenarioId; } })
       .catch(() => {});
     return () => { alive = false; };
   }, [scenarioId, lang]);
@@ -57,22 +74,32 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
       }
       setNote(T("rebuild.started").replace("{n}", String((out.started || []).length)));
       // On suit le travail, puis on relit l'état DEPUIS LA BASE : c'est elle qui dit ce
-      // qui existe, et non le message de celui qui vient de le lancer.
-      for (let i = 0; i < 120; i++) {
-        await new Promise((r) => setTimeout(r, 4000));
-        const st = await fetchRebuildStatus(scenarioId).catch(() => null);
-        if (!st || st.status !== "running") {
-          const failed = Object.entries(st?.steps || {})
-            .filter(([, v]) => v.status === "error").map(([k]) => k);
-          setNote(failed.length ? T("rebuild.partly").replace("{what}", failed.join(", "))
-            : T("rebuild.done"));
-          break;
-        }
-        if (st.current) setNote(T("rebuild.running").replace("{what}", st.current));
+      // qui existe, et non le message de celui qui vient de le lancer. The rules of every
+      // poll (`pollJob`): no cap of eight minutes, and a status that could not be read is
+      // no longer taken for "done".
+      follow.current?.cancel();
+      const job = pollJob({
+        intervalMs: REBUILD_POLL_MS,
+        read: () => fetchRebuildStatus(scenarioId),
+        running: (st) => st.status === "running",
+        onStatus: (st) => {
+          if (st.status === "running" && st.current) setNote(T("rebuild.running").replace("{what}", st.current));
+        },
+      });
+      follow.current = job;
+      const end = await job.promise;
+      if (end.kind === "cancelled") return;
+      if (end.kind === "lost") {
+        setNote(t("jobs.lostContact"));
+      } else {
+        const failed = Object.entries(end.status.steps || {})
+          .filter(([, v]) => v.status === "error").map(([k]) => k);
+        setNote(failed.length ? T("rebuild.partly").replace("{what}", failed.join(", "))
+          : T("rebuild.done"));
       }
       await load();
     } catch (e) {
-      setNote((e as Error).message);
+      setNote(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -80,18 +107,28 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
 
   if (!data) return null;
 
+  // Le cross-encoder éteint n'a pas même sa ligne « sans objet » : la page ne dit rien de
+  // lui tant qu'il est éteint (`outputsShown`).
+  const outputs = outputsShown(data.outputs, crossEncoderOn);
   // Les états « sans objet » et « hors nature » ne sont pas des manques : les montrer
   // comme tels apprendrait à ignorer le panneau. Ils restent lisibles dans le détail.
-  const shown = data.outputs.filter((o) => o.state !== "not_applicable");
+  const shown = outputs.filter((o) => o.state !== "not_applicable");
   const priced = data.cost_of_todo.one_pass || 0;
   // Ce que chaque bouton refera, et ce qu'il coûtera. Seuls les ARTEFACTS se refont d'ici
   // (une couverture a son onglet), donc on compte sur eux : annoncer « refaire 11 » puis
   // n'en refaire que 5 serait pire que de ne rien annoncer.
-  const todoArtefacts = data.outputs.filter(
+  const todoArtefacts = outputs.filter(
     (o) => data.todo.includes(o.key) && o.shape === "artefact");
   const free = todoArtefacts.filter((o) => o.cost === "free").length;
   const calls = todoArtefacts.filter((o) => o.cost === "one_call").length;
-  const keyed = hasApiKey();
+  // What those calls are, for their price (api/costs.py): the clustering's are one summary per
+  // theme, about a dozen.
+  const callParts: CostPart[] = todoArtefacts.filter((o) => o.cost === "one_call").flatMap((o): CostPart[] =>
+    o.key === "brief_report" ? [{ kind: "brief", calls: 1 }]
+    : o.key === "clustering" ? [{ kind: "cluster_summary", calls: 12 }]
+    : o.key === "actions" ? [{ kind: "actions", calls: 1 }]
+    : o.key === "variables" ? [{ kind: "variables", calls: 1 }]
+    : []);
   // Le PRIX d'une passe par article est son MANQUE, pas la taille du corpus : un article
   // déjà lu ne l'est pas deux fois. Dire « lit chaque article » d'une carte des concepts
   // à laquelle il manque neuf articles sur 881 dissuade de presser un bouton qui coûte
@@ -100,7 +137,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
   // mesure aucun paramètre et une étude qui ne nomme aucun lieu ont été lus, et aucune
   // dépense n'y changera rien. Les compter ici annonçait 598 appels sur une revue dont les
   // 221 articles candidats sont tous extraits.
-  const perPaperCalls = data.outputs
+  const perPaperCalls = outputs
     .filter((o) => data.todo.includes(o.key) && o.cost === "one_pass" && o.shape === "coverage")
     .reduce((n, o) => n + Math.max((o.of ?? 0) - (o.n_done ?? o.n ?? 0), 0), 0);
   // Une lecture qui échoue se dit : le panneau existe pour supprimer un silence, il ne
@@ -139,7 +176,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
 
       {open && (
         <div className="mt-2 space-y-1 border-t border-white/5 pt-2">
-          <p className="text-[10px] leading-4 text-white/40">
+          <p className="text-[10px] leading-4 text-muted">
             {T("note").replace("{relevant}", data.n_relevant.toLocaleString())
               .replace("{corpus}", data.n_corpus.toLocaleString())}
           </p>
@@ -152,7 +189,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-[10px]">
               <tbody>
-                {data.outputs.map((o) => (
+                {outputs.map((o) => (
                   <tr key={o.key} className="border-b border-white/5">
                     <td className="px-1.5 py-1 whitespace-nowrap">
                       <Dot o={o} />
@@ -175,14 +212,14 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                       {o.shape === "coverage" && o.of != null
                         ? `${(o.n ?? 0).toLocaleString()} / ${o.of.toLocaleString()}`
                         : o.generated_at
-                        ? new Date(o.generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US")
+                        ? formatDate(o.generated_at, lang)
                         : ""}
                     </td>
-                    <td className="px-1.5 py-1 text-white/40">
+                    <td className="px-1.5 py-1 text-muted">
                       {T(`state.${o.state}`)}
                       {o.why && ` (${T(`why.${o.why}`)})`}
                     </td>
-                    <td className="px-1.5 py-1 text-white/35">{T(`cost.${o.cost}`)}</td>
+                    <td className="px-1.5 py-1 text-faint">{T(`cost.${o.cost}`)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -212,8 +249,9 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                     .replace("{calls}", String(calls))}
                 </button>
               )}
+              {calls > 0 && <CostHint parts={callParts} />}
               {priced > 0 && (
-                <span className="text-[10px] text-white/40">
+                <span className="text-[10px] text-muted">
                   {T("rebuild.perPaper").replace("{n}", String(priced))
                     .replace("{calls}", perPaperCalls.toLocaleString())}
                 </span>
@@ -221,7 +259,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
             </div>
           )}
           {note && <p className="text-[10.5px] leading-4 text-gold-300/90">{note}</p>}
-          <p className="text-[10px] leading-4 text-white/35">{T("footer")}</p>
+          <p className="text-[10px] leading-4 text-faint">{T("footer")}</p>
         </div>
       )}
     </div>
@@ -256,5 +294,5 @@ function Dot({ o }: { o: ScenarioOutput }) {
     return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-500/15 text-violet-300"><HelpCircle size={9} /></span>;
   }
   // « sans objet » et « hors nature » : gris, discrets, et nommés dans l'infobulle.
-  return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-white/5 text-white/30"><Minus size={9} /></span>;
+  return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-white/5 text-faint"><Minus size={9} /></span>;
 }

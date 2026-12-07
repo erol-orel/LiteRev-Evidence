@@ -27,21 +27,20 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import actions as A  # noqa: E402
-from api import evidence as EV  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import scenarios as S  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api import variables as V  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import llm_usage
+import main
+from api import actions as A
+from api import evidence as EV
+from api import pipeline as P
+from api import relevance as R
+from api import scenarios as S
+from api import schema_boot as SB
+from api import variables as V
+from conftest import patch_app, WRITE_HEADERS as HDR
 
 SID = "usr-wp08-one-pass"
 IDS = (9901, 9902, 9903)
 QUERY = "rsv AND wastewater"
-HDR = {"X-API-Key": "test-write-key"}
 #: The deployment's dimension (schema.sql, `vector(1536)`): on a database with pgvector the
 #: fallback writes these vectors back into a vector column, which takes no other length.
 DIM = 1536
@@ -88,46 +87,9 @@ class _ChatClient:
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        main._ensure_score_pass_table()
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("score_attempts", "INTEGER DEFAULT 0"),
-                         ("score_last_error", "TEXT")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        # Without pgvector the chunk's vector is kept as text; a deployment's column is a
-        # vector and the write-back casts to it (`_chunk_embedding_is_vector`). The other
-        # columns the backfill writes, whatever fixture built the table before this one.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        for col, typ in (("created_at", "TIMESTAMP DEFAULT now()"), ("chunk_index", "INTEGER DEFAULT 0"),
-                         ("content", "TEXT"), ("chunk_type", "TEXT")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("pipeline_done_at", "TIMESTAMP"), ("pipeline_done_sha", "VARCHAR(40)"),
-                         ("pipeline_done_read_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = %s", (SID,))
@@ -160,8 +122,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _chunk_state(conn) -> dict:
@@ -274,18 +234,25 @@ def test_the_question_vector_is_kept_under_the_sha_of_what_was_embedded(seeded, 
     assert [c[0] for c in calls].count("query") == 1
 
 
-def test_the_score_pass_table_is_created_at_startup_with_the_same_ddl():
-    """The startup list (api/schema_boot.py) creates the table; relevance keeps the same
-    statements as a net for an older database. Both texts stay identical."""
+def test_the_score_pass_table_is_created_at_startup_and_only_there():
+    """The startup list (api/schema_boot.py) creates the table, its vector column and the
+    score attempt columns of the link. Relevance re-ran the table's DDL on every read or
+    write of a pass, and a catalogue query twice per fallback batch for the columns (audit
+    A3-08, WP-17): it carries no DDL any more."""
     src = inspect.getsource(SB._ensure_scoring_tables)
-    for stmt in R.SCORE_PASS_DDL:
-        assert " ".join(stmt.split()) in " ".join(src.split()), stmt[:60]
-    assert "query_vector" in src and "_ensure_scoring_tables()" in inspect.getsource(SB)
+    for needle in ("CREATE TABLE IF NOT EXISTS scenario_score_pass", "query_vector TEXT",
+                   "score_attempts INTEGER DEFAULT 0", "score_failed_reason TEXT"):
+        assert needle in src, needle
+    assert SB._ensure_scoring_tables in SB.STARTUP_SCHEMA
+    rel = inspect.getsource(R)
+    for gone in ("SCORE_PASS_DDL", "_ensure_score_pass_table", "_ensure_score_columns",
+                 "CREATE TABLE", "ADD COLUMN", "information_schema"):
+        assert gone not in rel, gone
 
 
 def test_the_populate_records_its_full_pass():
     src = inspect.getsource(P._run_user_scenario_populate)
-    assert 'note_full_score_pass(scenario_id, query, "semantic")' in src
+    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos_rep.get("scored_query_sha"))' in src
     assert "_populate_heartbeat(scenario_id, _pipeline_callback, p)" in src
 
 
@@ -338,9 +305,13 @@ def test_the_scoring_pass_reports_after_the_fast_path_and_after_every_fallback_b
 
 
 def test_the_three_callers_wire_the_sign_of_life_to_their_job():
-    assert "progress=_beat" in inspect.getsource(R.trigger_rerank)
-    assert "_rerank_job_update(scenario_id, job_id, phase=\"cosine\", **p)" in inspect.getsource(R.trigger_rerank)
-    assert "progress=lambda p: _rerank_job_update(scenario_id, job_id, phase=\"cosine\", **p)" \
+    # The two score threads share their cosine phase (`_score_scenario`, WP-30): the sign of
+    # life is wired there, once, for both.
+    cosine = inspect.getsource(R._score_scenario)
+    assert cosine.count("progress=_beat") == 2
+    assert "_rerank_job_update(scenario_id, job_id, phase=\"cosine\", **p)" in cosine
+    assert "_score_scenario(scenario_id, job_id, query, missing_only)" in inspect.getsource(R.trigger_rerank)
+    assert "_score_scenario(scenario_id, job_id, query, missing_only=True)" \
         in inspect.getsource(R._maybe_autorerank)
     assert 'progress=lambda p: update_step("semantic_scoring", "running", **p)' \
         in inspect.getsource(P._run_user_scenario_full_pipeline)
@@ -369,8 +340,8 @@ def test_a_search_leaves_clustering_and_the_graph_to_the_pipeline_that_follows(m
                         or {"scored": 0, "candidates": 0, "batches_failed": 0})
     monkeypatch.setattr(R, "needs_full_score_pass", lambda sid, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
-                        lambda sid, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: counts.__setitem__("kg", counts["kg"] + 1))
+                        lambda sid, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid, **_k: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline",
                         lambda sid, lang=None, **k: counts.__setitem__("pipeline", counts["pipeline"] + 1) or "started")
     P._user_scenario_populate_jobs.pop("usr-wp08-plan", None)
@@ -407,8 +378,8 @@ def test_the_search_computes_the_maps_a_pipeline_will_not(monkeypatch):
                                                                           "batches_failed": 0})
     monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
-                        lambda s, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
+                        lambda s, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s, **_k: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline", _launch)
 
     def _running(**steps):
@@ -464,8 +435,8 @@ def test_a_map_the_host_reaches_during_the_search_cross_encoder_stays_with_the_h
     monkeypatch.setattr(R, "_run_cross_encoder_rerank", _ce)
     monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
-                        lambda s, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
+                        lambda s, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s, **_k: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline", lambda s, lang=None, **k: "already_running")
 
     def _host(**steps):
@@ -702,7 +673,9 @@ def _store_spec(conn, fingerprint: str) -> None:
                 variables_generated_at = '2026-10-01 00:00:00', variables_lang = 'fr',
                 variables_i18n = EXCLUDED.variables_i18n, seir_projection_json = EXCLUDED.seir_projection_json
         """, (SID, json.dumps(spec), json.dumps({"en": {"primary_outcome": {"name": "RSV detection"}}}),
-              json.dumps({"applicable": True, "series": []})))
+              # A projection as the app now caches it: with `is_demo`, which every payload
+              # carries since WP-12 (one without it was written before and reads stale).
+              json.dumps({"applicable": True, "is_demo": False, "series": []})))
 
 
 def test_a_reused_spec_is_recognised_before_any_paid_fetch_and_keeps_its_validation(seeded, monkeypatch):
@@ -961,8 +934,6 @@ def test_one_column_dates_the_last_run_that_completed_and_the_sha_goes_with_it(s
     the extraction writes both; a move of the corpus after the run began reading withholds
     the sha, as at the end of the run."""
     from api.scenario_store import mark_corpus_moved
-    with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ")
     sha = S.pipeline_run_sha(SID, QUERY, "fr")
 
     def _state():
@@ -1049,8 +1020,6 @@ def test_a_pin_while_the_runs_extraction_still_runs_does_not_relaunch_it(seeded,
     reading, or an extraction stopped by the ceiling still relaunch."""
     import api.extraction as EX
     from api.scenario_store import mark_corpus_moved
-    with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ")
     _choose_threshold(seeded)
 
     def _the_extraction_is_still_running():
@@ -1196,10 +1165,13 @@ def _light_pipeline(monkeypatch, *, during_evidence=None):
         return len(IDS)
     monkeypatch.setattr(P, "_ingest_under_the_search_slot", _hosted_search)
     monkeypatch.setattr(P, "rows_without_fulltext", lambda sid, scope: [])
-    monkeypatch.setattr(P, "download_fulltext", lambda rows, progress=None: {"fetched": 0, "total": 0, "failed": 0})
+    monkeypatch.setattr(P, "download_fulltext", lambda rows, progress=None, retry_recent=False:
+                        {"fetched": 0, "total": 0, "failed": 0})
+    monkeypatch.setattr(P, "settle_waiting_fulltexts", lambda sid, ids=None, errors_only=False, progress=None:
+                        {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0})
     monkeypatch.setattr(EX, "extraction_status", lambda sid: {})
     monkeypatch.setattr(P, "_clustering_docs", lambda sid, thr: ([], 0))
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: None)
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid, **_k: None)
     monkeypatch.setattr(KG, "_precompute_concept_graph", lambda sid, extract=True: {})
 
     def _evidence(sid, lang, waits, reason, update_step):
@@ -1282,9 +1254,6 @@ def test_a_question_or_a_kind_changed_during_the_run_is_not_recorded_as_read(see
     pin answered `up_to_date` on scores that answer the old question and on a run that
     never generated the variables (review of WP-08). The sha is taken before the scores
     and again at the end, and written only when both agree."""
-    with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question TEXT")
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question_by VARCHAR(16)")
     _choose_threshold(seeded)
     change = {"during_evidence": None, "during_actions": None}
 
@@ -1324,17 +1293,29 @@ def test_a_question_or_a_kind_changed_during_the_run_is_not_recorded_as_read(see
         run(SID, QUERY, {}, lang="fr")
         assert _sha_written() and S._pipeline_is_current(SID, QUERY, "fr") is True
 
-        # A review turned into a model after the variables step skipped them.
+        # A review turned into a model after the variables step skipped them. A review skips
+        # the actions too (6 November 2026), so the change comes right after the run has read
+        # the nature, the one read both steps follow.
         with seeded.cursor() as cur:
             cur.execute("UPDATE user_scenarios SET kind = 'review' WHERE id = %s", (SID,))
 
         def _to_model():
             with seeded.cursor() as cur:
                 cur.execute("UPDATE user_scenarios SET kind = 'model' WHERE id = %s", (SID,))
-        change["during_actions"] = _to_model
+        from api import scenario_store as SS
+        read_the_kind = SS.scenario_can
+
+        def _read_then_changed(sid, capability, conn=None):
+            out = read_the_kind(sid, capability, conn=conn)
+            if sid == SID:
+                _to_model()
+            return out
+        monkeypatch.setattr(SS, "scenario_can", _read_then_changed)
         run(SID, QUERY, {}, lang="fr")
+        monkeypatch.setattr(SS, "scenario_can", read_the_kind)
         job = P._user_scenario_pipeline_jobs[SID]
         assert job["steps"]["variables"]["status"] == "skipped"
+        assert job["steps"]["actions"]["status"] == "skipped"
         assert not _sha_written(), "a kind changed during the run was recorded as read"
         assert S._pipeline_is_current(SID, QUERY, "fr") is False
     finally:

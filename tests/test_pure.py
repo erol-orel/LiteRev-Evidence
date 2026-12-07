@@ -8,7 +8,7 @@ These cover the exact helpers behind recent production bugs:
 import time
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app, WRITE_HEADERS
 
 
 # ── _job_is_active (stale-job guard) ─────────────────────────────────────────
@@ -220,26 +220,32 @@ def test_combined_query_text_shows_the_operators():
     assert main._combined_query_text("A", [{"text": "A"}], "intersection") == "A"
 
 
-def test_or_facets_widen_the_live_federation_queries():
-    # A united (OR) facet is added to the boolean and PubMed queries sent to the live
-    # sources; an intersected (AND) facet is not (its hits are a subset of the main
-    # query's, re-matched locally). Natural facets are translated first.
+def test_every_facet_is_folded_into_the_live_federation_queries():
+    # Each facet joins the boolean and PubMed queries sent to the live sources with its own
+    # operator, in the order of the fold the search applies: a united (OR) facet widens, an
+    # intersected (AND) facet narrows (the databases used to get the first facet alone, cut
+    # at their cap, and the AND was applied to what came back). Natural facets are
+    # translated first.
     sub = [{"kind": "boolean", "text": "influenza AND wastewater"},
            {"kind": "boolean", "text": "RSV AND sewage", "op": "or"},
            {"kind": "boolean", "text": "Switzerland", "op": "and"},
            {"kind": "natural", "text": "measles outbreaks", "op": "or"}]
     translate = lambda q: {"general": '("measles" OR rubeola) AND outbreak', "pubmed": "measles[MeSH] AND outbreak"}
-    b, p, n = main._widen_boolean_for_or_facets("influenza AND wastewater", "influenza[MeSH] AND wastewater",
+    b, p, n = main._fold_facets_for_federation("influenza AND wastewater", "influenza[MeSH] AND wastewater",
                                                 sub, "union", translate=translate)
-    assert n == 2
-    assert b == '((influenza AND wastewater) OR (RSV AND sewage)) OR (("measles" OR rubeola) AND outbreak)'
-    assert p == "((influenza[MeSH] AND wastewater) OR (RSV AND sewage)) OR (measles[MeSH] AND outbreak)"
-    assert "Switzerland" not in b                                     # AND facet stays local
+    assert n == 3
+    assert b == ('(((influenza AND wastewater) OR (RSV AND sewage)) AND (Switzerland)) '
+                 'OR (("measles" OR rubeola) AND outbreak)')
+    # The natural facet reaches PubMed as the model translated it OR its untagged form: the
+    # recall fix applies to what the model wrote, never to the reviewer's own facets.
+    assert p == ("(((influenza[MeSH] AND wastewater) OR (RSV AND sewage)) AND (Switzerland)) "
+                 'OR ((measles[MeSH] AND outbreak) OR (("measles" OR rubeola) AND outbreak))')
     # a facet already contained in the main boolean is not repeated
-    assert main._widen_boolean_for_or_facets("A OR B", "A OR B", [{"text": "A OR B"}, {"text": "B", "op": "or"}], "union")[2] == 0
-    # single query / no OR facet → unchanged
-    assert main._widen_boolean_for_or_facets("A", "A", None, "union") == ("A", "A", 0)
-    assert main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"text": "B"}], "intersection") == ("A", "A", 0)
+    assert main._fold_facets_for_federation("A OR B", "A OR B", [{"text": "A OR B"}, {"text": "B", "op": "or"}], "union")[2] == 0
+    # single query → unchanged; an intersected facet is folded with AND
+    assert main._fold_facets_for_federation("A", "A", None, "union") == ("A", "A", 0)
+    assert main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"text": "B"}], "intersection") == \
+        ("(A) AND (B)", "(A) AND (B)", 1)
 
 
 def test_or_facets_are_skipped_when_the_query_would_exceed_the_url_budget():
@@ -248,18 +254,18 @@ def test_or_facets_are_skipped_when_the_query_would_exceed_the_url_budget():
     # still does not fit is named, not only logged.
     long_facet = "x" * (main.FACET_WIDEN_MAX_CHARS + 100)
     skipped: list = []
-    b, p, n = main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"kind": "boolean", "text": long_facet, "op": "or"}],
+    b, p, n = main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"kind": "boolean", "text": long_facet, "op": "or"}],
                                                 "union", skipped=skipped)
     assert (b, p, n) == ("A", "A", 0)
     assert skipped == [long_facet]
     # 1 300 characters used to be dropped (the old URL bound); they are federated now.
-    b, p, n = main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"kind": "boolean", "text": "y" * 1300, "op": "or"}],
+    b, p, n = main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"kind": "boolean", "text": "y" * 1300, "op": "or"}],
                                                 "union")
     assert n == 1 and p == "(A) OR (" + "y" * 1300 + ")"
     # translation failure → raw text is used, never an exception
     def _boom(q):
         raise RuntimeError("no LLM")
-    b, p, n = main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"kind": "natural", "text": "flu surges", "op": "or"}],
+    b, p, n = main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"kind": "natural", "text": "flu surges", "op": "or"}],
                                                 "union", translate=_boom)
     assert n == 1 and b == "(A) OR (flu surges)"
 
@@ -442,30 +448,6 @@ def test_openaire_text_helper():
     assert main._openaire_text({"$": "y"}) == "y"
     assert main._openaire_text([{"$": "z"}, {"$": "w"}]) == "z"
     assert main._openaire_text(None) is None
-
-
-def test_parse_openaire_nested_and_malformed():
-    payload = {"response": {"results": {"result": [
-        {"header": {"dri:objIdentifier": {"$": "oai:xxx"}},
-         "metadata": {"oaf:entity": {"oaf:result": {
-             "title": [{"$": "Respiratory  forecasting"}, {"$": "alt"}],
-             "description": {"$": "abstract text"},
-             "dateofacceptance": {"$": "2023-06-01"},
-             "pid": [{"@classid": "doi", "$": "10.5/oa"}]}}}},
-        {"metadata": {"oaf:entity": {"oaf:result": {"title": None}}}},   # dropped (no title)
-    ]}}}
-    docs = main._parse_openaire(payload)
-    assert len(docs) == 1
-    d = docs[0]
-    assert d["external_id"] == "doi:10.5/oa" and d["doi"] == "10.5/oa"
-    assert d["title"] == "Respiratory forecasting" and d["year"] == 2023
-    # no DOI → falls back to objIdentifier
-    p2 = {"response": {"results": {"result": [
-        {"header": {"dri:objIdentifier": {"$": "oai:zzz"}},
-         "metadata": {"oaf:entity": {"oaf:result": {"title": {"$": "No DOI paper"}}}}}]}}}
-    assert main._parse_openaire(p2)[0]["external_id"] == "openaire:oai:zzz"
-    for bad in ({}, {"response": None}, {"response": {"results": None}}):
-        assert main._parse_openaire(bad) == []
 
 
 # ── Slice 2: _assemble_connector_frames (resample + align + join) ─────────────
@@ -770,7 +752,7 @@ def test_health_exposes_a_degraded_schema():
         cl = TestClient(main.app)
         # /health opens a connection, so with no database it RAISES rather than
         # returning a body - this file also runs in the conftest's no-database mode.
-        key = {"X-API-Key": "test-write-key"}       # the DDL text is served with the key
+        key = WRITE_HEADERS       # the DDL text is served with the key
         try:
             body = cl.get("/health", headers=key).json()
         except Exception:
@@ -789,3 +771,80 @@ def test_health_exposes_a_degraded_schema():
         assert degraded["status"] == "ok"
     finally:
         main._SCHEMA_DDL_FAILURES[:] = saved
+
+
+# ── The three column blocks of the startup DDL, one statement per transaction (WP-17) ──
+class _OneFailingStatement:
+    """An engine whose `begin()` hands out a connection that raises on the statements
+    holding `fail_on`, and counts the transactions and the statements it saw."""
+
+    def __init__(self, fail_on: str):
+        self.fail_on, self.transactions, self.statements = fail_on, 0, []
+
+    def begin(self):
+        from contextlib import contextmanager
+        engine = self
+
+        class _Conn:
+            def execute(self, statement, *a, **k):
+                sql = " ".join(str(statement).split())
+                engine.statements.append(sql)
+                if engine.fail_on in sql:
+                    raise RuntimeError("must be owner of table literature_document")
+
+        @contextmanager
+        def _tx():
+            engine.transactions += 1
+            yield _Conn()
+        return _tx()
+
+
+def test_a_failing_statement_of_a_column_block_is_isolated_and_recorded(monkeypatch):
+    """The dedup, double-blind and prior-screening blocks ran their ALTERs in ONE
+    `engine.begin()`: the first failure rolled back the statements before it, and the only
+    trace was a warning, while `schema.ok`, which the deploy reads, said all was well. Each
+    statement now has its own transaction, the others pass, and the failure is recorded."""
+    from api import schema_boot as SB
+    saved = list(SB._SCHEMA_DDL_FAILURES)
+    try:
+        SB._SCHEMA_DDL_FAILURES.clear()
+        fake = _OneFailingStatement("ADD COLUMN IF NOT EXISTS pmid TEXT")
+        monkeypatch.setattr(SB, "engine", fake)
+        SB._ensure_dedup_columns()                           # never raises
+        assert fake.transactions == len(fake.statements) == 4
+        assert [s.split("ADD COLUMN IF NOT EXISTS ")[1].split()[0] for s in fake.statements] == [
+            "title_norm", "pmid", "is_duplicate", "canonical_id"], "the statements after the failure ran"
+        assert SB._SCHEMA_DDL_FAILURES == [
+            "_ensure_dedup_columns: ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pmid TEXT"]
+
+        # The double-blind block: the link table's ALTER fails, the document's has passed,
+        # and nothing probes the catalogue first (the link table is created just before).
+        SB._SCHEMA_DDL_FAILURES.clear()
+        fake = _OneFailingStatement("ALTER TABLE article_scenarios")
+        monkeypatch.setattr(SB, "engine", fake)
+        SB._ensure_double_blind_columns()
+        assert fake.transactions == len(fake.statements) == 2
+        assert fake.statements[0].startswith("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS reviewer_1_status")
+        assert "reviewer_2_changes" in fake.statements[1] and "to_regclass" not in " ".join(fake.statements)
+        assert SB._SCHEMA_DDL_FAILURES == ["_ensure_double_blind_columns: ALTER TABLE article_scenarios"]
+
+        SB._SCHEMA_DDL_FAILURES.clear()
+        SB._ensure_prior_screening_columns()
+        assert SB._SCHEMA_DDL_FAILURES == ["_ensure_prior_screening_columns: ALTER TABLE article_scenarios"]
+        assert "prior_screening_reason" in fake.statements[-1]
+    finally:
+        SB._SCHEMA_DDL_FAILURES[:] = saved
+
+
+def test_a_failing_step_of_the_startup_does_not_stop_the_next(monkeypatch):
+    """One step that raises (the engine itself out of reach) leaves the others to run."""
+    from api import schema_boot as SB
+    ran = []
+
+    def _boom():
+        raise RuntimeError("database unreachable")
+    _boom.__name__ = "_ensure_boom"
+    monkeypatch.setattr(SB, "STARTUP_SCHEMA", (_boom, lambda: ran.append("next")))
+    monkeypatch.setattr(SB, "run_once", lambda name, fn: ran.append(name))
+    SB.ensure_startup_schema()
+    assert ran == ["next", SB.ARS_SCREENING_MIGRATION]

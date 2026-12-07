@@ -13,18 +13,13 @@ Deux garanties sont pinées ici :
 2. un article que l'API ne parvient pas à scorer sort de la sélection automatique au bout
    de SCORE_MAX_ATTEMPTS essais, et l'interface le dit au lieu d'afficher « en cours ».
 """
-import os
 
 import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from api import relevance as R  # noqa: E402
-
-pytestmark = pytest.mark.skipif(not (os.getenv("DB_URL") or os.getenv("DATABASE_URL")),
-                                reason="pas de base")
-
+from api import relevance as R
 
 def test_an_article_with_a_score_is_not_picked_up_again():
     """La sélection d'un passage automatique porte sur `similarity_score IS NULL` : un
@@ -145,9 +140,14 @@ def test_a_search_does_not_rerank_the_whole_corpus_again():
 def test_a_rescore_asked_for_by_hand_still_redoes_everything():
     import inspect
     src = inspect.getsource(R.trigger_rerank)
-    assert "forget_score_passes(scenario_id)" in src
-    assert 'note_full_score_pass(scenario_id, query, "semantic")' in src
-    assert 'note_full_score_pass(scenario_id, query, "rerank")' in src
+    # The cosine phase is the one both score threads share (WP-30, `_score_scenario`): a
+    # rescore by hand runs it whole, unless only the missing scores were asked for.
+    assert "_score_scenario(scenario_id, job_id, query, missing_only)" in src
+    cosine = inspect.getsource(R._score_scenario)
+    assert "forget_score_passes(scenario_id)" in cosine
+    # With the fingerprint of the text each pass compared, taken when it started.
+    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=' in cosine
+    assert 'note_full_score_pass(scenario_id, query, "rerank", scored_sha=' in src
 
 
 def test_an_interrupted_pass_is_not_recorded_as_complete():

@@ -31,10 +31,9 @@ from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import TwoLanguageError, actor_of, app, engine, logger, require_api_key, say
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
-from .schema_boot import _exec_ddl_isolated
 
 CODEBOOK_SHEETS = ("human_susc", "human_exp", "env", "animal", "vector")
 #: The template's own sheet names, accepted in an imported file, and the spellings a model
@@ -56,16 +55,7 @@ _MAX_NODES = 5000
 _MAX_SYNONYMS = 200
 
 
-def _ensure_codebook_column() -> None:
-    _exec_ddl_isolated(
-        ["ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS codebook_json JSONB"],
-        "_ensure_codebook_column")
-
-
-try:
-    _ensure_codebook_column()
-except Exception as _e:                                       # noqa: BLE001 - never blocks startup
-    logger.warning(f"_ensure_codebook_column: {_e}")
+# `scenario_settings.codebook_json` is created at startup (schema_boot._ensure_codebook_column).
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -123,7 +113,7 @@ def _n(sheet: str, l1: str, l2: str | None = None, syn: tuple[str, ...] = (),
 
 
 def _default_nodes() -> list[dict[str, Any]]:
-    S, E, V, N, A = "human_susc", "human_exp", "env", "animal", "vector"
+    S, E, V, N = "human_susc", "human_exp", "env", "animal"     # no default node on the vector sheet
     return [
         # ── human susceptibility ─────────────────────────────────────────────
         _n(S, "sex_gender", None, ("sex", "gender", "sex gender", "sex/gender", "sexe", "genre"), "Sex or gender", "Sexe ou genre"),
@@ -351,8 +341,9 @@ def codebook_template(key: str) -> list[dict[str, Any]]:
     """The nodes of one starter, validated. Raises ValueError on an unknown key."""
     spec = next((t for t in TEMPLATES if t["key"] == key), None)
     if spec is None:
-        raise ValueError(f"unknown codebook template {key!r}; "
-                         f"available: {', '.join(t['key'] for t in TEMPLATES)}")
+        known = ", ".join(t["key"] for t in TEMPLATES)
+        raise TwoLanguageError(f"unknown codebook template {key!r}; available: {known}",
+                               f"modèle de codebook inconnu {key!r} ; disponibles : {known}")
     return validate_nodes([dict(n) for n in spec["builder"]()])
 
 
@@ -378,15 +369,18 @@ def template_list(lang: str = "en") -> list[dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 def _clean_node(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        raise ValueError("a codebook node must be an object")
+        raise TwoLanguageError("a codebook node must be an object",
+                               "un nœud du codebook doit être un objet")
     sheet = sheet_key(raw.get("sheet"))
     if sheet is None:
-        raise ValueError(f"unknown sheet {raw.get('sheet')!r}; use one of {', '.join(CODEBOOK_SHEETS)}")
+        raise TwoLanguageError(
+            f"unknown sheet {raw.get('sheet')!r}; use one of {', '.join(CODEBOOK_SHEETS)}",
+            f"feuille inconnue {raw.get('sheet')!r} ; utilisez l'une de {', '.join(CODEBOOK_SHEETS)}")
     l1, l2, l3 = (key_slug(raw.get(k)) or None for k in ("l1", "l2", "l3"))
     if not l1:
-        raise ValueError("level 1 is required")
+        raise TwoLanguageError("level 1 is required", "le niveau 1 est requis")
     if l3 and not l2:
-        raise ValueError("level 3 needs level 2")
+        raise TwoLanguageError("level 3 needs level 2", "le niveau 3 demande le niveau 2")
     syn_in = raw.get("synonyms") or []
     if isinstance(syn_in, str):
         syn_in = re.split(r"[|;]", syn_in)
@@ -397,8 +391,12 @@ def _clean_node(raw: Any) -> dict[str, Any]:
             syn.append(c)
     if len(syn) > _MAX_SYNONYMS:
         # Refused, not cut: the import kept the first 40 and dropped the rest without a word.
-        raise ValueError(f"{sheet} > {l1}" + (f" > {l2}" if l2 else "") + f" has {len(syn)} distinct "
-                         f"synonyms; the maximum is {_MAX_SYNONYMS}. Split the node or merge synonyms.")
+        node = f"{sheet} > {l1}" + (f" > {l2}" if l2 else "")
+        raise TwoLanguageError(
+            f"{node} has {len(syn)} distinct synonyms; the maximum is {_MAX_SYNONYMS}. "
+            "Split the node or merge synonyms.",
+            f"{node} a {len(syn)} synonymes distincts ; le maximum est {_MAX_SYNONYMS}. "
+            "Scindez le nœud ou fusionnez des synonymes.")
     return {"sheet": sheet, "l1": l1, "l2": l2, "l3": l3, "synonyms": syn,
             "label_en": (str(raw.get("label_en") or "").strip()[:120] or None),
             "label_fr": (str(raw.get("label_fr") or "").strip()[:120] or None)}
@@ -407,19 +405,22 @@ def _clean_node(raw: Any) -> dict[str, Any]:
 def validate_nodes(nodes: Any) -> list[dict[str, Any]]:
     """The nodes, cleaned. Raises ValueError with a message a person can act on."""
     if not isinstance(nodes, list) or not nodes:
-        raise ValueError("the codebook needs at least one node")
+        raise TwoLanguageError("the codebook needs at least one node",
+                               "le codebook demande au moins un nœud")
     if len(nodes) > _MAX_NODES:
-        raise ValueError(f"too many nodes (maximum {_MAX_NODES})")
+        raise TwoLanguageError(f"too many nodes (maximum {_MAX_NODES})",
+                               f"trop de nœuds (maximum {_MAX_NODES})")
     out, seen = [], set()
     for i, raw in enumerate(nodes, 1):
         try:
             n = _clean_node(raw)
         except ValueError as e:
-            raise ValueError(f"node {i}: {e}") from None
+            why_en, why_fr = (e.en, e.fr) if isinstance(e, TwoLanguageError) else (str(e), str(e))
+            raise TwoLanguageError(f"node {i}: {why_en}", f"nœud {i} : {why_fr}") from None
         key = (n["sheet"], n["l1"], n["l2"], n["l3"])
         if key in seen:
-            raise ValueError(f"node {i}: duplicate of {n['sheet']} > {n['l1']}"
-                             + (f" > {n['l2']}" if n["l2"] else ""))
+            twin = f"{n['sheet']} > {n['l1']}" + (f" > {n['l2']}" if n["l2"] else "")
+            raise TwoLanguageError(f"node {i}: duplicate of {twin}", f"nœud {i} : doublon de {twin}")
         seen.add(key)
         out.append(n)
     return out
@@ -465,7 +466,7 @@ def parse_codebook_csv(content: str) -> list[dict[str, Any]]:
     synonyms (separated by | or ;), label_en, label_fr. Headers are matched loosely."""
     reader = csv.DictReader(io.StringIO(content.lstrip("﻿")))
     if not reader.fieldnames:
-        raise ValueError("the file has no header row")
+        raise TwoLanguageError("the file has no header row", "le fichier n'a pas de ligne d'en-tête")
     cols = {re.sub(r"[^a-z0-9]", "", f.lower()): f for f in reader.fieldnames}
 
     def pick(row: dict, *names: str) -> str:
@@ -475,7 +476,8 @@ def parse_codebook_csv(content: str) -> list[dict[str, Any]]:
         return ""
 
     if "sheet" not in cols or not ({"level1", "l1"} & set(cols)):
-        raise ValueError("the file needs at least the columns: sheet, level1")
+        raise TwoLanguageError("the file needs at least the columns: sheet, level1",
+                               "le fichier demande au moins les colonnes : sheet, level1")
     nodes = []
     for row in reader:
         if not any((v or "").strip() for v in row.values()):
@@ -549,7 +551,7 @@ def normalise(index: Index, sheet: str, group: Any, covariate: Any) -> dict[str,
         if best is None:                                         # then whole-word containment
             ctok = tuple(c.split())
             for n in cand:
-                for syn, tok in n["_tok"].items():
+                for tok in n["_tok"].values():
                     if len(tok) > best_len and _contains(ctok, tok):
                         best, best_len = n, len(tok)
     if best is not None:
@@ -628,66 +630,89 @@ def asked_variable_keys(nodes: list[dict[str, Any]]) -> list[str]:
 #: borné, et il DIT qu'il est borné plutôt que de laisser croire que la liste est entière.
 _ASK_MAX_VALUES = 10
 _ASK_MAX_CHARS = 3500
+#: Les groupes qui ne tiennent plus en entier dans cette borne sont TOUS nommés après elle,
+#: sans borne, chacun avec ses clés de valeurs (au plus ce nombre), comme le vocabulaire
+#: qu'il remplace les nommait : borner aussi cette queue (« and N more ») perdait, sur un
+#: codebook de 150 groupes, 10 groupes entiers et les valeurs de 130 autres.
+_TAIL_MAX_VALUE_KEYS = 8
+#: L'en-tête du bloc, présent UNE fois dans le prompt système de l'extraction.
+CODEBOOK_PROMPT_HEADER = "VARIABLES THIS REVIEW ASKS FOR"
 
 
-def asked_variables_prompt(nodes: list[dict[str, Any]], lang: str = "en") -> str:
-    """The block that tells the model what THIS review asks of the paper. PURE.
+def codebook_prompt(nodes: list[dict[str, Any]], lang: str = "en") -> str:
+    """THE codebook block of the extraction prompt: what THIS review asks of the paper, and
+    how a group is named, in ONE list. PURE.
 
-    `vocabulary_prompt` only steers how a group is NAMED, which is why a reviewer could add
-    "biosecurity level" to the codebook and see nothing change: nothing asked for it. This
-    block asks, by name, with the values the codebook knows, and it is the half of the
-    register that costs money, so it is also the half that is recorded per paper."""
+    It was two blocks that said the same names twice in overlapping forms: the vocabulary
+    (`PREFERRED GROUP NAMES`: each sheet's group keys with up to eight value keys, no size
+    cap) and the asked variables (each group by its label, its sheet and its key, with up to
+    ten value labels, capped). With the one_health starter that was 1,006 + 1,913 characters
+    of the 6,067 of the system prompt, sent with every call, and an abstract call is half
+    system prompt. One line per group now carries both: its label, its sheet, its key (the
+    name the model must write in 'group') and its values; one instruction carries both
+    rules. Past the bound of those lines (_ASK_MAX_CHARS), EVERY other group is still named,
+    with no bound, by its key and up to eight value keys, exactly as the vocabulary named it:
+    nothing the two blocks said is lost, whatever the size of the codebook.
+
+    `asked_variable_keys` stays the list of what is asked and recorded (`vars_asked`)."""
     by: dict[str, list[str]] = {}
+    value_keys: dict[str, list[str]] = {}
     names: dict[str, str] = {}
     for n in nodes:
         key = f"{n['sheet']}.{n['l1']}"
         by.setdefault(key, [])
+        value_keys.setdefault(key, [])
         label = (n.get("label_en") if (lang or "en").lower().startswith("en") else n.get("label_fr"))
         if not n.get("l2"):
             names.setdefault(key, label or n["l1"].replace("_", " "))
-        elif len(by[key]) < _ASK_MAX_VALUES:
-            by[key].append(label or n["l2"].replace("_", " "))
+        else:
+            value = label or n["l2"].replace("_", " ")
+            if value not in by[key] and len(by[key]) < _ASK_MAX_VALUES:
+                by[key].append(value)
+            if n["l2"] not in value_keys[key] and len(value_keys[key]) < _TAIL_MAX_VALUE_KEYS:
+                value_keys[key].append(n["l2"])
     if not by:
         return ""
+    order = {s: i for i, s in enumerate(CODEBOOK_SHEETS)}
     lines: list[str] = []
-    cut = 0
-    for key in sorted(by):
+    left: dict[str, list[str]] = {}
+    size = 0
+    for key in sorted(by, key=lambda k: (order.get(k.partition(".")[0], len(order)), k)):
         sheet, _, group = key.partition(".")
         name = names.get(key) or group.replace("_", " ")
-        vals = by[key]
         line = f"- {name} (sheet {sheet}, group {group})"
-        if vals:
-            line += ": " + ", ".join(vals)
-        if sum(len(x) for x in lines) + len(line) > _ASK_MAX_CHARS:
-            cut += 1
+        if by[key]:
+            line += ": " + ", ".join(by[key])
+        if size + len(line) > _ASK_MAX_CHARS:
+            left.setdefault(sheet, []).append(group)
             continue
         lines.append(line)
-    tail = (f"\n{cut} more variables are not listed here for length; report them too if the "
-            "paper names them." if cut else "")
-    return ("\n\nVARIABLES THIS REVIEW ASKS FOR. Report each of these when the paper gives "
-            "data on it, one observation per value, with 'group' spelled exactly as the "
+        size += len(line)
+    tail = ""
+    if left:
+        # Every group past the bound, by sheet, with its value keys: never "and N more".
+        n_left = sum(len(v) for v in left.values())
+        parts = []
+        for sheet in sorted(left, key=lambda s: order.get(s, len(order))):
+            items = "; ".join(g + (f" ({', '.join(value_keys[f'{sheet}.{g}'])})"
+                                   if value_keys.get(f"{sheet}.{g}") else "")
+                              for g in left[sheet])
+            parts.append(f"{sheet}: {items}")
+        tail = (f"\n{n_left} more variables are not listed here in full for length. Their group "
+                f"names, by sheet, with their values:\n" + "\n".join(parts)
+                + "\nReport them too when the paper gives data on them.")
+    return (f"\n\n{CODEBOOK_PROMPT_HEADER}, from its codebook. Report each of these when the paper "
+            "gives data on it, one observation per value, with 'group' spelled exactly as the "
             "group name in brackets and 'covariate' in the paper's own words. A variable the "
-            "paper says nothing about is simply left out: never infer it.\n"
+            "paper says nothing about is simply left out: never infer it. For data on something "
+            "not listed, use a listed group name when one fits, otherwise write your own group.\n"
             + "\n".join(lines) + tail)
 
 
-def vocabulary_prompt(nodes: list[dict[str, Any]]) -> str:
-    """The level-1 and level-2 names, for the extraction prompt, so the model words its
-    groups the way the codebook does. A paper's own wording is still kept in the label
-    fields: this only steers the group name."""
-    by: dict[str, dict[str, list[str]]] = {}
-    for n in nodes:
-        by.setdefault(n["sheet"], {}).setdefault(n["l1"], [])
-        if n.get("l2") and n["l2"] not in by[n["sheet"]][n["l1"]]:
-            by[n["sheet"]][n["l1"]].append(n["l2"])
-    lines = []
-    for sheet in CODEBOOK_SHEETS:
-        if sheet in by:
-            items = "; ".join(f"{l1}" + (f" ({', '.join(v[:8])})" if v else "") for l1, v in by[sheet].items())
-            lines.append(f"{sheet}: {items}")
-    return ("\n\nPREFERRED GROUP NAMES. For 'group', use one of these exact names when it fits, "
-            "and keep the paper's own wording in 'covariate'. Otherwise write your own group.\n"
-            + "\n".join(lines))
+def asked_variables_prompt(nodes: list[dict[str, Any]], lang: str = "en") -> str:
+    """The name the codebook block had when it was the second of two: `codebook_prompt`,
+    which now carries the vocabulary as well. Kept so that its importers keep working."""
+    return codebook_prompt(nodes, lang)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -713,14 +738,17 @@ def get_index(scenario_id: str | None) -> Index:
     return Index(get_codebook(scenario_id)["nodes"])
 
 
-def _store(scenario_id: str, nodes: list[dict[str, Any]] | None) -> None:
+def _store(scenario_id: str, nodes: list[dict[str, Any]] | None, by: str | None = None) -> None:
+    """Write the scenario's codebook (None: back to the default), and who wrote it
+    (`codebook_by`, WP-39: `core.actor_of`)."""
     payload = json.dumps({"nodes": nodes}, ensure_ascii=False) if nodes else None
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO scenario_settings (scenario_id, codebook_json)
-            VALUES (:sid, CAST(:j AS jsonb))
-            ON CONFLICT (scenario_id) DO UPDATE SET codebook_json = CAST(:j AS jsonb)
-        """), {"sid": scenario_id, "j": payload})
+            INSERT INTO scenario_settings (scenario_id, codebook_json, codebook_by)
+            VALUES (:sid, CAST(:j AS jsonb), :by)
+            ON CONFLICT (scenario_id) DO UPDATE SET codebook_json = CAST(:j AS jsonb),
+                                                    codebook_by = :by
+        """), {"sid": scenario_id, "j": payload, "by": by})
 
 
 def unmapped_labels(scenario_id: str, top: int = 50, offset: int = 0) -> dict[str, Any]:
@@ -777,7 +805,8 @@ def export_codebook(scenario_id: str) -> Response:
 
 
 @app.put("/user-scenarios/{scenario_id}/codebook")
-def write_codebook(scenario_id: str, payload: dict[str, Any], _: None = Depends(require_api_key)) -> dict[str, Any]:
+def write_codebook(scenario_id: str, payload: dict[str, Any], request: Request = None,
+                   _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Write `{"nodes": [...]}` as the scenario's codebook.
 
     `"mode": "add"` keeps the vocabulary already there and folds the nodes into it, which
@@ -793,7 +822,7 @@ def write_codebook(scenario_id: str, payload: dict[str, Any], _: None = Depends(
             nodes, n_added, n_merged = validate_nodes(payload.get("nodes")), 0, 0
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
-    _store(scenario_id, nodes)
+    _store(scenario_id, nodes, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "n_nodes": len(nodes),
             "mode": "add" if add else "replace", "n_added": n_added, "n_merged": n_merged}
 
@@ -808,14 +837,15 @@ async def import_codebook(scenario_id: str, request: Request, _: None = Depends(
         nodes = parse_codebook_csv(body)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
-    _store(scenario_id, nodes)
+    _store(scenario_id, nodes, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "n_nodes": len(nodes)}
 
 
 @app.delete("/user-scenarios/{scenario_id}/codebook")
-def reset_codebook(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def reset_codebook(scenario_id: str, request: Request = None,
+                   _: None = Depends(require_api_key)) -> dict[str, Any]:
     _get_user_scenario_or_404(scenario_id)
-    _store(scenario_id, None)
+    _store(scenario_id, None, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "default", "n_nodes": len(DEFAULT_NODES)}
 
 
@@ -827,7 +857,7 @@ def read_codebook_templates(lang: str = Query("en", max_length=8)) -> dict[str, 
 
 
 @app.post("/user-scenarios/{scenario_id}/codebook/template/{key}")
-def load_codebook_template(scenario_id: str, key: str,
+def load_codebook_template(scenario_id: str, key: str, request: Request = None,
                            _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Replace the scenario's codebook with a starter.
 
@@ -841,7 +871,7 @@ def load_codebook_template(scenario_id: str, key: str,
         nodes = codebook_template(key)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
-    _store(scenario_id, nodes)
+    _store(scenario_id, nodes, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "template": key,
             "n_nodes": len(nodes)}
 
@@ -854,7 +884,8 @@ def read_unmapped(scenario_id: str, top: int = Query(50, ge=1, le=500),
 
 
 @app.post("/user-scenarios/{scenario_id}/codebook/synonym")
-def add_synonym(scenario_id: str, payload: dict[str, Any], _: None = Depends(require_api_key)) -> dict[str, Any]:
+def add_synonym(scenario_id: str, payload: dict[str, Any], request: Request = None,
+                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Map a label as a paper wrote it to a codebook node: adds it as a synonym of
     (sheet, l1, l2). The default codebook is copied into the scenario first."""
     _get_user_scenario_or_404(scenario_id)
@@ -862,18 +893,23 @@ def add_synonym(scenario_id: str, payload: dict[str, Any], _: None = Depends(req
     l1, l2 = key_slug(payload.get("l1")) or None, key_slug(payload.get("l2")) or None
     label = clean_label(payload.get("label"))
     if sheet is None or not l1 or not label:
-        raise HTTPException(status_code=422, detail="sheet, l1 and label are required")
+        raise HTTPException(status_code=422, detail=say("sheet, l1 and label are required",
+                                                        "sheet, l1 et label sont requis"))
     cb = get_codebook(scenario_id)
     target = next((n for n in cb["nodes"] if n["sheet"] == sheet and n["l1"] == l1 and n.get("l2") == l2), None)
     if target is None:
-        raise HTTPException(status_code=404, detail="no such node in the codebook: add it first")
+        raise HTTPException(status_code=404, detail=say("no such node in the codebook: add it first",
+                                                        "ce nœud n'est pas dans le codebook : ajoutez-le d'abord"))
     if label not in target["synonyms"]:
         if len(target["synonyms"]) >= _MAX_SYNONYMS:
             # Said, not stored: the label used to be appended then cut off, with a 200.
-            raise HTTPException(status_code=422, detail=(
-                f"{sheet} > {l1}" + (f" > {l2}" if l2 else "") + f" already has {_MAX_SYNONYMS} synonyms, "
-                f"the maximum: '{label}' was not added. Split the node, or remove a synonym first."))
+            node = f"{sheet} > {l1}" + (f" > {l2}" if l2 else "")
+            raise HTTPException(status_code=422, detail=say(
+                f"{node} already has {_MAX_SYNONYMS} synonyms, the maximum: '{label}' was not "
+                "added. Split the node, or remove a synonym first.",
+                f"{node} a déjà {_MAX_SYNONYMS} synonymes, le maximum : « {label} » n'a pas été "
+                "ajouté. Scindez le nœud, ou retirez d'abord un synonyme."))
         target["synonyms"] = target["synonyms"] + [label]
-    _store(scenario_id, cb["nodes"])
+    _store(scenario_id, cb["nodes"], by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "node": {"sheet": sheet, "l1": l1, "l2": l2},
             "synonyms": target["synonyms"]}

@@ -11,44 +11,24 @@ Résultat : 500 sur cette route pour TOUS les scénarios, depuis la découpe de 
 modules (#271, 15 septembre), pendant que la même lecture servie par
 `/user-scenarios/{id}/corpus` répondait 200. Un défaut qu'aucun test ne voyait parce que
 les tests appelaient la route qui marche.
+
+La route qui déléguait est partie avec les scénarios intégrés (7 novembre 2026) ; reste la
+protection de l'implémentation, pour tout appelant direct, et la route elle-même.
 """
 import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import app_client as _client
 
 SID = "usr-delegate-test"
 DOC = 9961
 
 
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
 def seeded(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, "
-                    "PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = %s", (DOC,))
@@ -65,26 +45,17 @@ def seeded(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = %s", (DOC,))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
-def test_both_corpus_routes_answer(seeded):
-    """LE défaut : l'une répondait 200 et l'autre 500, pour la même lecture."""
-    own = _client().get(f"/user-scenarios/{SID}/corpus?limit=5")
-    delegated = _client().get(f"/gesica/scenarios/{SID}/corpus?limit=5")
-    assert own.status_code == 200, own.text
-    assert delegated.status_code == 200, delegated.text
-
-
-def test_the_delegated_route_serves_the_same_articles(seeded):
-    own = _client().get(f"/user-scenarios/{SID}/corpus?limit=5").json()
-    delegated = _client().get(f"/gesica/scenarios/{SID}/corpus?limit=5").json()
-    assert [a["id"] for a in own["articles"]] == [a["id"] for a in delegated["articles"]]
-    # Et le résumé n'est pas tronqué : une route qui n'expose pas la troncature ne doit
-    # pas en appliquer une par accident.
-    assert delegated["articles"][0]["abstract"] == "An abstract long enough to be served whole."
-    assert delegated.get("abstract_truncated") is False
+def test_the_corpus_route_answers_with_the_whole_abstract(seeded):
+    r = _client().get(f"/user-scenarios/{SID}/corpus?limit=5")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert [a["id"] for a in body["articles"]] == [DOC]
+    # Le résumé n'est pas tronqué quand la troncature n'est pas demandée.
+    assert body["articles"][0]["abstract"] == "An abstract long enough to be served whole."
+    assert body.get("abstract_truncated") is False
+    assert _client().get(f"/gesica/scenarios/{SID}/corpus?limit=5").status_code == 404
 
 
 def test_a_direct_call_without_the_parameter_truncates_nothing(seeded):

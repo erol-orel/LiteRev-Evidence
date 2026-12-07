@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sklearn")
 
-import main  # noqa: E402
+import main
 
 WORDS = "influenza surveillance wastewater hospital vaccination outbreak model cohort trial".split()
 
@@ -30,11 +30,14 @@ def test_cluster_core_parses_embeddings_as_float32_and_keeps_tfidf_sparse():
     texts = [f"{d['title']} {d['abstract']}" for d in docs]
     cc = main._cluster_core(docs, texts, openai_key=None, allow_openai_embeddings=False, tfidf_min_df=1)
     assert cc["embedding_source"] == "db_pgvector"
-    assert len(cc["labels"]) == 30 and cc["embedding_2d"].shape == (30, 2)
-    assert hasattr(cc["X_dense"], "toarray")                     # sparse, not 25,000 × 800 floats
+    # One in five has no stored vector: left out of the map and counted (WP-19, audit A7-14).
+    assert cc["n_no_vector"] == 6 and len(cc["docs"]) == 24
+    assert len(cc["labels"]) == 24 and cc["embedding_2d"].shape == (24, 2)
+    assert hasattr(cc["X_dense"], "toarray") and cc["X_dense"].shape[0] == 24   # sparse, not 25,000 × 800 floats
     payload = main._build_clusters_payload("usr-x", docs, cc, n_docs_total=25000)
-    assert payload["n_docs"] == 30 and payload["n_docs_total"] == 25000
-    assert sum(c["n_docs"] for c in payload["clusters"]) == 30
+    assert payload["n_docs"] == 24 and payload["n_docs_total"] == 25000
+    assert payload["n_docs_no_vector"] == 6 and payload["n_docs_left_out"] == 25000 - 24
+    assert sum(c["n_docs"] for c in payload["clusters"]) == 24
     assert all(isinstance(w, str) for c in payload["clusters"] for w in c["top_words"])
 
 

@@ -1,0 +1,13 @@
+# The skips CI accepts (scripts/check_skips.py, the "Build & checks" job). One regular
+# expression per line, matched against the whole reason pytest gives (a dot also matches a line
+# break), each under a comment saying why that skip is acceptable. A test skipped for any other
+# reason fails the job: a missing database, extension or package means CI tests less than it
+# says, which is a broken CI, not a pass. To add a line, say why here.
+#
+# Empty since WP-36 (4 November 2026): the suite runs on a database of its own, built with the
+# real schema (tests/conftest.py), where the ingestion works and pgvector is installed when the
+# server has it, as CI's has. The eighteen skips of 3 November are gone: the ten tests that
+# probed the ingestion on a suite-built table and skipped, the seven that needed pgvector in a
+# database whose tables the tests built as text, and the race that skipped itself when the
+# late page came before the freeze (now ordered by events). The pgvector skips still guard a
+# laptop whose server has no pgvector; CI has it, so here they would be a broken CI.

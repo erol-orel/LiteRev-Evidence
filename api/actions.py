@@ -11,15 +11,17 @@ from typing import Any
 from fastapi import Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger
+from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry, _msg
 from .documents import _llm_lang_directive
-from .gesica import _get_scenario_name
+from .scenario_store import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
 from .pico_map import json_completion
 from llm_usage import model_for as _model
+from llm_usage import writing_effort as _writing_effort
 
 # ─── ACTIONS RECOMMANDÉES (carte tableau de bord, généralisé aux user scenarios) ─
 _ACTIONS_JOBS: dict[str, dict] = {}
+register_job_registry("actions", _ACTIONS_JOBS)
 #: Tentatives automatiques avant d'arrêter de relancer de soi-même. La carte est
 #: interrogée à chaque affichage : sans borne, un modèle en panne coûterait un appel par
 #: ouverture d'onglet.
@@ -97,8 +99,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
                                   force: bool = False) -> list[str]:
     """
     Génère 4-5 actions opérationnelles/cliniques concrètes à partir de l'évidence
-    du scénario (PICO des articles au-dessus du seuil), façon « Actions
-    recommandées » des cartes GESICA. Cache dans scenario_settings.
+    du scénario (PICO des articles au-dessus du seuil). Cache dans scenario_settings.
 
     Les actions en cache sont rendues SANS appel quand l'empreinte de leur contexte
     (articles pertinents, ceux qui portent un PICO, seuil, langue) n'a pas changé (audit
@@ -175,7 +176,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
 
         def _ask(messages):
             return client.chat.completions.create(
-                model=_model("write"), temperature=0.2, max_tokens=700,
+                model=_model("write"), reasoning_effort=_writing_effort(), temperature=0.2, max_tokens=700,
                 response_format={"type": "json_object"},
                 messages=messages,
             )
@@ -233,6 +234,9 @@ def _maybe_generate_actions(scenario_id: str, lang: str | None = None) -> bool:
     La clé de job inclut la langue : un changement de langue relance la génération
     (au lieu du garde-fou « une seule fois » qui figeait la 1re langue)."""
     import threading
+    if not may_spend():
+        # A read-only key reads what is stored: the card says "empty", nothing is paid.
+        return False
     _job_key = f"{scenario_id}:{_norm_lang(lang) or 'fr'}"
     # ── Le verrou ne retient que ce qui TOURNE ───────────────────────────────
     # Il retenait aussi « fait », et « fait » était écrit même quand la génération
@@ -268,8 +272,11 @@ def _maybe_generate_actions(scenario_id: str, lang: str | None = None) -> bool:
                 # réponde « erreur » et que le prochain appel réessaie.
                 _ACTIONS_JOBS[_job_key] = {
                     "status": "error", "attempts": _attempts + 1,
-                    "error": "La génération n'a produit aucune action (appel au modèle "
-                             "en échec, ou corpus sans article pertinent).",
+                    # The job has no request: the language is the one it was asked in.
+                    "error": _msg(lang, "La génération n'a produit aucune action (appel au modèle "
+                                        "en échec, ou corpus sans article pertinent).",
+                                  "The generation produced no action (a failed call to the "
+                                  "model, or a corpus without a relevant article)."),
                 }
         except Exception as e:
             _ACTIONS_JOBS[_job_key] = {"status": "error", "error": str(e),
@@ -304,6 +311,12 @@ def get_recommended_actions(scenario_id: str, lang: str | None = Query(None)) ->
                 "generated_at": row["actions_generated_at"].isoformat() if row["actions_generated_at"] else None,
                 "stale": is_stale(row["actions_generated_at"], row["corpus_moved_at"]),
                 "corpus_moved_at": row["corpus_moved_at"].isoformat() if row["corpus_moved_at"] else None}
+    # A literature review has no recommended actions to make: they serve the forecast, and a
+    # read must not pay for them where its pipeline skipped them. Said in the shape the
+    # variables use (`not_applicable`); those a predictive past produced are served above.
+    from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
+    if not scenario_can(scenario_id, CAP_MODEL):
+        return {"status": "not_applicable", "actions": [], **capability_refusal(scenario_id, CAP_MODEL)}
     started = _maybe_generate_actions(scenario_id, lang=lang)
     job = _ACTIONS_JOBS.get(f"{scenario_id}:{_lang_norm}", {})
     if job.get("status") == "error":

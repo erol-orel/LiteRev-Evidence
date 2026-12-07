@@ -26,6 +26,7 @@ def _load(name: str):
 
 corpus = _load("demo_corpus")
 render = _load("demo_render")
+video = _load("demo_video")
 Rect = render.Rect
 
 
@@ -67,7 +68,7 @@ def test_no_record_contradicts_its_own_dates(records):
         text = f"{r.title} {r.abstract}"
         for y1, y2 in re.findall(r"between (\d{4}) and (\d{4})", r.abstract):
             assert int(y1) <= int(y2) < r.year, (r.title, r.year)
-        for y1, y2 in re.findall(r"\b(\d{4})-(\d{4})\b", r.title):
+        for _y1, y2 in re.findall(r"\b(\d{4})-(\d{4})\b", r.title):
             assert int(y2) < r.year, (r.title, r.year)
         for start in re.findall(r"\b(\d{4})/\d{2}\b", text):
             if "Recommendations" not in r.title:            # a guideline is for the coming season
@@ -362,9 +363,11 @@ def test_the_tour_shows_what_literev_extracts_generates_and_exports(board):
 
 
 def test_on_a_deployment_the_tour_only_reads(tour):
-    """Filming the live site must never change it: no key in the browser, a guard that
-    aborts every request to the API that is not a read, and the questions typed, not sent."""
-    assert 'const API_KEY = REMOTE ? "" :' in tour
+    """Filming the live site must never change it: a read-only key in the browser and never
+    the admin one, a guard that aborts every request to the API that is not a read, and the
+    questions typed, not sent."""
+    assert 'const API_KEY = REMOTE ? process.env.DEMO_READ_ONLY_KEY ?? "" : process.env.DEMO_API_KEY' in tour
+    assert tour.count("process.env.DEMO_READ_ONLY_KEY") == 1, "read in one place only"
     assert 'if (method !== "GET" && method !== "HEAD") return block("not a read")' in tour
     assert "await installReadOnlyGuard(page, CACHES)" in tour
     # The GETs that compute on a cold cache are aborted or read from the stored copy.
@@ -374,7 +377,72 @@ def test_on_a_deployment_the_tour_only_reads(tour):
     assistant = tour[tour.index("  async assistant({ page, rec })"):tour.index("  async assistantAnswer(")]
     assert 'await input.fill("")' in assistant and "press(\"Enter\")" not in assistant
     with open(os.path.join(ROOT, "scripts", "demo_video.py"), encoding="utf-8") as f:
-        assert 'film_and_render(None, "")' in f.read()
+        script = f.read()
+    assert 'film_and_render(None, "")' in script
+    # The key is checked before anything is filmed, and reaches the tour on a deployment only.
+    remote = script[script.index("        if remote:\n            check_read_only_key"):]
+    assert remote.index("check_read_only_key(") < remote.index("film_and_render(")
+    assert 'env.pop("DEMO_READ_ONLY_KEY", None)' in script
+
+
+def test_the_refusal_the_script_expects_is_the_server_s():
+    with open(os.path.join(ROOT, "api", "core.py"), encoding="utf-8") as f:
+        served = re.search(r'^READ_ONLY_REFUSAL = "(.*)"$', f.read(), re.M).group(1)
+    assert video.READ_ONLY_REFUSAL == served
+
+
+class _Server:
+    """The answers of a deployment to the two requests of `check_read_only_key`."""
+
+    def __init__(self, probe: tuple[int, str], counts: int = 200):
+        self.probe, self.counts, self.seen = probe, counts, []
+
+    def __call__(self, req, timeout=30):
+        import io
+        import urllib.error
+        self.seen.append((req.get_method(), req.full_url, req.get_header("X-api-key")))
+        status, detail = self.probe if req.get_method() == "DELETE" else (self.counts, "Scenario not found")
+        if status == 200:
+            class Ok:
+                def __enter__(self):
+                    self.status = 200
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            return Ok()
+        body = io.BytesIO(json.dumps({"detail": detail}).encode())
+        raise urllib.error.HTTPError(req.full_url, status, "refused", {}, body)
+
+
+@pytest.mark.parametrize("probe, why", [
+    ((404, "Not Found"), "may write"),                         # the master key
+    ((405, "Method Not Allowed"), "may write"),
+    ((403, "This needs the master key"), "may write"),         # a user key that may write
+    ((401, "An access key is required"), "refused"),           # wrong or revoked
+])
+def test_a_key_that_may_write_or_is_refused_films_nothing(monkeypatch, probe, why):
+    server = _Server(probe)
+    monkeypatch.setattr(video.urllib.request, "urlopen", server)
+    with pytest.raises(SystemExit) as err:
+        video.check_read_only_key("https://site.example", "lrk_x", "usr-1")
+    assert why in str(err.value)
+    assert len(server.seen) == 1, "nothing is read after a failed check"
+
+
+def test_a_read_only_key_that_sees_the_scenario_is_taken(monkeypatch):
+    server = _Server((403, video.READ_ONLY_REFUSAL))
+    monkeypatch.setattr(video.urllib.request, "urlopen", server)
+    video.check_read_only_key("https://site.example/", "lrk_x", "usr-1")
+    assert server.seen == [
+        ("DELETE", "https://site.example/api/demo-tour/read-only-check", "lrk_x"),
+        ("GET", "https://site.example/api/user-scenarios/usr-1/counts", "lrk_x"),
+    ]
+    blind = _Server((403, video.READ_ONLY_REFUSAL), counts=404)
+    monkeypatch.setattr(video.urllib.request, "urlopen", blind)
+    with pytest.raises(SystemExit) as err:
+        video.check_read_only_key("https://site.example", "lrk_x", "usr-1")
+    assert "does not see scenario usr-1" in str(err.value)
 
 
 def test_the_tour_counts_the_renderer_transitions(tour):
@@ -403,8 +471,12 @@ def test_the_workflow_films_a_deployment_and_commits_from_a_job_of_its_own():
         assert name in dispatch, name
     assert "type: boolean" in dispatch and "default: false" in dispatch
     render_job, commit_job = _job(workflow, "render"), _job(workflow, "commit")
-    assert workflow.count("secrets.DEMO_TTS_API_KEY") == 1 and "secrets.DEMO_TTS_API_KEY" in render_job
-    assert "name: production" in render_job and "contents: read" in render_job
+    for secret in ("secrets.DEMO_TTS_API_KEY", "secrets.DEMO_READ_ONLY_KEY"):
+        assert workflow.count(secret) == render_job.count(secret) == 2, secret   # checked, then used
+    record_step = render_job[render_job.index("- name: Record and render"):]
+    assert "DEMO_TTS_API_KEY: ${{ secrets.DEMO_TTS_API_KEY }}" in record_step
+    assert "DEMO_READ_ONLY_KEY: ${{ secrets.DEMO_READ_ONLY_KEY }}" in record_step
+    assert "'production'" in render_job and "contents: read" in render_job
     assert "timeout-minutes: 60" in render_job
     assert "needs: render" in commit_job and "contents: write" in commit_job and "inputs.commit" in commit_job
     assert "environment" not in commit_job and "secrets." not in commit_job
@@ -540,3 +612,100 @@ def test_the_header_says_how_long_the_video_is():
             locale = f.read()
         title = re.search(r'demoVideoTitle: "([^"]*)"', locale).group(1)
         assert "{minutes}" in title and "demoVideoTitleShort:" in locale, lang
+
+
+def test_a_pull_request_films_the_local_demo_outside_the_production_environment():
+    """"production" accepts main only: a pull request that asked for it was refused in two
+    seconds, and mailed a failure. It films the local demo, which needs no key."""
+    with open(WORKFLOW, encoding="utf-8") as f:
+        workflow = f.read()
+    render_job = _job(workflow, "render")
+    assert "name: ${{ github.event_name != 'pull_request' && 'production' || '' }}" in render_job
+    assert "BASE_URL: ${{ github.event_name == 'workflow_run' && 'https://literev-scenario.com' || inputs.base_url }}" \
+        in render_job
+
+
+def test_after_every_deploy_the_site_is_filmed_again_and_plays_it():
+    """The video follows the interface: when "CI / Deploy" has deployed a push to main, the
+    live site is filmed at that commit and the publish job puts the files on the site. A
+    missing key stops the run with a notice, never a failure."""
+    with open(WORKFLOW, encoding="utf-8") as f:
+        workflow = f.read()
+    with open(os.path.join(ROOT, ".github", "workflows", "deploy.yml"), encoding="utf-8") as f:
+        deploy_name = re.search(r"^name: (.+)$", f.read(), re.M).group(1).strip()
+    trigger = workflow[workflow.index("  workflow_run:"):workflow.index("concurrency:")]
+    assert f'workflows: ["{deploy_name}"]' in trigger and "branches: [main]" in trigger
+    render_job, publish_job = _job(workflow, "render"), _job(workflow, "publish")
+    assert "github.event.workflow_run.conclusion == 'success'" in render_job
+    assert "github.event.workflow_run.event == 'push'" in render_job
+    assert "github.event.workflow_run.head_sha" in render_job
+    assert 'echo "filmed=none"' in render_job and "::notice::" in render_job
+    assert "--min-scenes 16" in render_job
+    # The publish job: the site's recording only, files from the artifact, the deploy's SSH
+    # key and no other secret, no write token on the repository.
+    assert "needs: render" in publish_job and "needs.render.outputs.filmed == 'site'" in publish_job
+    assert "inputs.publish" in publish_job and "contents: read" in publish_job
+    assert "actions/download-artifact" in publish_job and "name: demo-video" in publish_job
+    assert set(re.findall(r"secrets\.(\w+)", publish_job)) == {
+        "DEPLOY_SSH_KEY", "DEPLOY_HOST", "DEPLOY_USER", "DEPLOY_HOST_KEY"}
+    assert "bash scripts/ssh_to_server.sh" in publish_job and "scripts/demo_publish.sh" in publish_job
+    assert "setup-node" not in publish_job and "npm" not in publish_job and "pip" not in publish_job
+
+
+SIX = [f"literev-demo-{lang}.{ext}" for lang in ("en", "fr") for ext in ("mp4", "vtt", "jpg")]
+
+
+def _tarball(tmp_path, names, content=b"new"):
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _publish(tmp_path, tarball):
+    import subprocess
+    env = {**os.environ, "DEMO_PUBLISHED": str(tmp_path / "lib" / "literev-demo"),
+           "NGINX_ROOT": str(tmp_path / "www")}
+    return subprocess.run(["bash", os.path.join(ROOT, "scripts", "demo_publish.sh")], input=tarball,
+                          env=env, capture_output=True)
+
+
+def test_the_published_video_is_kept_and_served_at_once(tmp_path):
+    (tmp_path / "www" / "demo").mkdir(parents=True)
+    for name in SIX:
+        (tmp_path / "www" / "demo" / name).write_bytes(b"old")
+    out = _publish(tmp_path, _tarball(tmp_path, SIX))
+    assert out.returncode == 0, out.stdout + out.stderr
+    for name in SIX:
+        assert (tmp_path / "lib" / "literev-demo" / name).read_bytes() == b"new"
+        assert (tmp_path / "www" / "demo" / name).read_bytes() == b"new"
+    assert sorted(p.name for p in (tmp_path / "lib").iterdir()) == ["literev-demo"]
+    assert not [p for p in (tmp_path / "www" / "demo").iterdir() if p.name.startswith(".")]
+
+
+def test_an_incomplete_upload_changes_nothing(tmp_path):
+    (tmp_path / "lib" / "literev-demo").mkdir(parents=True)
+    for name in SIX:
+        (tmp_path / "lib" / "literev-demo" / name).write_bytes(b"old")
+    out = _publish(tmp_path, _tarball(tmp_path, SIX[:-1]))
+    assert out.returncode != 0
+    for name in SIX:
+        assert (tmp_path / "lib" / "literev-demo" / name).read_bytes() == b"old"
+    assert sorted(p.name for p in (tmp_path / "lib").iterdir()) == ["literev-demo"]
+
+
+def test_a_deploy_keeps_the_video_filmed_after_the_one_before():
+    """The build copies docs/demo/ (the committed video, older): deploy.sh puts the published
+    one over it in the staging copy, before the swap."""
+    with open(os.path.join(ROOT, "deploy.sh"), encoding="utf-8") as f:
+        deploy = f.read()
+    staged = deploy.index('cp -r "$FRONTEND_DIR/dist/"* "$STAGING/"')
+    kept = deploy.index('cp "$DEMO_PUBLISHED"/literev-demo-* "$STAGING/demo/"')
+    swapped = deploy.index('mv "$STAGING" "$NGINX_ROOT"')
+    assert staged < kept < swapped
+    assert 'DEMO_PUBLISHED="${DEMO_PUBLISHED:-/var/lib/literev-demo}"' in deploy

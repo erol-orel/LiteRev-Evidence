@@ -34,7 +34,9 @@ from typing import Any
 from fastapi import HTTPException, Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger
+from .core import _norm_lang, app, engine, logger, say
+from .exports import article_ref
+from .search import _combined_query_text
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevant_gate_sql,
                              screening_status_sql, threshold_provenance)
@@ -152,8 +154,9 @@ _REPORT_STRINGS = {
         "refs_title": "## 4. Références",
         "no_refs": "*Aucune citation résolue dans ce brief.*",
         "refs_note": ("Les {n} références ci-dessus sont construites à partir des lignes du "
-                      "corpus, et non rédigées par le modèle. `[#id]` est l'identifiant interne "
-                      "de l'article, par lequel un relecteur retrouve la notice."),
+                      "corpus, et non rédigées par le modèle. `[LR…]` est l'identifiant LiteRev de "
+                      "l'article, celui que l'application affiche à côté de chaque article et "
+                      "que porte chaque export, par lequel un relecteur retrouve la notice."),
         "unresolved": ("> **Appels de citation non résolus** : {ids}. Ils apparaissent dans le "
                        "texte suivis d'un `?` et ne correspondent à aucun article du corpus."),
         "no_authors": "[auteurs non renseignés]",
@@ -224,8 +227,9 @@ _REPORT_STRINGS = {
         "refs_title": "## 4. References",
         "no_refs": "*No citation resolved in this brief.*",
         "refs_note": ("The {n} references above are built from the corpus rows, not written by "
-                      "the model. `[#id]` is the article's internal identifier, by which a "
-                      "reviewer finds the record."),
+                      "the model. `[LR…]` is the article's LiteRev ID, the one the app shows "
+                      "beside each article and every export carries, by which a reviewer finds "
+                      "the record."),
         "unresolved": ("> **Unresolved citation markers**: {ids}. They appear in the text "
                        "followed by `?` and match no article in the corpus."),
         "no_authors": "[authors not recorded]",
@@ -346,7 +350,7 @@ def format_reference(n: int, article: dict, lang: str | None = "fr") -> str:
         bits.append(f"PMID:{article['pmid']}")
     # L'identifiant interne reste visible : c'est par lui qu'un relecteur retrouve la
     # ligne dans le corpus, et c'est ce qu'un rapport commercial ne peut pas offrir.
-    bits.append(f"[#{article.get('id')}]")
+    bits.append(f"[{article_ref(article.get('id'))}]")
     return " ".join(bits)
 
 
@@ -620,7 +624,7 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     _get_user_scenario_or_404(scenario_id)
     from fastapi.responses import PlainTextResponse
 
-    from .digest import concept_matrix, corpus_digest
+    from .digest import concept_matrix, concept_types, corpus_digest, default_axes
 
     threshold = _get_scenario_threshold(scenario_id)
     # Le brief LLM EN CACHE, jamais une génération. Le rapport doit pouvoir être demandé
@@ -628,9 +632,11 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     # dépenserait des jetons derrière un simple GET. Pas de brief en cache : on le dit.
     llm = _cached_brief(scenario_id)
     if llm is None:
-        _detail = ("Aucun Evidence Brief généré pour ce scénario. Générez-le "
-                   "d'abord : le rapport assemble un brief existant, il n'en "
-                   "produit pas.")
+        _detail = say("No Evidence Brief has been generated for this scenario. Generate it "
+                      "first: the report assembles an existing brief, it does not write one.",
+                      "Aucun Evidence Brief généré pour ce scénario. Générez-le "
+                      "d'abord : le rapport assemble un brief existant, il n'en "
+                      "produit pas.")
         if download:
             # Le navigateur suit un <a download> : renvoyer 200 avec un corps JSON
             # d'erreur lui faisait enregistrer un fichier de 166 octets PORTANT LE NOM
@@ -639,23 +645,30 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
         return {"status": "no_brief", "message": _detail}
     digest = corpus_digest(scenario_id, threshold)
 
+    # La matrice UNE fois : les types disponibles, puis la grille sur eux. Elle était
+    # calculée deux fois, la première avec des axes vides pour apprendre les types, soit la
+    # couverture, les types et une requête de paires vide, deux fois (audit A7-36).
     matrix = None
     try:
-        types = [t["value"] for t in
-                 (concept_matrix(scenario_id, "", "", threshold).get("available_types") or [])]
-        rows = gaps_rows or (types[0] if types else "")
-        cols = gaps_cols or next((t for t in types if t != rows), rows)
+        types = concept_types(scenario_id, threshold)
+        rows, cols = default_axes(types, gaps_rows, gaps_cols)
         if rows:
-            matrix = concept_matrix(scenario_id, rows, cols, threshold)
+            matrix = concept_matrix(scenario_id, rows, cols, threshold, types=types)
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"evidence_report matrix {scenario_id}: {e}")
 
     # L'entonnoir de screening (notices, doublons, écartés) vient des agrégats SQL du
-    # brief structuré, qui les calcule déjà. Pas de second passage lourd, et pas de LLM.
+    # brief structuré, LU DANS SON CACHE d'abord : le portrait est rangé, avec son
+    # empreinte, par l'onglet Preuves et le pipeline, et le rapport le recalculait à chaque
+    # appel (six agrégats sur tout le corpus, audit A7-36). Absent ou périmé, il est
+    # calculé ici, sans être rangé : un GET de rapport n'écrit rien. Pas de LLM.
     funnel = None
     try:
-        from .evidence import _build_evidence_brief
-        funnel = (_build_evidence_brief(scenario_id) or {}).get("corpus_stats")
+        from .evidence import _build_evidence_brief, cached_evidence_brief
+        portrait = cached_evidence_brief(scenario_id)
+        if portrait is None:
+            portrait = _build_evidence_brief(scenario_id) or {}
+        funnel = portrait.get("corpus_stats")
     except Exception as e:                                   # noqa: BLE001
         logger.info(f"evidence_report funnel {scenario_id}: {e}")
 
@@ -667,10 +680,12 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     query = None
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("SELECT name, query FROM user_scenarios WHERE id = :sid"),
-                               {"sid": scenario_id}).mappings().first()
+            row = conn.execute(text("SELECT name, query, sub_queries, combinator FROM user_scenarios "
+                                    "WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
         if row:
-            name, query = row["name"] or scenario_id, row["query"]
+            # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
+            name = row["name"] or scenario_id
+            query = _combined_query_text(row["query"], row["sub_queries"], row["combinator"])
     except Exception as e:                                   # noqa: BLE001
         logger.info(f"evidence_report name {scenario_id}: {e}")
 

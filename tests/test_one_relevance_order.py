@@ -20,8 +20,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import relevance as R  # noqa: E402
-from api.scenario_store import relevance_order_sql  # noqa: E402
+from api import relevance as R
+from api.scenario_store import relevance_order_sql
 
 API = pathlib.Path(__file__).resolve().parent.parent / "api"
 
@@ -78,10 +78,10 @@ def test_no_module_writes_its_own_relevance_order():
     On cherche la signature de l'ancien tri : un ORDER BY qui classe par
     `similarity_score DESC` sans passer par la fonction. Les tris qui répondent à une
     AUTRE question (par année, par titre, par date de création) ne sont pas concernés."""
-    #: Le seul tri par score qui ne classe PAS un corpus : « dans quels scénarios cet
-    #: article se trouve-t-il ? », ordonné par son score dans chacun. Ce ne sont pas des
-    #: articles qui sont classés, ce sont des scénarios.
-    allowed = {("gesica.py", "ars.scenario_id, ars.similarity_score, ars.assigned_at")}
+    #: Les tris par score qui ne classent PAS un corpus (« dans quels scénarios cet article
+    #: se trouve-t-il ? »). Le seul qu'il y eut vivait dans api/gesica.py, retiré avec les
+    #: scénarios intégrés (7 novembre 2026).
+    allowed: set[tuple[str, str]] = set()
     offenders = []
     for path in sorted(API.glob("*.py")):
         if path.name == "scenario_store.py":
@@ -102,3 +102,105 @@ def test_no_module_writes_its_own_relevance_order():
         "un ordre de pertinence écrit à la main ; utilisez relevance_order_sql() pour "
         "que l'écran et le fichier téléchargé donnent la même liste :\n  "
         + "\n  ".join(offenders))
+
+# ── WP-13 (audit A5-15): every order of relevance, not only the `DESC` ones ──
+# The scan above caught `similarity_score DESC`; a hand-written COALESCE of the rerank and
+# the cosine escaped it, in the PDF, the double-blind queue and the alert digest. The
+# corpus portrait sorted by inclusion then citations, and the concept rows by the cosine
+# alone. A reviewer comparing the brief, its PDF and a concept node did not find the same
+# first ten articles.
+import glob
+import os
+
+import main
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+#: ORDER BY clauses that mention a score and are NOT an order of relevance, with why.
+ALLOWED = {
+    "api/search.py": "which duplicate link keeps its data, not an order of relevance",
+}
+
+
+def _order_clauses(src: str):
+    for m in re.finditer(r"ORDER BY", src):
+        clause = src[m.start():m.start() + 400]
+        for stop in ('"""', "LIMIT", "\n\n", ") AS rn", ")\n"):
+            i = clause.find(stop)
+            if i > 0:
+                clause = clause[:i]
+        yield src[:m.start()].count("\n") + 1, clause
+
+
+def test_no_order_of_relevance_is_written_by_hand_outside_the_store():
+    offenders = []
+    for path in sorted(glob.glob(os.path.join(ROOT, "api", "*.py"))):
+        rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+        if rel == "api/scenario_store.py" or rel in ALLOWED:
+            continue
+        src = open(path, encoding="utf-8").read()
+        for line, clause in _order_clauses(src):
+            if "rerank_score" in clause:
+                offenders.append(f"{rel}:{line}: {' '.join(clause.split())[:120]}")
+    assert offenders == [], (
+        "an order of relevance written by hand: use relevance_order_sql\n" + "\n".join(offenders))
+
+
+def test_the_named_orders_call_the_shared_function():
+    import inspect
+
+    from api import alerts, double_blind, evidence, knowledge_graph
+    assert "relevance_order_sql(" in evidence.pdf_articles_sql.__code__.co_names or \
+        "relevance_order_sql" in inspect.getsource(evidence.pdf_articles_sql)
+    assert "relevance_order_sql" in inspect.getsource(knowledge_graph._concept_rows_sql)
+    assert "relevance_order_sql" in inspect.getsource(evidence._build_evidence_brief)
+    assert "relevance_rank" in inspect.getsource(double_blind.get_user_scenario_double_blind_queue)
+    assert "relevance_order_sql" in inspect.getsource(alerts._new_relevant_rows)
+
+
+# ── The brief, the PDF and a concept node list the same first ten articles ───
+
+SID = "usr-one-relevance-order"
+IDS = list(range(99601, 99613))
+
+
+@pytest.fixture()
+def seeded(db_conn):
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+        cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned)"
+                    " VALUES (%s, 'Order', 'avian influenza', 'boolean', '{}', TRUE)", (SID,))
+        for k, doc in enumerate(IDS):
+            # Similarity falls with k; citations RISE with k and the rerank runs against the
+            # similarity: the three old orders all disagreed on this corpus.
+            cur.execute("INSERT INTO literature_document (id, title, abstract, source, is_duplicate,"
+                        " project_context, year, citation_count)"
+                        " VALUES (%s, %s, 'An abstract long enough to be read by every path here.',"
+                        " 'pubmed', FALSE, 'literev', %s, %s)",
+                        (doc, f"Paper {k}", 2015 + (k % 5), 10 * k))
+            cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score,"
+                        " rerank_score) VALUES (%s, %s, %s, %s)",
+                        (SID, doc, 0.95 - 0.02 * k, 0.1 + 0.05 * k))
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+        cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
+
+
+def test_the_brief_the_pdf_and_a_concept_node_list_the_same_first_ten(seeded):
+    from sqlalchemy import text
+
+    from api import evidence, knowledge_graph
+    thr = 0.5
+    brief = [a["id"] for a in main._get_above_threshold_articles(SID, thr, full_rows=len(IDS))][:10]
+    with main.engine.connect() as c:
+        pdf = [r["id"] for r in c.execute(text(evidence.pdf_articles_sql()),
+                                          {"sid": SID, "thr": thr}).mappings().all()][:10]
+        concepts = [r["id"] for r in c.execute(text(knowledge_graph._concept_rows_sql()),
+                                               {"sid": SID, "thr": thr, "cap": len(IDS)}).mappings().all()][:10]
+    assert len(brief) == 10
+    assert brief == pdf == concepts, (brief, pdf, concepts)
+    assert brief[0] == IDS[0], "the most similar paper opens the list"

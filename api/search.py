@@ -6,19 +6,22 @@ tools and tests.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from typing import Any
 
-from fastapi import Depends, Header, HTTPException, Query
+from fastapi import Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import text, bindparam
+from sqlalchemy import text
 
 import lexical_search as _lex
 
-from .core import _norm_lang, app, engine, key_is_valid, logger, require_api_key
+from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
+                   require_scenario_access, say)
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
-from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, has_abstract_sql,
+from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
+                             gate_rows_written, has_abstract_sql, relevant_ids_among,
                              reviewer_decision_sql)
 from llm_usage import model_for as _model
 
@@ -143,7 +146,8 @@ def _build_where(filters: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
         try:
             return int(value)
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail=f"{name} doit être une année (entier)")
+            raise HTTPException(status_code=422, detail=say(f"{name} must be a year (an integer)",
+                                                            f"{name} doit être une année (entier)")) from None
     year_min = filters.get("year_min")
     year_max = filters.get("year_max")
     if year_min not in (None, ""):
@@ -183,15 +187,20 @@ _NON_CONTENT_UNIT_RE = re.compile(
     + "|".join(re.escape(t) for t in _NON_CONTENT_TAGS) + r')\s*\]',
     re.IGNORECASE,
 )
-_EMPTY_GROUP_RE = re.compile(r"\(\s*(?:(?:AND|OR|NOT)\s*)*\)", re.IGNORECASE)
+#: Les opérateurs tels que PubMed les lit : AND en capitales seulement (un « and » en
+#: minuscules est un mot, cf. `_tokenize_boolean`), OR et NOT dans toutes les casses.
+_OP_AND_OR = r"(?:AND|(?i:OR))"
+_OP_NOT = r"(?i:NOT)"
+_OP_ANY = r"(?:AND|(?i:OR|NOT))"
+_EMPTY_GROUP_RE = re.compile(rf"\(\s*(?:{_OP_ANY}\s*)*\)")
 _DANGLING_OPERATOR_RES = (
-    (re.compile(r"\(\s*(?:AND|OR)\b", re.IGNORECASE), "("),                 # « ( OR x »
-    (re.compile(r"\b(?:AND|OR|NOT)\s*\)", re.IGNORECASE), ")"),             # « x AND ) »
-    (re.compile(r"\b(?:AND|OR)\s+(?=(?:AND|OR)\b)", re.IGNORECASE), ""),    # « x AND OR y »
-    (re.compile(r"\bNOT\s+(?=NOT\b)", re.IGNORECASE), ""),                  # « x NOT NOT (y) »
-    (re.compile(r"\bNOT\s*(?=(?:AND|OR)\b|$)", re.IGNORECASE), ""),         # « NOT AND y », « NOT » final
-    (re.compile(r"^\s*(?:AND|OR)\b", re.IGNORECASE), ""),                   # « OR x » en tête
-    (re.compile(r"\b(?:AND|OR)\s*$", re.IGNORECASE), ""),                   # « x AND » en queue
+    (re.compile(rf"\(\s*{_OP_AND_OR}\b"), "("),                              # « ( OR x »
+    (re.compile(rf"\b{_OP_ANY}\s*\)"), ")"),                                 # « x AND ) »
+    (re.compile(rf"\b{_OP_AND_OR}\s+(?={_OP_AND_OR}\b)"), ""),                # « x AND OR y »
+    (re.compile(rf"\b{_OP_NOT}\s+(?={_OP_NOT}\b)"), ""),                     # « x NOT NOT (y) »
+    (re.compile(rf"\b{_OP_NOT}\s*(?={_OP_AND_OR}\b|$)"), ""),                # « NOT AND y », « NOT » final
+    (re.compile(rf"^\s*{_OP_AND_OR}\b"), ""),                                 # « OR x » en tête
+    (re.compile(rf"\b{_OP_AND_OR}\s*$"), ""),                                 # « x AND » en queue
 )
 
 
@@ -228,21 +237,40 @@ def _strip_field_tags(query: str) -> str:
 
     Un terme dont le tag n'est pas un champ de texte (`_NON_CONTENT_TAGS` : type de
     publication, date, langue...) part AVEC son tag, et la requête est renettoyée pour
-    rester bien formée. Sans unité de ce genre, la sortie est strictement celle d'avant."""
+    rester bien formée. Sans unité de ce genre, la sortie est strictement celle d'avant.
+
+    Des crochets DANS une phrase entre guillemets font partie du nom, pas un tag :
+    « "benzo[a]pyrene" » devenait « "benzo pyrene" », que PubMed trouve 20 fois contre
+    15 454 (mesuré le 5 novembre 2026), et que la correspondance locale ne trouvait pas
+    dans un texte qui écrit « benzo[a]pyrene »."""
     q = query or ""
     if not _NON_CONTENT_UNIT_RE.search(q):
-        return re.sub(r"\[[^\]]*\]", " ", q)
+        return _strip_tags_outside_phrases(q)
     q = _NON_CONTENT_UNIT_RE.sub(" ", q)
     q = re.sub(r"(?<!\S):(?!\S)", " ", q)                 # la borne « : » d'une plage de dates
-    return _tidy_boolean_operators(re.sub(r"\[[^\]]*\]", " ", q))
+    return _tidy_boolean_operators(_strip_tags_outside_phrases(q))
+
+
+def _strip_tags_outside_phrases(q: str) -> str:
+    """Chaque `[...]` remplacé par une espace, hors des phrases entre guillemets. PUR."""
+    out, last = [], 0
+    for m in re.finditer(r'"[^"]*"', q):
+        out.append(re.sub(r"\[[^\]]*\]", " ", q[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(re.sub(r"\[[^\]]*\]", " ", q[last:]))
+    return "".join(out)
 
 
 class _BooleanTerm(str):
     """Un terme normalisé, ce que lisent le parseur et les compilateurs locaux, qui garde
     sa graphie d'origine (`raw`, en minuscules) pour les API qui l'apparient mieux telle
     quelle : « 2.3.4.4b » est un seul mot pour OpenAlex, quatre une fois découpé. Une
-    sous-classe de `str`, pour que l'arbre garde sa forme et ses comparaisons."""
+    sous-classe de `str`, pour que l'arbre garde sa forme et ses comparaisons. `lead` :
+    le mot de liaison écrit devant lui dans la stratégie (« and » en minuscules, que PubMed
+    lit comme un mot, pas comme un opérateur), rendu dans une phrase qui le contient."""
     raw: str = ""
+    lead: str = ""
 
 
 #: Une ponctuation à ses deux bouts, retirée de la graphie d'origine.
@@ -304,21 +332,122 @@ def _api_needs_quotes(phrase: str, keep: str = ".") -> bool:
     return " " in phrase or any(c in phrase for c in keep)
 
 
+#: Une phrase entre apostrophes droites, l'habitude d'Embase et d'Ovid ('Monkeypox virus'
+#: [tiab]), que les équipes recopient dans leurs chaînes PubMed. L'ouvrante est en début de
+#: mot (en tête, après un blanc ou une parenthèse), la fermante en fin de mot (avant un
+#: blanc, une parenthèse, un tag, une virgule, ou en fin). Dedans, une apostrophe DANS un
+#: mot (Men's, Women's) reste une lettre du mot. Ni guillemet, ni crochet, ni saut de ligne.
+_SINGLE_QUOTED_PHRASE_RE = re.compile(
+    r"(?<![^\s(])'(?=[^\s'])((?:[^'\"\[\]\n]|(?<=\w)'(?=\w))+?)(?<=[^\s'])'(?=[\s()\[\],;]|$)")
+#: Une apostrophe restée seule au bord d'un mot (« Monkeypox' », « 'Mpox ») : une phrase
+#: dont l'autre moitié manque, ou un possessif pluriel. Celle qui est DANS un mot reste.
+_ORPHAN_SINGLE_QUOTE_RE = re.compile(r"(?<![^\s(])'|'(?=[\s()\[\],;]|$)")
+
+
+def _parentheses_balanced(s: str) -> bool:
+    depth = 0
+    for ch in s:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def _read_single_quotes(query: str) -> tuple[str, int, int]:
+    """(texte, phrases, orphelines) : chaque phrase entre apostrophes droites réécrite entre
+    guillemets doubles, chaque apostrophe orpheline au bord d'un mot retirée.
+
+    Le tokeniseur ne connaissait que les guillemets doubles : « 'Monkey Pox*'[tiab] » se
+    lisait « monkey » ET « pox* » n'importe où dans le texte, et l'apostrophe orpheline
+    de « Monkeypox' » pouvait s'apparier avec la première ouvrante venue. Une phrase n'est
+    reconnue que si elle ne contient ni opérateur (AND, OR, NOT en capitales) ni
+    parenthèse déséquilibrée : au-delà, c'est une apostrophe oubliée, pas une phrase, et
+    les deux apostrophes sont lues comme orphelines. Les phrases entre guillemets doubles
+    ne sont pas touchées. Sans apostrophe, le texte est rendu tel quel. PUR."""
+    q = query or ""
+    if "'" not in q:
+        return q, 0, 0
+    kept: list[str] = []
+
+    def _keep(s: str) -> str:
+        kept.append(s)
+        return f"\x00{len(kept) - 1}\x00"
+
+    s = re.sub(r'"[^"]*"', lambda m: _keep(m.group(0)), q)
+    phrases = 0
+
+    def _phrase(m) -> str:
+        nonlocal phrases
+        inner = m.group(1)
+        if _STRATEGY_OPERATOR_RE.search(inner) or not _parentheses_balanced(inner):
+            return m.group(0)
+        phrases += 1
+        return _keep(f'"{inner}"')
+
+    s = _SINGLE_QUOTED_PHRASE_RE.sub(_phrase, s)
+    s, orphans = _ORPHAN_SINGLE_QUOTE_RE.subn("", s)
+    return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], s), phrases, orphans
+
+
+def _boolean_as_read(query: str) -> str:
+    """La requête telle que la recherche la LIT, écrite pour une base qui la reçoit en
+    texte (PubMed, Europe PMC) : phrases entre apostrophes mises entre guillemets doubles,
+    apostrophes orphelines retirées, parenthèses équilibrées comme le parseur les lit (une
+    fermante orpheline ferme un groupe ouvert en tête, une ouvrante jamais fermée est
+    fermée à la fin ; `_balance_parentheses`). Aucun terme
+    retiré, tags de champ gardés. Rendue telle quelle quand rien n'est à lire autrement :
+    une requête bien formée part au caractère près. PUR."""
+    q = _read_single_quotes(query or "")[0]
+    balanced = _balance_parentheses(q)
+    return balanced if balanced != q.rstrip() else q
+
+
+def _portable_boolean(query: str) -> str:
+    """Le booléen sans les tags de champ de PubMed, blancs repliés, tel que la recherche le
+    lit (`_boolean_as_read`) : ce que reçoivent les bases qui ne parlent pas les tags, et ce
+    que les compilateurs découpent. PUR."""
+    return " ".join(_strip_field_tags(_boolean_as_read(query)).split())
+
+
 def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
     """Découpe une requête booléenne (tags de champ retirés) en jetons :
-    ('(' | ')' | 'AND' | 'OR' | 'NOT', None) ou ('TERM', phrase_normalisée)."""
+    ('(' | ')' | 'AND' | 'OR' | 'NOT', None) ou ('TERM', phrase_normalisée).
+
+    Une phrase entre apostrophes droites est lue comme entre guillemets doubles, et une
+    apostrophe orpheline au bord d'un mot est ignorée (`_read_single_quotes`), AVANT le
+    retrait des tags : « 'case reports'[pt] » part en entier avec son tag."""
     toks: list[tuple[str, str | None]] = []
-    for m in re.finditer(r'"[^"]*"|[()]|[^\s()]+', _strip_field_tags(query)):
+    pending_and = False
+    # A bare word never takes a double quote: in « OR" Close Contact Transmission*" » (no space
+    # after OR, in two ISS strategies) the word swallowed the opening quote, the phrase fell
+    # apart into loose words, and « or » became a TERM: the reading was « ... AND or AND
+    # close AND contact AND transmission », which CORE refused outright (HTTP 500 "Failed to
+    # parse query string"), measured 5 November 2026. A lone quote is skipped.
+    for m in re.finditer(r'"[^"]*"|[()]|[^\s()"]+', _strip_field_tags(_read_single_quotes(query)[0])):
         raw = m.group(0)
         if raw in ("(", ")"):
             toks.append((raw, None))
+            pending_and = False
             continue
         if raw.startswith('"') and raw.endswith('"'):
             phrase = _clean_boolean_term(raw[1:-1])
             if phrase:
                 toks.append(("TERM", phrase))
+            pending_and = False
             continue
         up = raw.upper()
+        if up == "AND" and raw != "AND":
+            # PubMed reads AND as an operator only in capitals. A lowercase « and » is a
+            # word: ignored between two words, which stay joined (« mpox OR covid and
+            # vaccine » is mpox OR (covid AND vaccine)), and part of the name in a tagged
+            # heading (« Sexual and Gender Minorities[Mesh] » is the heading « sexual and
+            # gender minorities »). Read as a left-to-right AND, it broke every heading that
+            # holds one: ISS e4ef was searched as ((Sexual) AND (Gender Minorities OR Ethnic))
+            # AND (Racial Minorities ...). The word after it remembers it (`lead`), so a
+            # heading written as a phrase keeps its « and » (CORE: 1,859 records for
+            # "sexual and gender minorities", 55 without the « and », 7 November 2026).
+            pending_and = True
+            continue
         if up in ("AND", "OR", "NOT"):
             toks.append((up, None))
         elif raw == "-":
@@ -326,17 +455,45 @@ def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
         else:
             term = _clean_boolean_term(raw)
             if term:
+                if pending_and and toks and toks[-1][0] == "TERM":
+                    term.lead = "and"
                 toks.append(("TERM", term))
+        pending_and = False
     return toks
 
 
 def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
     """Analyse récursive-descendante → AST qui RESPECTE le groupement :
     ('and'|'or', [enfants]) | ('not', enfant) | ('term', phrase) | None.
-    Précédence : OR délimite, AND (explicite OU implicite entre atomes adjacents) lie
-    plus fort, NOT préfixe un atome, les parenthèses regroupent. Robuste aux
-    parenthèses déséquilibrées (arrêt propre) - corrige l'ancien parseur plat qui
-    transformait « (A OU B) ET (C OU D) » en « A ET C ET (B OU D) »."""
+    Les parenthèses regroupent ; à un même niveau, AND, OR et NOT se lisent de gauche à
+    droite, comme PubMed les lit : « A OR B AND C » est (A OR B) AND C, et « A OR B NOT C »
+    est (A OR B) NOT C. Seul le ET implicite entre atomes adjacents (des mots non cités côte
+    à côte) lie plus fort. Corrige l'ancien parseur plat qui transformait « (A OU B) ET
+    (C OU D) » en « A ET C ET (B OU D) », puis la précédence du ET sur le OU qui lisait
+    « A OR B AND C » comme A OR (B AND C) (`parse_seq`).
+
+    Robuste aux parenthèses déséquilibrées SANS perdre un terme. Une fermante orpheline
+    arrêtait la lecture, et tout ce qui la suivait était ignoré en silence : « (A OR B))
+    AND C » se lisait « A OR B ». Sur la stratégie MPOX de l'ISS, quatre fermantes en trop
+    avant « AND ((Mpox ... » faisaient chercher la revue sans aucun de ses termes MPOX.
+
+    Une fermante sans ouvrante FERME un groupe ouvert en tête de la requête : ses ouvrantes
+    manquantes sont lues au début (`_balance_parentheses` les écrit de même). La sauter
+    seulement ne suffisait pas : sur la chaîne MPOX, la première orpheline tombe au milieu
+    des blocs d'exposition, et le bloc MPOX ne restreignait plus que le dernier « OU ».
+    Lue ainsi, une chaîne « (concepts...)) AND (ancre) » garde son ancre sur le tout. Une
+    ouvrante jamais fermée se ferme à la fin."""
+    depth = orphans = 0
+    for tok in tokens:
+        if tok[0] == "(":
+            depth += 1
+        elif tok[0] == ")":
+            if depth:
+                depth -= 1
+            else:
+                orphans += 1
+    if orphans:
+        tokens = [("(", None)] * orphans + list(tokens)
     pos = 0
 
     def peek():
@@ -347,7 +504,7 @@ def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
         t, val = peek()
         if t == "(":
             pos += 1
-            node = parse_or()
+            node = parse_seq()
             if peek()[0] == ")":
                 pos += 1
             return node
@@ -360,43 +517,56 @@ def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
         pos += 1            # jeton parasite (AND/OR/NOT sans opérande) → ignoré
         return None
 
-    def parse_not():
+    def parse_unit():
+        # Atomes adjacents sans opérateur (des mots non cités côte à côte) : un ET implicite,
+        # qui lie le plus fort. Un NOT en tête de l'unité la nie (« NOT x » seul).
         nonlocal pos
         if peek()[0] == "NOT":
             pos += 1
-            child = parse_atom()
+            child = parse_unit()
             return ("not", child) if child is not None else None
-        return parse_atom()
-
-    def parse_and():
-        nonlocal pos
-        nodes = [parse_not()]
-        while True:
-            t = peek()[0]
-            if t == "AND":
-                pos += 1
-                nodes.append(parse_not())
-            elif t in ("TERM", "(", "NOT"):      # AND implicite entre atomes adjacents
-                nodes.append(parse_not())
-            else:
-                break
+        nodes = [parse_atom()]
+        while peek()[0] in ("TERM", "("):
+            nodes.append(parse_atom())
         nodes = [n for n in nodes if n is not None]
         if not nodes:
             return None
         return nodes[0] if len(nodes) == 1 else ("and", nodes)
 
-    def parse_or():
-        nonlocal pos
-        nodes = [parse_and()]
-        while peek()[0] == "OR":
-            pos += 1
-            nodes.append(parse_and())
-        nodes = [n for n in nodes if n is not None]
-        if not nodes:
-            return None
-        return nodes[0] if len(nodes) == 1 else ("or", nodes)
+    def join(op, left, right):
+        if left is None:
+            return right
+        if right is None:
+            return left
+        if isinstance(left, tuple) and left[0] == op:
+            return (op, list(left[1]) + [right])
+        return (op, [left, right])
 
-    return parse_or()
+    def parse_seq():
+        # AND, OR et NOT de même niveau, lus DE GAUCHE À DROITE, comme PubMed les lit
+        # (« PubMed processes searches in a left-to-right sequence ») : « A OR B AND C »
+        # est (A OR B) AND C. Une précédence du ET sur le OU lisait A OR (B AND C) : la
+        # stratégie HANTA de l'ISS, « (expositions) OR (perception du risque) AND
+        # (hantavirus) », trouve 361 notices dans PubMed telle qu'écrite et 1 366 463 lue
+        # avec le ET d'abord (comptes PubMed du 6 novembre 2026). Toutes les sources que
+        # LiteRev interroge à partir de cet arbre, et le ré-appariement local, perdaient
+        # ainsi le ET hantavirus.
+        nonlocal pos
+        node = parse_unit()
+        while True:
+            t = peek()[0]
+            if t in ("AND", "OR"):
+                pos += 1
+                node = join(t.lower(), node, parse_unit())
+            elif t == "NOT":
+                pos += 1
+                right = parse_unit()
+                node = join("and", node, ("not", right) if right is not None else None)
+            else:
+                break
+        return node
+
+    return parse_seq()
 
 
 # ── Ce qui a DÉJÀ été essayé pour accélérer ce chemin (ne pas refaire) ───────────
@@ -629,12 +799,252 @@ def _boolean_to_generic(ast, top: bool = True) -> str | None:
     typ = ast[0]
     if typ == "term":
         _t = _api_phrase(ast[1])
-        return f'"{_t}"' if _api_needs_quotes(_t) else _t
+        # « and », « or », « not » searched as words: quoted, or CORE's engine (and others
+        # with a Lucene parser) reads them as operators and refuses the query.
+        return f'"{_t}"' if (_api_needs_quotes(_t) or _t.lower() in ("and", "or", "not")) else _t
     if typ == "not":
         inner = _boolean_to_generic(ast[1], top=False)
         return f"NOT {inner}" if inner else None
     if typ in ("and", "or"):
         parts = [_boolean_to_generic(c, top=False) for c in ast[1]]
+        if any(p is None for p in parts):
+            return None
+        body = (" AND " if typ == "and" else " OR ").join(parts)
+        return body if top else "(" + body + ")"
+    return None
+
+
+#: CORE's engine (Azure Search behind its API, as its error messages say) reads a group in
+#: parentheses that holds another group as that group's LAST element only. Measured on
+#: 6 November 2026: « (europe OR (western AND countries)) » answers 189,646, exactly
+#: « western AND countries », when the same without the outer parentheses answers 2,054,720;
+#: « ((mental AND health) OR zzqqxx) AND lockdown » answers 0 and « (zzqqxx OR (mental AND
+#: health)) AND lockdown » 8,726. A flat group, words and quoted phrases only, is read right:
+#: « (europe OR "western countries") AND covid » 28,181. So every ISS strategy whose blocks
+#: held phrases written as word groups was read as the last phrase of each block, or as 0.
+#: A query of quoted phrases alone, not in parentheses, is refused (HTTP 500); in
+#: parentheses it is read (« ("western countries" OR "eastern europe") », 150,235).
+#: A NOT block made CORE answer 0 (usr-be61e0ad490a): CORE gets the positive strategy, and
+#: LiteRev applies the exclusions to its records (`core_native` False).
+#:
+#: So CORE receives the strategy as AND-ed flat groups. A group nested in a block (« A OR
+#: (B AND C) ») becomes a query of its own, the union of the queries being the strategy,
+#: up to CORE_MAX_PARTS queries; past them, the nested groups with the most queries are
+#: widened to a superset of flat terms (LiteRev's re-match removes what they let in).
+CORE_MAX_PARTS = 24
+
+
+def _core_positive_ast(boolean: str):
+    """The strategy CORE is asked for: the portable boolean (field tags stripped) WITHOUT
+    its exclusions. None when there is no boolean. PURE."""
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return None
+    try:
+        return _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=False)
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def core_drops_exclusions(boolean: str) -> bool:
+    """True when the strategy holds a NOT that CORE's query leaves out. PURE."""
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return False
+    try:
+        ast = _parse_boolean_ast(_tokenize_boolean(portable))
+    except Exception:                                    # noqa: BLE001
+        return False
+
+    def _walk(node) -> bool:
+        if not isinstance(node, tuple):
+            return False
+        if node[0] == "not":
+            return True
+        return node[0] in ("and", "or") and any(_walk(c) for c in node[1])
+    return _walk(ast)
+
+
+def _core_term(term) -> str | None:
+    """One term as CORE reads it: a word of letters and digits as it is, with its truncation
+    star (« countr* » answered 6,856,716 and « countries » 4,831,910); a phrase, or a word
+    that keeps a dot or a hyphen (« pm2.5 », « covid-19 »), in double quotes, where no
+    character of it is an operator, and without a star, which a phrase ignores; the words
+    « and », « or », « not » quoted. PURE."""
+    t = _api_phrase(term).replace('"', " ").replace("\\", " ")
+    t = " ".join(t.split())
+    if not t:
+        return None
+    plain = re.fullmatch(r"[^\W_]+", t) and t.lower() not in ("and", "or", "not")
+    if not plain:
+        return f'"{t}"'
+    trunc = (getattr(term, "raw", "") or str(term)).rstrip().endswith("*")
+    return f"{t}*" if trunc else t
+
+
+def _core_word_phrases(node, in_or: bool = False):
+    """The tree with each group of single words nested in an OR (« ... OR Mental
+    Disorders[Mesh] OR ... », which the parser reads as « mental AND disorders ») turned into
+    the phrase of those words, as PubMed reads a tagged heading. CORE reads no group nested
+    in another, and each such group would otherwise cost a query of its own. PURE."""
+    if node[0] == "term":
+        return node
+    kids = [_core_word_phrases(c, in_or=(node[0] == "or")) for c in node[1]]
+    if (in_or and node[0] == "and" and kids
+            and all(k[0] == "term" and " " not in _api_phrase(k[1]).strip() for k in kids)):
+        words = []
+        for k in kids:
+            if words and getattr(k[1], "lead", ""):
+                words.append(k[1].lead)
+            words.append(_api_phrase(k[1]))
+        return ("term", " ".join(words))
+    return (node[0], kids)
+
+
+def _core_count(node) -> int:
+    """How many flat queries `_core_alternatives` makes of a node. PURE."""
+    if node[0] == "term":
+        return 1
+    if node[0] == "and":
+        return math.prod(_core_count(c) for c in node[1])
+    has_terms = any(c[0] == "term" for c in node[1])
+    return (1 if has_terms else 0) + sum(_core_count(c) for c in node[1] if c[0] != "term")
+
+
+def _core_superset_terms(node) -> list:
+    """Flat terms whose OR matches every record `node` matches: the term itself, every term
+    of an OR, and for an AND the terms of ONE of its members (the one with the fewest, the
+    narrowest). PURE."""
+    if node[0] == "term":
+        return [node]
+    if node[0] == "or":
+        return [t for c in node[1] for t in _core_superset_terms(c)]
+    return min((_core_superset_terms(c) for c in node[1]), key=len)
+
+
+def _core_widen_once(ast):
+    """The tree with ONE group nested in an OR replaced by its superset terms, spliced into
+    that OR: the nested group that makes the most queries. None when no OR holds a nested
+    group any more. PURE."""
+    best: list = [None, 0]
+
+    def _walk(node, path):
+        if node[0] == "term":
+            return
+        for i, c in enumerate(node[1]):
+            if node[0] == "or" and c[0] != "term" and _core_count(c) > best[1]:
+                best[0], best[1] = path + (i,), _core_count(c)
+            _walk(c, path + (i,))
+    _walk(ast, ())
+    if best[0] is None:
+        return None
+
+    def _replace(node, path):
+        kids = list(node[1])
+        if len(path) == 1:
+            kids[path[0]:path[0] + 1] = _core_superset_terms(kids[path[0]])
+        else:
+            kids[path[0]] = _replace(kids[path[0]], path[1:])
+        return (node[0], kids)
+    return _replace(ast, best[0])
+
+
+def _core_alternatives(node) -> list[list[list]]:
+    """The node as a union of conjunctions of flat OR clauses: a list of alternatives, each a
+    list of clauses, each a list of terms. An OR keeps its terms in one clause and makes one
+    alternative more per group nested in it; an AND combines its members'. PURE."""
+    if node[0] == "term":
+        return [[[node]]]
+    if node[0] == "and":
+        out: list = [[]]
+        for c in node[1]:
+            out = [a + b for a in out for b in _core_alternatives(c)]
+        return out
+    terms = [c for c in node[1] if c[0] == "term"]
+    out = [[terms]] if terms else []
+    for c in node[1]:
+        if c[0] != "term":
+            out += _core_alternatives(c)
+    return out
+
+
+def _core_render(clauses: list) -> str:
+    """One flat query: each clause in parentheses, its terms joined by OR, the clauses by
+    AND. A clause of quoted phrases alone is read in parentheses, refused without. PURE."""
+    out = []
+    for clause in clauses:
+        seen: list[str] = []
+        for t in clause:
+            r = _core_term(t[1])
+            if r and r not in seen:
+                seen.append(r)
+        if seen:
+            out.append("(" + " OR ".join(seen) + ")")
+    return " AND ".join(out)
+
+
+def _core_queries(boolean: str) -> list[str]:
+    """Every flat query CORE receives for a strategy, their union being its positive part,
+    nested groups widened until they are at most CORE_MAX_PARTS. [] without a boolean. PURE."""
+    ast = _core_positive_ast(boolean)
+    if ast is None:
+        return []
+    ast = _core_word_phrases(ast)
+    while _core_count(ast) > CORE_MAX_PARTS:
+        wider = _core_widen_once(ast)
+        if wider is None:
+            break
+        ast = wider
+    queries: list[str] = []
+    for alt in _core_alternatives(ast):
+        q = _core_render(alt)
+        if q and q not in queries:
+            queries.append(q)
+    return queries
+
+
+def core_source_query(boolean: str) -> str:
+    """The query CORE receives for a strategy when one is enough (see CORE_MAX_PARTS): its
+    positive part as AND-ed flat groups, phrases in quotes. When a block holds a nested
+    group, the search sends `core_source_parts` instead, and this is the first of them.
+    "" when the strategy is not a boolean. One function for the search and the plan. PURE."""
+    queries = _core_queries(boolean)
+    return queries[0] if queries else ""
+
+
+def core_source_parts(boolean: str) -> list[str]:
+    """The queries CORE receives instead of `core_source_query` when a block of the strategy
+    holds a nested group (« A OR (B AND C) »), which CORE would read as that group alone:
+    one flat query per alternative, their union being the positive strategy. [] when one
+    query is enough. PURE."""
+    queries = _core_queries(boolean)
+    return queries if len(queries) > 1 else []
+
+
+def _boolean_to_epmc(ast, top: bool = True) -> str | None:
+    """AST booléen → la syntaxe d'Europe PMC : celle des autres API (`_boolean_to_generic`),
+    mais un MOT tronqué garde son étoile, qu'Europe PMC applique (« transmiss* »), et une
+    PHRASE n'en porte jamais. Mesuré sur son API le 5 novembre 2026 : « "household
+    contact*" » rend 6 076 notices, exactement « "household contact" », quand « "household
+    contacts" » en rend 14 078 : l'étoile d'une phrase est ignorée, et elle alourdit la
+    requête que leur moteur doit finir en dix secondes (cf. EPMC_MAX_QUERY_CHARS).
+    Les exclusions restent (« AND NOT »). PUR/testable."""
+    if ast is None:
+        return None
+    typ = ast[0]
+    if typ == "term":
+        _t = _api_phrase(ast[1])
+        if not _t:
+            return None
+        if _api_needs_quotes(_t):
+            return f'"{_t}"'
+        trunc = (getattr(ast[1], "raw", "") or str(ast[1])).endswith("*")
+        return f"{_t}*" if trunc else _t
+    if typ == "not":
+        inner = _boolean_to_epmc(ast[1], top=False)
+        return f"NOT {inner}" if inner else None
+    if typ in ("and", "or"):
+        parts = [_boolean_to_epmc(c, top=False) for c in ast[1]]
         if any(p is None for p in parts):
             return None
         body = (" AND " if typ == "and" else " OR ").join(parts)
@@ -757,6 +1167,23 @@ OPENALEX_SPLIT_MAX_PARTS = 24
 #: Combien de fois un morceau refusé est recoupé en deux : 60 opérateurs en 8 morceaux d'environ
 #: 8 au bout de trois coupes, et un refus qui tient à autre chose (un filtre) n'insiste pas.
 OPENALEX_BISECT_DEPTH = 3
+
+#: Europe PMC answers 503 ("Search service is temporarily unavailable") after about ten
+#: seconds when its engine cannot finish a query, in a URL as in a POST body. Measured on 5
+#: November 2026 with review strategies shaped like the partners' (PubMed tags stripped,
+#: about a hundred terms, truncations): 4,421 characters answered, 4,725 did not, and with
+#: wildcards left inside phrases the limit fell under 3,700; under load the same 1,600
+#: character strategy answered once and failed once. That is why the MPOX and Ebola
+#: scenarios read `europepmc: 0` and `preprints: 0`. A strategy longer than this is sent
+#: in parts whose union is the strategy (`europepmc_source_parts`), and a part Europe PMC
+#: still cannot finish is halved at search time (`EPMC_BISECT_DEPTH`).
+EPMC_MAX_QUERY_CHARS = 1500
+#: More parts than the URL-carried sources: a review strategy of four concept blocks splits
+#: into eight parts at this length.
+EPMC_SPLIT_MAX_PARTS = 24
+#: How many times a part that Europe PMC cannot finish (a 5xx or a timeout at its first
+#: page, after the retries) is halved and asked again.
+EPMC_BISECT_DEPTH = 2
 
 
 def _halves(children: list) -> list:
@@ -1030,10 +1457,17 @@ except (TypeError, ValueError):
 # 10 000 résultats paginés par décalage ou par numéro de page), et le passage d'OpenAlex
 # versait au corpus des milliers d'articles qui ne répondent au booléen que dans leur
 # texte intégral. Jamais au-delà de 10 000, la borne de ces API.
-try:
-    RANKED_PASS_MAX = max(1, min(int(os.getenv("RANKED_PASS_MAX", "2000")), 10000))
-except (TypeError, ValueError):
-    RANKED_PASS_MAX = 2000
+def ranked_pass_max_from_env() -> int:
+    """RANKED_PASS_MAX tel que l'environnement le donne, lu à l'appel (2 000 par défaut ou
+    illisible, jamais au-delà de 10 000) : la constante ci-dessous le lit une fois, à
+    l'import, et un test le lit sans recharger le module."""
+    try:
+        return max(1, min(int(os.getenv("RANKED_PASS_MAX", "2000")), 10000))
+    except (TypeError, ValueError):
+        return 2000
+
+
+RANKED_PASS_MAX = ranked_pass_max_from_env()
 
 # Le plafond d'une recherche EXHAUSTIVE, par base appariant le booléen. Ce n'est pas un
 # échantillon : c'est un garde-fou, assez haut pour qu'aucune base ne soit coupée sur une
@@ -1130,7 +1564,7 @@ def _combined_query_text(query: str | None, sub_queries: Any, combinator: str | 
     if len(clean) < 2:
         return (query or "").strip()
     expr = clean[0]["text"]
-    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union")):
+    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union"), strict=True):
         expr = f"({expr}) {op.upper()} ({facet['text']})"
     return expr
 
@@ -1141,43 +1575,61 @@ def _combined_query_text(query: str | None, sub_queries: Any, combinator: str | 
 #: reste est celle d'Europe PMC et de Semantic Scholar, qui reçoivent le booléen entier
 #: dans un GET. La requête HPAI de production (3 075 caractères) y passe ; 4 000 laisse
 #: une facette s'y ajouter, sous les 8 Ko d'URL que ces serveurs acceptent une fois encodé.
+#: Une facette ET n'y est pas soumise (cf. `_fold_facets_for_federation`).
 FACET_WIDEN_MAX_CHARS = 4000
 
 
-def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, combinator: str | None,
-                                 translate=None, max_len: int = FACET_WIDEN_MAX_CHARS,
-                                 max_pubmed_len: int | None = None,
-                                 skipped: list | None = None,
-                                 untranslated: list | None = None) -> tuple[str, str, int]:
-    """Élargit les requêtes envoyées aux sources LIVE aux facettes UNIES (OU) d'une
-    recherche multi-facettes : « (booléen principal) OR (booléen de la facette) ».
+def _fold_facets_for_federation(boolean: str, pubmed_q: str, sub_queries: Any, combinator: str | None,
+                                translate=None, max_len: int = FACET_WIDEN_MAX_CHARS,
+                                max_pubmed_len: int | None = None,
+                                skipped: list | None = None,
+                                untranslated: list | None = None) -> tuple[str, str, int]:
+    """Les requêtes envoyées aux sources LIVE pour une recherche multi-facettes : le booléen
+    principal plié avec CHAQUE facette, de gauche à droite et avec l'opérateur de chacune,
+    le fold même que la recherche applique et que l'écran montre (`_combined_query_text`,
+    `_fold_facet_sets`) : « ((principal) AND (facette 2)) OR (facette 3) ».
 
-    La fédération n'interrogeait que la requête PRINCIPALE : une facette « OU » ne
-    trouvait que ce que la base locale contenait déjà - des articles qui ne
-    correspondent qu'à elle n'étaient jamais ramenés de PubMed/Europe PMC/OpenAlex.
-    Les facettes intersectées (ET) n'ont pas besoin d'être fédérées : leurs résultats
-    sont un sous-ensemble de ceux de la requête principale, re-matché localement.
+    Facette OU : la fédération n'interrogeait que la requête PRINCIPALE, et une facette OU
+    ne trouvait que ce que la base locale contenait déjà. Elle élargit le booléen, borné
+    par `max_len` (celle des sources qui le reçoivent entier dans une URL) ; PubMed ne
+    l'est pas (POST au-delà de la limite d'URL, cf. sources._ncbi_get), sauf
+    `max_pubmed_len` explicite. Une facette OU qui ne tient pas reste hors de la
+    fédération : son texte est ajouté à `skipped`, que la recherche enregistre et que la
+    carte PRISMA nomme.
+
+    Facette ET : elle était laissée au ré-appariement local, sur l'idée que ses résultats
+    sont un sous-ensemble de ceux du principal. C'est vrai du corpus, pas de ce que les
+    bases RENDENT sous leur plafond. Mesuré en production sur la revue MPOX de l'ISS
+    (quatre facettes jointes par ET, la première sur la perception du risque) : 184 790
+    notices rapatriées, chaque base tronquée à son plafond sur la seule première facette,
+    163 913 écartées au ré-appariement, 566 gardées. Le rappel sur MPOX dépendait de ce que
+    le plafond avait laissé passer. Une facette ET est donc TOUJOURS pliée, sans borne de
+    longueur : elle rétrécit la requête, et la machinerie de chaque source garde chaque
+    conjoint (`_shorten_boolean` raccourcit les blocs OU, `_split_boolean` les découpe, le
+    sac de mots prend un mot de chaque conjonction à tour de rôle). Les notices des bases
+    restent ré-appariées localement (`_facets_intersect`) : l'appartenance au corpus ne
+    change pas, seul ce qui est rapatrié devient la recherche entière.
+
+    Chaque partie est pliée telle que la recherche la LIT (`_boolean_as_read`) : une
+    parenthèse orpheline dans le principal ne doit pas fermer la parenthèse qui l'entoure.
+    PubMed reçoit une facette booléenne telle que saisie, tags de champ compris, comme il
+    reçoit le principal ; les autres bases sa forme portable.
+
     Une facette naturelle est traduite via `translate` (par défaut
-    _generate_search_strategy) ; sans traduction utilisable, son texte est utilisé
-    tel quel. La longueur du booléen élargi est bornée (`max_len`, celle des sources qui
-    le reçoivent entier dans une URL) ; PubMed ne l'est plus (POST au-delà de la limite
-    d'URL, cf. sources._ncbi_get), sauf `max_pubmed_len` explicite. Une facette qui ne
-    tient pas reste hors de la fédération : son texte est ajouté à `skipped`, que la
-    recherche enregistre et que la carte PRISMA nomme (un avertissement dans le journal
-    ne le disait à personne). Quand `untranslated` est donnée, une facette naturelle que
-    `translate` rend None (seul le modèle la traduirait : le plan et le panneau en direct
-    ne lisent que le cache, cf. `_federated_queries`) reste hors de l'élargissement et son
-    texte y est ajouté, au lieu d'être envoyée brute sous une forme que la recherche
-    n'enverra pas. Renvoie (booléen, requête PubMed, nb de facettes ajoutées)."""
+    _generate_search_strategy) ; sans traduction utilisable, son texte est utilisé tel
+    quel. Quand `untranslated` est donnée, une facette naturelle que `translate` rend None
+    (seul le modèle la traduirait : le plan et le panneau en direct ne lisent que le
+    cache, cf. `_federated_queries`) reste hors du pli et son texte y est ajouté, au lieu
+    d'être envoyée brute sous une forme que la recherche n'enverra pas. Renvoie (booléen,
+    requête PubMed, nb de facettes pliées)."""
     clean = _normalize_sub_queries(sub_queries)
     if len(clean) < 2:
         return boolean, pubmed_q, 0
     translate = translate or _generate_search_strategy
     added = 0
-    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union")):
-        if op != "or":
-            continue
-        fb, fp = facet["text"], None
+    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union"), strict=True):
+        fb = facet["text"]
+        fp = _boolean_as_read(fb) if facet["kind"] == "boolean" else None
         if facet["kind"] != "boolean":
             try:
                 gen = translate(facet["text"])
@@ -1187,13 +1639,23 @@ def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, 
                 if isinstance(gen, dict) and gen.get("general") and not _strategy_is_degraded(gen, facet["text"]):
                     fb, fp = gen["general"], gen.get("pubmed")
             except Exception as _e:                      # noqa: BLE001 - repli texte brut
-                logger.warning(f"facette OU « {facet['text'][:60]} » : traduction échouée ({_e}) ; texte brut")
-        portable = _strip_field_tags(fb).strip() or fb
-        if portable in boolean:
+                logger.warning(f"facette « {facet['text'][:60]} » : traduction échouée ({_e}) ; texte brut")
+        portable = _portable_boolean(fb) or fb
+        main = _boolean_as_read(boolean)
+        if portable in main:
             continue
-        new_bool = f"({boolean}) OR ({portable})"
-        new_pub = f"({pubmed_q}) OR ({fp or portable})" if pubmed_q else (fp or portable)
-        if len(new_bool) > max_len or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len):
+        word = op.upper()
+        new_bool = f"({main}) {word} ({portable})"
+        # PubMed's part of the facet. A facet the reviewer typed as a boolean goes as typed.
+        # A natural facet goes as the model translated it for PubMed, OR its untagged form:
+        # the recall fix of `pubmed_source_query`, applied to the part the MODEL wrote only,
+        # since a reviewer's main strategy is no longer widened as a whole.
+        fpub = fp or portable
+        if facet["kind"] != "boolean" and fp and portable not in fp:
+            fpub = f"({fp}) OR ({portable})"
+        new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fpub})" if pubmed_q else fpub)
+        if op == "or" and (len(new_bool) > max_len
+                           or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len)):
             logger.warning(f"facette OU « {facet['text'][:60]} » ignorée pour la fédération live : requête trop longue")
             if skipped is not None:
                 skipped.append(facet["text"])
@@ -1256,7 +1718,7 @@ def _multi_query_corpus_ids(sub_queries: list[dict], combinator: str, filters: d
             except Exception as _e:
                 logger.warning(f"_multi_query_corpus_ids: traduction naturel→booléen échouée ({_e}) ; repli lexical brut")
                 _boolean = sq["text"]
-        _ids = _search_local_doc_ids(_boolean, "boolean", filters, limit=LOCAL_MATCH_LIMIT)
+        _ids = _boolean_corpus_ids(_boolean, filters)
         capped = capped or bool(getattr(_ids, "capped", False))
         id_sets.append(set(_ids))
     if not id_sets:
@@ -1268,7 +1730,7 @@ def _multi_query_corpus_ids(sub_queries: list[dict], combinator: str, filters: d
 
 
 def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
-                         keep: list | None = None) -> int:
+                         keep: list | None = None, undated: list | None = None) -> int:
     """Fixe le corpus d'un scénario à `ids` (appartenance booléenne) : insère les liens
     manquants et supprime ceux qui n'en font plus partie, SAUF trois sortes de liens.
 
@@ -1292,7 +1754,16 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
     Si `ids` est vide on ne touche à rien (évite de vider le corpus sur un échec
     transitoire), SAUF si allow_empty=True - cas d'une intersection multi-requêtes
     légitimement vide (deux facettes sans document commun), où le corpus DOIT être
-    vidé, les deux sortes de liens ci-dessus exceptées."""
+    vidé, les deux sortes de liens ci-dessus exceptées.
+
+    Le mouvement que ce gel fait au sous-ensemble pertinent est daté DANS sa transaction
+    (`date_own_move`), et c'est le SIEN : les liens qu'il retire de la porte et ceux qu'il
+    y pose, lus sur ses propres lignes (`gate_rows_written`). Daté après elle, il se
+    perdait quand un redémarrage tombait entre les deux ; comparé à l'empreinte que la
+    recherche relevait à son départ, il datait aussi, des minutes plus tard, ce qu'une
+    décision ou un score avait déplacé et déjà daté pendant la fédération (revue de
+    WP-13). `undated` : le témoin d'une recherche ([False]), passé à [True] quand la date
+    n'a pas pu s'écrire, pour son filet (`date_left_undated`)."""
     if not ids and not allow_empty:
         return 0
     with engine.begin() as _c:
@@ -1302,22 +1773,26 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
         # de ~65 000 articles, l'exception était avalée par l'appelant, et la recherche
         # s'annonçait terminée sur un corpus dont les liens obsolètes étaient restés.
         # Même forme que l'INSERT juste en dessous, qui utilisait déjà un tableau.
-        _c.execute(text(f"""
+        _out = gate_rows_written(_c, f"""
             DELETE FROM article_scenarios a
             WHERE a.scenario_id = :sid
               AND NOT (a.document_id = ANY(CAST(:ids AS bigint[])))
               AND NOT (a.document_id = ANY(CAST(:keep AS bigint[])))
               AND NOT {reviewer_decision_sql('a')}
               AND NOT {_added_by_hand_predicate('a')}
-        """), {"sid": scenario_id, "ids": list(ids), "keep": [int(k) for k in (keep or [])]})
+        """, {"sid": scenario_id, "ids": list(ids), "keep": [int(k) for k in (keep or [])]})
+        _in = 0
         if ids:
             # Insertion en masse (un seul aller-retour) plutôt qu'une requête par
             # document : la (ré)construction du corpus local doit être quasi immédiate.
-            _c.execute(text("""
+            # Sans score, un lien posé n'entre dans la porte que sous un seuil nul.
+            _in = gate_rows_written(_c, """
                 INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
-                SELECT unnest(CAST(:ids AS bigint[])), :s, NULL
+                SELECT unnest(CAST(:ids AS bigint[])), :sid, NULL
                 ON CONFLICT (document_id, scenario_id) DO NOTHING
-            """), {"ids": list(ids), "s": scenario_id})
+            """, {"ids": list(ids), "sid": scenario_id})
+        # None : la porte n'a pas pu être lue, et l'on date faute de savoir.
+        date_own_move(_c, scenario_id, _out != 0 or _in != 0, undated)
     return len(ids)
 
 
@@ -1402,7 +1877,7 @@ def _kept_link_counts(scenario_id: str, matched) -> dict[str, int]:
             "previous": int(row.get("previous") or 0)}
 
 
-def _dedup_scenario_links(scenario_id: str) -> int:
+def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
     """Supprime les liens `article_scenarios` DOUBLONS d'un scénario : un seul lien
     par article distinct, pour que le « corpus » affiché soit stable entre écrans et
     dans le temps.
@@ -1445,7 +1920,14 @@ def _dedup_scenario_links(scenario_id: str) -> int:
     petit identifiant, comme la dédup globale. Les notices sans résumé ne sortent plus du
     corpus avant la dédup : quand le survivant n'a pas de
     résumé et qu'un de ses doublons en a un, le résumé est recopié sur le survivant (on
-    comble un champ vide, on ne remplace rien), et son chunk titre+résumé reconstruit."""
+    comble un champ vide, on ne remplace rien), et son chunk titre+résumé reconstruit.
+
+    Une fusion peut déplacer le sous-ensemble pertinent (un lien pertinent supprimé, une
+    décision ou un résumé recopiés sur le survivant) : le mouvement est daté dans la
+    transaction de la dédup, comme celui du gel (`_set_scenario_corpus`), et c'est le
+    sien : le côté de la porte des seuls liens qu'elle écrit, doublons et survivants,
+    verrouillés puis lus avant et après ses écritures. `undated` : le témoin d'une
+    recherche, comme pour le gel."""
     from .sources import _refresh_title_abstract_chunks  # lazy: sources is loaded after this module
     _MERGED = ("similarity_score", "rerank_score", "screening_status", "screening_reason",
                "screening_notes", "screened_at", "reviewer_1_status", "reviewer_1_reason",
@@ -1472,7 +1954,19 @@ def _dedup_scenario_links(scenario_id: str) -> int:
             return 0
         _p = {"sid": scenario_id, "pairs": json.dumps(
             [{"document_id": d, "keep_id": k} for d, k in sorted(_survivor.items())])}
+        # Les liens que la dédup écrit : les doublons, qu'elle retire, et leurs survivants,
+        # qu'elle comble.
+        _touched = sorted(set(_survivor) | set(_survivor.values()))
         with engine.begin() as _c:
+            # Verrouillés dans l'ordre, puis leur côté de la porte relu avant et après les
+            # écritures : une décision écrite entre les deux lectures attend la fin de la
+            # dédup, et n'est pas datée une seconde fois comme si la dédup l'avait faite.
+            _c.execute(text("""
+                SELECT 1 FROM article_scenarios
+                WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
+                ORDER BY document_id FOR UPDATE
+            """), {"sid": scenario_id, "ids": _touched})
+            _was = relevant_ids_among(_c, scenario_id, _touched, quiet=True)
             # ── Fusion AVANT suppression ─────────────────────────────────────
             # Un seul donneur par survivant : celui qui porte le plus d'information
             # (une décision de screening d'abord, puis un score de rerank, puis un
@@ -1523,6 +2017,9 @@ def _dedup_scenario_links(scenario_id: str) -> int:
                   AND a.document_id = r.document_id
                   AND r.document_id <> r.keep_id
             """), _p).rowcount
+            _now = relevant_ids_among(_c, scenario_id, _touched, quiet=True)
+            # None : la porte n'a pas pu être lue, et l'on date faute de savoir.
+            date_own_move(_c, scenario_id, _was is None or _now is None or _was != _now, undated)
         if n:
             logger.info(f"Dédup intra-scénario {scenario_id}: {n} lien(s) doublon(s) "
                         f"supprimé(s) (même travail : DOI, PMID ou titre).")
@@ -1623,7 +2120,8 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
                                    kept_reviewed_links: int = 0,
                                    kept_added_links: int = 0,
                                    year_slices: dict | None = None,
-                                   year_slices_capped: dict | None = None) -> dict[str, Any]:
+                                   year_slices_capped: dict | None = None,
+                                   query_fallbacks: dict | None = None) -> dict[str, Any]:
     """Chiffres PRISMA 2020 de l'étape « identification », calculés à partir de ce qu'une
     recherche a RÉELLEMENT ramené - et non du corpus déjà dédupliqué.
 
@@ -1718,6 +2216,10 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
     year_slices_capped     : parmi elles, les tranches d'une seule année qui en annonçaient
                              encore plus de 10 000, et ce qu'elles annonçaient : seules leurs
                              10 000 plus pertinentes ont pu être lues.
+    query_fallbacks        : les sources lues avec une autre forme de la stratégie parce que
+                             la leur ne trouvait rien, ou moins que la stratégie générale seule
+                             (PubMed, quand la variante est celle du modèle) :
+                             {source: {why, detail, first, first_found, sent, found}}.
 
     PRISMA 2020 : identifiés → doublons retirés → (retirés pour d'autres raisons) →
     passés au screening. « Autres raisons » ici : préprint quand la recherche les exclut,
@@ -1863,6 +2365,13 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
                         for k, v in (year_slices or {}).items() if v},
         "year_slices_capped": {_source_label(k): {str(y): int(n) for y, n in (v or {}).items()}
                                for k, v in (year_slices_capped or {}).items() if v},
+        "query_fallbacks": {_source_label(k): {"why": str(v.get("why") or ""),
+                                               "detail": str(v.get("detail") or "")[:200],
+                                               "first": str(v.get("first") or ""),
+                                               "first_found": int(v.get("first_found") or 0),
+                                               "sent": str(v.get("sent") or ""),
+                                               "found": int(v.get("found") or 0)}
+                            for k, v in (query_fallbacks or {}).items() if isinstance(v, dict) and v},
         "duplicate_records_across_sources": across,
         "duplicate_rows_in_database": rows,
         "duplicates_removed": duplicates,
@@ -1951,7 +2460,51 @@ PRISMA_MAX_ROUNDS = 20
 #: les tranches d'années, les replis mots-clés) : ce qu'il faut pour SOMMER et pour dater.
 _PRISMA_ROUND_KEYS = ("computed_at", "records_by_source", "records_identified_databases",
                       "records_identified_library", "duplicates_removed",
-                      "source_query_hash", "search_mode")
+                      "source_query_hash", "search_mode", "replayed_sources")
+
+
+def replayed_record_keys(source_outcomes: dict | None) -> list[str]:
+    """Les clés de `records_by_source` des sources qu'un tour a REJOUÉES depuis le cache des
+    sources (issue `cached`) : la même réponse qu'une recherche précédente, sans appel. PUR.
+
+    La clé d'une source y est son NOM (`_source_label`), pas la clé brute sous laquelle son
+    fetcher écrit : `_prisma_identification_figures` replie celle-ci sous le nom
+    (« preprint » sous « preprints »). Rendre la clé brute laissait un préprint rejoué
+    compté à chaque relance, la comparaison ne trouvant jamais « preprint » parmi les clés
+    du tour."""
+    return sorted({_source_label(str(name)) for name, outcome in (source_outcomes or {}).items()
+                   if str(outcome) == "cached"})
+
+
+def _sum_prisma_rounds(rounds: list[dict]) -> dict[str, Any]:
+    """La somme par source de tous les tours, une source rejouée depuis le cache n'y étant
+    comptée qu'une fois par requête (cf. `_prisma_with_rounds`). Rend `by_source`, le total
+    écarté (`replayed_not_counted`) et, tour par tour, ce qui en a été écarté et pour quelle
+    source (`replayed_not_counted_by_round`, {source: enregistrements}), pour que la carte
+    dise d'où vient l'écart entre la somme et ses tours. PUR."""
+    by_source: dict[str, int] = {}
+    counted: set[tuple[str, str]] = set()           # (requête, source) déjà comptées
+    per_round: list[dict[str, int]] = []
+    for r in rounds:
+        qh = str(r.get("source_query_hash") or "")
+        replayed = {str(k) for k in (r.get("replayed_sources") or [])}
+        skipped: dict[str, int] = {}
+        for k, v in (r.get("records_by_source") or {}).items():
+            try:
+                n = int(v or 0)
+            except (TypeError, ValueError):
+                continue
+            k = str(k)
+            if qh and k in replayed and (qh, k) in counted:
+                skipped[k] = skipped.get(k, 0) + n
+                continue
+            by_source[k] = by_source.get(k, 0) + n
+            if qh:
+                counted.add((qh, k))
+        per_round.append(skipped)
+    return {"by_source": by_source,
+            "replayed_not_counted": sum(sum(s.values()) for s in per_round),
+            "replayed_not_counted_by_round": per_round}
 
 
 def _prisma_with_rounds(previous: dict | None, figures: dict) -> dict:
@@ -1971,24 +2524,32 @@ def _prisma_with_rounds(previous: dict | None, figures: dict) -> dict:
     cherché avant cette comptabilité n'a pas d'historique, et sa somme ne peut pas être
     reconstituée : ce qui reste de ses tours passés est le nombre d'enregistrements gardés
     d'avant, qui en est un PLANCHER, servi comme tel (`records_identified_floor`), jamais
-    comme un total. PUR : ne lit ni base ni horloge."""
+    comme un total.
+
+    Une source REJOUÉE depuis le cache des sources (`replayed_sources` du tour) rend la
+    réponse d'une recherche précédente, sans appel : quand un tour plus ancien de ce
+    scénario, de la même requête (`source_query_hash`), l'a déjà comptée, elle n'est pas
+    recomptée. La somme comptait chaque relance faite dans les douze heures du cache comme
+    une identification de plus (audit A4-28). Rejouée sans tour plus ancien qui l'ait
+    comptée (un cache écrit par un autre scénario de la même requête), elle compte : c'est
+    la seule identification de ces notices pour cette revue. Ce que la somme écarte ainsi
+    est gardé à part (`records_replayed_not_counted`), et la route PRISMA le sert, au total
+    et tour par tour (`_sum_prisma_rounds`) : la carte affiche chaque tour entier à côté de
+    la somme, et doit dire d'où vient l'écart. PUR : ne lit ni base ni horloge."""
     out = dict(figures or {})
     prev = previous if isinstance(previous, dict) else {}
     rounds = [r for r in (prev.get("rounds") or []) if isinstance(r, dict)]
     if str(out.get("method") or "") == "populate":
+        out["replayed_sources"] = replayed_record_keys(out.get("source_outcomes"))
         rounds = rounds + [{k: out[k] for k in _PRISMA_ROUND_KEYS if out.get(k) is not None}]
         rounds = rounds[-PRISMA_MAX_ROUNDS:]
     out["rounds"] = rounds
     out["rounds_count"] = len(rounds)
-    by_source: dict[str, int] = {}
-    for r in rounds:
-        for k, v in (r.get("records_by_source") or {}).items():
-            try:
-                by_source[str(k)] = by_source.get(str(k), 0) + int(v or 0)
-            except (TypeError, ValueError):
-                continue
+    summed = _sum_prisma_rounds(rounds)
+    by_source = summed["by_source"]
     out["records_by_source_all"] = by_source
     out["records_identified_databases_all"] = sum(by_source.values())
+    out["records_replayed_not_counted"] = summed["replayed_not_counted"]
     out["records_identified_library_all"] = sum(int(r.get("records_identified_library") or 0)
                                                 for r in rounds)
     # Le plancher d'un scénario sans historique : ce tour, plus ce qu'il a gardé des tours
@@ -2142,6 +2703,16 @@ def _terms_in_order(node) -> list[str]:
     return []
 
 
+def _and_conjuncts(node) -> list:
+    """Les conjoints d'un ET, les ET imbriqués dépliés ; [node] pour tout autre noeud."""
+    if isinstance(node, tuple) and node[0] == "and":
+        out: list = []
+        for child in node[1]:
+            out.extend(_and_conjuncts(child))
+        return out
+    return [node]
+
+
 def _plain_keywords(query: str, max_words: int = 8) -> str:
     """Convertit une requête booléenne en mots-clés simples pour les API qui
     n'acceptent PAS la syntaxe booléenne (OpenAlex `search` renvoie 400, les
@@ -2169,10 +2740,10 @@ def _plain_keywords(query: str, max_words: int = 8) -> str:
         ast = _parse_boolean_ast(_tokenize_boolean(plain))
         if ast is not None:
             parsed = True
-            if isinstance(ast, tuple) and ast[0] == "and":
-                groups = [_terms_in_order(child) for child in ast[1]]
-            else:
-                groups = [_terms_in_order(ast)]
+            # Chaque conjonction, ET imbriqués dépliés : une recherche à facettes jointes
+            # par ET arrive pliée (« ((F1) AND (F2)) AND (F3) »), et la première facette ne
+            # doit pas prendre la place de la deuxième dans le tour de table.
+            groups = [_terms_in_order(child) for child in _and_conjuncts(ast)]
     except Exception:                                    # noqa: BLE001 - repli positionnel
         parsed = False
     groups = [g for g in groups if g]
@@ -2260,12 +2831,13 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
     return out
 
 
-def _source_plan_payload(query: str, pubmed: str | None = None) -> dict[str, Any]:
+def _source_plan_payload(query: str, pubmed: str | None = None,
+                         widen: bool | None = None) -> dict[str, Any]:
     """The plan of a query, with the shortcuts a screen reads at a glance.
 
     One shape for both callers: the search page, which has a query and no scenario yet,
     and the scenario's strategy tab, which has a scenario."""
-    plan = source_query_plan(query, pubmed=pubmed)
+    plan = source_query_plan(query, pubmed=pubmed, widen=widen)
     return {
         "query_chars": len(query),
         "query": query,
@@ -2307,39 +2879,54 @@ def _facet_label(text_: str, limit: int = 80) -> str:
 def _federated_queries(row: dict, general: str | None = None, pubmed: str | None = None) -> dict[str, Any]:
     """What the populate federates for a scenario row, with no model call: the boolean and
     the PubMed variant of `_federated_boolean` (or the `general` and `pubmed` given, a
-    strategy just saved), widened with the scenario's OR facets as the populate widens them
-    (`_widen_boolean_for_or_facets`, same facets, same order, same length bound). The plan
-    and the live panel read it, so neither describes a narrower search than the one that
-    runs. They used to read `search_strategy` alone, so a scenario with an OR facet was
-    planned and previewed on its main boolean only.
+    strategy just saved), folded with the scenario's facets as the populate folds them
+    (`_fold_facets_for_federation`, same facets, same order, same operators, same length
+    bound). The plan and the live panel read it, so neither describes another search than
+    the one that runs. They used to read `search_strategy` alone, so a scenario with an OR
+    facet was planned and previewed on its main boolean only; and the AND facets were sent
+    to no database at all.
 
     A natural-language facet is translated from the strategy cache only
     (`_strategy_without_model`), the translation the search will send, since it reads the
     same cache first: a plan and a preview cost nothing. A facet only the model could
-    translate is left out and named in `untranslated`; a facet the search leaves out too
+    translate is left out and named in `untranslated`; an OR facet the search leaves out too
     (too long) is named in `skipped`. `note` says both in one line, for each source's note,
-    and is empty when every OR facet is in the query. `source` is where the main boolean
-    came from (`strategy` or `query`)."""
+    and is empty when every facet is in the query. `facets` counts the facets folded in,
+    `and_facets` those joined by AND. `source` is where the main boolean came from
+    (`strategy` or `query`)."""
     source = "strategy"
     if general is None:
         general, pubmed, source = _federated_boolean(row)
     pubmed = pubmed or general
+    # Whether the search widens PubMed's query, read BEFORE the facets are folded: as the
+    # populate reads it (`_pubmed_written_by_model`), the main variant is the model's when
+    # it differs from the general strategy and the strategy was not pasted. A folded
+    # natural facet widens its own part (`_fold_facets_for_federation`).
+    _strategy = row.get("search_strategy") if isinstance(row.get("search_strategy"), dict) else {}
+    pubmed_widen = (str(_strategy.get("input_kind") or "").strip().lower() != "boolean"
+                    and " ".join(pubmed.split()) != " ".join(general.split()))
     combinator = row.get("combinator") if row.get("combinator") in ("union", "intersection") else "union"
     skipped: list[str] = []
     untranslated: list[str] = []
-    n_or = 0
+    n_facets = 0
     try:
-        general, pubmed, n_or = _widen_boolean_for_or_facets(
+        general, pubmed, n_facets = _fold_facets_for_federation(
             general, pubmed, row.get("sub_queries"), combinator,
             translate=_strategy_without_model, skipped=skipped, untranslated=untranslated)
     except Exception as _e:                                  # noqa: BLE001 - as the populate
-        logger.warning(f"_federated_queries {row.get('id')}: OR facets: {_e}")
-    notes = ([f'OR facet not shown: "{_facet_label(t)}" has no boolean translation yet; the '
+        logger.warning(f"_federated_queries {row.get('id')}: facets: {_e}")
+    clean = _normalize_sub_queries(row.get("sub_queries"))
+    and_texts = [f["text"] for f, op in zip(clean[1:], _facet_ops(clean, combinator), strict=True)
+                 if op == "and"] if len(clean) >= 2 else []
+    n_and = sum(1 for t in and_texts if t not in untranslated)
+    notes = ([f'facet not shown: "{_facet_label(t)}" has no boolean translation yet; the '
               f'search writes one with the model and adds it to this query' for t in untranslated]
              + [f'OR facet sent to no database, too long for the query: "{_facet_label(t)}" '
                 f'(matched in the library only)' for t in skipped])
-    return {"general": general, "pubmed": pubmed, "source": source, "or_facets": n_or,
-            "skipped": skipped, "untranslated": untranslated, "note": "; ".join(notes)}
+    return {"general": general, "pubmed": pubmed, "pubmed_widen": pubmed_widen,
+            "source": source, "facets": n_facets,
+            "and_facets": n_and, "skipped": skipped, "untranslated": untranslated,
+            "note": "; ".join(notes)}
 
 
 def scenario_source_hash(scenario_id: str, row: dict | None = None) -> str:
@@ -2363,7 +2950,7 @@ def scenario_source_hash(scenario_id: str, row: dict | None = None) -> str:
     general, _pubmed, _src = _federated_boolean(row)
     from .pipeline import _source_query_hash                  # lazy: a later module
     return _source_query_hash(row.get("query") or "", row.get("filters") or {},
-                              LIVE_MAX_PER_SOURCE, "exhaustive", boolean=general)
+                              LIVE_MAX_PER_SOURCE, "exhaustive", boolean=_boolean_as_read(general))
 
 
 @app.get("/user-scenarios/{scenario_id}/source-query-plan")
@@ -2377,13 +2964,14 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     carries `sent`: the exact string that database receives, to paste into its own site and
     check the count LiteRev reports against the count the database reports.
 
-    The OR facets of a multi-facet scenario widen the planned query as they widen the
-    search's (`_federated_queries`): `query` is the whole boolean federated, and a facet
-    that could not be planned is named in each row's `note`."""
+    The facets of a multi-facet scenario are folded into the planned query as they are
+    into the search's (`_federated_queries`), AND facets included: `query` is the whole
+    boolean federated, `sent` shows each database receiving every facet, and a facet that
+    could not be planned is named in each row's `note`."""
     row = _get_user_scenario_or_404(scenario_id)
     general, pubmed, source = _federated_boolean(row)
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
     _note_or_facets(out, fed)
     out["scenario_id"] = scenario_id
     # Which text was planned, so a screen never implies the typed question was federated.
@@ -2394,9 +2982,11 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
 
 
 def _note_or_facets(payload: dict[str, Any], fed: dict[str, Any]) -> None:
-    """The OR facets of `_federated_queries` on a plan payload: how many widen the query,
+    """The facets of `_federated_queries` on a plan payload: how many are folded into the
+    query (`facets_and_federated` of them joined by AND, so every database receives them),
     which ones are not in it, and why, in every row's `note`."""
-    payload["facets_federated"] = fed["or_facets"]
+    payload["facets_federated"] = fed["facets"]
+    payload["facets_and_federated"] = fed["and_facets"]
     payload["facets_not_shown"] = list(fed["untranslated"])
     payload["facets_skipped"] = list(fed["skipped"])
     if fed["note"]:
@@ -2444,12 +3034,15 @@ def _is_boolean_strategy(query: str) -> bool:
 
 
 def _balance_parentheses(query: str) -> str:
-    """Les parenthèses de `query` équilibrées au plus prudent : une fermante sans ouvrante
-    est retirée, une ouvrante jamais fermée est fermée à la fin. Les phrases entre
-    guillemets et les tags de champ ne comptent pas, comme pour le tokeniseur. Aucun terme
-    n'est retiré. PUR."""
+    """Les parenthèses de `query` équilibrées comme la recherche les LIT
+    (`_parse_boolean_ast`) : une fermante sans ouvrante ferme un groupe ouvert en tête de
+    la requête, et ses ouvrantes manquantes sont écrites au début ; quand la retirer se lit
+    exactement pareil (« (a OR b)) AND c »), elle est retirée, la correction la plus
+    courte. Une ouvrante jamais fermée est fermée à la fin. Les phrases entre guillemets et
+    les tags de champ ne comptent pas, comme pour le tokeniseur. Aucun terme n'est retiré.
+    PUR."""
     out: list[str] = []
-    depth = 0
+    depth = orphans = 0
     in_quote = in_tag = False
     for ch in query or "":
         if in_quote:
@@ -2464,10 +3057,16 @@ def _balance_parentheses(query: str) -> str:
             depth += 1
         elif ch == ")":
             if depth == 0:
-                continue                                  # fermante orpheline : retirée
+                orphans += 1
+                continue                                  # fermante orpheline
             depth -= 1
         out.append(ch)
-    return "".join(out).rstrip() + ")" * depth
+    removed = "".join(out).rstrip() + ")" * depth
+    if not orphans:
+        return removed
+    opened = "(" * orphans + (query or "").rstrip() + ")" * depth
+    same = _parse_boolean_ast(_tokenize_boolean(removed)) == _parse_boolean_ast(_tokenize_boolean(opened))
+    return removed if same else opened
 
 
 def _boolean_syntax_check(query: str) -> dict[str, Any]:
@@ -2476,12 +3075,13 @@ def _boolean_syntax_check(query: str) -> dict[str, Any]:
 
     Le tokeniseur et le parseur de la recherche (`_tokenize_boolean`, `_parse_boolean_ast`)
     sont tolérants, et c'est ce qui rend l'erreur muette : un guillemet orphelin colle au
-    mot voisin, une parenthèse fermante en trop ARRÊTE la lecture et le reste de la requête
-    est ignoré (« (A OR B)) AND C » se lit « A OR B »), une ouvrante jamais fermée garde
-    tout ce qui suit dans son groupe, et des guillemets typographiques (“ ” « », ceux d'un
-    traitement de texte) ne font pas une phrase. Les parenthèses sont lues par CE
-    tokeniseur : le contrôle voit ce que la recherche voit, même quand le modèle passe à
-    côté. PUR."""
+    mot voisin, une parenthèse fermante en trop est lue comme fermant un groupe ouvert en
+    tête (ce que l'utilisateur doit vérifier), une ouvrante jamais fermée garde tout ce qui
+    suit dans son groupe, des guillemets typographiques (“ ” « », ceux d'un traitement de
+    texte) ne font pas une phrase, et une phrase entre apostrophes ('Monkey Pox*', la
+    syntaxe d'Embase) n'est une phrase pour aucune des bases qui la reçoivent. Les
+    parenthèses sont lues par CE tokeniseur : le contrôle voit ce que la recherche voit,
+    même quand le modèle passe à côté. PUR."""
     t = query or ""
     issues: list[dict[str, Any]] = []
     n_typo = sum(t.count(c) for c in _TYPOGRAPHIC_DOUBLE_QUOTES)
@@ -2496,6 +3096,12 @@ def _boolean_syntax_check(query: str) -> dict[str, Any]:
         _i = t.rfind('"')
         t = t[:_i] + t[_i + 1:]
         issues.append({"kind": "unpaired_quote", "count": 1})
+    # Les apostrophes AVANT les parenthèses : une parenthèse dans une phrase n'en est pas une.
+    t, n_single, n_orphan = _read_single_quotes(t)
+    if n_single:
+        issues.append({"kind": "single_quotes", "count": n_single})
+    if n_orphan:
+        issues.append({"kind": "unpaired_single_quote", "count": n_orphan})
     depth = closing = 0
     for kind, _v in _tokenize_boolean(t):
         if kind == "(":
@@ -2532,11 +3138,31 @@ _SYNTAX_REASONS: dict[str, dict[str, str]] = {
         "fr": "Un guillemet double n'a pas son pendant : la proposition retire le dernier, que la "
               "recherche ignore de toute façon.",
     },
+    "single_quotes": {
+        "en": "Phrases in single quotes ('...'): {n}. The search reads them as phrases, but "
+              "PubMed and the other databases only know double quotes: the proposal puts "
+              "double quotes.",
+        "fr": "Phrases entre apostrophes ('...') : {n}. La recherche les lit comme des phrases, "
+              "mais PubMed et les autres bases ne connaissent que les guillemets doubles : la "
+              "proposition met des guillemets doubles.",
+    },
+    "unpaired_single_quote": {
+        "en": "Single quotes without a partner at the edge of a word (as in Monkeypox'): {n}. "
+              "The search ignores them; the proposal removes them. An apostrophe inside a word "
+              "(Men's) is kept.",
+        "fr": "Apostrophes sans leur pendant au bord d'un mot (comme dans Monkeypox') : {n}. La "
+              "recherche les ignore ; la proposition les retire. Une apostrophe dans un mot "
+              "(Men's) reste.",
+    },
     "unmatched_closing_parenthesis": {
-        "en": "Closing parentheses without an opening one: {n}. The search stops reading at the "
-              "first one and ignores what follows; the proposal removes them.",
-        "fr": "Parenthèses fermantes sans ouvrante : {n}. La recherche s'arrête de lire à la "
-              "première et ignore la suite ; la proposition les retire.",
+        "en": "Closing parentheses without an opening one: {n}. The search reads each one as "
+              "closing a group that starts at the beginning of the query, so nothing after it "
+              "is lost; the proposal writes that grouping out. Check that it is the one you "
+              "meant.",
+        "fr": "Parenthèses fermantes sans ouvrante : {n}. La recherche lit chacune comme la fin "
+              "d'un groupe ouvert au début de la requête, et rien de ce qui suit n'est perdu ; "
+              "la proposition écrit ce groupement. Vérifiez que c'est bien celui que vous "
+              "vouliez.",
     },
     "unclosed_parenthesis": {
         "en": "Opening parentheses never closed: {n}. The proposal closes them at the end of "
@@ -2691,7 +3317,9 @@ _STRATEGY_SYSTEM_PROMPT = (
     "- CHECK it for real errors only: unbalanced parentheses or double quotes; operators that "
     "make no sense (an operator doubled, an operator at the start or the end of a group, NOT "
     "with nothing after it); misspelled or lowercase operators clearly meant as operators "
-    "(ANDD, OT, \"and\" between two parenthesized groups); a group that cannot match anything "
+    "(ANDD, OT, \"and\" between two parenthesized groups), but a lowercase \"and\" inside a "
+    "heading or a tagged phrase (Sexual and Gender Minorities[Mesh]) is part of its name, as "
+    "PubMed reads it, and is not an error; a group that cannot match anything "
     "(an empty group, X AND NOT X); a misused PubMed field tag (a tag that does not exist, "
     "such as [tiabs], or a tag placed on an operator). Style, synonyms, missing concepts and "
     "breadth are NOT errors.\n"
@@ -2776,7 +3404,7 @@ def _strategy_without_model(query: str) -> dict | None:
     requête telle quelle en mode dégradé, comme lui. None quand seul le modèle la donnerait.
 
     La première moitié de `_generate_search_strategy`, qui la lit d'abord : le plan et le
-    panneau en direct, qui ne coûtent rien, traduisent une facette OU par cette fonction
+    panneau en direct, qui ne coûtent rien, traduisent une facette par cette fonction
     (`_federated_queries`) et lisent donc la traduction que la recherche enverra."""
     _strict = _is_boolean_strategy(query)
     _cache_key = _strategy_cache_key(query, _strict)
@@ -2854,8 +3482,10 @@ def _generate_search_strategy(query: str) -> dict:
             return _finish_strategy(query, {
                 "general": query, "pubmed": query, "explanation": "", "synonyms": [],
                 "degraded": True, "truncated": True, "degraded_reason": "truncated",
-                "reason": ("La stratégie booléenne rédigée par le modèle a été coupée au plafond "
-                           "de tokens : la recherche utilise la requête telle qu'elle a été saisie.")},
+                "reason": say("The Boolean strategy the model wrote was cut at the token "
+                              "ceiling: the search uses the query as it was typed.",
+                              "La stratégie booléenne rédigée par le modèle a été coupée au plafond "
+                              "de tokens : la recherche utilise la requête telle qu'elle a été saisie.")},
                 _strict)
         _result = json.loads(_content)
         # Une stratégie booléenne saisie est la requête, au caractère près : le modèle ne la
@@ -3096,7 +3726,7 @@ def _generate_scoring_question(query: str) -> str:
     return _question
 
 
-class SearchStrategyIn(BaseModel):
+class StrategyTranslateIn(BaseModel):
     # BORNÉE. Ce texte devient le prompt d'un appel au modèle ET la clé d'une ligne de
     # cache persistée : sans longueur maximale, une chaîne arbitrairement longue
     # coûtait un appel et laissait une ligne, autant de fois qu'on la faisait varier.
@@ -3107,7 +3737,7 @@ class SearchStrategyIn(BaseModel):
 
 
 @app.post("/search-strategy")
-def post_search_strategy(payload: SearchStrategyIn) -> dict[str, Any]:
+def post_search_strategy(payload: StrategyTranslateIn) -> dict[str, Any]:
     """Traduit une requête en langage naturel en stratégie booléenne (LLM), ou garde telle
     quelle une stratégie booléenne saisie, en la vérifiant.
 
@@ -3138,7 +3768,7 @@ def post_source_query_plan(payload: SourcePlanIn) -> dict[str, Any]:
     return _source_plan_payload(payload.query)
 
 
-class SearchStrategyIn(BaseModel):
+class StrategyEditIn(BaseModel):
     """An edited strategy: the boolean the federation sends, and optionally PubMed's own."""
     general: str = Field(..., min_length=1, max_length=SEARCH_STRATEGY_MAX_CHARS)
     #: PubMed's variant, the only one that may carry field tags. Absent means "same as
@@ -3147,7 +3777,7 @@ class SearchStrategyIn(BaseModel):
 
 
 @app.put("/user-scenarios/{scenario_id}/search-strategy")
-def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
+def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
                         _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Replace this scenario's search strategy with the one a reviewer wrote.
 
@@ -3170,7 +3800,8 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
     general = payload.general.strip()
     pubmed = (payload.pubmed or general).strip()
     if not general:
-        raise HTTPException(status_code=422, detail="La stratégie ne peut pas être vide.")
+        raise HTTPException(status_code=422, detail=say("The strategy cannot be empty.",
+                                                        "La stratégie ne peut pas être vide."))
     previous = row.get("search_strategy") if isinstance(row.get("search_strategy"), dict) else {}
     stored = {k: v for k, v in previous.items() if k in ("explanation", "synonyms")}
     from datetime import datetime as _datetime
@@ -3192,10 +3823,10 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
     except Exception as _e:                                  # noqa: BLE001 - the save stands
         logger.warning(f"put_search_strategy cache {scenario_id}: {_e}")
     check = _boolean_syntax_check(general)
-    # The plan the next search will follow, OR facets included: the one the strategy tab
+    # The plan the next search will follow, facets included: the one the strategy tab
     # reads afterwards (`get_source_query_plan`).
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
     _note_or_facets(out, fed)
     # A question written from the PREVIOUS strategy still answers that one. The screen says
     # so and offers to write another: regenerating here would overwrite a sentence the
@@ -3215,9 +3846,16 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
     return out
 
 
+#: Le plus long texte dont l'écran de recherche demande la question : l'expression
+#: COMPLÈTE d'une recherche multi-facettes (`combinedQueryText`), quatre stratégies collées
+#: de la longueur maximale. Le plafond d'une seule (8 000) refusait d'un 422 la question
+#: d'une recherche à plusieurs facettes longues, qui partait alors sans question.
+SCORING_QUESTION_INPUT_MAX_CHARS = 4 * SEARCH_STRATEGY_MAX_CHARS
+
+
 class ScoringQuestionProposalIn(BaseModel):
-    # Même plafond que la stratégie : c'est une stratégie collée qu'on rend en phrase.
-    query: str = Field(..., min_length=1, max_length=SEARCH_STRATEGY_MAX_CHARS)
+    # C'est une stratégie collée qu'on rend en phrase, ou l'expression complète de facettes.
+    query: str = Field(..., min_length=1, max_length=SCORING_QUESTION_INPUT_MAX_CHARS)
 
 
 @app.post("/scoring-question")
@@ -3296,24 +3934,40 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
         # Le cross-encoder n'est nommé que s'il est allumé : éteint, rien de payant ne
         # repasse, et annoncer une dépense qui ne viendra pas fait hésiter pour rien.
         _ce_note = ", cross-encoder payant compris" if cross_encoder_enabled() else ""
+        _ce_note_en = ", the paid cross-encoder included" if cross_encoder_enabled() else ""
         raise HTTPException(
             status_code=409,
-            detail=(f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
-                    + ", dont les scores répondent au texte actuel. Changer la question les "
-                      f"périme : le prochain passage rescorera le corpus entier{_ce_note}. "
-                      "Et le seuil de pertinence sera à REchoisir : un autre "
-                      "texte donne une autre échelle de scores, donc le seuil actuel ne "
-                      "découpe plus le même sous-ensemble. Confirmez pour l'enregistrer "
-                      "quand même."))
+            detail=say(f"This scenario already holds {scored:,} scored article{_s}, whose scores "
+                       "answer the current text. Changing the question makes them stale: the "
+                       f"next pass will score the whole corpus again{_ce_note_en}. And the "
+                       "relevance threshold will have to be chosen AGAIN: another text gives "
+                       "another scale of scores, so the current threshold no longer cuts the "
+                       "same subset. Confirm to save it anyway.",
+                       f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
+                       + ", dont les scores répondent au texte actuel. Changer la question les "
+                         f"périme : le prochain passage rescorera le corpus entier{_ce_note}. "
+                         "Et le seuil de pertinence sera à REchoisir : un autre "
+                         "texte donne une autre échelle de scores, donc le seuil actuel ne "
+                         "découpe plus le même sous-ensemble. Confirmez pour l'enregistrer "
+                         "quand même."))
     asked = payload.question
     if asked is None:
-        question = _generate_scoring_question(general)
+        # Une recherche multi-facettes : la question de TOUTES ses facettes, avec leurs
+        # opérateurs (`_combined_query_text`), comme au premier populate. `general` n'est
+        # que la stratégie de la première.
+        _facets = _normalize_sub_queries(row.get("sub_queries"))
+        question = _generate_scoring_question(
+            _combined_query_text(row.get("query"), _facets, row.get("combinator"))
+            if len(_facets) >= 2 else general)
         if not question:
             raise HTTPException(
                 status_code=503,
-                detail="Le modèle n'a pas rendu de question utilisable pour cette "
-                       "stratégie. La stratégie reste la question des deux scores ; "
-                       "réessayez, ou écrivez la phrase vous-même.")
+                detail=say("The model returned no usable question for this strategy. The "
+                           "strategy stays the question of both scores; try again, or write "
+                           "the sentence yourself.",
+                           "Le modèle n'a pas rendu de question utilisable pour cette "
+                           "stratégie. La stratégie reste la question des deux scores ; "
+                           "réessayez, ou écrivez la phrase vous-même."))
         by = "model"
     else:
         question = " ".join(asked.split())
@@ -3322,17 +3976,24 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
         stored = store_scoring_question(scenario_id, question, by=by)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"put_scoring_question {scenario_id}: {_e}")
-        raise HTTPException(status_code=500, detail="La question n'a pas pu être "
-                                                   "enregistrée.") from _e
+        raise HTTPException(status_code=500, detail=say("The question could not be saved.",
+                                                        "La question n'a pas pu être "
+                                                        "enregistrée.")) from _e
     # Les scores en base répondent-ils à un autre texte que celui qu'on vient d'écrire ?
     # `needs_full_score_pass` résout la question elle-même : elle compare donc bien la
     # NOUVELLE phrase à l'empreinte du dernier balayage complet.
     stale = bool(scored) and any(needs_full_score_pass(scenario_id, general, k)
                                  for k in ("semantic", "rerank"))
+    # Tant que le corpus n'est pas rescoré sur la nouvelle question, son sous-ensemble
+    # pertinent est celui de l'ANCIENNE : l'extraction ne paie rien jusque-là, passage en
+    # cours compris (Cost PR C ; `relevance.mark_scoring_question`).
+    from .relevance import mark_scoring_question
+    extraction_waits = mark_scoring_question(scenario_id, general)
     return {"scenario_id": scenario_id, "question": scenario_scoring_question(scenario_id) or None,
             "scoring_question_by": by, "chars": len(stored),
             "strategy_chars": len(general or ""), "saved": True,
-            "scored_articles": scored, "scores_stale": stale}
+            "scored_articles": scored, "scores_stale": stale,
+            "extraction_waits_for_rescore": extraction_waits}
 
 
 class FacetPreviewIn(BaseModel):
@@ -3342,7 +4003,8 @@ class FacetPreviewIn(BaseModel):
 
 
 @app.post("/search-facets")
-def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def post_search_facets(payload: FacetPreviewIn, request: Request = None,
+                       _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Prévisualise l'appartenance au corpus AVANT de lancer la recherche.
 
     Pour chaque facette (requête principale + sous-requêtes) : détecte le type
@@ -3356,6 +4018,8 @@ def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_ke
     ajoute ensuite des articles des sources externes avant de refixer le corpus."""
     clean = _normalize_sub_queries(payload.sub_queries)
     filters = payload.filters if isinstance(payload.filters, dict) else {}
+    # A scenario named in the filters counts its articles: a user key, its own only.
+    require_scenario_access(request, filters.get("scenario_type"), need="read")
     facets: list[dict[str, Any]] = []
     id_sets: list[set] = []
     for sq in clean:
@@ -3368,7 +4032,7 @@ def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_ke
             except Exception as _e:
                 logger.warning(f"post_search_facets: traduction naturel→booléen échouée ({_e})")
                 boolean = sq["text"]
-        _found = _search_local_doc_ids(boolean, "boolean", filters, limit=LOCAL_MATCH_LIMIT)
+        _found = _boolean_corpus_ids(boolean, filters)
         ids = set(_found)
         id_sets.append(ids)
         facets.append({"kind": sq["kind"], "text": sq["text"],
@@ -3415,6 +4079,27 @@ SOURCE_QUERY_CARRIAGE = (
 #: restricted to the preprint servers and so has no query of its own to show. A fetcher is
 #: `_fetch_<name>`, which is what the source cache and the cursors are keyed by.
 FEDERATION_SOURCES = tuple(name for name, _c, _l in SOURCE_QUERY_CARRIAGE) + ("preprints",)
+
+#: The live panel's sources, written once: the name the panel shows each one under, and the
+#: source of the federation it previews. The panel's fetcher of each is
+#: `api.sources._live_fetch_<source>`, its query `live_source_queries`, and a record added
+#: from it is stored as the search stores that source's (`source_record_keys`). The panel's
+#: list was written in four places (audit A2-22).
+LIVE_PANEL_SOURCES = (("PubMed", "pubmed"), ("OpenAlex", "openalex"), ("Crossref", "crossref"),
+                      ("EuropePMC", "europepmc"), ("Preprints", "preprints"))
+
+
+def source_counters() -> dict[str, int]:
+    """The per-source counters of a search job, all at zero: the local database, then
+    every source of the federation under the key its records are counted by
+    (`source_record_keys`: the preprints under « preprint »). The launcher of a search and
+    the populate job each wrote the twelve keys by hand (audit A2-22). A new dict each
+    call."""
+    out = {"db_cache": 0}
+    for name in FEDERATION_SOURCES:
+        for key in source_record_keys(name):
+            out[key] = 0
+    return out
 
 
 #: The renderer each URL-carried source compiles the boolean with, and the measure its
@@ -3480,21 +4165,79 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
 #: copies drifted: the panel gave PubMed the raw boolean where the search gives it the
 #: portable one, and the plan showed OpenAlex an operator-capped reduction that the search
 #: never sends. The boolean they are handed is one too: `_federated_queries`, the strategy
-#: widened with the scenario's OR facets as the populate widens it (the plan and the panel
+#: folded with the scenario's facets as the populate folds it (the plan and the panel
 #: used to read the main boolean alone). `tests/test_the_live_panel_says_what_it_did.py`
 #: runs the populate and pins what it sends against the plan's route and the panel's route.
-def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
+def pubmed_source_query(boolean: str, pubmed: str | None = None,
+                        widen: bool | None = None) -> str:
     """The query PubMed receives, before its year bounds and its preprint exclusion
     (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the
     portable boolean (field tags stripped) when that is a real boolean the variant does not
-    already contain. The search's recall fix: a MeSH variant alone found 35 records where
-    the same boolean pasted on PubMed's site found 306. Whatever the length: eutils takes a
-    long query in a POST body. PURE."""
-    pm = pubmed or boolean or ""
-    portable = " ".join(_strip_field_tags(boolean or "").split())
+    already contain. Whatever the length: eutils takes a long query in a POST body.
+
+    The OR is the recall fix for a PubMed variant the MODEL wrote: a MeSH translation of a
+    question found 35 records where the same boolean pasted on PubMed's site found 306.
+    It is never applied to a strategy a REVIEWER wrote (`widen` False): PubMed searches the
+    untagged copy in all fields, which turned a validated strategy into another one.
+    Measured on 5 November 2026 on a pasted systematic-review strategy, from 2015, without
+    preprints: 14,296 records as written, 55,492 with the OR. A review reports the strategy
+    it ran, so PubMed runs the one it was given. `widen` None: the variant is the model's
+    when it differs from the general strategy (a pasted strategy is both at once,
+    character for character, `_finish_strategy`); the populate passes what it knows
+    (`_pubmed_written_by_model`).
+
+    Both halves as the search READS them (`_boolean_as_read`): a phrase in single quotes is
+    sent in double quotes, the only phrase syntax PubMed knows, and an unbalanced
+    parenthesis is balanced the way the local re-match reads it, so PubMed and the library
+    answer the same query. A well-formed strategy is sent character for character. PURE."""
+    pm = _boolean_as_read(pubmed or boolean or "")
+    if widen is None:
+        widen = bool((pubmed or "").strip()) and \
+            " ".join((pubmed or "").split()) != " ".join((boolean or "").split())
+    if not widen:
+        return pm
+    portable = _portable_boolean(boolean or "")
     if portable and _looks_boolean(portable) and pm and portable not in pm:
         return f"({pm}) OR ({portable})"
     return pm
+
+
+def pubmed_fallback_query(boolean: str) -> str:
+    """The query PubMed reads instead when the strategy the MODEL wrote for it finds less
+    than this one alone (`_fetch_pubmed`): the general strategy, rendered from its tree, so its
+    quotes and parentheses are balanced whatever the model wrote, without PubMed's field
+    tags (every term goes through PubMed's automatic term mapping, in all fields), single
+    words keeping their truncation. A model's variant with one unbalanced quote turns the
+    rest of the string into one phrase PubMed does not know, and the OR with the portable
+    boolean (`pubmed_source_query`) sits inside that same string. "" when the strategy is not
+    a boolean. PURE."""
+    portable = " ".join(_strip_field_tags(boolean or "").split())
+    if not (portable and _looks_boolean(portable)):
+        return ""
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+    except Exception:                                        # noqa: BLE001 - no fallback then
+        return ""
+    return (_boolean_to_epmc(ast) or "") if ast is not None else ""
+
+
+def pubmed_variant_problem(query: str) -> str:
+    """What makes a PubMed query unreadable as written, or "": a double quote left open
+    (PubMed then pairs every later quote with the wrong one, and finds nothing),
+    parentheses that do not close, typographic quotes PubMed does not read as quotes.
+    Parentheses inside a phrase do not count. PURE."""
+    q = query or ""
+    if any(c in q for c in "\u201c\u201d\u00ab\u00bb"):
+        return "typographic quotes"
+    if q.count('"') % 2:
+        return "unbalanced double quote"
+    depth = 0
+    for part in re.split(r'"[^"]*"', q):
+        for c in part:
+            depth += 1 if c == "(" else -1 if c == ")" else 0
+            if depth < 0:
+                return "unbalanced parentheses"
+    return "unbalanced parentheses" if depth else ""
 
 
 def pubmed_source_term(base: str, lo: int | None = None, hi: int | None = None,
@@ -3516,6 +4259,34 @@ def europepmc_source_query(boolean: str, no_preprints: bool = False) -> str:
     return f"({q}) NOT SRC:PPR" if no_preprints else q
 
 
+def europepmc_source_parts(boolean: str) -> list[str]:
+    """The queries Europe PMC receives instead of `europepmc_source_query` when that one is
+    longer than EPMC_MAX_QUERY_CHARS: the strategy split with `_boolean_to_epmc` into
+    queries of at most that length whose UNION is the strategy, exclusions kept on each.
+    One query when the strategy fits once rendered that way (duplicates folded, wildcards
+    out of the phrases); [] when the query fits as it is, or when no split fits in
+    EPMC_SPLIT_MAX_PARTS (the search then sends it whole and halves what Europe PMC cannot
+    finish). Without the preprint restriction or exclusion, which the search wraps around
+    each part (`epmc_wrap`). PURE."""
+    from .sources import epmc_query  # lazy: sources is loaded after this module
+    if len(epmc_query(boolean)) <= EPMC_MAX_QUERY_CHARS:
+        return []
+    # Read as the search reads it (single-quoted phrases, orphan parentheses), tags out.
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return []
+    return _split_boolean(portable, EPMC_MAX_QUERY_CHARS, render=_boolean_to_epmc,
+                          max_parts=EPMC_SPLIT_MAX_PARTS)
+
+
+def epmc_wrap(query: str, preprints: bool = False, no_preprints: bool = False) -> str:
+    """One Europe PMC query as a facet sends it: restricted to the preprint servers for the
+    preprint facet, without them when the filters exclude preprints. PURE."""
+    if preprints:
+        return f"({query}) AND (SRC:PPR)"
+    return f"({query}) NOT SRC:PPR" if no_preprints else query
+
+
 def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
     """What the search sends OpenAlex, and through which parameter.
 
@@ -3530,13 +4301,17 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
     - `parts`: the boolean split under the URL limit AND the operator cap
       (`_url_source_parts`); their union is the boolean;
     - `reduced`: over the URL limit and unsplittable, the reduced form under the URL limit
-      (`_shorten_boolean`, no operator cap: a refused query is halved too), through
-      `search`, its records re-matched locally;
+      (`_shorten_boolean`, no operator cap: a refused query is halved too), through the
+      title-and-abstract filter like the boolean it stands for, its records re-matched
+      locally. It went through `search`, which reads full texts too, and the search read
+      every match: 62,627 records for ISS bcf0 (7 November 2026), where PubMed finds 2,026
+      for the same strategy on title and abstract, and OpenAlex's daily allowance was spent
+      before the other searches ran;
     - `keywords`: no boolean, the keyword bag through `search`.
 
     `plain` is the keyword bag of the caller (the populate's falls back on the typed query).
     PURE."""
-    portable = " ".join(_strip_field_tags(boolean or "").split())
+    portable = _portable_boolean(boolean or "")
     if plain is None:
         plain = _plain_keywords(boolean or "") or (boolean or "").strip()
     if not (portable and _looks_boolean(portable)):
@@ -3552,8 +4327,9 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
     if parts:
         return {"how": "parts", "sent": parts, "param": "title_and_abstract", "native": True}
     short = _shorten_boolean(portable, limits["cap"], render=limits["render"], measure=limits["measure"])
-    return {"how": "reduced" if short else "keywords", "sent": [short or plain], "param": "search",
-            "native": False}
+    if short:
+        return {"how": "reduced", "sent": [short], "param": "title_and_abstract", "native": False}
+    return {"how": "keywords", "sent": [plain], "param": "search", "native": False}
 
 
 #: The live panel's five sources and the query each one receives, built by the SAME
@@ -3561,7 +4337,8 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
 #: the search it previews (OpenAlex got eight keywords where the search sends the clean
 #: boolean; no year bounds nor preprint exclusion for PubMed; preprints searched although
 #: the filters excluded them).
-def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None) -> dict[str, dict]:
+def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None,
+                        widen: bool | None = None) -> dict[str, dict]:
     """For each live source: the query it receives (`query`), how the search derives that
     source's query (`how`: `whole`, `parts`, `reduced`, `keywords`, `skipped`), and `note`.
     PURE: no network, no database.
@@ -3577,13 +4354,13 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     from .sources import pubmed_year_bounds  # lazy: sources is loaded after this module
     boolean = (boolean or "").strip()
     pubmed = (pubmed or "").strip() or boolean
-    portable = " ".join(_strip_field_tags(boolean).split())
+    portable = _portable_boolean(boolean)
     plain = _plain_keywords(boolean) or boolean
     no_preprints = excludes_preprints(filters)
     lo, hi = pubmed_year_bounds(filters)
     out: dict[str, dict] = {}
     # PubMed: the populate's union, its year bounds and its preprint exclusion.
-    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed), lo, hi, no_preprints)
+    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed, widen=widen), lo, hi, no_preprints)
     out["PubMed"] = {"query": pm, "how": "whole", "years": [lo, hi], "preprints_excluded": no_preprints}
     # OpenAlex: what the search sends when that is one query OpenAlex accepts.
     oa = openalex_source_query(boolean, plain=plain)
@@ -3602,18 +4379,30 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
                                     + ("this reduced form, under OpenAlex's operator cap" if short
                                        else "the keywords"))}
     out["Crossref"] = {"query": plain, "how": "keywords", "note": "this API reads free text, never a boolean"}
-    out["EuropePMC"] = {"query": europepmc_source_query(boolean, no_preprints) if boolean else plain,
-                        "how": "whole", "preprints_excluded": no_preprints}
+    # Europe PMC: its query, or, when the search sends the strategy in parts (its engine
+    # cannot finish a longer one, `EPMC_MAX_QUERY_CHARS`), the reduced form under that length,
+    # since a preview runs one query and the whole one would come back 503.
+    epmc, epmc_how, epmc_note = (europepmc_source_query(boolean) if boolean else plain), "whole", None
+    epmc_parts = europepmc_source_parts(boolean) if boolean else []
+    if len(epmc_parts) == 1:
+        epmc = epmc_parts[0]
+    elif epmc_parts:
+        short = _shorten_boolean(portable, EPMC_MAX_QUERY_CHARS, render=_boolean_to_epmc)
+        epmc, epmc_how = short or plain, "parts"
+        epmc_note = (f"the search sends the whole boolean in {len(epmc_parts)} parts; a preview runs "
+                     f"one query, so it sends " + ("this reduced form" if short else "the keywords"))
+    out["EuropePMC"] = {"query": epmc_wrap(epmc, no_preprints=no_preprints) if boolean else plain, "how": epmc_how,
+                        "preprints_excluded": no_preprints, **({"note": epmc_note} if epmc_note else {})}
     if no_preprints:
         out["Preprints"] = {"query": "", "how": "skipped", "note": "the filters exclude preprints"}
     else:
         # The facet of the search: Europe PMC's query, restricted to its preprint collection.
-        out["Preprints"] = {"query": f"({europepmc_source_query(boolean) if boolean else plain}) AND (SRC:PPR)",
-                            "how": "whole"}
+        out["Preprints"] = {"query": epmc_wrap(epmc, preprints=True), "how": epmc_how,
+                            **({"note": epmc_note} if epmc_note else {})}
     return out
 
 
-def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
+def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | None = None) -> list[dict]:
     """For each source, what it will receive of `boolean`, and why.
 
     `how` is one of: `whole` (the query as written), `body` (whole, in the request body, so
@@ -3632,7 +4421,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
     PURE: no network, no database, no model."""
     from .sources import EPMC_POST_ABOVE_ENCODED  # lazy: sources is loaded after this module
     out: list[dict] = []
-    portable = " ".join(_strip_field_tags(boolean or "").split())
+    portable = _portable_boolean(boolean or "")
     real = bool(portable) and _looks_boolean(portable)
     clean = _clean_boolean(portable) if real else ""
     # The keyword bag, rendered once: up to six sources can fall back to it.
@@ -3652,13 +4441,46 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
             # own PubMed variant when there is one, OR-ed with the portable boolean, as the
             # search sends it (`pubmed_source_query`). Its year bounds and the preprint
             # exclusion are appended per slice at search time (`pubmed_source_term`).
-            sent = pubmed_source_query(boolean, pubmed) if name == "pubmed" else (clean or portable)
-            row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
+            sent = (pubmed_source_query(boolean, pubmed, widen=widen) if name == "pubmed"
+                    else (core_source_query(boolean) or clean or portable) if name == "core"
+                    else (clean or portable))
+            _core_parts = core_source_parts(boolean) if name == "core" else []
+            if _core_parts:
+                # A block of word groups longer than CORE reads whole: one query per
+                # combination of its chunks, whose union is the positive strategy.
+                row.update(how="parts", encoded=_url_encoded_len(sent), parts=len(_core_parts),
+                           sent=_core_parts)
+            else:
+                row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
+            if name == "core" and core_drops_exclusions(boolean):
+                row["note"] = ("sent without its exclusions, which made CORE answer nothing: "
+                               "LiteRev applies them to the records CORE returns")
+            # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
+            # whole query find nothing): said before the search, which checks it against the
+            # general strategy alone when the model wrote it (`_fetch_pubmed`).
+            _problem = (pubmed_variant_problem(pubmed) if name == "pubmed" and pubmed
+                        and pubmed.strip() != (boolean or "").strip() else "")
+            if _problem:
+                row["note"] = (f"the PubMed variant cannot be read as written ({_problem}): PubMed would find nothing or "
+                               f"too little; a model-written variant is replaced by the general "
+                               f"strategy when that alone finds more")
         elif carriage == "body_above":
-            sent = europepmc_source_query(boolean)
-            enc = _url_encoded_len(sent)
-            row.update(how="body" if enc > EPMC_POST_ABOVE_ENCODED else "whole",
-                       encoded=enc, limit_value=EPMC_POST_ABOVE_ENCODED, sent=[sent])
+            # Above EPMC_MAX_QUERY_CHARS, Europe PMC's engine cannot finish the query in
+            # time and answers 503, in a body as in a URL: the search sends the parts.
+            whole = europepmc_source_query(boolean)
+            parts = europepmc_source_parts(boolean)
+            if len(parts) > 1:
+                # Measured in characters against its limit, like DOAJ's.
+                row.update(how="parts", encoded=len(whole), limit_value=EPMC_MAX_QUERY_CHARS,
+                           parts=len(parts), sent=parts)
+            else:
+                sent = parts[0] if parts else whole
+                enc = _url_encoded_len(sent)
+                row.update(how="body" if enc > EPMC_POST_ABOVE_ENCODED else "whole",
+                           encoded=enc, limit_value=EPMC_POST_ABOVE_ENCODED, sent=[sent])
+                if not parts and len(whole) > EPMC_MAX_QUERY_CHARS:
+                    row["note"] = ("too long for Europe PMC to finish in one query and no split "
+                                   "fits: sent whole, and halved if Europe PMC refuses it")
         elif carriage == "operators":
             # OpenAIRE's query is ALWAYS compiled by `_shorten_boolean`, which also drops
             # the exclusions, or replaced by the split when one exists: the search never

@@ -13,6 +13,10 @@ interrupted scenarios from `user_scenarios`.
 
 GET, PUT and DELETE /admin/limits read and change the allowlist of `runtime_settings`.
 
+POST, GET and DELETE /admin/memory/tracemalloc start Python's allocation tracing, list the
+lines that hold the most memory and what grew since the start, and stop it (WP-19, audit
+A0-16: the process grew from 0.8 to 2.4 GB resident, measured, not explained).
+
 None of these routes is in the public schema (/openapi.json, /docs): `include_in_schema=False`,
 so that a deployment without the key shows no trace of them, and a request without the key
 learns nothing of their shape (the PUT reads its body only once the key has passed). For the
@@ -39,6 +43,8 @@ import llm_usage as _llm_usage
 import runtime_settings as _runtime_settings
 
 from .core import (
+    JOB_RECORD_TTL_S,
+    KNOWN_PREVIEWS,
     _openai_common_pause,
     _openai_pause_reason,
     _openai_role_pauses,
@@ -51,8 +57,14 @@ from .core import (
     logger,
     note_ceiling_lifted,
     redact_keys,
+    registered_job_registries,
+    forget_access_cache,
+    hash_user_key,
+    new_user_key,
     require_admin_key,
+    say,
 )
+from .scheduled_jobs import overview as _scheduled_overview
 
 #: Seconds the assembled monitor payload is served again before it is rebuilt.
 MONITOR_CACHE_S = 3.0
@@ -448,7 +460,7 @@ def relaunchable_count() -> int | None:
         with engine.connect() as c:
             return int(c.execute(text(f"""
                 SELECT COUNT(*) FROM user_scenarios
-                WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
+                WHERE pipeline_budget_paused_at IS NOT NULL
                   AND {_relaunchable_sql()}
             """), {"new_hours": relaunch_new_scenario_hours()}).scalar() or 0)
     except Exception as e:                                   # noqa: BLE001 - the confirmation says less
@@ -486,7 +498,7 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, tuple[str, str | None]], l
                        COALESCE(pipeline_budget_paused_by, 'ceiling'),
                        COUNT(*) FILTER (WHERE {_relaunchable_sql()}) OVER (), created_ip
                 FROM user_scenarios
-                WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
+                WHERE pipeline_budget_paused_at IS NOT NULL
                 ORDER BY pipeline_budget_paused_at DESC LIMIT 30
             """), {"new_hours": relaunch_new_scenario_hours()}).all()
             waiting = [{"scenario_id": r[0], "scenario_name": r[1], "created_ip": r[6],
@@ -500,7 +512,6 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, tuple[str, str | None]], l
                 WHERE (pipeline_step = :step OR populate_interrupted_at IS NOT NULL)
                   AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
                   AND COALESCE(populate_status, '') <> 'running'
-                  AND COALESCE(is_system, FALSE) = FALSE
                 ORDER BY COALESCE(populate_interrupted_at, updated_at) DESC NULLS LAST LIMIT 30
             """), {"step": INTERRUPTED_STEP}).all()]
     except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a list
@@ -570,6 +581,11 @@ def _system() -> dict[str, Any]:
             "db_pool": stats.get("db_pool"), "commit": deployed_commit(), "pid": os.getpid()}
 
 
+def _watched_sources() -> list[dict[str, Any]]:
+    from .sources import source_health_rows  # lazy: sources is loaded after this module
+    return source_health_rows()
+
+
 def monitor_payload() -> dict[str, Any]:
     """The whole monitor, served from the cache for `MONITOR_CACHE_S` seconds."""
     with _monitor_lock:
@@ -577,7 +593,12 @@ def monitor_payload() -> dict[str, Any]:
         if cached is not None and time.monotonic() - _monitor_cache["at"] < MONITOR_CACHE_S:
             return cached
     payload = {"generated_at": datetime.now(timezone.utc).isoformat(),
-               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system()}
+               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system(),
+               # The jobs the API runs once a day (living review, digests, model monitor): the
+               # last run of each, the next, today's by state, and the recent failures.
+               "scheduled": _scheduled_overview(),
+               # The external sources the worker watches (CORE): state, since when, its own words.
+               "sources": _watched_sources()}
     with _monitor_lock:
         _monitor_cache.update(at=time.monotonic(), payload=payload)
     return payload
@@ -588,9 +609,113 @@ def get_admin_monitor() -> dict[str, Any]:
     """The owner's live monitor: today's OpenAI chat spend against the ceiling, with the day's
     embeddings beside it (never capped), the last quarter of an hour and the last hour, the
     chat rate and when it reaches the ceiling, today's cost by purpose; the OpenAI pauses in
-    force; everything running in this process; the process itself. Admin key only
-    (X-Admin-Key); 404 where the deployment has none."""
+    force; everything running in this process; the process itself; the daily jobs of the
+    schedule (`scheduled`, api/scheduled_jobs.py). Admin key only (X-Admin-Key); 404 where
+    the deployment has none."""
     return monitor_payload()
+
+
+# ── Memory ───────────────────────────────────────────────────────────────────
+# What holds the memory of the process, named by line. Tracing costs memory and time on every
+# allocation, so it is off until the owner starts it, and stopped by the owner (or a restart).
+# The usual reading: start it after a restart, use the application for a while, then read
+# `growth`, the lines whose allocations still held grew most since the start. Every
+# search and pipeline step also writes `rss_mb=` in the log (`core.log_rss`), to date it.
+
+#: Frames kept per allocation while tracing: enough to see who called the library that
+#: allocated.
+TRACEMALLOC_FRAMES = 10
+TRACEMALLOC_GROUPS = ("lineno", "filename", "traceback")
+_trace_lock = threading.Lock()
+_trace: dict[str, Any] = {"baseline": None, "started_at": None}
+_ROOT = str(Path(__file__).resolve().parent.parent) + os.sep
+
+
+def _where(frames) -> str:
+    """A traceback as `file:line` lines, the repository's own paths relative, a library's from
+    its package."""
+    out = []
+    for f in frames:
+        name = f.filename
+        if name.startswith(_ROOT):
+            name = name[len(_ROOT):]
+        elif "site-packages" + os.sep in name:
+            name = name.split("site-packages" + os.sep, 1)[1]
+        out.append(f"{name}:{f.lineno}")
+    return " <- ".join(out)
+
+
+def _memory_state() -> dict[str, Any]:
+    import tracemalloc
+    stats = _process_stats()
+    out: dict[str, Any] = {"rss_mb": stats.get("rss_mb"), "rss_peak_mb": stats.get("rss_peak_mb"),
+                           "tracing": tracemalloc.is_tracing(), "started_at": _trace["started_at"],
+                           "job_records": registered_job_registries(),
+                           "job_record_ttl_s": JOB_RECORD_TTL_S}
+    if tracemalloc.is_tracing():
+        current, peak = tracemalloc.get_traced_memory()
+        out.update(traced_mb=round(current / 1048576, 1), traced_peak_mb=round(peak / 1048576, 1),
+                   frames=tracemalloc.get_traceback_limit())
+    return out
+
+
+@app.post("/admin/memory/tracemalloc", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def start_memory_trace(frames: int = TRACEMALLOC_FRAMES) -> dict[str, Any]:
+    """Start tracing the allocations (`frames` per allocation, 1 to 25) and take the baseline
+    the growth is read against. Already tracing: a new baseline. Admin key only."""
+    import tracemalloc
+    with _trace_lock:
+        if not tracemalloc.is_tracing():
+            tracemalloc.start(max(1, min(int(frames), 25)))
+        _trace["baseline"] = tracemalloc.take_snapshot()
+        _trace["started_at"] = datetime.now(timezone.utc).isoformat()
+    logger.info("admin: tracemalloc started")
+    return _memory_state()
+
+
+@app.get("/admin/memory/tracemalloc", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def get_memory_snapshot(limit: int = 25, group_by: str = "lineno") -> dict[str, Any]:
+    """The process's memory: its resident size, the records held by each job registry, and,
+    while tracing, the `limit` lines holding the most (`top`) and those that grew most since
+    the baseline (`growth`), grouped by `lineno`, `filename` or `traceback`. Admin key only."""
+    import tracemalloc
+    if group_by not in TRACEMALLOC_GROUPS:
+        raise HTTPException(status_code=422, detail=f"group_by must be one of {', '.join(TRACEMALLOC_GROUPS)}")
+    limit = max(1, min(int(limit), 200))
+    with _trace_lock:
+        out = _memory_state()
+        if not tracemalloc.is_tracing():
+            out["hint"] = "POST /admin/memory/tracemalloc starts the tracing; DELETE stops it."
+            return out
+        ignore = (tracemalloc.Filter(False, tracemalloc.__file__),
+                  tracemalloc.Filter(False, "<frozen importlib._bootstrap>"),
+                  tracemalloc.Filter(False, "<frozen importlib._bootstrap_external>"),
+                  tracemalloc.Filter(False, "<unknown>"))
+        snap = tracemalloc.take_snapshot().filter_traces(ignore)
+        out["top"] = [{"where": _where(st.traceback), "size_kb": round(st.size / 1024, 1), "count": st.count}
+                      for st in snap.statistics(group_by)[:limit]]
+        base = _trace["baseline"]
+        if base is not None:
+            diff = [d for d in snap.compare_to(base.filter_traces(ignore), group_by) if d.size_diff > 0]
+            diff.sort(key=lambda d: d.size_diff, reverse=True)
+            out["growth"] = [{"where": _where(d.traceback), "size_kb": round(d.size / 1024, 1),
+                              "size_diff_kb": round(d.size_diff / 1024, 1), "count_diff": d.count_diff}
+                             for d in diff[:limit]]
+        del snap
+    return out
+
+
+@app.delete("/admin/memory/tracemalloc", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def stop_memory_trace() -> dict[str, Any]:
+    """Stop tracing and forget the baseline: the memory tracing holds is given back. Admin
+    key only."""
+    import tracemalloc
+    with _trace_lock:
+        if tracemalloc.is_tracing():
+            tracemalloc.stop()
+        _trace.update(baseline=None, started_at=None)
+    logger.info("admin: tracemalloc stopped")
+    return _memory_state()
 
 
 # ── Limits ───────────────────────────────────────────────────────────────────
@@ -799,7 +924,8 @@ def _put_limits(changes: Any) -> dict[str, Any]:
     except _runtime_settings.SettingsRejected as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
     except _runtime_settings.SettingsUnavailable as e:
-        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+        raise HTTPException(status_code=503, detail=say(f"the settings table cannot be written ({e})",
+                                                        f"la table des réglages ne peut pas être écrite ({e})")) from None
     effects = _after(done)
     return {"changed": done, "effects": effects, **_limits_payload()}
 
@@ -830,6 +956,175 @@ def delete_admin_limit(name: str) -> dict[str, Any]:
     except _runtime_settings.SettingsRejected as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
     except _runtime_settings.SettingsUnavailable as e:
-        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+        raise HTTPException(status_code=503, detail=say(f"the settings table cannot be written ({e})",
+                                                        f"la table des réglages ne peut pas être écrite ({e})")) from None
     effects = _after([done]) if done else {}
     return {"changed": [done] if done else [], "effects": effects, **_limits_payload()}
+
+
+
+# ─── Users and their keys (per-user keys, api/core.py `access_refusal`) ───────────────────
+# The owner issues a key per user from the admin panel: the key is shown ONCE, in the answer
+# to its creation, and only its SHA-256 and its first characters are kept. A user key sees the
+# shared library and the scenarios it owns; the scenarios made before the keys belong to no
+# one (the master key alone sees them) until they are handed to a user here.
+
+def _user_row(r) -> dict[str, Any]:
+    def _iso(v):
+        return v.isoformat() if v else None
+    return {"id": r["id"], "name": r["name"], "email": r["email"], "key_prefix": r["key_prefix"],
+            "read_only": bool(r.get("read_only")),
+            "previews": [p for p in (r.get("previews") or ()) if p in KNOWN_PREVIEWS],
+            "guest": bool(r.get("guest")), "invited_by_name": r.get("invited_by_name"),
+            "member_of": int(r.get("member_of") or 0),
+            "created_at": _iso(r["created_at"]), "last_used_at": _iso(r["last_used_at"]),
+            "revoked_at": _iso(r["revoked_at"]), "scenarios": int(r.get("scenarios") or 0)}
+
+
+@app.get("/admin/users", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def list_api_users() -> dict[str, Any]:
+    """Every user, its key's first characters (never the key, never its hash), when it was
+    last used, whether it is revoked, how many scenarios it owns and how many it was invited
+    to, and, for a key made by an invitation (`guest`), who invited it."""
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT u.id, u.name, u.email, u.key_prefix, u.read_only, u.previews, u.created_at,
+                   u.last_used_at, u.revoked_at, u.guest,
+                   (SELECT i.name FROM api_users i WHERE i.id = u.invited_by) AS invited_by_name,
+                   (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = u.id) AS scenarios,
+                   (SELECT count(*) FROM scenario_members m WHERE m.user_id = u.id) AS member_of
+            FROM api_users u ORDER BY u.created_at DESC
+        """)).mappings().all()
+    return {"users": [_user_row(r) for r in rows], "known_previews": list(KNOWN_PREVIEWS)}
+
+
+@app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin_key)],
+          include_in_schema=False)
+async def create_api_user(request: Request) -> dict[str, Any]:
+    """{name, email?, read_only?} -> the user and its key, shown this once. A read-only key
+    opens and reads its scenarios and the shared library, and every other request it sends is
+    refused 403 (api/core.py): the key of the public demo tour."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    name = " ".join(str((body or {}).get("name") or "").split())[:255]
+    email = (str((body or {}).get("email") or "").strip().lower() or None)
+    read_only = (body or {}).get("read_only") is True
+    if not name:
+        raise HTTPException(status_code=422, detail=say("A name is required", "Un nom est requis"))
+    if email and ("@" not in email or len(email) > 255):
+        raise HTTPException(status_code=422, detail=say("Not an email address", "Ce n'est pas une adresse email"))
+    import uuid
+    key = new_user_key()
+    user_id = "usk-" + uuid.uuid4().hex[:12]
+
+    def _insert():
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO api_users (id, name, email, key_hash, key_prefix, read_only) "
+                "VALUES (:id, :name, :email, :h, :p, :ro)"),
+                {"id": user_id, "name": name, "email": email, "h": hash_user_key(key), "p": key[:10],
+                 "ro": read_only})
+            return conn.execute(text("SELECT *, 0 AS scenarios FROM api_users WHERE id = :id"),
+                                {"id": user_id}).mappings().first()
+    row = await run_in_threadpool(_insert)
+    forget_access_cache()
+    logger.info(f"admin: {'read-only ' if read_only else ''}user key issued for {user_id}")
+    return {"user": _user_row(row), "key": key}
+
+
+@app.post("/admin/users/{user_id}/revoke", dependencies=[Depends(require_admin_key)],
+          include_in_schema=False)
+def revoke_api_user(user_id: str) -> dict[str, Any]:
+    """The key stops working at once (the gate's 30-second memory is cleared); the user's
+    scenarios stay, and the master key still sees them."""
+    with engine.begin() as conn:
+        row = conn.execute(text(
+            "UPDATE api_users SET revoked_at = COALESCE(revoked_at, NOW()) WHERE id = :id "
+            "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
+            {"id": user_id}).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
+    forget_access_cache()
+    logger.info(f"admin: user key revoked for {user_id}")
+    return {"user": _user_row(row)}
+
+
+@app.put("/admin/users/{user_id}/previews", dependencies=[Depends(require_admin_key)],
+         include_in_schema=False)
+async def set_api_user_previews(user_id: str, request: Request) -> dict[str, Any]:
+    """{previews: ["review_steps", ...]}: the parts of the interface this user's key tries
+    before everyone (api/core.py, `KNOWN_PREVIEWS`), every other key keeping the interface as
+    it is. An empty list switches them off. A preview the server does not know answers 422; an
+    unknown user 404. The key sees the change within its next request (the gate's 30-second
+    memory is cleared). What the key may do on the server does not change."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    asked = (body or {}).get("previews") if isinstance(body, dict) else None
+    if not isinstance(asked, list) or not all(isinstance(p, str) for p in asked):
+        raise HTTPException(status_code=422, detail=say("previews must be a list of names",
+                                                        "previews doit être une liste de noms"))
+    unknown = sorted({p for p in asked if p not in KNOWN_PREVIEWS})
+    if unknown:
+        raise HTTPException(status_code=422, detail=say(f"Unknown preview: {', '.join(unknown)}",
+                                                        f"Aperçu inconnu : {', '.join(unknown)}"))
+    previews = [p for p in KNOWN_PREVIEWS if p in asked]
+
+    def _set():
+        with engine.begin() as conn:
+            return conn.execute(text(
+                "UPDATE api_users SET previews = :p WHERE id = :id "
+                "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
+                {"p": previews, "id": user_id}).mappings().first()
+    row = await run_in_threadpool(_set)
+    if row is None:
+        raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
+    forget_access_cache()
+    logger.info(f"admin: previews of {user_id} set to {previews or 'none'}")
+    return {"user": _user_row(row)}
+
+
+@app.get("/admin/scenario-owners", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def list_scenario_owners() -> dict[str, Any]:
+    """Every scenario with its owner (None: the master key's alone), for the panel's hand-over
+    list."""
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT id, name, owner_user_id, created_at FROM user_scenarios
+            ORDER BY created_at DESC
+        """)).mappings().all()
+    return {"scenarios": [{"id": r["id"], "name": r["name"], "owner_user_id": r["owner_user_id"],
+                           "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+                          for r in rows]}
+
+
+@app.put("/admin/scenario-owners/{scenario_id}", dependencies=[Depends(require_admin_key)],
+         include_in_schema=False)
+async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, Any]:
+    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    user_id = (body or {}).get("user_id") if isinstance(body, dict) else None
+    user_id = str(user_id) if user_id else None
+
+    def _set():
+        with engine.begin() as conn:
+            if user_id and not conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"),
+                                            {"id": user_id}).first():
+                return "no_user"
+            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"),
+                             {"u": user_id, "id": scenario_id}).rowcount
+            return "ok" if n else "no_scenario"
+    outcome = await run_in_threadpool(_set)
+    if outcome == "no_user":
+        raise HTTPException(status_code=422, detail=say("Unknown user", "Utilisateur inconnu"))
+    if outcome == "no_scenario":
+        raise HTTPException(status_code=404, detail=say("Unknown scenario", "Scénario inconnu"))
+    forget_access_cache()
+    logger.info(f"admin: scenario {scenario_id} handed to {user_id or 'the master key'}")
+    return {"scenario_id": scenario_id, "owner_user_id": user_id}

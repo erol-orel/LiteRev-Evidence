@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import core  # noqa: E402
+from api import core
 
 ROOT = Path(__file__).resolve().parent.parent
 SECRET = "sk-ant-api03-" + "Zx9/Q+w" * 6 + "AA"

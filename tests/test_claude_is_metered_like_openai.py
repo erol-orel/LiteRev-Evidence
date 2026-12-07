@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import types
 
 import pytest
 
@@ -75,13 +76,18 @@ def test_the_provider_decides_the_model_of_each_chat_role_and_never_the_embeddin
     assert llm_usage.request_policy()["provider"] == "openai"
 
 
-def test_health_says_the_effort_each_claude_role_thinks_at_not_the_panels(claude, monkeypatch):
-    """The panel's reasoning effort is OpenAI's setting: under Claude, /health said "high" and
-    "sampling sent" while each role thought at its own effort and no temperature was sent."""
+def test_health_says_the_effort_each_claude_role_thinks_at(claude, monkeypatch):
+    """Under Claude, /health said "high" and "sampling sent" while no temperature was sent: the
+    effort and the sampling are said role by role. Since 30 October 2026 the panel's effort is
+    each Claude role's from low to max, the bulk role held at high; at none, the role's own."""
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    assert llm_usage.request_policy()["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "max")
+    assert llm_usage.request_policy()["reasoning_effort"] == {"bulk": "high", "write": "max", "chat": "max"}
     monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
     policy = llm_usage.request_policy()
     assert policy["provider"] == "anthropic"
-    assert policy["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    assert policy["reasoning_effort"] == {"bulk": "high", "write": "high", "chat": "high"}
     assert policy["sampling_params"] == {"bulk": "dropped", "write": "dropped", "chat": "dropped"}
     assert policy["claude_thinking"] == {"bulk": "off", "write": "adaptive", "chat": "adaptive"}
     assert policy["openai_reasoning_effort"] == "high"
@@ -123,6 +129,29 @@ def test_a_claude_model_goes_to_claude_and_an_openai_model_to_openai(claude):
     openai.embeddings.create(model=llm_usage.model_for("embedding"), input="x")
     assert len(openai.chat_calls) == 1 and len(openai.embedding_calls) == 1
     assert len(claude["sync"].requests) == 1
+
+
+def test_the_openai_clients_sdk_retries_are_the_claude_calls(claude):
+    """The extraction builds its OpenAI client with max_retries=0, and a call it routed to
+    Claude was retried twice by the Anthropic SDK all the same (third review of Cost PR C): the
+    client's retries reach the adapter, sync and async. A client that says none (a test double)
+    leaves the adapter's MAX_RETRIES."""
+    asked: list = []
+    for fake in (claude["sync"], claude["async"]):
+        fake.with_options = lambda _f=fake, **kw: asked.append(kw) or _f
+    for retries in (0, 2):
+        openai = FakeOpenAI(timeout=600.0)
+        openai.max_retries = retries
+        _ask(llm_usage.instrument(openai, "extraction"))
+        aopenai = FakeAsyncOpenAI(timeout=600.0)
+        aopenai.max_retries = retries
+        asyncio.run(llm_usage.instrument_async(aopenai, "assistant").chat.completions.create(
+            model=llm_usage.model_for("chat"), max_tokens=50, messages=[{"role": "user", "content": "U"}]))
+    assert asked == [{"max_retries": 0}, {"max_retries": 0}, {"max_retries": 2}, {"max_retries": 2}]
+    asked.clear()
+    _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    assert asked == [], "nothing said, nothing changed: MAX_RETRIES"
+    assert llm_usage._client_max_retries(types.SimpleNamespace(max_retries=True)) is None
 
 
 def test_a_claude_answer_is_recorded_with_its_cache_tokens_and_priced_at_their_rates(claude):

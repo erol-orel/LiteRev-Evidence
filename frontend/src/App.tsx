@@ -1,106 +1,53 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
-import { RecommendedActions } from "./components/RecommendedActions";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { useAction } from "./lib/useAction";
 import { fetchActivity } from "./lib/api";
-import type { ActivityItem } from "./lib/api";
+import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
-import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpen, MapPin, AlertTriangle, Users, Pill, Radio, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap, Lock, KeyRound, Wrench, Trash2, PlayCircle, X } from "lucide-react";
-
+import { stillKept, type Kept } from "./lib/keptFor";
 import {
-  fetchDocumentDetail,
-  fetchEvidenceSummary,
-  fetchGesicaScenarios,
-  fetchCorpusStats,
-  getFilterOptions,
-  getReadableExcerpt,
-
-  fetchTerrainMeteo,
-  fetchTerrainGeo,
-  fetchTerrainEpidemic,
-  fetchTerrainDemographics,
-  fetchTerrainPharmacies,
-  fetchTerrainInformalSignals,
-  fetchTerrainClimate,
-  fetchFulltextStats,
-  corpusMaintenance,
-  embedPending,
-  fetchCorpusStatsByYear,
-  fetchCorpusStatsByYearNamed,
-  type CorpusStats,
-  type CorpusStatsByYear,
-  type DocumentDetailResponse,
-  type EvidenceSummaryResponse,
-  type FilterOptions,
-  type GesicaScenario,
-
-  type TerrainMeteo,
-  type TerrainGeo,
-  type TerrainEpidemic,
-  type TerrainDemographics,
-  type TerrainPharmacies,
-  type TerrainInformalSignals,
-  type TerrainClimate,
-  type FulltextStats,
-  type CorpusMaintenanceReport,
-  fetchSearchStrategy,
-  type SearchStrategy,
-  fetchScoringQuestionFor,
-  fetchSourceQueryPlanFor,
-  type SourceQueryPlan,
-  populateUserScenario,
-  fetchSearchLimits,
-  type SearchLimits,
-  fetchUserScenarioPopulateStatus,
-  fetchScenarioCorpus,
-  type CorpusArticle,
-  fetchUserScenarios,
-  createUserScenario,
-  deleteUserScenario,
-  patchUserScenario,
-  startUserScenarioPipeline,
-  fetchUserScenarioPipelineStatus,
-  fetchFolders,
-  createFolder,
-  updateFolder,
-  deleteFolder,
-  assignScenarioToFolder,
-  hasApiKey,
-  setApiKey,
-  clearApiKey,
-  type UserScenario,
-  type UserScenarioPipelineStatus,
-  type ScenarioFolder,
-  type SubQuery,
-  previewSearchFacets,
-  type FacetPreviewResponse,
-  exportRelevantArticles,
-  exportScenarioCorpus,
-  downloadBlob,
-  RELEVANT_EXPORT_FORMATS,
-  type RelevantExportFormat,
-  type ScenarioCorpus,
+  Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, PlayCircle, TrendingUp, X,
+} from "lucide-react";
+import {
+  fetchDocumentDetail, fetchCorpusStats, getYearBounds, getReadableExcerpt,
+  fetchFulltextStats, fetchCorpusStatsByYearNamed, type CorpusStats, type CorpusStatsByYear,
+  type DocumentDetailResponse, type FilterOptions, type FulltextStats,
+  fetchSearchStrategy, type SearchStrategy, fetchSourceQueryPlanFor, type SourceQueryPlan,
+  populateUserScenario, fetchSearchLimits, type SearchLimits, fetchUserScenarioPopulateStatus,
+  fetchScenarioCorpus, type CorpusArticle, fetchUserScenarios, createUserScenario,
+  deleteUserScenario, patchUserScenario, duplicateUserScenario, isKeptApart, startUserScenarioPipeline,
+  fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
+  assignScenarioToFolder, hasApiKey, invitationTokenFromHash, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
+  type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
+  previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus,
 } from "./lib/api";
-import { pollDelay, pollJob, POLL_MAX_ERRORS } from "./lib/poll";
+import { pollDelay, pollJob, POLL_MAX_ERRORS, type PollHandle } from "./lib/poll";
 import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
+import { QUESTION_MIN_CHARS, useScoringQuestion } from "./lib/useScoringQuestion";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
+import { crossEncoderOnIn, waitsForRefinedRanking } from "./lib/crossEncoder";
+import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { AdminMonitor } from "./components/AdminMonitor";
 import {
-  combinedQueryText,
-  effectiveKind,
-  looksBoolean,
-  scenarioDisplayName,
-  yearBoundsFilter,
-  yearRangeOf,
-  yearSliderBounds,
+  combinedQueryText, compactQueryText, looksBoolean, scenarioQueryText, searchQuestionText,
+  yearBoundsFilter, yearRangeOf, yearSliderBounds,
 } from "./lib/searchText";
-import type {
-  ProjectContext,
-  RelevanceLabel,
-  SearchMode,
-  SearchResult,
-} from "./types/search";
+import type { DetailView, SearchResult, SearchSort } from "./types/search";
+import { AccessKeyScreen } from "./components/AccessKeyScreen";
+import { InvitePage } from "./components/InvitePage";
+import { AccessKeyButton } from "./components/AccessKeyButton";
+import { forgetKeyAccess, loadKeyAccess, useHasPreview, useIsGuest, useIsReadOnly } from "./lib/access";
+import { PREVIEW_FORECAST } from "./lib/preview";
+import { Backdrop } from "./components/Backdrop";
+import { moveFocusAmongTabs } from "./lib/a11y";
+import { useEscape } from "./lib/useEscape";
+import { type SavedSearch, type ScenarioListError, ScenariosView } from "./components/ScenariosView";
+import { readUrlParam, writeUrlParam } from "./lib/urlParams";
+import { SearchProgress } from "./components/search/SearchProgress";
+import { SearchResults } from "./components/search/SearchResults";
+import { SubQueriesPanel } from "./components/search/SubQueriesPanel";
 
 // Les cinq listes de filtres GESICA (type de source, maladie, type de scénario, zone,
 // catégorie de preuve) ont été retirées de la page de recherche : elles filtraient des
@@ -108,7 +55,31 @@ import type {
 // et l'union des sources natives ne les aurait pas appliquées. Seules les années restent,
 // et partent désormais avec la recherche (yearBoundsFilter).
 
+// The pages a visitor of the search page may never open are loaded when first opened (audit
+// A0-09, A9-22): the Library page, the field data, and, from the Scenarios page, the page of a
+// scenario. The search page and the scenario list stay in the entry chunk. While a page loads,
+// its place shows what the page itself shows while it reads its data.
+const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
+const TerrainView = lazy(() => import("./components/TerrainView").then((m) => ({ default: m.TerrainView })));
+// The forecast workspace, behind the preview `forecast` (lib/preview.ts), and its light front
+// door for the services (#ops): loaded only by the keys that open them.
+const ForecastWorkspace = lazy(() => import("./components/forecast/ForecastWorkspace").then((m) => ({ default: m.ForecastWorkspace })));
+const OperationsPage = lazy(() => import("./components/forecast/ForecastWorkspace").then((m) => ({ default: m.OperationsPage })));
+
 const PAGE_SIZE = 20;
+// Every search has sent `projectContext: "literev"` in its filters, the only value the screen
+// could hold. The server reads no such key, but it builds the key of its source cache over the
+// filters (`_source_query_hash`, api/pipeline.py): the field stays, so that a search finds
+// the answers cached for the same search before.
+const SEARCH_FILTERS = { projectContext: "literev" } as const;
+// The header's activity is read every 5 s while something runs, every 30 s otherwise.
+const ACTIVITY_BUSY_MS = 5000;
+const ACTIVITY_IDLE_MS = 30_000;
+// A scenario card follows its pipeline every 5 s (every 15 s after five minutes, `pollJob`).
+const PIPELINE_POLL_MS = 5000;
+// After the search, the list waits this long for the cross-encoder's order before it shows
+// itself, and says the refined order is still coming (`followRerank`).
+const RERANK_WAIT_MS = 80_000;
 // Nombre d'articles téléchargés pour la page de résultats : les plus pertinents du
 // corpus (ordre serveur). Le corpus complet reste consultable dans le scénario.
 const SEARCH_TOP_N = 200;
@@ -116,7 +87,6 @@ const SEARCH_TOP_N = 200;
 // Le tri de la liste. Ceux par année sont faits par le SERVEUR, sur le corpus entier :
 // trier dans le navigateur ne rangeait que les 200 articles téléchargés, les plus
 // pertinents, si bien que « Année ↓ » montrait les plus récents de ces 200-là.
-type SearchSort = "relevance" | "semantic" | "lexical" | "year_desc" | "year_asc";
 const serverSortOf = (s: SearchSort): "relevance" | "year_desc" | "year_asc" =>
   s === "year_desc" || s === "year_asc" ? s : "relevance";
 
@@ -142,1844 +112,22 @@ function corpusToResults(corpus: ScenarioCorpus): SearchResult[] {
   }));
 }
 
-/** L'export de la page de recherche, fait par le SERVEUR : le jeu entier, pas les 200
- *  lignes de l'aperçu (l'ancien CSV/JSON n'exportait qu'elles, avec cinq colonnes héritées
- *  toujours vides). Deux jeux : les pertinents, que lisent les analyses, ou tout le
- *  corpus trouvé. Les six formats et les colonnes des exports du scénario. */
-function SearchExportMenu({ scenarioId, relevant, total }: {
-  scenarioId: string | null; relevant: number | null; total: number;
-}) {
-  const { t } = useI18n();
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const go = async (choice: string) => {
-    const [scope, format] = choice.split(":") as ["relevant" | "corpus", RelevantExportFormat];
-    if (!scenarioId || !format) return;
-    setBusy(true); setFailed(false);
-    try {
-      const { blob, filename } = scope === "corpus"
-        ? await exportScenarioCorpus(scenarioId, format)
-        : await exportRelevantArticles(scenarioId, format);
-      downloadBlob(blob, filename);
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const fmt = (n: number | null) => (n == null ? "?" : n.toLocaleString());
-  return (
-    <span className="flex items-center gap-1.5" title={t("search.exportTitle")}>
-      {busy ? <RefreshCw size={12} className="animate-spin text-forest-300" /> : <Download size={12} className="text-forest-300" />}
-      <select value="" disabled={busy || !scenarioId} aria-label={t("search.exportTitle")}
-        onChange={(e) => { if (e.target.value) void go(e.target.value); }}
-        className="rounded-xl border border-white/10 bg-forest-950/80 px-2 py-1.5 text-xs text-forest-300 transition hover:border-white/20 focus:outline-none disabled:opacity-40">
-        <option value="">{busy ? t("scenarioDetail.corpus.exporting") : t("search.exportPlaceholder")}</option>
-        <optgroup label={t("search.exportRelevantGroup").replace("{n}", fmt(relevant))}>
-          {RELEVANT_EXPORT_FORMATS.map((f) => (
-            <option key={`relevant-${f}`} value={`relevant:${f}`}>{t(`scenarioDetail.corpus.exportFormats.${f}`)}</option>
-          ))}
-        </optgroup>
-        <optgroup label={t("search.exportCorpusGroup").replace("{n}", fmt(total))}>
-          {RELEVANT_EXPORT_FORMATS.map((f) => (
-            <option key={`corpus-${f}`} value={`corpus:${f}`}>{t(`scenarioDetail.corpus.exportFormats.${f}`)}</option>
-          ))}
-        </optgroup>
-      </select>
-      {failed && <span className="text-[10px] text-rose-300">{t("scenarioDetail.corpus.exportFailed")}</span>}
-    </span>
-  );
-}
-
-type AppTab = "search" | "scenarios" | "stats" | "terrain";
-const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain"];
-
-// ── Où l'on est, écrit dans l'URL ────────────────────────────────────────────
-// L'application repartait de l'onglet Recherche à chaque rafraîchissement : un scénario
-// ouvert, un F5, et on recommençait à le chercher. Le lien profond `?scenario=<id>` des
-// emails était même effacé volontairement au chargement, donc irreproductible, et il
-// n'ouvrait rien quand l'onglet actif n'était pas Scénarios (ScenariosView n'est monté
-// que là : l'effet qui lisait le paramètre ne tournait jamais).
-// L'URL porte donc l'endroit : `?tab=` et `?scenario=`. `replaceState` et non `pushState`,
-// pour que le bouton Précédent du navigateur continue de quitter l'application plutôt que
-// de rejouer chaque clic d'onglet.
-function readUrlParam(key: string): string | null {
-  try {
-    return new URLSearchParams(window.location.search).get(key);
-  } catch {
-    return null;                                     // URL exotique : on n'empêche pas l'app de démarrer
-  }
-}
-
-function writeUrlParam(key: string, value: string | null): void {
-  try {
-    const u = new URL(window.location.href);
-    if (value) u.searchParams.set(key, value);
-    else u.searchParams.delete(key);
-    window.history.replaceState({}, "", `${u.pathname}${u.search}${u.hash}`);
-  } catch {
-    /* jamais bloquant : l'URL est un confort, pas l'état de l'application */
-  }
-}
-
-interface SavedSearch {
-  id: string;
-  query: string;
-  mode: SearchMode;
-  projectContext: ProjectContext;
-  timestamp: number;
-  resultCount: number;
-  name?: string;
-  pinned?: boolean;
-  // Multi-facet search: saved facets + combinator, restored on replay (the AND/OR
-  // between the facets is part of the search - replaying only `query` lost it).
-  subQueries?: SubQuery[] | null;
-  combinator?: "union" | "intersection" | null;
-  // A search without preprints (`exclude_preprints` in the scenario's filters): restored
-  // on replay, so the same search runs again.
-  excludePreprints?: boolean;
-}
-
-// localStorage supprimé : les recherches sauvegardées sont désormais persistées en backend (table user_scenarios)
-
-type DetailView = {
-  id: number | null;
-  title: string;
-  abstract: string;
-  excerpt: string;
-  source: string;
-  year: string;
-  url: string;
-  externalId: string;
-  projectContext: string;
-  sourceType: string;
-  disease: string;
-  scenario: string;
-  geography: string;
-  evidence: string;
-  chunkCount: number;
-  // Métadonnées « santé publique » + types normalisés (backend, vocabulaire contrôlé).
-  articleType: string;
-  studyDesign: string;
-  authors: string;
-  journal: string;
-  doi: string;
-  country: string;
-};
-
-// Panneau « Signaux santé » (GESICA) désactivé : orienté réponse d'urgence / EMS,
-// hors cadre santé publique de la page recherche. Typé `boolean` (et non le littéral
-// `false`) pour que le `&&` garde bien le narrowing non-null de `evidenceSummary`.
-const SHOW_GESICA_SIGNALS: boolean = false;
-
-// ─── TerrainView ─────────────────────────────────────────────────────────────
-function TerrainView() {
-  const { t } = useI18n();
-  const [meteo, setMeteo] = useState<TerrainMeteo | null>(null);
-  const [geo, setGeo] = useState<TerrainGeo | null>(null);
-  const [epidemic, setEpidemic] = useState<TerrainEpidemic | null>(null);
-  const [demographics, setDemographics] = useState<TerrainDemographics | null>(null);
-  const [pharmacies, setPharmacies] = useState<TerrainPharmacies | null>(null);
-  const [informalSignals, setInformalSignals] = useState<TerrainInformalSignals | null>(null);
-  const [climate, setClimate] = useState<TerrainClimate | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [lastRefresh, setLastRefresh] = useState<Date>(new Date());
-
-  const loadAll = () => {
-    setLoading(true);
-    setError(null);
-    Promise.all([
-      fetchTerrainMeteo(),
-      fetchTerrainGeo(),
-      fetchTerrainEpidemic(),
-      fetchTerrainDemographics(),
-      fetchTerrainPharmacies(),
-      fetchTerrainInformalSignals(),
-      fetchTerrainClimate(),
-    ])
-      .then(([m, g, e, d, p, s, c]) => {
-        setMeteo(m);
-        setGeo(g);
-        setEpidemic(e);
-        setDemographics(d);
-        setPharmacies(p);
-        setInformalSignals(s);
-        setClimate(c);
-        setLastRefresh(new Date());
-      })
-      .catch((err) => setError(err.message || t("terrain.loadError")))
-      .finally(() => setLoading(false));
-  };
-
-  useEffect(() => {
-    loadAll();
-  }, []);
-
-  const alertColors: Record<string, string> = {
-    none: "border-brand-500/30 bg-brand-500/10 text-brand-300",
-    warning: "border-gold-500/30 bg-gold-500/10 text-gold-300",
-    danger: "border-rose-500/30 bg-rose-500/10 text-rose-300",
-  };
-  const riskColors: Record<string, string> = {
-    low: "text-brand-300",
-    moderate: "text-gold-300",
-    high: "text-rose-300",
-  };
-  const statusColors: Record<string, string> = {
-    under_threshold: "bg-brand-500/10 text-brand-300 border-brand-500/30",
-    warning: "bg-gold-500/10 text-gold-300 border-gold-500/30",
-    epidemic: "bg-rose-500/10 text-rose-300 border-rose-500/30",
-  };
-  const trendIcons: Record<string, string> = {
-    increasing: "↑",
-    stable: "→",
-    decreasing: "↓",
-  };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-16 text-forest-400">
-        <RotateCcw size={18} className="mr-2 animate-spin" />
-        {t("terrain.loading")}
-      </div>
-    );
-  }
-  if (error) {
-    return (
-      <div className="rounded-3xl border border-rose-500/30 bg-rose-500/10 p-6 text-rose-300">
-        <AlertTriangle size={18} className="mb-2" />
-        {error}
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <Cloud size={20} className="text-brand-400" />
-          <div>
-            <h2 className="text-xl font-semibold text-white">{t("terrain.title")}</h2>
-            <p className="text-xs text-forest-400 mt-0.5">
-              {t("terrain.subtitle")}
-            </p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3">
-          <span className="text-xs text-forest-500">{t("terrain.refreshedAt")} {lastRefresh.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span>
-          <button
-            onClick={loadAll}
-            className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-forest-300 hover:bg-white/10 transition"
-          >
-            <RefreshCw size={12} />
-            {t("common.refresh")}
-          </button>
-        </div>
-      </div>
-
-      {/* Grille de KPIs sources */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
-        {[
-          { id: "meteo", label: t("terrain.kpi.meteo"), icon: <Cloud size={14} />, color: "text-brand-400", active: !!meteo },
-          { id: "routing", label: t("terrain.kpi.routing"), icon: <MapPin size={14} />, color: "text-violet-400", active: !!geo },
-          { id: "epidemic", label: t("terrain.kpi.epidemic"), icon: <Activity size={14} />, color: "text-brand-400", active: !!epidemic },
-          { id: "demographics", label: t("terrain.kpi.demographics"), icon: <Users size={14} />, color: "text-gold-400", active: !!demographics },
-          { id: "pharmacies", label: t("terrain.kpi.pharmacies"), icon: <Pill size={14} />, color: "text-rose-400", active: !!pharmacies },
-          { id: "signals", label: t("terrain.kpi.signals"), icon: <Radio size={14} />, color: "text-brand-400", active: !!informalSignals },
-          { id: "copernicus", label: t("terrain.kpi.copernicus"), icon: <Zap size={14} />, color: "text-gold-400", active: !!climate },
-        ].map((s) => (
-          <div key={s.id} className={`rounded-2xl border p-3 text-center transition ${
-            s.active ? "border-white/10 bg-white/5" : "border-white/5 bg-white/2 opacity-40"
-          }`}>
-            <div className={`flex justify-center mb-1 ${s.color}`}>{s.icon}</div>
-            <p className="text-xs text-forest-300 font-medium">{s.label}</p>
-            <p className={`text-[10px] mt-0.5 ${s.active ? "text-brand-400" : "text-forest-500"}`}>
-              {s.active ? t("terrain.active") : t("terrain.inactive")}
-            </p>
-          </div>
-        ))}
-      </div>
-
-      {/* Météo */}
-      {meteo && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-              <Cloud size={16} className="text-brand-400" />
-              {t("terrain.meteo.heading")} {meteo.station}
-            </h3>
-            <span className={`rounded-full border px-3 py-1 text-xs font-medium ${alertColors[meteo.alert_level] ?? alertColors.none}`}>
-              {meteo.alert_level === "none" ? t("terrain.meteo.alertNone") : meteo.alert_level === "warning" ? t("terrain.meteo.alertWarning") : t("terrain.meteo.alertDanger")}
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.temperature}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.temperature")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.apparent_temperature}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.apparent")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.humidity}%</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.humidity")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.wind_speed} km/h</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.wind")}</p>
-            </div>
-          </div>
-          <div className={`rounded-2xl border p-3 text-sm ${alertColors[meteo.alert_level] ?? alertColors.none}`}>
-            <p className="font-medium">{meteo.alert_description}</p>
-            <p className="mt-1 opacity-80">{meteo.impact_on_ems}</p>
-          </div>
-          <p className="mt-2 text-xs text-forest-500 italic">{meteo.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Géo / Routage */}
-      {geo && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <MapPin size={16} className="text-violet-400" />
-            {t("terrain.geo.heading")} {geo.origin.label} → {geo.destination.label}
-          </h3>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-violet-300">{geo.distance_km} km</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.distance")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-violet-300">{geo.base_duration_min} min</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.baseDuration")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{geo.cross_border_delay_min} min</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.customsDelay")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-rose-300">{geo.total_estimated_response_time_min} min</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.totalEstimated")}</p>
-            </div>
-          </div>
-          <div className="rounded-2xl border border-violet-500/30 bg-violet-500/10 p-3 text-sm text-violet-300">
-            <p className="font-medium">{t("terrain.geo.coordinationAction")}</p>
-            <p className="mt-1 opacity-80">{geo.coordination_action}</p>
-          </div>
-          <p className="mt-2 text-xs text-forest-500 italic">{geo.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Épidémie */}
-      {epidemic && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-              <Activity size={16} className="text-brand-400" />
-              {t("terrain.epidemic.heading")} {epidemic.region}
-            </h3>
-            <span className={`text-lg font-bold ${riskColors[epidemic.global_ems_impact_risk] ?? "text-white"}`}>
-              {t("terrain.epidemic.emsRisk")} {epidemic.global_ems_impact_risk.toUpperCase()}
-            </span>
-          </div>
-          <div className="space-y-3 mb-4">
-            {epidemic.diseases.map((d) => (
-              <div key={d.name} className="rounded-2xl border border-white/10 bg-forest-900/60 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-white text-sm">{d.name}</span>
-                  <div className="flex items-center gap-2">
-                    <span className={`rounded-full border px-2 py-0.5 text-xs ${statusColors[d.status] ?? ""}`}>
-                      {d.status === "under_threshold" ? t("terrain.epidemic.statusUnderThreshold") : d.status === "warning" ? t("terrain.epidemic.statusWarning") : t("terrain.epidemic.statusEpidemic")}
-                    </span>
-                    <span className={`text-sm font-bold ${
-                      d.trend === "increasing" ? "text-rose-300" : d.trend === "decreasing" ? "text-brand-300" : "text-forest-300"
-                    }`}>{trendIcons[d.trend]}</span>
-                  </div>
-                </div>
-                <div className="mt-2 grid grid-cols-3 gap-2 text-xs text-forest-400">
-                  <span>{t("terrain.epidemic.france")} <span className="text-white font-medium">{d.incidence_per_100k_france}{t("terrain.epidemic.perThreshold")}</span></span>
-                  <span>{t("terrain.epidemic.switzerland")} <span className="text-white font-medium">{d.incidence_per_100k_switzerland}{t("terrain.epidemic.perThreshold")}</span></span>
-                  <span>{t("terrain.epidemic.threshold")} <span className="text-white font-medium">{d.epidemic_threshold}{t("terrain.epidemic.perThreshold")}</span></span>
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="rounded-2xl border border-brand-500/30 bg-brand-500/10 p-3 text-sm text-brand-300">
-            <p className="font-medium">{t("terrain.epidemic.recommendation")}</p>
-            <p className="mt-1 opacity-80">{epidemic.recommended_action}</p>
-          </div>
-          <p className="mt-2 text-xs text-forest-500 italic">{epidemic.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Démographie */}
-      {demographics && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <Users size={16} className="text-gold-400" />
-            {t("terrain.demographics.heading")} {demographics.commune} ({demographics.postal_code})
-          </h3>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{demographics.population.toLocaleString("fr-FR")}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.population")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{demographics.density_per_km2}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.density")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{demographics.age_over_65_pct}%</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.over65")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-rose-300">×{demographics.ems_risk_multiplier}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.emsRiskMultiplier")}</p>
-            </div>
-          </div>
-          <p className="text-xs text-forest-500 italic">{demographics.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Pharmacies & Médicaments */}
-      {pharmacies && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <Pill size={16} className="text-rose-400" />
-            {t("terrain.pharmacies.heading")}
-          </h3>
-          {pharmacies.critical_medication_alerts.length > 0 && (
-            <div className="mb-4 space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-forest-400">{t("terrain.pharmacies.criticalAlerts")}</h4>
-              {pharmacies.critical_medication_alerts.map((alert, i) => (
-                <div key={i} className={`rounded-2xl border p-3 text-sm ${
-                  alert.status === "rupture" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" :
-                  alert.status === "tension" ? "border-gold-500/30 bg-gold-500/10 text-gold-300" :
-                  "border-brand-500/30 bg-brand-500/10 text-brand-300"
-                }`}>
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">{alert.medication}</span>
-                    <span className="text-xs uppercase font-bold">{alert.status}</span>
-                  </div>
-                  <p className="mt-1 text-xs opacity-80">{alert.recommendation}</p>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="space-y-2">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-forest-400">{t("terrain.pharmacies.nearby")} ({pharmacies.pharmacies_nearby.length})</h4>
-            {pharmacies.pharmacies_nearby.map((ph, i) => (
-              <div key={i} className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-medium text-white">{ph.name}</p>
-                  <p className="text-xs text-forest-400">{ph.street}, {ph.city}</p>
-                </div>
-                <div className="text-right">
-                  <span className={`text-xs font-medium ${
-                    ph.is_dispensary ? "text-brand-300" : "text-forest-400"
-                  }`}>{ph.is_dispensary ? t("terrain.pharmacies.dispensary") : t("terrain.pharmacies.pharmacy")}</span>
-                  <p className="text-xs text-forest-500">{ph.opening_hours}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-          <p className="mt-3 text-xs text-forest-500 italic">{pharmacies.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Signaux Informels */}
-      {informalSignals && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <Radio size={16} className="text-brand-400" />
-            {t("terrain.signals.heading")}
-          </h3>
-          <div className="space-y-3">
-            {informalSignals.active_signals.map((sig) => (
-              <div key={sig.id} className={`rounded-2xl border p-4 ${
-                sig.severity === "high" ? "border-rose-500/30 bg-rose-500/5" :
-                sig.severity === "moderate" ? "border-gold-500/30 bg-gold-500/5" :
-                "border-white/10 bg-white/5"
-              }`}>
-                <div className="flex items-start justify-between gap-3 mb-2">
-                  <div>
-                    <p className="text-sm font-semibold text-white">{sig.title}</p>
-                    <p className="text-xs text-forest-400 mt-0.5">{sig.source} · {sig.date} · {sig.geo_scope}</p>
-                  </div>
-                  <div className="flex flex-col items-end gap-1 shrink-0">
-                    <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                      sig.severity === "high" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" :
-                      sig.severity === "moderate" ? "border-gold-500/30 bg-gold-500/10 text-gold-300" :
-                      "border-brand-500/30 bg-brand-500/10 text-brand-300"
-                    }`}>{sig.severity.toUpperCase()}</span>
-                    <span className="text-xs text-forest-500">{t("terrain.signals.reliability")} {Math.round(sig.reliability_score * 100)}%</span>
-                  </div>
-                </div>
-                <p className="text-sm text-forest-300 leading-5">{sig.content}</p>
-                {sig.impact_on_ems && (
-                  <p className="mt-2 text-xs text-brand-300 italic">{t("terrain.signals.impactEms")} {sig.impact_on_ems}</p>
-                )}
-                {sig.impact_on_hospital && (
-                  <p className="mt-1 text-xs text-violet-300 italic">{t("terrain.signals.impactHospital")} {sig.impact_on_hospital}</p>
-                )}
-              </div>
-            ))}
-          </div>
-          <p className="mt-3 text-xs text-forest-500 italic">{informalSignals.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Copernicus Climate Data Store (CDS) */}
-      {climate && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-              <Zap size={16} className="text-gold-400" />
-              {t("terrain.climate.heading")}
-            </h3>
-            <span className={`rounded-full border px-3 py-1 text-xs font-medium ${
-              climate.api_status.includes("verified") ? "border-brand-500/30 bg-brand-500/10 text-brand-300" : "border-gold-500/30 bg-gold-500/10 text-gold-300"
-            }`}>
-              {climate.api_status === "connected_verified" ? t("terrain.climate.apiConnected") : t("terrain.climate.apiSimulated")}
-            </span>
-          </div>
-          
-          {climate.message && (
-            <div className="mb-4 rounded-2xl border border-gold-500/20 bg-gold-500/5 p-3 text-xs text-gold-300">
-              {climate.message}
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{climate.climatology.historical_mean_temp_may_c}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.historicalMeanMay")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">+{climate.climatology.current_anomaly_c}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.thermalAnomaly")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{climate.climatology.soil_moisture_deficit_percent}%</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.soilMoistureDeficit")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-rose-300">{climate.climatology.heatwave_hazard_index.toUpperCase()}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.heatwaveRisk")}</p>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-forest-400 mb-2">{t("terrain.climate.projectionsTitle")}</h4>
-            <ul className="space-y-1.5 text-xs text-forest-300">
-              <li>• {t("terrain.climate.heatwaveDaysIncrease")} <span className="text-white font-medium">+{climate.projections_2030.expected_heatwave_days_increase_per_year} {t("terrain.climate.daysPerYear")}</span></li>
-              <li>• {t("terrain.climate.heavyPrecipitationIncrease")} <span className="text-white font-medium">+{climate.projections_2030.expected_heavy_precipitation_increase_percent}%</span></li>
-              <li>• {t("terrain.climate.emsVulnerabilityFactor")} <span className="text-white font-medium">{climate.projections_2030.ems_vulnerability_factor.replace(/_/g, " ")}</span></li>
-            </ul>
-          </div>
-          
-          <p className="mt-3 text-xs text-forest-500 italic">{climate.source}</p>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function EvidenceStrengthBadge({ strength, showTooltip = false }: { strength: "weak" | "moderate" | "strong" | null; showTooltip?: boolean }) {
-  const { t } = useI18n();
-  if (!strength) return null;
-  const config = {
-    strong: { label: t("evidenceStrength.strong.label"), className: "bg-brand-500/20 text-brand-300 border-brand-500/30", tooltip: t("evidenceStrength.strong.tooltip") },
-    moderate: { label: t("evidenceStrength.moderate.label"), className: "bg-gold-500/20 text-gold-300 border-gold-500/30", tooltip: t("evidenceStrength.moderate.tooltip") },
-    weak: { label: t("evidenceStrength.weak.label"), className: "bg-rose-500/20 text-rose-300 border-rose-500/30", tooltip: t("evidenceStrength.weak.tooltip") },
-  };
-  const { label, className, tooltip } = config[strength];
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${className} ${showTooltip ? 'cursor-help' : ''}`}
-      title={showTooltip ? tooltip : undefined}
-    >
-      <Zap size={10} />
-      {label}
-    </span>
-  );
-}
-
-function SignalBadge({ label }: { label: string }) {
-  return (
-    <span className="rounded-full bg-brand-500/10 border border-brand-500/20 px-2 py-0.5 text-xs text-brand-300">
-      {label}
-    </span>
-  );
-}
-
-function GesicaSignalsPanel({ summary }: { summary: EvidenceSummaryResponse }) {
-  const { t } = useI18n();
-  const s = summary.gesicaSignals;
-  return (
-    <section className="space-y-3">
-      <div className="flex items-center justify-between">
-        <h3 className="font-medium text-white flex items-center gap-2">
-          <Zap size={14} className="text-brand-400" />
-          Signaux santé
-        </h3>
-        <EvidenceStrengthBadge strength={s.evidenceStrength} showTooltip={true} />
-      </div>
-
-      {s.forecastHorizon && (
-        <div className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-forest-300">
-          <span className="text-forest-400">{t("search.forecastHorizon")}</span>{" "}
-          <span className="font-mono text-brand-300">{s.forecastHorizon}</span>
-        </div>
-      )}
-
-      {s.demandSignals.length > 0 && (
-        <div>
-          <p className="mb-1 text-xs text-forest-400">{t("search.demandSignals")}</p>
-          <div className="flex flex-wrap gap-1">
-            {s.demandSignals.slice(0, 8).map((sig) => (
-              <SignalBadge key={sig} label={sig} />
-            ))}
-          </div>
-        </div>
-      )}
-
-      {s.scenarioTags.length > 0 && (
-        <div>
-          <p className="mb-1 text-xs text-forest-400">{t("search.scenariosDetected")}</p>
-          <div className="flex flex-wrap gap-1">
-            {s.scenarioTags.map((tag) => (
-              <span key={tag} className="rounded-full bg-violet-500/10 border border-violet-500/20 px-2 py-0.5 text-xs text-violet-300">
-                {tag}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {s.reportedMetrics.length > 0 && (
-        <div>
-          <p className="mb-1 text-xs text-forest-400">{t("search.reportedMetrics")}</p>
-          <div className="flex flex-wrap gap-1">
-            {s.reportedMetrics.map((m) => (
-              <span key={m} className="rounded-full bg-forest-700/60 border border-white/10 px-2 py-0.5 text-xs text-forest-300 font-mono uppercase">
-                {m}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {s.crossBorder && (
-        <div className="rounded-xl border border-gold-500/20 bg-gold-500/5 px-3 py-2 text-xs text-gold-300">
-          Pertinence transfrontalière détectée (France / Suisse)
-        </div>
-      )}
-    </section>
-  );
-}
-
-function ForceIndexButton({ onDone }: { onDone?: () => void }) {
-  const { t } = useI18n();
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
-  if (!hasApiKey()) return null;
-  const run = async () => {
-    setBusy(true);
-    setMsg(null);
-    try {
-      const r = await embedPending();
-      setMsg(
-        r.cooldown
-          ? t("stats.forceIndexCooldown")
-          : `${t("stats.forceIndexDone")}: ${r.embedded}${typeof r.remaining === "number" ? ` · ${r.remaining.toLocaleString()} ${t("stats.forceIndexRemaining")}` : ""}`
-      );
-      onDone?.();
-    } catch (e) {
-      setMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="mt-1.5 flex flex-wrap items-center gap-2">
-      <button
-        onClick={run}
-        disabled={busy}
-        className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/70 hover:bg-white/10 disabled:opacity-50"
-      >
-        <RefreshCw size={11} className={busy ? "animate-spin" : ""} />
-        {busy ? t("stats.forceIndexing") : t("stats.forceIndex")}
-      </button>
-      {msg && <span className="text-[11px] text-forest-400">{msg}</span>}
-    </div>
-  );
-}
-
-function CorpusMaintenancePanel({ onRefresh }: { onRefresh?: () => void }) {
-  const { t } = useI18n();
-  const [busy, setBusy] = useState<false | "preview" | "apply">(false);
-  const [report, setReport] = useState<CorpusMaintenanceReport | null>(null);
-  const [applied, setApplied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const keyed = hasApiKey();
-
-  const actionable = (r: CorpusMaintenanceReport) =>
-    r.duplicates.documents + r.legacy_chunks.junk_to_delete +
-    r.legacy_chunks.redundant_to_delete + r.legacy_chunks.unique_to_reclassify;
-
-  async function run(dryRun: boolean) {
-    setBusy(dryRun ? "preview" : "apply");
-    setError(null);
-    try {
-      const r = await corpusMaintenance(dryRun);
-      setReport(r);
-      setApplied(!dryRun);
-      if (!dryRun) onRefresh?.();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="mt-5 border-t border-white/5 pt-4">
-      <h3 className="mb-1 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-        <Wrench size={13} className="text-brand-400" />
-        {t("stats.maint.title")}
-      </h3>
-      <p className="mb-3 text-[11px] text-forest-400">{t("stats.maint.subtitle")}</p>
-
-      {!keyed ? (
-        <p className="text-[11px] text-gold-300/80 flex items-center gap-1.5"><Lock size={12} /> {t("stats.maint.needKey")}</p>
-      ) : (
-        <>
-          <div className="flex flex-wrap gap-2">
-            <button
-              onClick={() => run(true)}
-              disabled={busy !== false}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/80 hover:bg-white/10 disabled:opacity-50"
-            >
-              <RefreshCw size={12} className={busy === "preview" ? "animate-spin" : ""} />
-              {busy === "preview" ? t("stats.maint.previewing") : t("stats.maint.preview")}
-            </button>
-            {report && !applied && actionable(report) > 0 && (
-              <button
-                onClick={() => { if (window.confirm(t("stats.maint.confirm"))) run(false); }}
-                disabled={busy !== false}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs text-red-200 hover:bg-red-500/20 disabled:opacity-50"
-              >
-                <Trash2 size={12} className={busy === "apply" ? "animate-spin" : ""} />
-                {busy === "apply" ? t("stats.maint.applying") : t("stats.maint.apply")}
-              </button>
-            )}
-          </div>
-
-          {error && (
-            <p className="mt-2 text-[11px] text-red-300 flex items-center gap-1.5"><AlertTriangle size={12} /> {t("stats.maint.error")}: {error}</p>
-          )}
-
-          {report && (
-            <div className="mt-3 rounded-xl border border-white/10 bg-forest-900/40 p-3 text-[11px] text-forest-300 space-y-1">
-              {applied ? (
-                <p className="text-brand-300 font-medium">{t("stats.maint.done")}</p>
-              ) : actionable(report) === 0 ? (
-                <p className="text-forest-300">{t("stats.maint.nothingToDo")}</p>
-              ) : null}
-
-              {applied ? (
-                <ul className="space-y-0.5">
-                  {typeof report.duplicates.deleted_documents === "number" && report.duplicates.deleted_documents > 0 && (
-                    <li><span className="font-mono text-white/80">{report.duplicates.deleted_documents}</span> {t("stats.maint.deletedDocs")} · <span className="font-mono text-white/60">{report.duplicates.chunks_cascade}</span> {t("stats.maint.dupChunks")} · <span className="font-mono text-white/60">{report.duplicates.article_scenarios}</span> {t("stats.maint.dupArs")}</li>
-                  )}
-                  {typeof report.legacy_chunks.deleted_redundant === "number" && report.legacy_chunks.deleted_redundant > 0 && (
-                    <li><span className="font-mono text-white/80">{report.legacy_chunks.deleted_redundant}</span> {t("stats.maint.deletedRedundant")}</li>
-                  )}
-                  {typeof report.legacy_chunks.reclassified === "number" && report.legacy_chunks.reclassified > 0 && (
-                    <li><span className="font-mono text-white/80">{report.legacy_chunks.reclassified}</span> {t("stats.maint.reclassified")}</li>
-                  )}
-                  {typeof report.legacy_chunks.deleted_junk === "number" && report.legacy_chunks.deleted_junk > 0 && (
-                    <li><span className="font-mono text-white/80">{report.legacy_chunks.deleted_junk}</span> {t("stats.maint.deletedJunk")}</li>
-                  )}
-                </ul>
-              ) : actionable(report) > 0 ? (
-                <ul className="space-y-0.5">
-                  {report.duplicates.documents > 0 && (
-                    <li><span className="font-mono text-white/80">{report.duplicates.documents}</span> {t("stats.maint.dupDocs")} · <span className="font-mono text-white/60">{report.duplicates.chunks_cascade}</span> {t("stats.maint.dupChunks")} · <span className="font-mono text-white/60">{report.duplicates.article_scenarios}</span> {t("stats.maint.dupArs")}</li>
-                  )}
-                  {report.legacy_chunks.redundant_to_delete > 0 && (
-                    <li><span className="font-mono text-white/80">{report.legacy_chunks.redundant_to_delete}</span> {t("stats.maint.redundantLabel")}</li>
-                  )}
-                  {report.legacy_chunks.unique_to_reclassify > 0 && (
-                    <li><span className="font-mono text-white/80">{report.legacy_chunks.unique_to_reclassify}</span> {t("stats.maint.reclassifyLabel")}</li>
-                  )}
-                  {report.legacy_chunks.junk_to_delete > 0 && (
-                    <li><span className="font-mono text-white/80">{report.legacy_chunks.junk_to_delete}</span> {t("stats.maint.junkLabel")}</li>
-                  )}
-                </ul>
-              ) : null}
-
-              {report.legacy_chunks.breakdown.length > 0 && (
-                <p className="pt-1 mt-1 border-t border-white/5 text-forest-400 break-words">
-                  {t("stats.maint.breakdownTitle")}: {report.legacy_chunks.breakdown.map(b => `${b.chunk_type} (${b.count})`).join(", ")}
-                </p>
-              )}
-
-              {applied && report.backups.length > 0 && (
-                <p className="pt-1 mt-1 border-t border-white/5 text-forest-400 break-words">
-                  {t("stats.maint.backups")}: <span className="font-mono">{report.backups.join(", ")}</span>
-                </p>
-              )}
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  );
-}
-
-function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefresh }: { corpusStats: CorpusStats | null; fulltextStats: FulltextStats | null; scenarios?: GesicaScenario[]; statsByYear?: CorpusStatsByYear | null; onRefresh?: () => void }) {
-  const { t } = useI18n();
-  if (!corpusStats) {
-    return <div className="text-sm text-forest-400">{t("stats.loading")}</div>;
-  }
-
-  return (
-    <div className="space-y-6">
-      {corpusStats && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h2 className="mb-4 flex items-center gap-2 text-lg font-semibold text-white">
-            <BarChart2 size={18} className="text-brand-400" />
-            {t("stats.corpus")}
-          </h2>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{corpusStats.totalDocuments.toLocaleString()}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.documents")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{corpusStats.totalChunks.toLocaleString()}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.chunks")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{(scenarios ?? []).filter(s => !s.hidden).length}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.scenarios")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{fulltextStats?.by_source?.length ?? Object.keys(corpusStats.bySource).length}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.sources")}</p>
-            </div>
-          </div>
-
-          {/* Couverture texte intégral (fusion de l'ancien panneau "Couverture textuelle") */}
-          {fulltextStats && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-forest-400">
-              <span>{t("stats.fulltextLabel")} <span className="text-blue-300 font-semibold">{fulltextStats.corpus.docs_with_fulltext.toLocaleString()}</span> / {corpusStats.totalDocuments.toLocaleString()} <span className="text-white/40">({fulltextStats.corpus.fulltext_coverage_pct.toFixed(1)}%)</span></span>
-              <span>{t("stats.abstractOnlyLabel")} <span className="text-white/70 font-semibold">{fulltextStats.corpus.docs_abstract_only.toLocaleString()}</span></span>
-              {typeof fulltextStats.corpus.duplicates === "number" && fulltextStats.corpus.duplicates > 0 && (
-                <span>{t("stats.duplicatesLabel")} <span className="text-white/70 font-semibold">{fulltextStats.corpus.duplicates.toLocaleString()}</span></span>
-              )}
-            </div>
-          )}
-
-          <div className="mt-4 grid gap-4 sm:grid-cols-2">
-            {/* Détail des chunks (remplace "Par scénario" - redondant avec la heatmap) */}
-            <div>
-              <h3 className="mb-3 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-                <BarChart2 size={13} className="text-brand-400" />
-                {t("stats.chunkDetail")}
-              </h3>
-              {fulltextStats?.chunks ? (() => {
-                const ch = fulltextStats.chunks!;
-                const emb = fulltextStats.embeddings;
-                const tot = ch.total || 1;
-                const rows = [
-                  { label: t("stats.chunkFulltext"), value: ch.fulltext, cls: 'from-blue-500 to-blue-400' },
-                  { label: t("stats.chunkAbstract"), value: ch.abstract, cls: 'from-gold-500 to-gold-400' },
-                  ...(ch.other > 0 ? [{ label: t("stats.chunkOther"), value: ch.other, cls: 'from-forest-600 to-forest-500' }] : []),
-                ];
-                return (
-                  <div className="space-y-2">
-                    {rows.map(r => (
-                      <div key={r.label}>
-                        <div className="flex items-center justify-between text-xs mb-0.5">
-                          <span className="text-white/70">{r.label}</span>
-                          <span className="font-mono text-white/60">{r.value.toLocaleString()} <span className="text-white/30">({Math.round(r.value / tot * 100)}%)</span></span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-white/5 overflow-hidden">
-                          <div className={`h-full rounded-full bg-gradient-to-r ${r.cls}`} style={{ width: `${Math.round(r.value / tot * 100)}%` }} />
-                        </div>
-                      </div>
-                    ))}
-                    <p className="pt-1.5 mt-1 text-[11px] text-forest-400 border-t border-white/5">
-                      <span className="text-white/70 font-semibold">{ch.total.toLocaleString()}</span> {t("stats.chunksTotalSuffix")}
-                      {emb && <> · <span className="text-blue-300">{emb.chunks_with_embedding.toLocaleString()}</span> / {ch.total.toLocaleString()} {t("stats.indexedSuffix")} ({(Math.floor(emb.chunks_with_embedding / (ch.total || 1) * 1000) / 10).toFixed(1)}%)</>}
-                      {/* Reliquat non embeddé volontairement (résumés de docs à texte intégral,
-                          couverts par leurs sections) - affiché pour que total = indexés + couverts + en attente. */}
-                      {(() => {
-                        const covered = emb ? Math.max(0, ch.total - emb.chunks_with_embedding - (emb.chunks_pending ?? 0)) : 0;
-                        return covered > 0 ? <> · <span className="text-forest-300">{covered.toLocaleString()}</span> {t("stats.coveredByFulltext")}</> : null;
-                      })()}
-                      {emb && typeof emb.chunks_pending === "number" && emb.chunks_pending > 0 && <> · <span className="text-gold-300">{emb.chunks_pending.toLocaleString()}</span> {t("stats.pendingEmbedding")}</>}
-                    </p>
-                    {emb && typeof emb.chunks_pending === "number" && emb.chunks_pending > 0 && (
-                      <ForceIndexButton onDone={onRefresh} />
-                    )}
-                  </div>
-                );
-              })() : (
-                <p className="text-xs text-forest-400">{t("common.loadingEllipsis")}</p>
-              )}
-            </div>
-            {/* Par source */}
-            <div>
-              <h3 className="mb-3 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-                <BookOpen size={13} className="text-brand-400" />
-                {t("stats.bySource")}
-              </h3>
-              <div className="space-y-1.5">
-                {(() => {
-                  // Fusion : par source, le texte intégral (bleu) sur le total (or).
-                  // Le compte "texte intégral / total" reprend l'ancien panneau
-                  // « Full Text par source ».
-                  const rows = (fulltextStats?.by_source && fulltextStats.by_source.length > 0)
-                    ? fulltextStats.by_source.map(s => ({ source: s.source, total: s.total, ft: s.with_fulltext }))
-                    : Object.entries(corpusStats.bySource).map(([source, total]) => ({ source, total: total as number, ft: 0 }));
-                  rows.sort((a, b) => b.total - a.total);
-                  const maxVal = Math.max(1, ...rows.map(r => r.total));
-                  return rows.map(r => (
-                    <div key={r.source}>
-                      <div className="flex items-center justify-between text-xs mb-0.5">
-                        <span className="text-white/70 capitalize">{r.source}</span>
-                        <span className="font-mono"><span className="text-blue-300">{r.ft.toLocaleString()}</span><span className="text-white/30"> / {r.total.toLocaleString()}</span></span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-white/5 overflow-hidden flex">
-                        <div className="h-full bg-blue-400 transition-all" style={{ width: `${Math.round((r.ft / maxVal) * 100)}%` }} title={t("stats.fulltextBarTitle")} />
-                        <div className="h-full bg-gradient-to-r from-gold-500 to-gold-400 transition-all" style={{ width: `${Math.round((Math.max(0, r.total - r.ft) / maxVal) * 100)}%` }} title={t("stats.abstractBarTitle")} />
-                      </div>
-                    </div>
-                  ));
-                })()}
-              </div>
-            </div>
-          </div>
-
-          {/* Maintenance (admin) - purge doublons + normalisation des chunks « Autres » */}
-          <CorpusMaintenancePanel onRefresh={onRefresh} />
-
-          {/* Enrichissement LLM - global, corpus-wide (déplacé depuis l'onglet scénario :
-              l'enrichissement est automatique et à l'échelle du corpus, pas par scénario). */}
-          <div className="mt-5 border-t border-white/5 pt-4">
-            <EnrichmentSection />
-          </div>
-
-          {/* Évolution temporelle - intégrée au bas du panneau Corpus */}
-          {statsByYear && Object.keys(statsByYear.byYear).length > 0 && (
-            <div className="mt-5 border-t border-white/5 pt-4">
-              <h3 className="mb-3 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-                <BarChart2 size={13} className="text-brand-400" />
-                {(() => {
-                  const yrs = Object.keys(statsByYear.byYear).map((y) => parseInt(y)).filter((y) => !isNaN(y));
-                  const lo = yrs.length ? Math.min(...yrs) : new Date().getFullYear();
-                  const hi = yrs.length ? Math.max(...yrs) : new Date().getFullYear();
-                  return `${t("stats.timeEvolution")} (${lo}–${hi})`;
-                })()}
-              </h3>
-              {(() => {
-                const counts: Record<number, number> = {};
-                Object.entries(statsByYear.byYear).forEach(([y, c]) => {
-                  const yr = parseInt(y);
-                  if (!isNaN(yr)) counts[yr] = (counts[yr] ?? 0) + (c as number);
-                });
-                const years = Object.keys(counts).map(Number).sort((a, b) => a - b);
-                if (years.length === 0) return null;
-                const minY = years[0], maxY = years[years.length - 1];
-                const maxVal = Math.max(...Object.values(counts));
-                const peakYear = years.reduce((p, y) => (counts[y] > counts[p] ? y : p), years[0]);
-                const allYears: number[] = [];
-                for (let y = minY; y <= maxY; y++) allYears.push(y);
-                return (
-                  <>
-                    <div className="flex items-end gap-px h-40 w-full">
-                      {allYears.map((y) => {
-                        const c = counts[y] ?? 0;
-                        const pct = maxVal ? (c / maxVal) * 100 : 0;
-                        return (
-                          <div
-                            key={y}
-                            title={`${y} : ${c.toLocaleString()} ${c > 1 ? t("stats.articles") : t("stats.article")}`}
-                            className={`flex-1 rounded-t transition-all hover:opacity-80 ${y >= 2020 ? 'bg-gradient-to-t from-brand-600 to-brand-400' : 'bg-forest-500/70'}`}
-                            style={{ height: `${c > 0 ? Math.max(2, pct) : 0}%` }}
-                          />
-                        );
-                      })}
-                    </div>
-                    <div className="mt-1.5 flex justify-between text-[10px] font-mono text-forest-400">
-                      <span>{minY}</span>
-                      <span>{Math.round((minY + maxY) / 2)}</span>
-                      <span>{maxY}</span>
-                    </div>
-                    <p className="mt-2 text-xs text-forest-400 italic">
-                      {t("stats.peak")} <span className="not-italic font-semibold text-brand-300">{peakYear}</span> ({counts[peakYear].toLocaleString()} {t("stats.articles")}) {t("stats.peakSuffix")}
-                    </p>
-                  </>
-                );
-              })()}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Heatmap scénario × source */}
-      {statsByYear && Object.keys(statsByYear.heatmapScenarioSource).length > 0 && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h2 className="mb-4 flex items-center gap-2 text-lg font-semibold text-white">
-            <Activity size={18} className="text-brand-400" />
-            {t("stats.heatmapTitle")}
-          </h2>
-          {(() => {
-            // Nouvelle forme : { scenario_id: { name, sources: { src: {total, fulltext} } } }.
-            // Clé par id (plus de fusion de scénarios homonymes) + texte intégral par cellule.
-            const entries = Object.entries(statsByYear.heatmapScenarioSource);
-            const allSources = Array.from(
-              new Set(entries.flatMap(([, v]) => Object.keys(v.sources)))
-            ).sort();
-            const rows = entries.map(([sid, v]) => {
-              const total = Object.values(v.sources).reduce((s, c) => s + c.total, 0);
-              const ftTotal = Object.values(v.sources).reduce((s, c) => s + c.fulltext, 0);
-              return { sid, name: v.name, sources: v.sources, total, ftTotal };
-            }).sort((a, b) => b.total - a.total);
-            const globalMax = Math.max(1, ...rows.flatMap(e => Object.values(e.sources).map(c => c.total)));
-            return (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr>
-                      <th className="text-left text-forest-400 font-normal pb-2 pr-3 min-w-[160px]">{t("stats.heatmapScenario")} ({rows.length})</th>
-                      {allSources.map(src => (
-                        <th key={src} className="text-center text-forest-400 font-normal pb-2 px-1 capitalize">{src}</th>
-                      ))}
-                      <th className="text-right text-forest-400 font-normal pb-2 pl-2">{t("stats.heatmapTotal")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map(e => (
-                      <tr key={e.sid} className="border-t border-white/5">
-                        <td className="py-1.5 pr-3 text-white/70 truncate max-w-[240px]" title={e.name}>{e.name}</td>
-                        {allSources.map(src => {
-                          const cell = e.sources[src];
-                          const val = cell?.total ?? 0;
-                          const ft = cell?.fulltext ?? 0;
-                          const intensity = globalMax > 0 ? val / globalMax : 0;
-                          const bg = val > 0 ? `rgba(52, 211, 153, ${Math.max(0.08, intensity * 0.85)})` : 'transparent';
-                          return (
-                            <td
-                              key={src}
-                              className="text-center py-1 px-1 font-mono rounded leading-tight align-middle"
-                              style={{ backgroundColor: bg, color: val > 0 ? '#d1fae5' : '#374151' }}
-                              title={val > 0 ? `${val} ${t("stats.heatmapCellTooltip")} ${ft} ${t("stats.heatmapFulltextTooltip")}` : undefined}
-                            >
-                              {val > 0 ? (
-                                <>
-                                  <div>{val}</div>
-                                  {ft > 0 && <div className="text-[9px] text-blue-200/90">{ft} ft</div>}
-                                </>
-                              ) : '-'}
-                            </td>
-                          );
-                        })}
-                        <td className="text-right py-1.5 pl-2 font-mono text-brand-300 font-semibold align-middle">
-                          {e.total.toLocaleString()}
-                          {e.ftTotal > 0 && <span className="block text-[9px] font-normal text-blue-200/80">{e.ftTotal} ft</span>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <p className="mt-2 text-[10px] text-forest-400 italic">{t("stats.heatmapLegend")}</p>
-              </div>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* Progression du Screening par Scénario */}
-      {scenarios && scenarios.length > 0 && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-6 shadow-2xl">
-          <h3 className="mb-4 text-base font-semibold text-white flex items-center gap-2">
-            <Activity size={16} className="text-brand-400" />
-            {t("stats.screeningProgress")}
-          </h3>
-          <div className="space-y-2">
-            {scenarios.filter(s => !s.hidden && s.articleCount > 0).map(s => {
-              const total = s.articleCount ?? 0;
-              const included = s.included_count ?? 0;
-              const excluded = s.excluded_count ?? 0;
-              const pending = Math.max(0, total - included - excluded);
-              const pctIncluded = total > 0 ? Math.round(included / total * 100) : 0;
-              const pctExcluded = total > 0 ? Math.round(excluded / total * 100) : 0;
-              const pctPending = total > 0 ? Math.round(pending / total * 100) : 0;
-              return (
-                <div key={s.id} className="rounded-2xl border border-white/5 bg-white/2 p-3">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-semibold text-white/80 truncate max-w-[220px]">{s.title}</span>
-                    <div className="flex items-center gap-3 text-[10px] shrink-0">
-                      <span className="text-brand-300">{included} {t("stats.included")}</span>
-                      <span className="text-red-400">{excluded} {t("stats.excluded")}</span>
-                      <span className="text-white/35">{pending} {t("stats.pending")}</span>
-                      <span className="text-white/50 font-mono">{total} {t("stats.total")}</span>
-                    </div>
-                  </div>
-                  <div className="h-1.5 bg-white/5 rounded-full overflow-hidden flex">
-                    <div className="h-full bg-brand-500 transition-all" style={{width:`${pctIncluded}%`}}/>
-                    <div className="h-full bg-red-500/60 transition-all" style={{width:`${pctExcluded}%`}}/>
-                    <div className="h-full bg-white/10 transition-all" style={{width:`${pctPending}%`}}/>
-                  </div>
-                  <div className="flex gap-3 mt-1 text-[9px] text-white/30">
-                    <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-brand-500 inline-block"/>{t("stats.includedPct")} {pctIncluded}%</span>
-                    <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-red-500/60 inline-block"/>{t("stats.excludedPct")} {pctExcluded}%</span>
-                    <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-white/10 inline-block"/>{t("stats.pendingPct")} {pctPending}%</span>
-                    {s.kappa_score != null && <span className="ml-auto text-white/40">{t("stats.kappa")} <span className="font-mono">{s.kappa_score.toFixed(2)}</span></span>}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ScenariosView({
-  scenarios,
-  loading,
-  error,
-  savedSearches = [],
-  userScenarios = [],
-  onReplaySearch,
-  onDeleteSearch,
-  onTogglePin,
-  onPopulateUserScenario,
-  populatingId,
-  pipelineStatuses = {},
-  openScenarioId = null,
-  onOpenedScenario,
-  folders = [],
-  onCreateFolder,
-  onDeleteFolder,
-  onRenameFolder,
-  onAssignFolder,
-}: {
-  scenarios: GesicaScenario[];
-  loading?: boolean;
-  error?: string | null;
-  savedSearches?: SavedSearch[];
-  userScenarios?: UserScenario[];
-  onReplaySearch?: (s: SavedSearch) => void;
-  onDeleteSearch?: (id: string) => void;
-  onTogglePin?: (id: string) => void;
-  onPopulateUserScenario?: (id: string) => void;
-  populatingId?: string | null;
-  pipelineStatuses?: Record<string, import('./lib/api').UserScenarioPipelineStatus>;
-  /** Demande d'ouverture d'une page scénario venue de l'indicateur global de l'en-tête. */
-  openScenarioId?: string | null;
-  onOpenedScenario?: () => void;
-  folders?: ScenarioFolder[];
-  onCreateFolder?: (name: string, color: string) => Promise<ScenarioFolder>;
-  onDeleteFolder?: (folderId: string) => Promise<void>;
-  onRenameFolder?: (folderId: string, name: string, color: string) => Promise<void>;
-  onAssignFolder?: (scenarioId: string, folderId: string | null) => Promise<void>;
-}) {
-  const { t } = useI18n();
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [detailScenarioId, setDetailScenarioId] = useState<string | null>(null);
-  const [detailInitialTab, setDetailInitialTab] = useState<"model" | undefined>(undefined);
-  // Lien profond (email d'alerte, partage) : `?scenario=<id>` ouvre la page du scénario.
-  // L'URL est désormais CONSERVÉE, et suit ce qui est ouvert : rafraîchir rouvre le même
-  // scénario, et l'adresse de la barre est celle qu'on envoie à un collègue. Elle était
-  // effacée au chargement, ce qui rendait le lien des emails non reproductible et
-  // ramenait tout rafraîchissement à la liste.
-  useEffect(() => {
-    const sid = readUrlParam("scenario");
-    if (sid) setDetailScenarioId(sid);
-  }, []);
-  useEffect(() => {
-    writeUrlParam("scenario", detailScenarioId);
-  }, [detailScenarioId]);
-  // Demande d'ouverture venue de l'indicateur global (« Ouvrir le scénario »).
-  useEffect(() => {
-    if (openScenarioId) {
-      setDetailInitialTab(undefined);
-      setDetailScenarioId(openScenarioId);
-      onOpenedScenario?.();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openScenarioId]);
-  const [showNewFolderDialog, setShowNewFolderDialog] = useState(false);
-  const [newFolderName, setNewFolderName] = useState('');
-  const [newFolderColor, setNewFolderColor] = useState('#6366f1');
-  const [assigningScenarioId, setAssigningScenarioId] = useState<string | null>(null);
-  const [folderError, setFolderError] = useState<string | null>(null);
-  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
-  const [editFolderName, setEditFolderName] = useState('');
-  const [editFolderColor, setEditFolderColor] = useState('#6366f1');
-  // Chercher parmi les scénarios : nom, requête, description, cluster. Les termes sont
-  // cumulatifs, insensibles à la casse.
-  const [scenarioQuery, setScenarioQuery] = useState('');
-  // « all » par défaut : la page ne cache rien tant qu'on ne le demande pas.
-  const [kindFilter, setKindFilter] = useState<'all' | 'review' | 'predictive'>('all');
-  const scenarioTerms = scenarioQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-
-  // Page détail d'un scénario (GESICA ou utilisateur)
-  if (detailScenarioId) {
-    return <ScenarioDetailPage scenarioId={detailScenarioId} initialTab={detailInitialTab} onBack={() => { setDetailScenarioId(null); setDetailInitialTab(undefined); }} />;
-  }
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-16 text-forest-400">
-        <RotateCcw size={18} className="mr-2 animate-spin" />
-        {t("scenarios.loading")}
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="flex flex-col items-center justify-center py-16 gap-3">
-        <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 max-w-xl text-center">
-          <p className="font-semibold mb-1">{t("scenarios.loadErrorTitle")}</p>
-          <p className="text-sm text-red-400 font-mono break-all">{error}</p>
-          <p className="text-xs text-forest-400 mt-2">{t("scenarios.loadErrorHint1")} <code>/api/gesica/scenarios</code> {t("scenarios.loadErrorHint2")}</p>
-        </div>
-      </div>
-    );
-  }
-
-  // Une liste GESICA vide n'est PAS un chargement (bug : la vue restait bloquée
-  // sur un spinner « Chargement… » dès qu'il n'y avait plus de scénario GESICA,
-  // masquant aussi les scénarios utilisateur). On n'affiche l'état vide QUE si
-  // rien n'existe (ni GESICA, ni scénarios utilisateur, ni recherches) ; sinon on
-  // rend la vue normale, qui inclut la section des scénarios utilisateur.
-  if (scenarios.length === 0 && (userScenarios?.length ?? 0) === 0 && (savedSearches?.length ?? 0) === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-16 text-forest-400 gap-3">
-        <FolderOpen size={22} className="opacity-50" />
-        <p className="text-sm">{t("scenarios.empty")}</p>
-      </div>
-    );
-  }
-
-  // Extraire les clusters uniques
-
-  const clusterColors: Record<string, string> = {
-    "Prévention & Risques": "border-violet-500/30 bg-violet-500/10 text-violet-300",
-    "Opérations EMS": "border-brand-500/30 bg-brand-500/10 text-brand-300",
-    "Triage & Clinique": "border-brand-500/30 bg-brand-500/10 text-brand-300",
-    "Soins Centrés Patient": "border-rose-500/30 bg-rose-500/10 text-rose-300",
-    "Surveillance & Crise": "border-gold-500/30 bg-gold-500/10 text-gold-300",
-    "Systèmes & IA": "border-brand-500/30 bg-brand-500/10 text-brand-300",
-  };
-
-  // Rendue comme FONCTION inline (et non composant imbriqué) : ainsi elle n'est pas
-  // remontée à chaque rendu de ScenariosView - ce remont permanent faisait « perdre »
-  // le 1er clic du bouton dossier (il fallait cliquer deux fois). Les hooks vivent
-  // désormais dans le composant hoisté RecommendedActions.
-  const renderScenarioCard = (scenario: GesicaScenario) => {
-    const isExpanded = expandedId === scenario.id;
-    const hasArticles = scenario.articleCount > 0;
-    const isUser = (scenario as any).is_user_scenario === true || scenario.cluster === "user";
-
-    return (
-      <div key={scenario.id} data-testid="scenario-card" data-scenario-id={scenario.id} className={`rounded-3xl border p-5 shadow-xl transition ${
-        hasArticles ? "border-white/10 bg-white/5" : "border-white/5 bg-white/2 opacity-60"
-      }`}>
-        <div
-          className="flex items-start gap-3 cursor-pointer"
-          onClick={() => setExpandedId(isExpanded ? null : scenario.id)}
-        >
-          <div className="mt-1 rounded-xl border border-brand-500/20 bg-brand-500/10 p-2 shrink-0">
-            <Activity size={14} className="text-brand-400" />
-          </div>
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-base font-semibold text-white">{scenario.title}</h3>
-              <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                clusterColors[scenario.cluster] ?? "border-white/10 bg-white/5 text-forest-400"
-              }`}>{scenario.cluster}</span>
-              {hasArticles ? (
-                <span className="rounded-full bg-brand-500/10 border border-brand-500/20 px-2 py-0.5 text-xs text-brand-300 font-mono">
-                  {scenario.articleCount} {t("scenarios.articles")}
-                </span>
-              ) : (
-                <span className="rounded-full bg-forest-700/40 border border-white/5 px-2 py-0.5 text-xs text-forest-500">
-                  0 {t("scenarios.articles")}
-                </span>
-              )}
-              {/* La nature de la question. Seule la revue porte une pastille : le
-                  scénario prédictif est le cas par défaut, et marquer les deux
-                  ferait du bruit sur chaque carte. */}
-              {(scenario as any).kind === "review" && (
-                <span className="rounded-full border border-gold-500/25 bg-gold-500/10 px-2 py-0.5 text-xs text-gold-300">
-                  {t("scenarioDetail.page.kindReview")}
-                </span>
-              )}
-            </div>
-            <p className="mt-1 text-sm leading-5 text-forest-400 line-clamp-2">
-              {isUser && scenario.query
-                ? `${t("scenarios.savedSearchPrefix")}${(scenario as UserScenario).combined_query || scenario.query}`
-                : scenario.description}
-            </p>
-          </div>
-          <div className="shrink-0 flex items-center gap-1.5">
-            <button
-              onClick={(e) => { e.stopPropagation(); setDetailInitialTab(undefined); setDetailScenarioId(scenario.id); }}
-              className="rounded-xl border border-brand-500/20 bg-brand-500/10 px-2.5 py-1 text-[10px] text-brand-300 hover:bg-brand-500/20 transition font-medium"
-              title={t("scenarios.detailPageTooltip")}
-            >
-              {t("scenarios.detailPage")}
-            </button>
-            {isUser && (
-              <>
-                {onPopulateUserScenario && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); onPopulateUserScenario(scenario.id); }}
-                    disabled={populatingId === scenario.id}
-                    className="rounded-xl border border-forest-500/30 px-2 py-1 text-[10px] text-forest-300 hover:bg-forest-500/10 transition disabled:opacity-50"
-                    title={t("scenarios.ingestArticlesTooltip")}>
-                    {populatingId === scenario.id ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
-                  </button>
-                )}
-                {onReplaySearch && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); const saved = savedSearches.find(ss => ss.id === scenario.id); if (saved) onReplaySearch(saved); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/40 hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")}>↻</button>
-                )}
-                {onAssignFolder && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(scenario.id); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
-                )}
-                {onTogglePin && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); onTogglePin(scenario.id); }}
-                    className={`rounded-xl border px-2 py-1 text-[10px] transition ${(scenario as any).pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-white/30 hover:text-gold-300 hover:bg-white/10"}`}
-                    title={(scenario as any).pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
-                )}
-                {onDeleteSearch && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); onDeleteSearch(scenario.id); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition" title={t("scenarios.deleteTooltip")}>✕</button>
-                )}
-              </>
-            )}
-            {!isUser && onDeleteSearch && (
-              <button type="button" onClick={(e) => { e.stopPropagation(); onDeleteSearch(scenario.id); }}
-                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition" title={t("scenarios.deleteTooltip")}>✕</button>
-            )}
-            {isExpanded ? <ChevronUp size={16} className="text-forest-500" /> : <ChevronDown size={16} className="text-forest-500" />}
-          </div>
-        </div>
-        {/* Assignation à un dossier - INLINE, directement sous CETTE carte (plus de
-            carte unique en haut de liste qui obligeait à scroller bien au-dessus). */}
-        {assigningScenarioId === scenario.id && (
-          <div className="mt-3 rounded-2xl border border-brand-400/30 bg-brand-500/5 p-3 space-y-2">
-            <h4 className="text-xs font-semibold text-white">{t("scenarios.placeInFolder")}</h4>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={async (e) => { e.stopPropagation(); if (onAssignFolder) await onAssignFolder(scenario.id, null); setAssigningScenarioId(null); }}
-                className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-white/50 hover:text-white hover:bg-white/10 transition">{t("scenarios.noFolder")}</button>
-              {folders.map(f => (
-                <button key={f.id} type="button" onClick={async (e) => { e.stopPropagation(); if (onAssignFolder) await onAssignFolder(scenario.id, f.id); setAssigningScenarioId(null); }}
-                  className="rounded-xl border px-3 py-1.5 text-xs hover:opacity-80 transition"
-                  style={{ borderColor: f.color + '60', backgroundColor: f.color + '20', color: f.color }}>{f.name}</button>
-              ))}
-              <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(null); setFolderError(null); }}
-                className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-white/30 hover:text-white transition">{t("common.cancel")}</button>
-            </div>
-            {/* Créer un dossier ET y placer ce scénario en un clic */}
-            <div className="flex items-center gap-2 pt-2 border-t border-white/10">
-              <input type="text" value={newFolderName} onChange={e => setNewFolderName(e.target.value)} onClick={e => e.stopPropagation()}
-                placeholder={t("scenarios.newFolderPlaceholder")}
-                className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white placeholder-white/30 focus:outline-none focus:border-brand-400" />
-              <button type="button" disabled={!newFolderName.trim()}
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  if (!newFolderName.trim() || !onCreateFolder) return;
-                  try {
-                    const nf = await onCreateFolder(newFolderName.trim(), newFolderColor);
-                    if (nf && onAssignFolder) await onAssignFolder(scenario.id, nf.id);
-                    setNewFolderName(''); setFolderError(null); setAssigningScenarioId(null);
-                  } catch (err) {
-                    setFolderError(err instanceof Error ? err.message : t("scenarios.folderCreateError"));
-                  }
-                }}
-                className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/30 transition disabled:opacity-40 shrink-0">{t("scenarios.createAndAssign")}</button>
-            </div>
-            {folderError && <p className="text-[11px] text-rose-300">{folderError}</p>}
-          </div>
-        )}
-        {/* Un pipeline interrompu par un redémarrage et non relancé n'est ni en cours ni en
-            erreur : il a sa propre note, plus bas, sans roue qui tourne. */}
-        {isUser && pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done'
-          && !pipelineStatuses[scenario.id].interrupted && (
-          <div className="mt-2 flex items-center gap-2 pl-12">
-            <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
-            <span className="text-xs text-brand-300">
-              {pipelineStatuses[scenario.id].overall_status === 'error' ? t("scenarios.pipelineError") : `${t("scenarios.pipelinePrefix")} ${pipelineStatuses[scenario.id].current_step ?? t("scenarios.pipelineInProgress")}…`}
-            </span>
-            {pipelineStatuses[scenario.id].overall_status !== 'error' && (
-              // Le nombre d'articles de la carte est une copie mise à jour par étapes
-              // pendant la recherche : le dire, plutôt que laisser lire un total.
-              <span className="text-[11px] text-white/40">· {t("scenarios.pipelineCountsProvisional")}</span>
-            )}
-          </div>
-        )}
-
-        {/* Le pipeline est allé au bout de ce qui ne dépend pas du seuil : le texte intégral,
-            le PICO et les métadonnées attendent qu'on le choisisse, et la carte le dit, avec
-            le nombre d'articles que le seuil par défaut garderait. Aucun article scoré (les
-            embeddings refusés) : aucun seuil n'y peut rien, et la carte dit la vraie raison. */}
-        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && pipelineStatuses[scenario.id]?.unranked && (
-          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineUnranked")}</div>
-        )}
-        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && !pipelineStatuses[scenario.id]?.unranked
-          && pipelineStatuses[scenario.id]?.waiting_threshold && (
-          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
-            {pipelineStatuses[scenario.id]?.waiting_threshold_articles != null && pipelineStatuses[scenario.id]?.auto_enrich_max
-              ? t("scenarios.pipelineWaitingThresholdLarge")
-                  .replace("{n}", String(pipelineStatuses[scenario.id]?.waiting_threshold_articles))
-                  .replace("{max}", String(pipelineStatuses[scenario.id]?.auto_enrich_max))
-              : t("scenarios.pipelineWaitingThreshold")}
-          </div>
-        )}
-
-        {/* Le plafond quotidien de dépense OpenAI a refusé des étapes payantes : le pipeline
-            d'un scénario neuf reprend seul le lendemain, celui d'un scénario existant attend
-            qu'on le relance. Le frein d'urgence du panneau d'administration de même, mais la
-            reprise vient quand il est desserré, pas à minuit. Lu dans le statut suivi pendant
-            cette session, sinon dans la liste. */}
-        {isUser && (() => {
-          const live = pipelineStatuses[scenario.id];
-          const resume = live
-            ? (live.overall_status === 'done' ? live.waiting_budget : null)
-            : ((scenario as any).pipeline_budget_paused_at ? ((scenario as any).pipeline_budget_resume ?? 'manual') : null);
-          const brake = (live ? live.waiting_for : (scenario as any).pipeline_budget_paused_by) === 'brake';
-          const key = brake
-            ? (resume === 'auto' ? "scenarios.pipelineWaitingBrakeAuto" : "scenarios.pipelineWaitingBrakeManual")
-            : (resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual");
-          return resume ? (
-            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t(key)}</div>
-          ) : null;
-        })()}
-
-        {/* Coupé par un redémarrage du serveur et non relancé (scénario existant : seuls les
-            scénarios neufs le sont) : la carte le dit, et « Tout recalculer » le relance. Lu
-            dans le statut suivi pendant cette session (une page restée ouverte pendant le
-            déploiement suivait ce pipeline, et le serveur lui répond `interrupted`), sinon
-            dans la liste. */}
-        {isUser && (pipelineStatuses[scenario.id]
-          ? pipelineStatuses[scenario.id].interrupted === true
-          : (scenario as any).pipeline_interrupted) && (
-          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineInterrupted")}</div>
-        )}
-
-        {/* Recherche en cours (populate lancé depuis la page Recherche, pas un pipeline) :
-            l'état est persisté par le serveur, la carte le montre même après un
-            changement de page ou un rechargement. */}
-        {isUser && !pipelineStatuses[scenario.id] && (scenario as any).populate_status === 'running' && (
-          <div className="mt-2 flex items-center gap-2 pl-12">
-            <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
-            <span className="text-xs text-brand-300">{t("scenarios.searchRunning")}</span>
-            <span className="text-[11px] text-white/40">· {t("scenarios.pipelineCountsProvisional")}</span>
-          </div>
-        )}
-
-        {isExpanded && (
-          <div className="mt-4 space-y-4 border-t border-white/10 pt-4">
-            {/* Provenance : quand la recherche a été créée. Posée en tête du dépliant
-                plutôt que sur la carte fermée. L'adresse du poste qui l'a créée ne s'affiche
-                plus ici : elle ne se lit que par la clé d'administration, dans le moniteur. */}
-            {isUser && (scenario as any).created_at && (
-              <p className="text-[11px] text-white/35 font-mono">
-                {t("scenarios.createdOn")
-                  .replace("{date}", new Date((scenario as any).created_at).toLocaleString())}
-              </p>
-            )}
-
-            {/* Actions recommandées (hooks isolés dans le composant hoisté) */}
-            <RecommendedActions scenario={scenario} isUser={isUser} />
-
-            {/* Modèle Prédictif - carte générique (scénarios utilisateur). Pas sur
-                une revue de littérature : son bouton « Entraîner & prédire » ouvrait
-                un onglet que la revue n'a pas, et la page retombait sur le corpus. */}
-            {isUser && (scenario as any).kind !== "review" && (
-              <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 p-4">
-                <div className="flex items-center justify-between mb-2">
-                  <div className="flex items-center gap-2">
-                    <Activity size={14} className="text-brand-400" />
-                    <span className="text-xs font-semibold text-brand-300 uppercase tracking-wider">{t("scenarios.predictiveModel")}</span>
-                  </div>
-                  {scenario.model?.has_model && scenario.model.family && (
-                    <span className="text-[10px] text-brand-400 bg-brand-500/10 border border-brand-500/20 px-2 py-0.5 rounded-full">
-                      {scenario.model.family}{scenario.model.metric && scenario.model.metric_value != null ? ` · ${scenario.model.metric} ${scenario.model.metric_value.toFixed(3)}` : ""}
-                    </span>
-                  )}
-                </div>
-                <button
-                  onClick={(e) => { e.stopPropagation(); setDetailInitialTab("model"); setDetailScenarioId(scenario.id); }}
-                  className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-brand-500/30 bg-brand-500/10 text-brand-300 font-semibold py-2 text-xs hover:bg-brand-500/20 transition"
-                >
-                  <Activity size={12} />
-                  {scenario.model?.has_model ? t("scenarios.openModel") : t("scenarios.trainAndPredict")}
-                </button>
-              </div>
-            )}
-
-            {/* Liste d'articles retirée de la carte - disponible sur la page détail */}
-            {false && scenario.relevantArticles.length > 0 && (
-              <div>
-                <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-forest-400">
-                  Articles récents ({scenario.articleCount} total, 5 affichés)
-                </h4>
-                <div className="space-y-2">
-                  {scenario.relevantArticles.map((article) => (
-                    <div key={article.id} className="rounded-xl border border-white/10 bg-forest-900/40 px-3 py-2">
-                      <p className="text-sm font-medium text-white/80 leading-5">{article.title}</p>
-                      {article.authors && (
-                        <p className="text-xs text-forest-400 mt-0.5 line-clamp-1">Par {article.authors}</p>
-                      )}
-                      <div className="mt-1.5 flex items-center gap-2 flex-wrap">
-                        {article.journal && (
-                          <span className="text-xs font-semibold text-forest-300 bg-forest-800 px-1.5 py-0.5 rounded">
-                            {article.journal}
-                          </span>
-                        )}
-                        <span className="text-xs text-forest-400">{article.source}</span>
-                        {article.year && <span className="text-xs text-forest-500">{article.year}</span>}
-                        
-                        {article.study_design && (
-                          <span className="text-xs text-gold-400 bg-gold-500/10 px-1.5 py-0.5 rounded font-mono">
-                            {article.study_design}
-                          </span>
-                        )}
-                        
-                        {/* Badge couverture textuelle */}
-                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                          article.has_fulltext
-                            ? 'text-brand-400 bg-brand-500/10 border-brand-500/20'
-                            : 'text-forest-500 bg-forest-800/50 border-white/5'
-                        }`} title={article.has_fulltext ? 'Texte intégral indexé' : 'Titre + résumé uniquement'}>
-                          {article.has_fulltext ? 'Full Text' : 'Abstract'}
-                        </span>
-
-                        {article.doi && (
-                          <a
-                            href={`https://doi.org/${article.doi}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[10px] text-forest-400 hover:text-brand-400 font-mono"
-                            title={`DOI: ${article.doi}`}
-                          >
-                            DOI
-                          </a>
-                        )}
-
-                        {article.open_access && (
-                          <span className="text-xs text-brand-400 bg-brand-500/10 px-1.5 py-0.5 rounded">
-                            OA
-                          </span>
-                        )}
-                        
-                        {article.citation_count !== null && article.citation_count > 0 && (
-                          <span className="text-xs text-forest-400">
-                            {article.citation_count} citation{article.citation_count > 1 ? 's' : ''}
-                          </span>
-                        )}
-
-                        {article.url && (
-                          <a
-                            href={article.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-xs text-brand-400 hover:underline flex items-center gap-1 ml-auto"
-                          >
-                            Lien <ExternalLink size={10} />
-                          </a>
-                        )}
-                      </div>
-                      {article.keywords && (
-                        <div className="mt-1 flex items-center gap-1 flex-wrap">
-                          {article.keywords.split(',').slice(0, 4).map((kw, idx) => (
-                            <span key={idx} className="text-[10px] text-forest-500 bg-forest-800/50 px-1 rounded">
-                              #{kw.trim()}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  // Construire les dossiers GESICA (un par cluster)
-  const gesicaClusters = Array.from(new Set(scenarios.map(s => s.cluster))).sort();
-  const totalArticles = scenarios.reduce((a, s) => a + s.articleCount, 0)
-    + userScenarios.reduce((a, s) => a + (s.articleCount ?? 0), 0);
-  const totalScenarios = scenarios.length + userScenarios.length;
-
-  // ── Chercher parmi les scénarios ────────────────────────────────────────────
-  // Nom, requête (expression complète), description et cluster. La liste est déjà
-  // entièrement chargée, donc le filtre est posé ici, sans aller-retour serveur. Il
-  // s'applique AVANT le groupement, si bien que dossiers, épinglés et recherches
-  // récentes ne montrent que ce qui correspond.
-  const scenarioMatches = (s: GesicaScenario | UserScenario) => {
-    // La nature de la question d'abord : c'est la coupe la plus large, et c'est
-    // celle que l'on vient chercher quand on veut « mes revues ».
-    if (kindFilter !== "all") {
-      const kind = (s as any).kind === "review" ? "review" : "predictive";
-      if (kind !== kindFilter) return false;
-    }
-    if (!scenarioTerms.length) return true;
-    const hay = [
-      (s as GesicaScenario).title, (s as any).name, (s as any).query,
-      (s as UserScenario).combined_query, (s as GesicaScenario).description,
-      (s as GesicaScenario).cluster,
-    ].filter(Boolean).join(" ").toLowerCase();
-    return scenarioTerms.every(term => hay.includes(term));
-  };
-  const allRecent = userScenarios.filter(scenarioMatches);
-  const matchingScenarios = userScenarios.filter(scenarioMatches).length
-    + scenarios.filter(scenarioMatches).length;
-
-  // Un scénario SAUVEGARDÉ (épinglé) est UNIQUE : on masque toute recherche récente
-  // (non épinglée) qui doublonne un scénario épinglé de même query (+ mode) - la 2e carte
-  // identique disparaît immédiatement, sans attendre la purge backend à la prochaine liste.
-  // Clé = expression COMPLÈTE (« (A) AND (B) ») + mode : « A » et « (A) AND (B) »
-  // partagent la même `query` (facette principale) mais sont deux recherches.
-  const _scenKey = (s: UserScenario) => `${s.combined_query ?? s.query ?? ''}\u0000${(s as any).mode ?? ''}`;
-  const _pinnedKeys = new Set(userScenarios.filter(s => s.pinned).map(_scenKey));
-  const recentScenarios = allRecent.filter(
-    s => !s.pinned && !(s as any).folder_id && !_pinnedKeys.has(_scenKey(s)),
-  );
-
-  return (
-    <div className="space-y-6">
-      {/* En-tête unifié */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <Activity size={20} className="text-brand-400" />
-          <div>
-            <h2 className="text-xl font-semibold text-white">{t("scenarios.allScenarios")}</h2>
-            <p className="text-xs text-forest-400 mt-0.5">
-              {totalScenarios} {t("scenarios.scenariosCount")} · {totalArticles.toLocaleString()} {t("scenarios.articles")}
-            </p>
-          </div>
-        </div>
-        {onCreateFolder && (
-          <button
-            type="button"
-            onClick={() => setShowNewFolderDialog(true)}
-            className="shrink-0 flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/60 hover:text-white hover:bg-white/10 transition"
-          >
-            <FolderOpen size={13} />
-            {t("scenarios.newFolder")}
-          </button>
-        )}
-      </div>
-
-      {/* Chercher parmi les scénarios */}
-      <div className="flex items-center gap-2 flex-wrap">
-        <div className="relative flex-1 min-w-[240px]">
-          <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
-          <input
-            type="search"
-            value={scenarioQuery}
-            onChange={e => setScenarioQuery(e.target.value)}
-            placeholder={t("scenarios.searchPlaceholder")}
-            className="w-full rounded-xl border border-white/10 bg-white/5 pl-9 pr-3 py-2 text-xs text-white placeholder:text-white/30 focus:border-brand-500/40 focus:outline-none"
-          />
-        </div>
-        {(["all", "review", "predictive"] as const).map(k => (
-          <button
-            key={k}
-            type="button"
-            onClick={() => setKindFilter(k)}
-            className={`rounded-xl border px-3 py-1.5 text-xs transition ${
-              kindFilter === k
-                ? "border-brand-500/40 bg-brand-500/15 text-brand-200"
-                : "border-white/10 text-white/50 hover:text-white hover:bg-white/8"
-            }`}
-          >
-            {t(k === "all" ? "scenarios.kindAll"
-              : k === "review" ? "scenarioDetail.page.kindReview"
-              : "scenarioDetail.page.kindPredictive")}
-          </button>
-        ))}
-        {scenarioTerms.length > 0 && (
-          <>
-            <span className="text-[11px] text-white/45 font-mono">
-              {t("scenarios.searchMatches")
-                .replace("{n}", String(matchingScenarios))
-                .replace("{total}", String(totalScenarios))}
-            </span>
-            <button
-              type="button"
-              onClick={() => setScenarioQuery('')}
-              className="text-[11px] text-white/40 hover:text-white/70 underline underline-offset-2"
-            >
-              {t("scenarios.searchClear")}
-            </button>
-          </>
-        )}
-      </div>
-      {scenarioTerms.length > 0 && matchingScenarios === 0 && (
-        <p className="rounded-2xl border border-white/10 bg-white/3 px-4 py-6 text-center text-xs text-white/40">
-          {t("scenarios.searchNoMatch").replace("{q}", scenarioQuery.trim())}
-        </p>
-      )}
-
-      {/* ── Dossiers GESICA (un par cluster) ── */}
-      {gesicaClusters.map(cluster => {
-        const clusterScenarios = scenarios.filter(s => s.cluster === cluster && scenarioMatches(s));
-        // Pendant une recherche, un groupe sans correspondance est masqué : afficher
-        // dix en-têtes vides ferait passer le résultat pour une liste vide.
-        if (scenarioTerms.length && clusterScenarios.length === 0) return null;
-        return (
-          <div key={cluster} className="rounded-2xl border border-brand-500/20 bg-brand-500/5 p-4 space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold flex items-center gap-1.5 text-brand-300">
-                <FolderOpen size={14} />
-                {cluster} <span className="text-xs font-normal opacity-60">({clusterScenarios.length})</span>
-              </h3>
-              <span className="rounded-full border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-[10px] text-brand-400 font-medium">
-                <RefreshCw size={8} className="inline mr-1" />{t("scenarios.livingReview")}
-              </span>
-            </div>
-            {clusterScenarios.map(s => renderScenarioCard(s))}
-          </div>
-        );
-      })}
-
-      {/* ── Dossiers personnels + scénarios utilisateur ── */}
-      <div className="space-y-4">
-
-          {/* Dialog création dossier */}
-          {showNewFolderDialog && (
-            <div className="rounded-2xl border border-white/10 bg-white/5 p-4 space-y-3">
-              <h4 className="text-sm font-semibold text-white">{t("scenarios.newFolder")}</h4>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={newFolderName}
-                  onChange={e => setNewFolderName(e.target.value)}
-                  placeholder={t("scenarios.newFolderName")}
-                  className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-white placeholder-white/30 focus:outline-none focus:border-brand-400"
-                />
-                <input
-                  type="color"
-                  value={newFolderColor}
-                  onChange={e => setNewFolderColor(e.target.value)}
-                  className="w-10 h-9 rounded-xl border border-white/10 bg-white/5 cursor-pointer"
-                  title={t("scenarios.folderColorTitle")}
-                />
-              </div>
-              {folderError && <p className="text-[11px] text-rose-300">{folderError}</p>}
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (!newFolderName.trim() || !onCreateFolder) return;
-                    try {
-                      await onCreateFolder(newFolderName.trim(), newFolderColor);
-                      setNewFolderName('');
-                      setNewFolderColor('#6366f1');
-                      setFolderError(null);
-                      setShowNewFolderDialog(false);
-                    } catch (e) {
-                      setFolderError(e instanceof Error ? e.message : t("scenarios.folderCreateError"));
-                    }
-                  }}
-                  className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/30 transition"
-                >
-                  {t("common.create")}
-                </button>
-                <button type="button" onClick={() => { setShowNewFolderDialog(false); setFolderError(null); }} className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-white/40 hover:text-white transition">
-                  {t("common.cancel")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Dossiers */}
-          {folders.map(folder => {
-            const folderScenarios = userScenarios.filter(s => (s as any).folder_id === folder.id && scenarioMatches(s));
-            if (scenarioTerms.length && folderScenarios.length === 0) return null;
-            return (
-              <div key={folder.id} className="rounded-2xl border p-4 space-y-2" style={{ borderColor: folder.color + '40', backgroundColor: folder.color + '08' }}>
-                <div className="flex items-center justify-between">
-                  {editingFolderId === folder.id ? (
-                    <div className="flex gap-2 flex-1">
-                      <input type="text" value={editFolderName} onChange={e => setEditFolderName(e.target.value)} className="flex-1 rounded-xl border border-white/10 bg-white/5 px-2 py-1 text-sm text-white focus:outline-none focus:border-brand-400" />
-                      <input type="color" value={editFolderColor} onChange={e => setEditFolderColor(e.target.value)} className="w-8 h-8 rounded border border-white/10 bg-white/5 cursor-pointer" />
-                      <button type="button" onClick={async () => { if (onRenameFolder) await onRenameFolder(folder.id, editFolderName, editFolderColor); setEditingFolderId(null); }} className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-2 py-1 text-xs text-brand-300">OK</button>
-                      <button type="button" onClick={() => setEditingFolderId(null)} className="rounded-xl border border-white/10 px-2 py-1 text-xs text-white/30">✕</button>
-                    </div>
-                  ) : (
-                    <h3 className="text-sm font-semibold flex items-center gap-1.5" style={{ color: folder.color }}>
-                      <FolderOpen size={14} />
-                      {folder.name} <span className="text-xs font-normal opacity-60">({folderScenarios.length})</span>
-                    </h3>
-                  )}
-                  {editingFolderId !== folder.id && (
-                    <div className="flex gap-1">
-                      <button type="button" onClick={() => { setEditingFolderId(folder.id); setEditFolderName(folder.name); setEditFolderColor(folder.color); }} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-white transition" title={t("scenarios.renameTooltip")}>✏</button>
-                      <button type="button" onClick={() => onDeleteFolder && onDeleteFolder(folder.id)} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-red-400 transition" title={t("scenarios.deleteTooltip")}>✕</button>
-                    </div>
-                  )}
-                </div>
-                {folderScenarios.length === 0 && (
-                  <p className="text-xs text-white/30 italic">{t("scenarios.noScenarioInFolder")}</p>
-                )}
-                {folderScenarios.map(s => (
-                  renderScenarioCard(s)
-                ))}
-              </div>
-            );
-          })}
-
-          {/* Épinglés (hors dossier) */}
-          {userScenarios.filter(s => s.pinned && !(s as any).folder_id && scenarioMatches(s)).length > 0 && (
-            <div className="space-y-2">
-              <h3 className="text-xs font-semibold text-gold-400 uppercase tracking-widest">{t("scenarios.pinned")}</h3>
-              {userScenarios.filter(s => s.pinned && !(s as any).folder_id && scenarioMatches(s)).map(s => (
-                renderScenarioCard(s)
-              ))}
-            </div>
-          )}
-
-          {/* Recherches récentes (non épinglées, hors dossier) - historique de recherche,
-              dédupliqué des scénarios sauvegardés (cf. recentScenarios). */}
-          {recentScenarios.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="text-xs font-semibold text-white/40 uppercase tracking-widest">{t("scenarios.recentSearches")}</h3>
-              {recentScenarios.map(s => (
-                renderScenarioCard(s)
-              ))}
-            </div>
-          )}
-        </div>
-    </div>
-  );
+type AppTab = "search" | "scenarios" | "stats" | "terrain" | "forecast";
+const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain", "forecast"];
+
+/** The forecast an #ops link names (`#ops` or `#ops=<id>`), or null when the hash is not one. */
+function operationsHash(hash: string = globalThis.location?.hash ?? ""): { id: string | null } | null {
+  const m = /^#ops(?:=([A-Za-z0-9_-]+))?$/.exec(hash || "");
+  return m ? { id: m[1] ?? null } : null;
 }
 
 export default function App() {
-  const [projectContext, setProjectContext] = useState<ProjectContext>("literev");
   const { t, lang, setLang } = useI18n();
+  // A key the server has said only reads may not start a search: the button says so rather
+  // than answer with the refusal. Not before the server has answered.
+  const searchReadOnly = useIsReadOnly();
+  // A key made by an invitation works inside the reviews it was invited to: no search of its own.
+  const searchGuest = useIsGuest();
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     // Un `?scenario=` entrant (email, lien partagé) implique l'onglet Scénarios : c'est
     // le seul où la page de détail est montée.
@@ -1997,26 +145,44 @@ export default function App() {
   // Clé d'écriture admin (X-API-Key). Saisie une fois, stockée en localStorage côté
   // navigateur - jamais dans le bundle public (cf. authHeaders dans lib/api).
   const [apiKeySet, setApiKeySet] = useState<boolean>(() => hasApiKey());
+  // An invitation link opened in this tab (`#invite=...`): its page stands in front of the app,
+  // with or without a key (api/members.py).
+  const [inviteToken] = useState<string | null>(() => invitationTokenFromHash());
+  // The services' front door (#ops), for any key a forecast is shared with; the workspace's tab,
+  // for the keys trying the forecast.
+  const [opsTarget] = useState(() => operationsHash());
+  const forecastPreview = useHasPreview(PREVIEW_FORECAST);
+  // Every API route needs a key since 31 October 2026, one per user (api/core.py,
+  // `access_refusal`): a 401 from the API means the key is missing, wrong or revoked, and the
+  // application shows the access key screen instead of pages it may not fill.
+  const [accessRefused, setAccessRefused] = useState(false);
+  useEffect(() => {
+    const onRefused = () => setAccessRefused(true);
+    globalThis.addEventListener(ACCESS_KEY_REFUSED_EVENT, onRefused);
+    return () => globalThis.removeEventListener(ACCESS_KEY_REFUSED_EVENT, onRefused);
+  }, []);
+  // What the key may do (master, user, read-only), read once at start-up: every button that
+  // writes reads the answer (lib/access.ts), and the header names the kind of key.
+  useEffect(() => {
+    if (apiKeySet) void loadKeyAccess();
+  }, [apiKeySet]);
   // La vidéo de démonstration, ouverte depuis l'en-tête.
   const [showDemo, setShowDemo] = useState(false);
   // The length of the video being played, read from the file itself once it has loaded:
   // the title never announces a length the file does not have.
   const [demoMinutes, setDemoMinutes] = useState<number | null>(null);
-  const handleManageApiKey = () => {
-    if (apiKeySet) {
-      if (window.confirm(t("header.removeKeyConfirm"))) {
-        clearApiKey();
-        setApiKeySet(false);
-      }
-      return;
-    }
-    const entered = window.prompt(t("header.setKeyPrompt"));
-    if (entered === null) return;
-    setApiKey(entered);
-    setApiKeySet(hasApiKey());
+  // Inside the app a key is always set (the access key screen stands in front otherwise): the
+  // header's key button only removes it, and the screen then asks for one again.
+  const handleRemoveApiKey = () => {
+    if (!window.confirm(t("header.removeKeyConfirm"))) return;
+    clearApiKey();
+    forgetKeyAccess();
+    setApiKeySet(false);
   };
-  const [mode, setMode] = useState<SearchMode>("boolean");
-  const [includeLive, setIncludeLive] = useState(false);
+  // Ticked by default (5 November 2026): unticked, a new search read only LiteRev's own
+  // library and no database, without a word, and a systematic review needs the databases.
+  // Unticking it stays possible, for a quick look in the library.
+  const [includeLive, setIncludeLive] = useState(true);
   // Recherche sans préprints : enregistrée dans les filtres du scénario par le serveur.
   const [excludePreprints, setExcludePreprints] = useState(false);
   // Une seule recherche, exhaustive : toutes les notices que chaque base apparie. Son
@@ -2026,11 +192,34 @@ export default function App() {
   const [searchLimits, setSearchLimits] = useState<SearchLimits>({
     per_source: 20000, ranked_per_source: 2000, budget_s: 2700,
   });
+  // L'onglet Terrain, au choix du propriétaire (TERRAIN_TAB sur le serveur, décision 5 de
+  // l'audit), lu dans la même réponse : montré sous son bandeau « données illustratives »,
+  // ou retiré. Tant que le serveur n'a pas répondu, l'onglet n'est pas montré : un onglet
+  // caché ne doit pas apparaître puis disparaître. Un serveur qui ne dit rien (plus ancien,
+  // injoignable) le montre, avec son bandeau.
+  const [terrainTab, setTerrainTab] = useState<"banner" | "hidden" | null>(null);
   useEffect(() => {
     let alive = true;
-    fetchSearchLimits().then((l) => { if (alive && l) setSearchLimits(l); });
+    fetchSearchLimits().then((l) => {
+      if (!alive) return;
+      if (l) setSearchLimits(l);
+      const hidden = l?.terrain_tab === "hidden";
+      setTerrainTab(hidden ? "hidden" : "banner");
+      // A link to `?tab=terrain` on a server that hides the tab opens the search page.
+      if (hidden) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
+    });
     return () => { alive = false; };
   }, []);
+  const terrainShown = terrainTab === "banner";
+  // L'interrupteur du cross-encoder, lu dans la même réponse (lib/crossEncoder.ts). Éteint,
+  // la page ne dit rien d'un rerank : ni l'étape d'affinage, ni l'avis d'un classement
+  // encore affiné, ni le score de rerank d'un article, même stocké avant l'extinction.
+  const crossEncoderOn = crossEncoderOnIn(searchLimits);
+  // Le même, lu à la fin d'une recherche : la fonction de recherche est une fermeture créée
+  // au clic, peut-être avant que /search/limits ait répondu ; la référence porte la valeur
+  // du dernier rendu, celle du serveur.
+  const crossEncoderOnRef = useRef(crossEncoderOn);
+  crossEncoderOnRef.current = crossEncoderOn;
   const [query, setQuery] = useState("");
   // Type de la requête principale : "auto" (détecté) par défaut, comme les sous-requêtes ;
   // cliquable pour forcer. Remplace l'ancien toggle mode (défaut "boolean") qui traitait
@@ -2052,25 +241,28 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [relevanceMap, setRelevanceMap] = useState<Record<string, RelevanceLabel>>({});
   const [selectedResult, setSelectedResult] = useState<SearchResult | null>(null);
   const [selectedDocument, setSelectedDocument] = useState<DocumentDetailResponse | null>(null);
-  const [evidenceSummary, setEvidenceSummary] = useState<EvidenceSummaryResponse | null>(null);
   const [filterOptions, setFilterOptions] = useState<FilterOptions | null>(null);
   const [page, setPage] = useState(1);
   const [corpusStats, setCorpusStats] = useState<CorpusStats | null>(null);
   const [fulltextStats, setFulltextStats] = useState<FulltextStats | null>(null);
   const [corpusStatsByYear, setCorpusStatsByYear] = useState<CorpusStatsByYear | null>(null);
-  const [gesicaScenarios, setGesicaScenarios] = useState<GesicaScenario[]>([]);
+  // When the Stats tab last asked for its five payloads, and in which language: shown
+  // again within the minute, they are not asked again (lib/keptFor.ts).
+  const statsKeptRef = useRef<Kept | null>(null);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
-  const [scenariosError, setScenariosError] = useState<string | null>(null);
+  // Whether the list has been read once: after that, it stays on screen while it is read again.
+  const [scenariosLoaded, setScenariosLoaded] = useState(false);
+  // The latest read of the list: an earlier one answering last does not write over it.
+  const scenariosSeq = useRef(0);
+  const [scenariosError, setScenariosError] = useState<ScenarioListError | null>(null);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [userScenarios, setUserScenarios] = useState<UserScenario[]>([]);
   const [saveSearchName, setSaveSearchName] = useState("");
   const [showSaveDialog, setShowSaveDialog] = useState(false);
-  const [populatingId, setPopulatingId] = useState<string | null>(null);
   const [pipelineStatuses, setPipelineStatuses] = useState<Record<string, UserScenarioPipelineStatus>>({});
-  const pipelinePollRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const pipelinePollRef = useRef<Record<string, PollHandle<UserScenarioPipelineStatus>>>({});
 
   // ── Activité globale : recherches / pipelines en cours, visibles sur TOUTES les pages ──
   // Une recherche continue côté serveur quand on change d'onglet ; sans cet indicateur
@@ -2079,6 +271,8 @@ export default function App() {
   // de l'activité, toutes les 30 s sinon, et immédiatement quand une recherche démarre
   // ici (currentSearchSid). Quand un élément disparaît de la liste, il vient de se
   // terminer : on le signale avec son compte final et on recharge la liste.
+  // Not while the tab is hidden: a tab left open in the background read /activity every
+  // 30 s for nobody (audit A9-25). It reads again as soon as it is shown.
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [finishedActivity, setFinishedActivity] = useState<ActivityItem[]>([]);
   const [currentSearchSid, setCurrentSearchSid] = useState<string | null>(null);
@@ -2087,35 +281,36 @@ export default function App() {
   const activityRef = useRef<ActivityItem[]>([]);
   useEffect(() => {
     let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = () => {
-      fetchActivity()
-        .then((a) => {
-          if (!alive) return;
-          const now = a.running ?? [];
-          const nowIds = new Set(now.map((x) => x.scenario_id));
-          const ended = activityRef.current.filter((x) => !nowIds.has(x.scenario_id));
-          if (ended.length > 0) {
-            fetchUserScenarios()
-              .then((data) => {
-                if (!alive) return;
-                setUserScenarios(data);
-                const counts = new Map(data.map((u) => [u.id, u.articleCount]));
-                setFinishedActivity((prev) => [
-                  ...ended.map((e) => ({ ...e, article_count: counts.get(e.scenario_id) ?? e.article_count })),
-                  ...prev.filter((p) => !ended.some((e) => e.scenario_id === p.scenario_id)),
-                ].slice(0, 5));
-              })
-              .catch(() => { if (alive) setFinishedActivity((prev) => [...ended, ...prev].slice(0, 5)); });
-          }
-          activityRef.current = now;
-          setActivity(now);
-          timer = setTimeout(tick, now.length > 0 ? 5000 : 30000);
-        })
-        .catch(() => { if (alive) timer = setTimeout(tick, 30000); });
-    };
-    tick();
-    return () => { alive = false; if (timer) clearTimeout(timer); };
+    const job = pollJob({
+      intervalMs: ACTIVITY_IDLE_MS, firstDelayMs: 0, pauseWhileHidden: true,
+      // It follows the server for as long as the page is open: an API restarting during a
+      // deploy does not end it.
+      maxErrors: Infinity,
+      running: () => true,
+      delayAfter: (a) => ((a?.running ?? []).length > 0 ? ACTIVITY_BUSY_MS : ACTIVITY_IDLE_MS),
+      read: fetchActivity,
+      onStatus: (a) => {
+        const now = a.running ?? [];
+        const nowIds = new Set(now.map((x) => x.scenario_id));
+        const ended = activityRef.current.filter((x) => !nowIds.has(x.scenario_id));
+        if (ended.length > 0) {
+          fetchUserScenarios()
+            .then((data) => {
+              if (!alive) return;
+              setUserScenarios(data);
+              const counts = new Map(data.map((u) => [u.id, u.articleCount]));
+              setFinishedActivity((prev) => [
+                ...ended.map((e) => ({ ...e, article_count: counts.get(e.scenario_id) ?? e.article_count })),
+                ...prev.filter((p) => !ended.some((e) => e.scenario_id === p.scenario_id)),
+              ].slice(0, 5));
+            })
+            .catch(() => { if (alive) setFinishedActivity((prev) => [...ended, ...prev].slice(0, 5)); });
+        }
+        activityRef.current = now;
+        setActivity(now);
+      },
+    });
+    return () => { alive = false; job.cancel(); };
   }, [currentSearchSid]);
   const openActivity = (a: ActivityItem) => {
     // La recherche lancée depuis cette session a ses résultats sur l'onglet Recherche ;
@@ -2129,6 +324,12 @@ export default function App() {
   // relançait une recherche, l'ancienne boucle écrasait les résultats de la nouvelle.
   // On compare ce jeton pour abandonner toute écriture d'état d'une recherche périmée.
   const activeSearchRef = useRef(0);
+  // The search whose start (translation, then the scenario it creates) is still pending.
+  // A second Enter in that time created a second scenario for the same query: the button
+  // was disabled, the input was not. Cleared once the scenario exists.
+  const startingSearchRef = useRef<number | null>(null);
+  // A replayed search: bumped once its query is in the state, and run on the next render.
+  const [replayNonce, setReplayNonce] = useState(0);
   const [searchSourceBreakdown, setSearchSourceBreakdown] = useState<Record<string, number> | null>(null);
   const [searchTotalMatching, setSearchTotalMatching] = useState<number | null>(null);
   // Les pertinents du corpus (au-dessus du seuil ou inclus à la main) : ce que lisent
@@ -2145,7 +346,6 @@ export default function App() {
   const [searchAbstractDocs, setSearchAbstractDocs] = useState<number | null>(null);
   const [searchLiveNewCount, setSearchLiveNewCount] = useState<number | null>(null);
   const [searchScoreType, setSearchScoreType] = useState<string | null>(null);
-  const [searchScoreLabel, setSearchScoreLabel] = useState<string | null>(null);
   // Requête booléenne (mode booléen) : affichée à l'utilisateur et utilisée comme
   // base du corpus (même requête → compteur == taille du corpus).
   const [booleanStrategy, setBooleanStrategy] = useState<SearchStrategy | null>(null);
@@ -2158,13 +358,15 @@ export default function App() {
   // plongement ni le cross-encoder ne lisent une stratégie booléenne : ils comparent un
   // article à une QUESTION. Elle est donc PROPOSÉE ici, pendant que la stratégie est
   // encore modifiable, elle part avec le scénario, et l'onglet Stratégie la rouvre ensuite.
-  const [scoringQuestion, setScoringQuestion] = useState<string | null>(null);
-  const [scoringQuestionLoading, setScoringQuestionLoading] = useState(false);
+  // Asked when the reviewer leaves the query field, or at launch: once per text, never
+  // without a key (lib/useScoringQuestion.ts).
+  const {
+    question: scoringQuestion, loading: scoringQuestionLoading, byReviewer: questionByReviewer,
+    ask: askScoringQuestion, forLaunch: questionForLaunch, keep: keepScoringQuestion,
+    queryChanged: scoringQueryChanged,
+  } = useScoringQuestion();
   const [questionEditing, setQuestionEditing] = useState(false);
   const [questionDraft, setQuestionDraft] = useState("");
-  // La phrase vient-elle de l'utilisateur ? Un ref et non un état : la proposition
-  // automatique le LIT sans se relancer quand il change.
-  const questionIsReviewersRef = useRef(false);
   // Une correction PROPOSÉE pour la requête saisie (parenthèses ou guillemets déséquilibrés,
   // opérateurs sans sens...) : affichée, et la recherche attend le choix de l'utilisateur.
   // Rien ne change sans son accord ; « garder ma requête » la lance telle que saisie.
@@ -2184,27 +386,26 @@ export default function App() {
   // mode booléen la requête saisie EST celle qui partira, donc le plan est exact. Court
   // délai pour ne pas appeler à chaque frappe ; en langage naturel il n'y a pas encore de
   // requête booléenne à planifier, et le plan du scénario le dira après.
+  // The text the scoring question is asked of: every facet on screen with its operator, not
+  // the first one alone (lib/searchText.ts, searchQuestionText).
+  const questionText = useMemo(() => searchQuestionText(query, extraQueries, combinator),
+    [query, extraQueries, combinator]);
+  useEffect(() => {
+    // The scoring question of an older text is no longer asked; it is asked again when the
+    // field is left, or at launch.
+    scoringQueryChanged(questionText);
+  }, [questionText, scoringQueryChanged]);
   useEffect(() => {
     const q = query.trim();
-    if (mode !== "boolean" || q.length < 60) { setSourcePlan(null); setScoringQuestion(null); return; }
+    if (q.length < QUESTION_MIN_CHARS) { setSourcePlan(null); return; }
     let alive = true;
     const timer = window.setTimeout(() => {
       fetchSourceQueryPlanFor(q)
         .then(p => { if (alive) setSourcePlan(p); })
         .catch(() => { if (alive) setSourcePlan(null); });
-      // La question sur laquelle les deux scores jugeront, PROPOSÉE au même moment que le
-      // plan, pendant que tout est encore modifiable. Jamais par-dessus une phrase que
-      // l'utilisateur a réécrite : la sienne gagne, et seul le bouton en redemande une.
-      if (!questionIsReviewersRef.current) {
-        setScoringQuestionLoading(true);
-        fetchScoringQuestionFor(q)
-          .then(r => { if (alive) setScoringQuestion(r.question); })
-          .catch(() => { if (alive) setScoringQuestion(null); })
-          .finally(() => { if (alive) setScoringQuestionLoading(false); });
-      }
     }, 700);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [query, mode]);
+  }, [query]);
   // Panneau de progression pendant la recherche (~30 s avec les APIs en direct) :
   // informe l'utilisateur de l'étape en cours pour qu'il patiente sereinement.
   const [searchPhase, setSearchPhase] = useState<'idle' | 'translating' | 'searching'>('idle');
@@ -2224,11 +425,11 @@ export default function App() {
   // Sources rejouées depuis le cache de la dernière recherche identique : explique
   // pourquoi une relance prend quelques secondes au lieu de la fédération complète.
   const [searchCachedSources, setSearchCachedSources] = useState<string[] | null>(null);
-  // Corpus construit mais NON CLASSÉ (le scoring sémantique n'a produit aucun score,
-  // clé OpenAI indisponible p. ex.). Ce n'est pas un échec de la recherche : les
-  // articles sont là et s'affichent, mais leur ORDRE et le seuil de similarité ne
-  // veulent rien dire, et l'interface doit le dire au lieu de les présenter comme
-  // classés par pertinence.
+  // Corpus construit mais NON CLASSÉ (le scoring sémantique n'a produit aucun score : le
+  // plafond quotidien de dépense, une pause, une clé absente...). Ce n'est pas un échec de
+  // la recherche : les articles sont là et s'affichent, mais leur ORDRE et le seuil de
+  // similarité ne veulent rien dire, et l'interface doit le dire, avec la cause que le
+  // serveur nomme (lib/unranked.ts), au lieu de les présenter comme classés par pertinence.
   const [searchUnranked, setSearchUnranked] = useState<string | null>(null);
   const [searchFinalizing, setSearchFinalizing] = useState(false);
   const [folders, setFolders] = useState<ScenarioFolder[]>([]);
@@ -2243,8 +444,11 @@ export default function App() {
   const loadedSortRef = useRef<"relevance" | "year_desc" | "year_asc">("relevance");
 
 
+  // Les bornes du curseur Années : deux entiers, lus une fois (/corpus/year-bounds). Ils
+  // venaient de /filters-options, sept balayages de la bibliothèque à chaque ouverture de
+  // page pour sept listes dont six ne servaient à rien (audit A0-03).
   useEffect(() => {
-    getFilterOptions()
+    getYearBounds()
       .then((opts) => {
         setFilterOptions(opts);
         const b = yearSliderBounds(opts.year);
@@ -2259,7 +463,7 @@ export default function App() {
   // le cleanup à dessein, pour stopper les intervalles RÉELLEMENT en cours.
   useEffect(() => {
     return () => {
-      Object.values(pipelinePollRef.current).forEach((id) => clearInterval(id));
+      Object.values(pipelinePollRef.current).forEach((job) => job.cancel());
       pipelinePollRef.current = {};
     };
   }, []);
@@ -2308,13 +512,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sortBy, currentSearchSid, loading]);
 
-  useEffect(() => {
-    setPage(1);
-    setSelectedResult(null);
-    setSelectedDocument(null);
-    setEvidenceSummary(null);
-  }, [projectContext]);
-
   // Compteur de secondes écoulées pendant une recherche (panneau de progression).
   useEffect(() => {
     if (searchPhase === 'idle') return;
@@ -2324,25 +521,38 @@ export default function App() {
   }, [searchPhase]);
 
   useEffect(() => {
-    if (activeTab === "stats") {
-      fetchCorpusStats().then(setCorpusStats).catch(console.error);
-      fetchFulltextStats().then(setFulltextStats).catch(console.error);
-      fetchCorpusStatsByYearNamed().then(setCorpusStatsByYear).catch(() => fetchCorpusStatsByYear().then(setCorpusStatsByYear).catch(console.error));
+    if (activeTab === "stats" && !stillKept(statsKeptRef.current, lang, Date.now())) {
+      const kept: Kept = { at: Date.now(), key: lang };
+      statsKeptRef.current = kept;
+      // A read that failed is not kept: the next activation asks everything again.
+      const failed = (e: unknown) => {
+        console.error(e);
+        if (statsKeptRef.current === kept) statsKeptRef.current = null;
+      };
+      fetchCorpusStats().then(setCorpusStats).catch(failed);
+      fetchFulltextStats().then(setFulltextStats).catch(failed);
+      fetchCorpusStatsByYearNamed().then(setCorpusStatsByYear).catch(failed);
       // Scénarios nécessaires au compteur "Scénarios" + "Par scénario" du tableau
       // de bord (sinon ils ne sont chargés que sur l'onglet Scénarios → 0).
-      fetchGesicaScenarios().then(setGesicaScenarios).catch(console.error);
-      fetchUserScenarios().then(setUserScenarios).catch(console.error);
+      fetchUserScenarios().then(setUserScenarios).catch(failed);
     }
     if (activeTab === "scenarios") {
+      const mine = ++scenariosSeq.current;
       setLoadingScenarios(true);
-      setScenariosError(null);
+      // Two reads; the one that failed is named, with its route. The error said
+      // "Error: ..." and pointed at one route whichever one it was.
+      const named = <T,>(read: Promise<T>, what: string, path: string): Promise<T> =>
+        read.catch((e: unknown) => {
+          throw { what, path, message: errorText(e) } satisfies ScenarioListError;
+        });
       Promise.all([
-        fetchGesicaScenarios(),
-        fetchUserScenarios(),
-        fetchFolders(),
+        named(fetchUserScenarios(), t("scenarios.loadWhatUser"), "/api/user-scenarios"),
+        named(fetchFolders(), t("scenarios.loadWhatFolders"), "/api/user-scenario-folders"),
       ])
-        .then(([gesica, user, foldersData]) => {
-          setGesicaScenarios(gesica);
+        .then(([user, foldersData]) => {
+          if (scenariosSeq.current !== mine) return;
+          setScenariosError(null);
+          setScenariosLoaded(true);
           setUserScenarios(user);
           setFolders(foldersData);
           // Pipelines déjà en cours (lancés avant un rechargement de page, ou depuis
@@ -2355,8 +565,7 @@ export default function App() {
           setSavedSearches(user.map(u => ({
             id: u.id,
             query: u.query,
-            mode: u.mode as SearchMode,
-            projectContext: (u.filters?.projectContext ?? "literev") as ProjectContext,
+            mode: u.mode,
             timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
             resultCount: u.result_count ?? 0,
             name: u.title !== u.query ? u.title : undefined,
@@ -2367,10 +576,14 @@ export default function App() {
           })));
           setLoadingScenarios(false);
         })
-        .catch((err) => { setScenariosError(String(err)); setLoadingScenarios(false); });
+        .catch((err: ScenarioListError) => {
+          if (scenariosSeq.current !== mine) return;
+          setScenariosError(err);
+          setLoadingScenarios(false);
+        });
     }
-    // `lang` : le catalogue intégré est rendu par le serveur dans la langue de l'interface.
-  }, [activeTab, lang]);
+    // `lang` : les chiffres de l'onglet Stats sont gardés par langue (lib/keptFor.ts).
+  }, [activeTab, lang, t]);
 
   // Deduplicate to ONE entry per document (keep the highest-scoring chunk per doc).
   // The backend returns one row per chunk; multiple chunks from the same document
@@ -2397,12 +610,14 @@ export default function App() {
       // "relevance" (défaut) = MÊME ordre de pertinence que le backend : rerank
       // Cohere quand présent (sous-ensemble pertinent), sinon cosinus. On TIERE
       // (rerankés d'abord) pour ne pas mélanger deux échelles de score distinctes.
-      const aHas = a.rerankScore != null, bHas = b.rerankScore != null;
+      // Le cross-encoder éteint, le serveur n'ordonne plus sur le rerank
+      // (scenario_store.relevance_order_sql) : la liste non plus.
+      const aHas = crossEncoderOn && a.rerankScore != null, bHas = crossEncoderOn && b.rerankScore != null;
       if (aHas !== bHas) return aHas ? -1 : 1;
       if (aHas && bHas && a.rerankScore !== b.rerankScore) return (b.rerankScore as number) - (a.rerankScore as number);
       return (b.semanticScore ?? 0) - (a.semanticScore ?? 0);
     });
-  }, [results, sortBy]);
+  }, [results, sortBy, crossEncoderOn]);
 
   const uniqueDocCount = dedupedResults.length;
 
@@ -2416,15 +631,9 @@ export default function App() {
   async function loadDocumentDetail(result: SearchResult) {
     setSelectedResult(result);
     setSelectedDocument(null);
-    setEvidenceSummary(null);
     setDetailLoading(true);
     try {
-      const [detail, summary] = await Promise.all([
-        fetchDocumentDetail(result.documentId),
-        fetchEvidenceSummary(result.documentId).catch(() => null),
-      ]);
-      setSelectedDocument(detail);
-      setEvidenceSummary(summary);
+      setSelectedDocument(await fetchDocumentDetail(result.documentId));
     } catch (err) {
       console.error(err);
     } finally {
@@ -2465,20 +674,31 @@ export default function App() {
     setFacetPreviewLoading(true);
     const handle = setTimeout(() => {
       // Les bornes d'années aussi : la recherche les applique à la même correspondance.
-      previewSearchFacets(sub, combinator, { projectContext, ...yearBoundsFilter(yearRange, filterOptions?.year) })
+      previewSearchFacets(sub, combinator, { ...SEARCH_FILTERS, ...yearBoundsFilter(yearRange, filterOptions?.year) })
         .then((res) => { if (!cancelled) setFacetPreview(res); })
         .catch(() => { if (!cancelled) setFacetPreview(null); })
         .finally(() => { if (!cancelled) setFacetPreviewLoading(false); });
     }, 700);
     return () => { cancelled = true; clearTimeout(handle); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, extraQueries, combinator, mode, projectContext, yearRange, filterOptions]);
+  }, [query, extraQueries, combinator, yearRange, filterOptions]);
+
+  // A replayed search runs on the render that holds its query (handleReplaySearch).
+  useEffect(() => {
+    if (replayNonce > 0) void handleSearch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replayNonce]);
 
   async function handleSearch() {
     if (!query.trim()) return;
+    // Re-entry: the start of the previous search is still pending, one scenario for one
+    // query. A correction proposed to it, still unanswered, is the exception: a new search
+    // is how one leaves it, as before.
+    if (startingSearchRef.current !== null && !proposalChoiceRef.current) return;
     // Une correction proposée à la recherche précédente n'attend plus de réponse.
     proposalChoiceRef.current?.("superseded");
     const mySearch = ++activeSearchRef.current;   // supersède toute recherche précédente
+    startingSearchRef.current = mySearch;
     setLoading(true);
     setError(null);
     setSearchUnranked(null);      // l'avertissement décrit le corpus précédent
@@ -2489,7 +709,6 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
-    setEvidenceSummary(null);
     try {
       // Mode booléen : on traduit d'abord la requête en langage naturel en une
       // requête booléenne. C'est CETTE requête qui définit le corpus, donc on la
@@ -2499,34 +718,33 @@ export default function App() {
       // utilisée est celle saisie, ou la correction proposée si l'utilisateur l'accepte.
       let usedQuery = query.trim();
       let strategy: SearchStrategy | null = null;
-      if (mode === "boolean") {
-        setSearchPhase('translating');
-        setTranslatingQuery(true);
-        try {
-          strategy = await fetchSearchStrategy(usedQuery);
-          setBooleanStrategy(strategy);
-        } catch (e) {
-          console.warn("Boolean translation failed, using raw query:", e);
-          setBooleanStrategy(null);
-        } finally {
-          setTranslatingQuery(false);
-        }
-        // Une erreur réelle dans la requête : une correction PROPOSÉE, et la recherche
-        // attend le choix. Jamais de réécriture silencieuse.
-        if (strategy?.proposed_query) {
-          const choice = await askAboutProposal(strategy);
-          if (choice === "superseded" || activeSearchRef.current !== mySearch) return;
-          if (choice === "accept") {
-            strategy = acceptProposal(strategy);
-            usedQuery = strategy.general;
-            setQuery(usedQuery);
-          } else {
-            strategy = keepEnteredQuery(strategy);
-          }
-          setBooleanStrategy(strategy);
-        }
-      } else {
+      // The scoring question of this very text, asked now when it was not asked on leaving
+      // the field, while the strategy is translated: it travels with the scenario.
+      const launchQuestion = questionForLaunch(searchQuestionText(usedQuery, extraQueries, combinator));
+      setSearchPhase('translating');
+      setTranslatingQuery(true);
+      try {
+        strategy = await fetchSearchStrategy(usedQuery);
+        setBooleanStrategy(strategy);
+      } catch (e) {
+        console.warn("Boolean translation failed, using raw query:", e);
         setBooleanStrategy(null);
+      } finally {
+        setTranslatingQuery(false);
+      }
+      // Une erreur réelle dans la requête : une correction PROPOSÉE, et la recherche
+      // attend le choix. Jamais de réécriture silencieuse.
+      if (strategy?.proposed_query) {
+        const choice = await askAboutProposal(strategy);
+        if (choice === "superseded" || activeSearchRef.current !== mySearch) return;
+        if (choice === "accept") {
+          strategy = acceptProposal(strategy);
+          usedQuery = strategy.general;
+          setQuery(usedQuery);
+        } else {
+          strategy = keepEnteredQuery(strategy);
+        }
+        setBooleanStrategy(strategy);
       }
       setSearchPhase('searching');
       // ── LA recherche CONSTRUIT le corpus, puis l'affiche ─────────────────────
@@ -2534,23 +752,22 @@ export default function App() {
       // helper booléen). On crée le scénario, on construit le corpus (requête
       // booléenne sur base locale ∪ sources live, toujours exhaustive), puis on lit le
       // corpus et on l'affiche. Plus de "preview" divergente.
+      const launched = await launchQuestion;
+      if (activeSearchRef.current !== mySearch) return;
       const _sub = buildSubQueries(usedQuery);
       const newScenario = await createUserScenario({
         // Nom par défaut = l'expression COMPLÈTE (facettes + ET/OU), pas seulement
-        // la requête principale.
-        name: scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : usedQuery),
+        // la requête principale, chaque facette raccourcie pour qu'elles se lisent toutes.
+        name: compactQueryText({ query: usedQuery, sub_queries: _sub, combinator }),
         query: usedQuery,
-        mode,
-        filters: { projectContext, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
+        mode: "boolean",
+        filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
         result_count: 0,
         pinned: false,
         search_strategy: strategy ?? undefined,
         // La question LUE à l'écran part avec le scénario : ce sur quoi les scores
         // jugeront est ce que l'utilisateur a vu, et a pu réécrire, avant de chercher.
-        ...(mode === "boolean" && scoringQuestion
-            ? { scoring_question: scoringQuestion,
-                scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
-            : {}),
+        ...(launched ? { scoring_question: launched.question, scoring_question_by: launched.by } : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
       });
       const sid = newScenario.id;
@@ -2559,6 +776,8 @@ export default function App() {
       // renvoyé tel quel à la création, filtres compris, et serait sinon relancé sans lui.
       // Pas de plafond envoyé : le serveur applique le sien.
       await populateUserScenario(sid, { includeLive, excludePreprints });
+      // The scenario exists and its build has started: a new search may now supersede it.
+      if (startingSearchRef.current === mySearch) startingSearchRef.current = null;
       // ── CONSTRUCTION COMPLÈTE PUIS AFFICHAGE ─────────────────────────────────
       // On construit tout le corpus (base locale ∪ sources en direct), on le score,
       // puis on l'affiche EN UNE FOIS. `renderCorpus` lit le corpus FINAL ; il
@@ -2589,10 +808,9 @@ export default function App() {
         setSearchFulltextDocs(corpus.docs_with_fulltext ?? null);
         setSearchAbstractDocs(corpus.docs_abstract_only ?? null);
         // Le score sémantique (cosinus) est calculé pour tous les documents → on
-        // l'affiche. L'ordre "Pertinence" l'affine via le rerank Cohere sur le
-        // sous-ensemble pertinent.
+        // l'affiche. Son infobulle ne parle du rerank que s'il est allumé
+        // (searchScoreTooltip).
         setSearchScoreType('semantic');
-        setSearchScoreLabel('Score sémantique (cosinus) · l\'ordre « Pertinence » est affiné par le rerank Cohere sur le sous-ensemble pertinent');
         lastTotal = corpus.total;
         const first = corpusResults[0] ?? null;
         if (first && !firstDetailLoaded) {
@@ -2630,10 +848,12 @@ export default function App() {
         if (activeSearchRef.current !== mySearch) return;   // une recherche plus récente a démarré → on abandonne
         let status = 'pending';
         let phase: 'local' | 'federation' | 'scoring' | 'done' | null = null;
+        let scoring: UnrankedScoring | null = null;
         try {
           const st = await fetchUserScenarioPopulateStatus(sid);
           status = st.status;
           phase = st.phase ?? null;
+          scoring = st.scoring ?? null;
           if (st.sources) setSearchSourceProgress(st.sources);
           if (st.cached_sources?.length) setSearchCachedSources(st.cached_sources);
           readErrors = 0;
@@ -2658,7 +878,9 @@ export default function App() {
         // Corpus construit mais non classé : on SORT de la boucle comme pour 'done'
         // et on affiche les articles, avec l'avertissement. Les jeter derrière un
         // message d'échec serait faux : ils sont en base et lisibles.
-        if (status === 'unranked') { reachedDone = true; setSearchUnranked(t("search.corpusUnranked")); break; }
+        // La cause est celle que le serveur nomme (plafond du jour, pause, clé absente, rien
+        // à noter), jamais une supposition.
+        if (status === 'unranked') { reachedDone = true; setSearchUnranked(unrankedWarning(scoring, t, lang)); break; }
         if (status === 'error') throw new Error(t("search.corpusBuildFailed"));
         // `not_started` : le serveur ne connaît pas (ou plus) ce travail. Après un
         // redémarrage, il est relancé et repasse « en cours » ; s'il ne l'est pas en deux
@@ -2680,19 +902,23 @@ export default function App() {
       // Le rerank est attendu 80 s au plus avant l'affichage. S'il tourne encore, la liste
       // s'affiche quand même, le DIT, et le suivi continue : l'ordre affiné est proposé
       // quand il est prêt (followRerank), au lieu d'un abandon silencieux.
+      // Le cross-encoder éteint, rien à attendre : le serveur répondrait `skipped` d'emblée,
+      // et la requête de plus laissait l'étape du scoring décochée le temps de son aller-retour.
+      const refines = waitsForRefinedRanking(crossEncoderOnRef.current);
       let rerankStill = false;
-      if (reachedDone) {
+      if (reachedDone && refines) {
         setSearchFinalizing(true);
-        for (let j = 0; j < 40; j++) {
-          let rerank: string = 'done';
-          try {
-            const st = await fetchUserScenarioPopulateStatus(sid);
-            rerank = st.rerank_status ?? 'done';
-          } catch { rerank = 'done'; }
-          rerankStill = rerank === 'running';
-          if (!rerankStill) break;
-          await new Promise((r) => setTimeout(r, 2000));
-        }
+        // Read every 2 s (`pollJob`) for RERANK_WAIT_MS at most: still running then, the
+        // list shows and `followRerank` takes over. Contact lost: the list shows as well.
+        const wait = pollJob({
+          intervalMs: 2000, firstDelayMs: 0,
+          read: () => fetchUserScenarioPopulateStatus(sid),
+          running: (st) => st.rerank_status === 'running',
+        });
+        const cap = setTimeout(() => wait.cancel(), RERANK_WAIT_MS);
+        const out = await wait.promise;
+        clearTimeout(cap);
+        rerankStill = out.kind === "cancelled";
         setSearchFinalizing(false);
       }
       if (stopped) {
@@ -2711,25 +937,29 @@ export default function App() {
           await renderCorpus(); // une erreur ici remonte au catch externe (message lisible)
         }
       }
-      if (rerankStill && activeSearchRef.current === mySearch) followRerank(sid, mySearch);
+      if (refines && rerankStill && activeSearchRef.current === mySearch) followRerank(sid, mySearch);
       const corpus = { total: lastTotal };
       // Mettre à jour les listes locales (scénario désormais construit).
       // Identité d'une recherche = expression COMPLÈTE (facettes + ET/OU) + mode :
       // « A » et « (A) AND (B) » ne se remplacent pas l'une l'autre dans la liste.
-      const _newKey = newScenario.combined_query ?? newScenario.query;
+      const _newKey = scenarioQueryText(newScenario);
+      // A copy, its original or a search with decisions is not the search run again: it stays
+      // on the list, as the server keeps it (`isKeptApart`).
+      const _keptApart = new Set(userScenarios
+        .filter(s => s.id !== newScenario.id && isKeptApart(s, userScenarios)).map(s => s.id));
       setUserScenarios(prev => {
-        const filtered = prev.filter(s => !((s.combined_query ?? s.query) === _newKey && s.mode === newScenario.mode && !s.pinned));
+        const filtered = prev.filter(s => _keptApart.has(s.id)
+          || !(scenarioQueryText(s) === _newKey && s.mode === newScenario.mode && !s.pinned));
         return [{ ...newScenario, result_count: corpus.total, articleCount: corpus.total }, ...filtered].slice(0, 50);
       });
       setSavedSearches(prev => {
-        const filtered = prev.filter(s => !(
+        const filtered = prev.filter(s => _keptApart.has(s.id) || !(
           (s.subQueries && s.subQueries.length >= 2 ? combinedQueryText(s.subQueries, s.combinator ?? "union") : s.query) === _newKey
-          && s.mode === mode && !s.pinned));
+          && s.mode === "boolean" && !s.pinned));
         return [{
           id: sid,
           query: newScenario.query,
-          mode: newScenario.mode as SearchMode,
-          projectContext: (newScenario.filters?.projectContext ?? projectContext) as ProjectContext,
+          mode: newScenario.mode,
           timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
           resultCount: corpus.total,
           name: undefined,
@@ -2741,10 +971,11 @@ export default function App() {
       });
     } catch (err) {
       if (activeSearchRef.current === mySearch) {
-        setError(err instanceof Error ? err.message : t("common.unknownError"));
+        setError(errorText(err));
         setResults([]);
       }
     } finally {
+      if (startingSearchRef.current === mySearch) startingSearchRef.current = null;
       // Ne réinitialiser l'UI QUE si cette recherche est toujours l'active : une
       // recherche périmée ne doit pas remettre à zéro l'état de la nouvelle.
       if (activeSearchRef.current === mySearch) {
@@ -2764,108 +995,111 @@ export default function App() {
   }
 
   function _pollPipelineStatus(scenarioId: string) {
-    // Polling de statut d'un pipeline en cours. Nettoyer un poll précédent pour ce
-    // scénario AVANT d'en assigner un nouveau, sinon l'ancien setInterval fuit
-    // (orphelin) et double les requêtes/setState. Partagé entre le lancement depuis
-    // cette session et les pipelines déjà en cours au chargement de la liste (sinon,
-    // après un rechargement de page, la carte affichait un article_count provisoire
-    // sans dire qu'un pipeline tournait).
-    if (pipelinePollRef.current[scenarioId]) {
-      clearInterval(pipelinePollRef.current[scenarioId]);
-    }
-    const pollInterval = setInterval(() => {
-      fetchUserScenarioPipelineStatus(scenarioId)
-        .then(status => {
-          setPipelineStatuses(prev => ({ ...prev, [scenarioId]: status }));
-          if (status.overall_status === 'done' || status.overall_status === 'error' || status.overall_status === 'not_started') {
-            clearInterval(pollInterval);
-            delete pipelinePollRef.current[scenarioId];
-            // Rafraîchir la liste des scénarios pour mettre à jour article_count
-            fetchUserScenarios().then(data => {
-              setUserScenarios(data);
-              setSavedSearches(data.map(u => ({
-                id: u.id, query: u.query, mode: u.mode as SearchMode,
-                projectContext: (u.filters?.projectContext ?? 'literev') as ProjectContext,
-                timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
-                // Afficher article_count (corpus réel) si disponible, sinon result_count (snapshot recherche)
-                resultCount: u.articleCount > 0 ? u.articleCount : (u.resultCount ?? u.result_count ?? 0),
-                name: u.title !== u.query ? u.title : undefined,
-                pinned: u.pinned,
-                subQueries: u.sub_queries ?? null,
-                combinator: u.combinator ?? null,
-                excludePreprints: u.filters?.exclude_preprints === true,
-              })));
-            }).catch(console.warn);
-          }
-        })
-        .catch(console.warn);
-    }, 5000);
-    pipelinePollRef.current[scenarioId] = pollInterval;
+    // Polling de statut d'un pipeline en cours. Arrêter un poll précédent pour ce
+    // scénario AVANT d'en assigner un nouveau, sinon l'ancien continue (orphelin) et
+    // double les requêtes/setState. Partagé entre le lancement depuis cette session et
+    // les pipelines déjà en cours au chargement de la liste (sinon, après un rechargement
+    // de page, la carte affichait un article_count provisoire sans dire qu'un pipeline
+    // tournait). The rules of every poll (`pollJob`): every 5 s, every 15 s after five
+    // minutes. It never gives up while the pipeline runs, as before: a read failing while
+    // the API restarts for a deploy would otherwise leave the card on its last step.
+    pipelinePollRef.current[scenarioId]?.cancel();
+    const job = pollJob({
+      intervalMs: PIPELINE_POLL_MS,
+      maxErrors: Infinity,
+      read: () => fetchUserScenarioPipelineStatus(scenarioId),
+      running: (status) => !(status.overall_status === 'done' || status.overall_status === 'error'
+                             || status.overall_status === 'not_started'),
+      onStatus: (status) => setPipelineStatuses(prev => ({ ...prev, [scenarioId]: status })),
+    });
+    pipelinePollRef.current[scenarioId] = job;
+    void job.promise.then((out) => {
+      if (pipelinePollRef.current[scenarioId] === job) delete pipelinePollRef.current[scenarioId];
+      if (out.kind !== "done") return;
+      // Rafraîchir la liste des scénarios pour mettre à jour article_count
+      fetchUserScenarios().then(data => {
+        setUserScenarios(data);
+        setSavedSearches(data.map(u => ({
+          id: u.id, query: u.query, mode: u.mode,
+          timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
+          // Afficher article_count (corpus réel) si disponible, sinon result_count (snapshot recherche)
+          resultCount: u.articleCount > 0 ? u.articleCount : (u.resultCount ?? u.result_count ?? 0),
+          name: u.title !== u.query ? u.title : undefined,
+          pinned: u.pinned,
+          subQueries: u.sub_queries ?? null,
+          combinator: u.combinator ?? null,
+          excludePreprints: u.filters?.exclude_preprints === true,
+        })));
+      }).catch(console.warn);
+    });
   }
 
-  function _launchPipelineForScenario(scenarioId: string) {
+  function _launchPipelineForScenario(scenarioId: string): Promise<void> {
     // Déclencher le pipeline complet dès qu'un scénario est épinglé. Pas de plafond
     // explicite : le serveur applique LIVE_MAX_PER_SOURCE (2000 par défaut), le MÊME
     // que le populate lancé depuis l'API - 500 ici donnait un corpus différent pour
     // la même requête selon le point d'entrée. Un corpus qui reste à construire
     // (recherche multi-facettes) l'est par une recherche exhaustive, comme toute recherche.
-    startUserScenarioPipeline(scenarioId)
-      .then(() => _pollPipelineStatus(scenarioId))
-      .catch(err => console.warn('Pipeline launch failed:', err));
+    // The promise is the caller's: a refused launch is said where it was clicked, instead
+    // of going to the console while the button came back as if it had started.
+    return startUserScenarioPipeline(scenarioId).then(() => _pollPipelineStatus(scenarioId));
   }
 
-  function handleSaveAsScenario() {
+  // Saving a search as a scenario answers in its dialog: the dialog closed at once and a
+  // refused save went to the console.
+  const saveAction = useAction(() => saveAsScenario());
+  const closeSaveDialog = () => { setShowSaveDialog(false); setSaveSearchName(""); saveAction.clear(); };
+  // Escape closes the two dialogs of the page, the way their close and Cancel buttons do.
+  useEscape(showDemo, () => setShowDemo(false));
+  useEscape(showSaveDialog, closeSaveDialog);
+
+  async function saveAsScenario() {
     if (!query.trim()) return;
     const _sub = buildSubQueries();
-    // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes.
-    const name = saveSearchName.trim() || scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : query);
+    // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes,
+    // chaque facette raccourcie pour qu'elles se lisent toutes.
+    const name = saveSearchName.trim() || compactQueryText({ query, sub_queries: _sub, combinator });
     // Chercher si une entrée non-épinglée existe déjà pour cette requête. Les
     // recherches multi-sous-requêtes créent toujours une entrée neuve (pas de dédup
     // par query/mode : la même requête principale peut porter des sous-requêtes/un
     // combinateur différents).
-    const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === mode && !s.pinned);
+    const existing = _sub ? undefined
+      : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned && !s.duplicated_from);
+    const launched = existing ? null : await questionForLaunch(searchQuestionText(query, extraQueries, combinator));
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
-      patchUserScenario(existing.id, { name, pinned: true })
-        .then(updated => {
-          setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
-          setSavedSearches(prev => prev.map(s => s.id === updated.id ? { ...s, name, pinned: true } : s));
-          _launchPipelineForScenario(updated.id);
-        })
-        .catch(err => console.warn('Patch user_scenario failed:', err));
+      const updated = await patchUserScenario(existing.id, { name, pinned: true });
+      setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+      setSavedSearches(prev => prev.map(s => s.id === updated.id ? { ...s, name, pinned: true } : s));
+      await _launchPipelineForScenario(updated.id);
     } else {
       // Créer un nouveau scénario épinglé + lancer pipeline
-      createUserScenario({
+      const newScenario = await createUserScenario({
         name,
         query: query.trim(),
-        mode,
-        filters: { projectContext, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
+        mode: "boolean",
+        filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
         result_count: searchTotalMatching ?? results.length,
         pinned: true,
-        search_strategy: (mode === "boolean" ? booleanStrategy : null) ?? undefined,
-        ...(mode === "boolean" && scoringQuestion
-            ? { scoring_question: scoringQuestion,
-                scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
-            : {}),
+        search_strategy: booleanStrategy ?? undefined,
+        ...(launched ? { scoring_question: launched.question, scoring_question_by: launched.by } : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
-      }).then(newScenario => {
-        setUserScenarios(prev => [newScenario, ...prev]);
-        setSavedSearches(prev => [{
-          id: newScenario.id,
-          query: newScenario.query,
-          mode: newScenario.mode as SearchMode,
-          projectContext: (newScenario.filters?.projectContext ?? projectContext) as ProjectContext,
-          timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
-          // result_count = snapshot de la recherche (sera remplacé par article_count après pipeline)
-          resultCount: newScenario.result_count ?? results.length,
-          name,
-          pinned: true,
-          subQueries: newScenario.sub_queries ?? null,
-          combinator: newScenario.combinator ?? null,
-          excludePreprints: newScenario.filters?.exclude_preprints === true,
-        }, ...prev]);
-        _launchPipelineForScenario(newScenario.id);
-      }).catch(err => console.warn('Create user_scenario failed:', err));
+      });
+      setUserScenarios(prev => [newScenario, ...prev]);
+      setSavedSearches(prev => [{
+        id: newScenario.id,
+        query: newScenario.query,
+        mode: newScenario.mode,
+        timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
+        // result_count = snapshot de la recherche (sera remplacé par article_count après pipeline)
+        resultCount: newScenario.result_count ?? results.length,
+        name,
+        pinned: true,
+        subQueries: newScenario.sub_queries ?? null,
+        combinator: newScenario.combinator ?? null,
+        excludePreprints: newScenario.filters?.exclude_preprints === true,
+      }, ...prev]);
+      await _launchPipelineForScenario(newScenario.id);
     }
     setShowSaveDialog(false);
     setSaveSearchName("");
@@ -2881,51 +1115,61 @@ export default function App() {
       ? sub.slice(1).map((q) => ({ kind: q.kind, text: q.text, ...(q.op ? { op: q.op } : {}) }))
       : []);
     setCombinator(sub ? (s.combinator ?? "union") : "union");
-    // Recherche unifiée : toujours en mode booléen (traduction automatique si besoin).
-    setMode("boolean");
     // Les mêmes bornes d'années, lues dans les filtres du scénario.
     setYearRange(yearRangeOf(userScenarios.find((u) => u.id === s.id)?.filters, filterOptions?.year));
-    setProjectContext(s.projectContext);
     // La même recherche : avec ou sans préprints, comme elle a été faite.
     setExcludePreprints(!!s.excludePreprints);
     setActiveTab("search");
-    // Déclencher la recherche après mise à jour du state
-    setTimeout(() => {
-      const btn = document.getElementById("search-btn");
-      if (btn) btn.click();
-    }, 100);
+    // The search runs once the state above is the screen's: through the state, on the next
+    // render, instead of a click on the button found in the page 100 ms later (missed when
+    // the tab took longer to draw, and run on whatever the page held then).
+    setReplayNonce((n) => n + 1);
   }
 
-  function handleDeleteSavedSearch(id: string) {
-    deleteUserScenario(id)
-      .then(() => {
-        setUserScenarios(prev => prev.filter(s => s.id !== id));
-        setSavedSearches(prev => prev.filter(s => s.id !== id));
-      })
-      .catch(err => console.warn('Delete user_scenario failed:', err));
+  async function handleDeleteSavedSearch(id: string) {
+    await deleteUserScenario(id);
+    setUserScenarios(prev => prev.filter(s => s.id !== id));
+    setSavedSearches(prev => prev.filter(s => s.id !== id));
   }
 
-  function handleTogglePin(id: string) {
+  async function handleTogglePin(id: string) {
     const current = userScenarios.find(s => s.id === id);
     if (!current) return;
-    patchUserScenario(id, { pinned: !current.pinned })
-      .then(updated => {
-        setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
-        setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, pinned: !s.pinned } : s));
-      })
-      .catch(err => console.warn('Toggle pin user_scenario failed:', err));
+    const updated = await patchUserScenario(id, { pinned: !current.pinned });
+    setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+    setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, pinned: !s.pinned } : s));
+  }
+
+  async function handleRenameScenario(id: string, name: string): Promise<UserScenario> {
+    const updated = await patchUserScenario(id, { name });
+    setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+    setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, name: updated.title } : s));
+    return updated;
+  }
+
+  async function handleDuplicateScenario(
+    id: string, choice: { name: string; copyDecisions: boolean },
+  ): Promise<UserScenario> {
+    const copy = await duplicateUserScenario(id, choice);
+    setUserScenarios(prev => [copy, ...prev]);
+    setSavedSearches(prev => [{
+      id: copy.id,
+      query: copy.query,
+      mode: copy.mode,
+      timestamp: copy.created_at ? new Date(copy.created_at).getTime() : Date.now(),
+      resultCount: copy.articleCount,
+      name: copy.title,
+      pinned: copy.pinned,
+      subQueries: copy.sub_queries ?? null,
+      combinator: copy.combinator ?? null,
+      excludePreprints: copy.filters?.exclude_preprints === true,
+    }, ...prev]);
+    return copy;
   }
 
   async function handlePopulateUserScenario(id: string) {
     // Lancer le pipeline complet (PubMed + PICO + metadata + fulltext + clustering)
-    setPopulatingId(id);
-    try {
-      _launchPipelineForScenario(id);
-    } catch (err) {
-      console.warn('Pipeline launch failed:', err);
-    } finally {
-      setPopulatingId(null);
-    }
+    await _launchPipelineForScenario(id);
   }
 
   function handleReset() {
@@ -2934,7 +1178,6 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
-    setEvidenceSummary(null);
     const b = yearSliderBounds(filterOptions?.year);
     setYearRange([b.min, b.max]);
   }
@@ -2974,9 +1217,43 @@ export default function App() {
   const tabs: Array<{ id: AppTab; label: string; icon: React.ReactNode }> = [
     { id: "search", label: t("nav.search"), icon: <BookOpen size={14} /> },
     { id: "scenarios", label: t("nav.scenarios"), icon: <Activity size={14} /> },
-    { id: "terrain", label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> },
+    ...(terrainShown
+      ? [{ id: "terrain" as const, label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> }]
+      : []),
     { id: "stats", label: t("nav.stats"), icon: <BarChart2 size={14} /> },
+    ...(forecastPreview
+      ? [{ id: "forecast" as const, label: t("nav.forecast"), icon: <TrendingUp size={14} /> }]
+      : []),
   ];
+
+  if (inviteToken) {
+    return <InvitePage token={inviteToken} hasKey={apiKeySet && !accessRefused} />;
+  }
+
+  if (!apiKeySet || accessRefused) {
+    return (
+      <AccessKeyScreen
+        refused={accessRefused}
+        onSubmit={(key, remember) => {
+          setApiKey(key, remember);
+          // A fresh start with the key: every page loads again, nothing kept from the refusal.
+          globalThis.location?.reload();
+        }}
+      />
+    );
+  }
+
+  // #ops opens for any key: the server lists only the forecasts this key owns or was invited
+  // to (api/forecast_sharing.py), and says when there is none.
+  if (opsTarget) {
+    return (
+      <ErrorBoundary resetKey="ops" label="nav.forecast">
+        <Suspense fallback={<div className="p-6 text-sm text-forest-400">{t("forecast.loading")}</div>}>
+          <OperationsPage forecastId={opsTarget.id} />
+        </Suspense>
+      </ErrorBoundary>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[image:var(--app-shell)] text-white">
@@ -2990,7 +1267,8 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-6">
+            {/* Wraps at phone width: in one row the toolbar ran 150 px past a 390 px screen. */}
+            <div className="flex min-w-0 flex-wrap items-center gap-3 sm:gap-6">
               {/* The demo video (docs/demo-video.md), served under /demo/ by the build. */}
               <button
                 type="button"
@@ -3000,12 +1278,14 @@ export default function App() {
                 <PlayCircle size={14} />
                 {t("header.demoVideo")}
               </button>
-              <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-0.5 text-xs" title={t("header.languageLabel")}>
+              <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-0.5 text-xs" title={t("header.languageLabel")}
+                role="group" aria-label={t("header.languageLabel")}>
                 {(["fr", "en"] as const).map((l) => (
                   <button
                     key={l}
                     type="button"
                     onClick={() => setLang(l)}
+                    aria-pressed={lang === l}
                     className={`rounded-lg px-2 py-1 font-semibold transition ${
                       lang === l ? "bg-pill text-onpill" : "text-white/50 hover:text-white"
                     }`}
@@ -3015,19 +1295,7 @@ export default function App() {
                 ))}
               </div>
               <ThemeSwitch />
-              <button
-                type="button"
-                onClick={handleManageApiKey}
-                title={apiKeySet ? t("header.adminKeyActiveTooltip") : t("header.adminKeySetTooltip")}
-                className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                  apiKeySet
-                    ? "border-brand-500/40 bg-brand-700/30 text-brand-200 hover:bg-brand-700/50"
-                    : "border-white/10 bg-white/5 text-white/50 hover:text-white hover:bg-white/10"
-                }`}
-              >
-                {apiKeySet ? <KeyRound size={13} /> : <Lock size={13} />}
-                {apiKeySet ? t("header.adminKeyActive") : t("header.readOnly")}
-              </button>
+              <AccessKeyButton onRemove={handleRemoveApiKey} />
               <img src="/logo.jpg" alt="LiteRev arbre" className="h-20 w-20 rounded-2xl object-cover shadow-xl opacity-90" />
             </div>
           </div>
@@ -3040,8 +1308,8 @@ export default function App() {
                   <RotateCcw size={12} className="animate-spin text-amber-300 shrink-0" />
                   <span className="font-medium">{a.kind === "pipeline" ? t("activity.pipelineRunning") : t("activity.searchRunning")}</span>
                   <span className="truncate max-w-[28rem] text-white/80">«{a.query}»</span>
-                  {a.step && <span className="text-white/45">· {t("activity.step")} {a.step}</span>}
-                  <span className="text-white/45">· {t("activity.provisional")}</span>
+                  {a.step && <span className="text-muted">· {t("activity.step")} {a.step}</span>}
+                  <span className="text-muted">· {t("activity.provisional")}</span>
                   <button type="button" onClick={() => openActivity(a)} className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10">
                     {a.scenario_id === currentSearchSid ? t("activity.viewResults") : t("activity.openScenario")}
                   </button>
@@ -3055,17 +1323,24 @@ export default function App() {
                   <button type="button" onClick={() => openActivity(a)} className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10">
                     {a.scenario_id === currentSearchSid ? t("activity.viewResults") : t("activity.openScenario")}
                   </button>
-                  <button type="button" onClick={() => setFinishedActivity((prev) => prev.filter((x) => x.scenario_id !== a.scenario_id))} className="text-white/40 hover:text-white/80" aria-label="close">×</button>
+                  <button type="button" onClick={() => setFinishedActivity((prev) => prev.filter((x) => x.scenario_id !== a.scenario_id))} className="text-muted hover:text-white/80" aria-label={t("a11y.dismiss")}>×</button>
                 </div>
               ))}
             </div>
           )}
 
-          <div className="mt-6 flex gap-1 rounded-2xl border border-white/10 bg-forest-900/60 p-1 w-fit">
+          {/* The pages, as tabs: a screen reader hears which one is open, the arrow keys move
+              along them, and the bar wraps at phone width instead of running off the screen. */}
+          <div role="tablist" aria-label={t("a11y.mainTabs")}
+            className="mt-6 flex max-w-full flex-wrap gap-1 rounded-2xl border border-white/10 bg-forest-900/60 p-1 w-fit">
             {tabs.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                onKeyDown={moveFocusAmongTabs}
                 onClick={() => setActiveTab(tab.id)}
                   className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm transition ${
                   activeTab === tab.id
@@ -3086,19 +1361,16 @@ export default function App() {
       <AdminMonitor />
 
       {showDemo && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t("header.demoVideoTitleShort")}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
-          onClick={() => setShowDemo(false)}
-        >
+        <Backdrop onClose={() => setShowDemo(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="demo-dialog-title"
             className="w-full max-w-5xl rounded-2xl border border-white/10 bg-forest-950 p-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center justify-between gap-4">
-              <h2 className="text-sm font-semibold text-white">
+              <h2 id="demo-dialog-title" className="text-sm font-semibold text-white">
                 {demoMinutes
                   ? t("header.demoVideoTitle").replace("{minutes}", String(demoMinutes))
                   : t("header.demoVideoTitleShort")}
@@ -3124,7 +1396,12 @@ export default function App() {
                 setDemoMinutes(Number.isFinite(seconds) && seconds > 0 ? Math.max(1, Math.round(seconds / 60)) : null);
               }}
               className="w-full rounded-xl bg-black"
-            />
+            >
+              {/* The subtitles the recording writes beside the video (docs/demo-video.md),
+                  offered in the player's menu and off by default. */}
+              <track kind="captions" src={`/demo/literev-demo-${lang}.vtt`} srcLang={lang}
+                label={t("header.demoVideoSubtitles")} />
+            </video>
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-white/50">
               <span>{t("header.demoVideoNote")}</span>
               <a
@@ -3137,24 +1414,52 @@ export default function App() {
               </a>
             </div>
           </div>
-        </div>
+        </Backdrop>
       )}
 
       <main className="mx-auto max-w-[1380px] px-6 py-8">
 
+        {/* Each page behind an error boundary of its own (audit A9-17): a view that throws
+            while rendering is replaced by a message and a retry, and the tab bar above stays
+            to leave it. There was one boundary, around the whole application, and a render
+            error anywhere left a blank screen. */}
         {activeTab === "stats" && (
-          <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={[...gesicaScenarios, ...userScenarios]} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
+          <ErrorBoundary resetKey="stats" label="nav.stats">
+            <Suspense fallback={<div className="text-sm text-forest-400">{t("stats.loading")}</div>}>
+            <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={userScenarios} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
 
-        {activeTab === "terrain" && (
-          <TerrainView />
+        {activeTab === "forecast" && forecastPreview && (
+          <ErrorBoundary resetKey="forecast" label="nav.forecast">
+            <Suspense fallback={<div className="text-sm text-forest-400">{t("forecast.loading")}</div>}>
+              <ForecastWorkspace />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {activeTab === "terrain" && terrainShown && (
+          <ErrorBoundary resetKey="terrain" label="nav.terrain">
+            <Suspense fallback={
+              <div className="flex items-center justify-center py-16 text-forest-400">
+                <RotateCcw size={18} className="mr-2 animate-spin" />
+                {t("terrain.loading")}
+              </div>
+            }>
+            <TerrainView />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {activeTab === "scenarios" && (
+          <ErrorBoundary resetKey="scenarios" label="nav.scenarios">
           <ScenariosView
-            scenarios={gesicaScenarios}
-            loading={loadingScenarios}
+            // The spinner is for the first read only: an activation of the tab, or a change of
+            // language, reads the list again behind the list on screen (audit A9-20).
+            loading={loadingScenarios && !scenariosLoaded}
+            refreshing={loadingScenarios && scenariosLoaded}
             error={scenariosError}
             savedSearches={savedSearches}
             userScenarios={userScenarios}
@@ -3162,7 +1467,6 @@ export default function App() {
             onDeleteSearch={handleDeleteSavedSearch}
             onTogglePin={handleTogglePin}
             onPopulateUserScenario={handlePopulateUserScenario}
-            populatingId={populatingId}
             pipelineStatuses={pipelineStatuses}
             openScenarioId={requestedScenarioId}
             onOpenedScenario={() => setRequestedScenarioId(null)}
@@ -3184,12 +1488,16 @@ export default function App() {
               await assignScenarioToFolder(scenarioId, folderId);
               setUserScenarios(prev => prev.map(s => s.id === scenarioId ? { ...s, folder_id: folderId } : s));
             }}
+            onRenameScenario={handleRenameScenario}
+            onDuplicateScenario={handleDuplicateScenario}
           />
+          </ErrorBoundary>
         )}
 
 
 
         {activeTab === "search" && (
+          <ErrorBoundary resetKey="search" label="nav.search">
           <div className="grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)]">
             <aside className="xl:sticky xl:top-8 xl:self-start">
               <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
@@ -3236,6 +1544,7 @@ export default function App() {
                             type="range"
                             min={minYear} max={maxYear}
                             value={yearRange[0]}
+                            aria-label={t("a11y.yearFrom")}
                             onChange={(e) => {
                               const v = Number(e.target.value);
                               if (v <= yearRange[1]) setYearRange([v, yearRange[1]]);
@@ -3247,6 +1556,7 @@ export default function App() {
                             type="range"
                             min={minYear} max={maxYear}
                             value={yearRange[1]}
+                            aria-label={t("a11y.yearTo")}
                             onChange={(e) => {
                               const v = Number(e.target.value);
                               if (v >= yearRange[0]) setYearRange([yearRange[0], v]);
@@ -3257,11 +1567,11 @@ export default function App() {
                         </div>
                       );
                     })()}
-                    <div className="flex justify-between text-[10px] text-white/30 mt-1">
+                    <div className="flex justify-between text-[10px] text-faint mt-1">
                       <span>{yearSliderBounds(filterOptions?.year).min}</span>
                       <span>{yearSliderBounds(filterOptions?.year).max}</span>
                     </div>
-                    <p className="mt-2 text-[10px] leading-snug text-white/35">{t("search.yearsHint")}</p>
+                    <p className="mt-2 text-[10px] leading-snug text-faint">{t("search.yearsHint")}</p>
                   </div>
                   )}
                 </div>
@@ -3285,20 +1595,29 @@ export default function App() {
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
+                    onBlur={() => { void askScoringQuestion(questionText); }}
                     onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder={t("search.queryPlaceholder")}
+                    aria-label={t("a11y.searchQuery")}
                     className="min-h-14 flex-1 rounded-2xl border border-white/10 bg-forest-950/80 px-4 text-white outline-none placeholder:text-forest-500 focus:border-brand-400"
                   />
                   <button
                     id="search-btn"
                     type="button"
                     onClick={handleSearch}
-                    disabled={loading}
+                    disabled={loading || searchReadOnly || searchGuest}
+                    title={searchReadOnly ? t("search.readOnlyNote") : searchGuest ? t("search.guestNote") : undefined}
                     className="min-h-14 rounded-2xl bg-brand-400 px-6 font-semibold text-forest-950 transition hover:bg-brand-300 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {loading ? t("search.searching") : t("search.searchButton")}
                   </button>
                 </div>
+                {searchReadOnly && (
+                  <p className="text-xs text-muted">{t("search.readOnlyNote")}</p>
+                )}
+                {searchGuest && !searchReadOnly && (
+                  <p className="text-xs text-muted" data-testid="guest-search-note">{t("search.guestNote")}</p>
+                )}
 
                 {/* Chip type détecté (parité avec les sous-requêtes) : auto → Booléen → Naturel */}
                 {query.trim() && (() => {
@@ -3361,7 +1680,7 @@ export default function App() {
                     className="mt-0.5 h-4 w-4 accent-brand-400 shrink-0"
                   />
                   <span>
-                    <span>{t("search.excludePreprints")}</span>
+                    {t("search.excludePreprints")}
                     <span className="block text-forest-500 mt-0.5">{t("search.excludePreprintsHint")}</span>
                   </span>
                 </label>
@@ -3369,146 +1688,16 @@ export default function App() {
                 {/* Recherche multi-sous-requêtes (avancé) : combine la requête
                     principale ci-dessus avec des sous-requêtes additionnelles, par
                     union (OU) ou intersection (ET). */}
-                <div className="mt-3">
-                  {extraQueries.length === 0 ? (
-                    <button
-                      type="button"
-                      onClick={() => setExtraQueries([{ kind: "auto", text: "" }])}
-                      className="text-xs text-brand-300 hover:text-brand-200 transition"
-                    >
-                      + {t("search.addSubQuery")}
-                    </button>
-                  ) : (
-                    <div className="rounded-2xl border border-white/10 bg-forest-950/40 p-3 space-y-2.5">
-                      <p className="text-xs text-forest-300">{t("search.combineHint")}</p>
-                      <div className="flex items-center gap-1.5 text-[11px]">
-                        <span className="text-forest-500">{t("search.combinator")}</span>
-                        {(["union", "intersection"] as const).map((c) => (
-                          <button
-                            key={c}
-                            type="button"
-                            onClick={() => setCombinator(c)}
-                            className={`rounded-full border px-2 py-0.5 transition ${
-                              combinator === c
-                                ? "border-brand-400/60 bg-brand-500/20 text-brand-300"
-                                : "border-white/10 bg-white/5 text-forest-400 hover:text-white"
-                            }`}
-                          >
-                            {c === "union" ? t("search.combinatorUnion") : t("search.combinatorIntersection")}
-                          </button>
-                        ))}
-                      </div>
-                      {extraQueries.map((sq, i) => {
-                        const eff = effectiveKind(sq);
-                        const isAuto = sq.kind !== "boolean" && sq.kind !== "natural";
-                        // Apparier par TEXTE, pas par index : les facettes vides sont filtrées
-                        // côté requête, donc extraQueries[i] ≠ facets[i+1] s'il y a un trou.
-                        const fp = facetPreview?.facets?.find((f) => f.text === sq.text.trim());
-                        return (
-                          <div key={i} className="space-y-1">
-                            <div className="flex items-center gap-2">
-                              {/* Opérateur de CETTE facette vs le résultat courant (fold gauche→droite) :
-                                  OU (union) / ET (intersection). Défaut = combinateur global ; clic = bascule. */}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExtraQueries((prev) =>
-                                    prev.map((r, j) =>
-                                      j === i
-                                        ? { ...r, op: ((r.op ?? (combinator === "intersection" ? "and" : "or")) === "and" ? "or" : "and") }
-                                        : r,
-                                    ),
-                                  )
-                                }
-                                title={t("search.combinator")}
-                                className={`shrink-0 rounded-lg border px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wide transition ${
-                                  (sq.op ?? (combinator === "intersection" ? "and" : "or")) === "and"
-                                    ? "border-gold-400/40 bg-gold-500/15 text-gold-300"
-                                    : "border-brand-400/40 bg-brand-500/15 text-brand-300"
-                                }`}
-                              >
-                                {(sq.op ?? (combinator === "intersection" ? "and" : "or")) === "and" ? t("search.interShort") : t("search.unionShort")}
-                              </button>
-                              {/* Type détecté automatiquement ; clic = auto → Booléen → Naturel → auto */}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExtraQueries((prev) =>
-                                    prev.map((r, j) =>
-                                      j === i
-                                        ? { ...r, kind: r.kind === "auto" ? "boolean" : r.kind === "boolean" ? "natural" : "auto" }
-                                        : r,
-                                    ),
-                                  )
-                                }
-                                title={t("search.subQueryKindHint")}
-                                className={`shrink-0 rounded-lg border px-2 py-1.5 text-[10px] transition ${
-                                  eff === "boolean"
-                                    ? "border-brand-400/40 bg-brand-500/15 text-brand-300"
-                                    : "border-white/10 bg-white/5 text-forest-300 hover:text-white"
-                                }`}
-                              >
-                                {eff === "boolean" ? t("search.subQueryKindBoolean") : t("search.subQueryKindNatural")}
-                                <span className="ml-1 opacity-50">{isAuto ? t("search.subQueryAuto") : "✎"}</span>
-                              </button>
-                              <input
-                                value={sq.text}
-                                onChange={(e) =>
-                                  setExtraQueries((prev) =>
-                                    prev.map((r, j) => (j === i ? { ...r, text: e.target.value } : r)),
-                                  )
-                                }
-                                onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-                                placeholder={t("search.subQueryPlaceholder")}
-                                className="min-w-0 flex-1 rounded-xl border border-white/10 bg-forest-950/80 px-3 py-2 text-sm text-white outline-none placeholder:text-forest-500 focus:border-brand-400"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExtraQueries((prev) => prev.filter((_, j) => j !== i))
-                                }
-                                title={t("search.subQueryRemove")}
-                                aria-label={t("search.subQueryRemove")}
-                                className="shrink-0 px-1 text-sm text-forest-500 hover:text-rose-300 transition"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                            {/* Traduction booléenne (si naturel) + compte lexical local */}
-                            {(eff === "natural" && fp?.boolean) || fp ? (
-                              <div className="pl-1 text-[10px] text-forest-400">
-                                {eff === "natural" && fp?.boolean && (
-                                  <span className="break-words">
-                                    <span className="opacity-60">{t("search.translatedTo")} </span>
-                                    <code className="font-mono text-brand-300/80">{fp.boolean}</code>
-                                    {fp ? "  ·  " : ""}
-                                  </span>
-                                )}
-                                {fp && <span className="opacity-70">{fp.count} {t("search.matchesInLibrary")}</span>}
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExtraQueries((prev) => [...prev, { kind: "auto", text: "" }])
-                        }
-                        className="text-xs text-brand-300 hover:text-brand-200 transition"
-                      >
-                        + {t("search.addSubQuery")}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <SubQueriesPanel
+                  extraQueries={extraQueries} setExtraQueries={setExtraQueries} combinator={combinator}
+                  setCombinator={setCombinator} facetPreview={facetPreview} handleSearch={handleSearch} />
 
                 {/* Répartition lexicale : compte par facette + total union/intersection */}
                 {facetPreview && facetPreview.facets.length > 0 && (
                   <div className="mt-3 rounded-2xl border border-brand-400/20 bg-brand-400/5 p-3 text-xs">
                     <div className="flex items-center gap-2 text-brand-300/80">
                       <span>{t("search.facetBreakdown")}</span>
-                      {facetPreviewLoading && <span className="text-white/40">{t("search.translating")}</span>}
+                      {facetPreviewLoading && <span className="text-muted">{t("search.translating")}</span>}
                     </div>
                     <div className="mt-1.5 space-y-0.5 text-forest-300">
                       {facetPreview.facets.map((f, idx) => (
@@ -3548,17 +1737,17 @@ export default function App() {
                     et non après coup dans les notes PRISMA, qu'il faut dire qu'OpenAlex
                     recevra la requête en neuf morceaux et que DOAJ n'en prendra qu'une
                     forme réduite. Affiché seulement quand une base doit l'adapter. */}
-                {mode === "boolean" && sourcePlan && (sourcePlan.body.length > 0
+                {sourcePlan && (sourcePlan.body.length > 0
                   || Object.keys(sourcePlan.parts).length > 0
                   || sourcePlan.reduced.length > 0) && (
                   <SourcePlanPanel plan={sourcePlan} className="mt-3" />
                 )}
 
-                {mode === "boolean" && (translatingQuery || booleanStrategy?.general) && (
+                {(translatingQuery || booleanStrategy?.general) && (
                   <div className="mt-3 rounded-2xl border border-brand-400/20 bg-brand-400/5 p-3">
                     <div className="flex items-center gap-2 text-xs text-brand-300/80">
                       <span>{t("search.booleanQuery")}</span>
-                      {translatingQuery && <span className="text-white/40">{t("search.translating")}</span>}
+                      {translatingQuery && <span className="text-muted">{t("search.translating")}</span>}
                     </div>
                     {booleanStrategy?.general && (
                       <code className="mt-1.5 block break-words font-mono text-xs text-white/80">
@@ -3577,16 +1766,16 @@ export default function App() {
                     recherche. La stratégie dit quels articles entrent ; cette phrase dit
                     comment ils sont ordonnés et où tombe le seuil. Modifiable ici, et
                     ensuite dans l'onglet Stratégie du scénario. */}
-                {mode === "boolean" && (scoringQuestionLoading || scoringQuestion) && (
+                {(scoringQuestionLoading || scoringQuestion) && (
                   <div className="mt-3 rounded-2xl border border-white/10 bg-white/[0.03] p-3">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-brand-300/80">
                       <span>{t("search.scoringQuestion")}</span>
                       {scoringQuestionLoading && (
-                        <span className="text-white/40">{t("search.scoringQuestionWriting")}</span>
+                        <span className="text-muted">{t("search.scoringQuestionWriting")}</span>
                       )}
                       {scoringQuestion && !scoringQuestionLoading && (
-                        <span className="text-[10px] text-white/35">
-                          {questionIsReviewersRef.current
+                        <span className="text-[10px] text-faint">
+                          {questionByReviewer
                             ? t("search.scoringQuestionByReviewer")
                             : t("search.scoringQuestionByModel")}
                         </span>
@@ -3606,12 +1795,7 @@ export default function App() {
                             onClick={() => {
                               // Une autre proposition : la phrase redevient celle du modèle,
                               // donc la proposition automatique reprend la main.
-                              questionIsReviewersRef.current = false;
-                              setScoringQuestionLoading(true);
-                              fetchScoringQuestionFor(query.trim())
-                                .then(r => setScoringQuestion(r.question))
-                                .catch(() => {})
-                                .finally(() => setScoringQuestionLoading(false));
+                              void askScoringQuestion(questionText, true);
                             }}
                             className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
                           >
@@ -3626,6 +1810,7 @@ export default function App() {
                           value={questionDraft}
                           onChange={e => setQuestionDraft(e.target.value)}
                           rows={4}
+                          aria-label={t("search.scoringQuestion")}
                           className="w-full rounded-xl border border-white/15 bg-white/[0.03] p-2 text-[12px]
                                      leading-5 text-white/85 outline-none focus:border-brand-400/50"
                         />
@@ -3635,8 +1820,7 @@ export default function App() {
                             onClick={() => {
                               const next = questionDraft.trim();
                               if (!next) return;
-                              questionIsReviewersRef.current = true;
-                              setScoringQuestion(next);
+                              keepScoringQuestion(next);
                               setQuestionEditing(false);
                             }}
                             className="rounded-lg border border-brand-400/40 bg-brand-500/15 px-2.5 py-1 text-[11px] text-brand-200 hover:bg-brand-500/25 transition"
@@ -3657,8 +1841,8 @@ export default function App() {
                         {scoringQuestion}
                       </p>
                     ) : null}
-                    <p className="mt-1.5 text-[11px] text-white/40 leading-5">
-                      {t("search.scoringQuestionHint")}
+                    <p className="mt-1.5 text-[11px] text-muted leading-5">
+                      {t(crossEncoderOn ? "search.scoringQuestionHint" : "search.scoringQuestionHintSemantic")}
                     </p>
                   </div>
                 )}
@@ -3691,86 +1875,14 @@ export default function App() {
                 </div>
               )}
 
-              {loading && searchPhase !== 'idle' && (() => {
-                // Étapes de la recherche pilotées par la PHASE RÉELLE du backend
-                // (/populate/status), pas par un minuteur : le libellé affiché
-                // correspond donc à ce que fait réellement le serveur.
-                const liveSources = ["PubMed", "OpenAlex", "Crossref", "EuropePMC",
-                  ...(excludePreprints ? [] : ["Preprints (Europe PMC)"]),
-                  "Semantic Scholar", "DOAJ", "ClinicalTrials.gov", "CORE",
-                  ...(excludePreprints ? [] : ["arXiv"]), "OpenAIRE"];
-                const translating = searchPhase === 'translating';
-                const rankOf: Record<string, number> = { local: 1, federation: 2, scoring: 3, done: 4 };
-                const rank = searchBackendPhase ? rankOf[searchBackendPhase] : 0;
-                // Compteurs live par source (depuis /populate/status) pour rendre
-                // l'attente concrète : on voit les références arriver source par source.
-                const srcEntries = Object.entries(searchSourceProgress ?? {})
-                  .filter(([, n]) => (n as number) > 0)
-                  .sort((a, b) => (b[1] as number) - (a[1] as number));
-                const fetchedSoFar = srcEntries.reduce((a, [, n]) => a + (n as number), 0);
-                const steps: { label: string; done: boolean; active: boolean; hint?: string }[] = [
-                  { label: t("search.stepTranslate"), done: !translating, active: translating,
-                    hint: pendingProposal ? t("search.proposal.waiting") : undefined },
-                  { label: t("search.stepLocal"), done: !translating && rank > 1, active: !translating && rank <= 1 },
-                  ...(includeLive ? [{
-                    label: t("search.stepLive"),
-                    done: rank > 2,
-                    active: rank === 2,
-                    hint: rank === 2
-                      ? (fetchedSoFar > 0 ? `${fetchedSoFar} ${t("search.referencesFetched")}` : liveSources[searchElapsed % liveSources.length])
-                      : undefined,
-                  }] : []),
-                  { label: t("search.stepScoring"), done: rank > 3 && !searchFinalizing, active: rank === 3 },
-                  { label: t("search.stepRerank"), done: false, active: searchFinalizing },
-                ];
-                return (
-                  <div className="rounded-3xl border border-brand-400/20 bg-white/5 p-6">
-                    <div className="flex items-center justify-between">
-                      <p className="text-sm font-semibold text-white">{t("search.buildingCorpus")}</p>
-                      <span className="font-mono text-xs text-white/40">{searchElapsed}s</span>
-                    </div>
-                    <ul className="mt-4 space-y-2.5">
-                      {steps.map((s, i) => (
-                        <li key={i} className="flex items-center gap-3 text-sm">
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                            {s.done ? (
-                              <span className="text-brand-300">✓</span>
-                            ) : s.active ? (
-                              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-300/30 border-t-brand-300" />
-                            ) : (
-                              <span className="h-1.5 w-1.5 rounded-full bg-white/20" />
-                            )}
-                          </span>
-                          <span className={s.done ? "text-white/40 line-through decoration-white/20" : s.active ? "text-white" : "text-white/40"}>
-                            {s.label}
-                            {s.hint && <span className="ml-1.5 text-emerald-300/70">· {s.hint}</span>}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                    {/* Sources rejouées depuis le cache : dit pourquoi c'est rapide. */}
-                    {includeLive && (searchCachedSources?.length ?? 0) > 0 && (
-                      <p className="mt-3 text-[11px] text-brand-300/80">
-                        {t("search.sourcesFromCache").replace("{n}", String(searchCachedSources!.length))}
-                        <span className="text-white/35"> · {searchCachedSources!.join(", ")}</span>
-                      </p>
-                    )}
-                    {/* Détail live par source pendant la fédération */}
-                    {includeLive && rank === 2 && srcEntries.length > 0 && (
-                      <div className="mt-3 flex flex-wrap gap-1.5">
-                        {srcEntries.map(([src, n]) => (
-                          <span key={src} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 text-[10px] text-emerald-300/80">
-                            {src}: <span className="font-semibold">{n as number}</span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <p className="mt-4 text-[11px] leading-snug text-white/30">
-                      {t("search.resultsWillAppear")}
-                    </p>
-                  </div>
-                );
-              })()}
+              {loading && searchPhase !== 'idle' && (
+                <SearchProgress
+                  includeLive={includeLive} excludePreprints={excludePreprints}
+                  crossEncoderOn={crossEncoderOn} pendingProposal={pendingProposal}
+                  searchPhase={searchPhase} searchElapsed={searchElapsed}
+                  searchBackendPhase={searchBackendPhase} searchSourceProgress={searchSourceProgress}
+                  searchCachedSources={searchCachedSources} searchFinalizing={searchFinalizing} />
+              )}
 
               {!loading && !error && !hasResults && !searchStillRunning && (
                 <div className="rounded-3xl border border-dashed border-white/10 bg-white/5 p-10 text-center text-forest-300">
@@ -3779,462 +1891,26 @@ export default function App() {
               )}
 
               {hasResults && (
-                <>
-                  <div className="flex items-center justify-between">
-                    <div className="space-y-1">
-                      <p className="text-sm text-forest-400">
-                        {(() => {
-                          // corpus.total inclut déjà les références live : pas d'addition.
-                          const total = searchTotalMatching ?? uniqueDocCount;
-                          return (
-                            <>
-                              {/* Le corpus ENTIER, sans « pertinents » : ce mot comptait
-                                  tout ce que la recherche a trouvé. Les pertinents ont leur
-                                  propre ligne, juste dessous. */}
-                              <span className="font-semibold text-white">{total.toLocaleString()}</span>{" "}
-                              {total > 1 ? t("search.documents") : t("search.document")}
-                              {" "}· {totalPages > 1 ? `${t("search.page")} ${page}/${totalPages}` : t("search.onePage")}
-                              {/* La liste est un aperçu : les premiers dans l'ordre choisi.
-                                  Elle disait aussi que « toutes les analyses » utilisent
-                                  les {total} : elles lisent les pertinents (ligne suivante). */}
-                              {total > dedupedResults.length && (
-                                <span className="text-forest-500"> · {t("search.topShown")
-                                  .replace("{n}", dedupedResults.length.toLocaleString())
-                                  .replace("{total}", total.toLocaleString())}</span>
-                              )}
-                            </>
-                          );
-                        })()}
-                      </p>
-                      {searchRelevantCount != null && !searchUnranked && (
-                        <p className="text-xs text-forest-400">
-                          {t("search.relevantCount").replace("{n}", searchRelevantCount.toLocaleString())}
-                        </p>
-                      )}
-                      {/* Le rerank tournait encore à l'affichage : l'ordre est provisoire,
-                          et le classement affiné est proposé quand il est prêt. */}
-                      {searchRerank && (
-                        <p className="flex flex-wrap items-center gap-2 text-xs text-white/50">
-                          {searchRerank === "running" && <RefreshCw size={11} className="animate-spin" />}
-                          <span>{t(searchRerank === "running" ? "search.rerankRunning"
-                            : searchRerank === "ready" ? "search.rerankReady" : "jobs.lostContact")}</span>
-                          {searchRerank !== "running" && currentSearchSid && (
-                            <button type="button" className="text-brand-300 underline hover:text-brand-200"
-                              onClick={() => {
-                                reloadSearchTop(currentSearchSid)
-                                  .then(() => { setSearchRerank(null); setPage(1); })
-                                  .catch(() => { /* le bouton reste, on peut réessayer */ });
-                              }}>
-                              {t("search.reloadList")}
-                            </button>
-                          )}
-                        </p>
-                      )}
-                      {liveRefreshing && (
-                        <p className="flex items-center gap-2 text-xs text-emerald-300/80">
-                          <span className="h-3 w-3 animate-spin rounded-full border-2 border-emerald-300/30 border-t-emerald-300" />
-                          {refreshLabel ?? t("search.refreshingResults")}
-                        </p>
-                      )}
-                      {/* Corpus construit mais NON classé : dire que l'ordre affiché n'est
-                          pas un ordre de pertinence vaut mieux que le laisser croire. */}
-                      {searchUnranked && (
-                        <p className="flex items-start gap-2 rounded-lg border border-gold-500/30 bg-gold-500/10 px-3 py-2 text-xs text-gold-200">
-                          <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                          <span>{searchUnranked}</span>
-                        </p>
-                      )}
-                      {searchSourceBreakdown && Object.keys(searchSourceBreakdown).length > 0 && (() => {
-                        const localEntries = Object.entries(searchSourceBreakdown).filter(([k]) => !k.endsWith(" (live)"));
-                        const liveEntries = Object.entries(searchSourceBreakdown).filter(([k]) => k.endsWith(" (live)"));
-                        return (
-                          <>
-                            {localEntries.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] text-white/25 uppercase tracking-wider">{t("search.localBase")}</span>
-                                {localEntries.map(([src, count]) => (
-                                  <span key={src} className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50">
-                                    {src}: <span className="font-semibold text-white/70">{count}</span>
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            {liveEntries.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] text-emerald-500/60 uppercase tracking-wider">{t("search.liveApi")}</span>
-                                {liveEntries.map(([src, count]) => (
-                                  <span key={src} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 text-xs text-emerald-400/70">
-                                    {src.replace(" (live)", "")}: <span className="font-semibold text-emerald-300">{count}</span>
-                                  </span>
-                                ))}
-                                {searchLiveNewCount != null && searchLiveNewCount > 0 && (
-                                  <span className="text-[10px] text-emerald-500/50">+{searchLiveNewCount} {t("search.newReferences")}</span>
-                                )}
-                              </div>
-                            )}
-                          </>
-                        );
-                      })()}
-                      {(searchFulltextDocs != null || searchAbstractDocs != null) && (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[10px] text-white/25 uppercase tracking-wider">{t("search.content")}</span>
-                          <span className="rounded-lg border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-xs text-brand-300">
-                            {t("search.fulltext")} <span className="font-semibold">{(searchFulltextDocs ?? 0).toLocaleString()}</span>
-                          </span>
-                          <span className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50">
-                            {t("search.abstractOnly")} <span className="font-semibold text-white/70">{(searchAbstractDocs ?? 0).toLocaleString()}</span>
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowSaveDialog(true)}
-                        className="flex items-center gap-1.5 rounded-xl border border-gold-400/40 bg-gold-500/10 px-3 py-1.5 text-xs text-gold-300 transition hover:border-gold-400/70 hover:bg-gold-500/20"
-                        title={t("search.saveAsScenarioTooltip")}
-                      >
-                        <BookOpen size={12} />
-                        {t("search.saveAsScenario")}
-                      </button>
-                      <SearchExportMenu scenarioId={currentSearchSid} relevant={searchUnranked ? null : searchRelevantCount}
-                        total={searchTotalMatching ?? uniqueDocCount} />
-                    </div>
-                  </div>
-
-                  {/* Modal de sauvegarde comme scénario */}
-                  {showSaveDialog && (
-                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-                      <div className="w-full max-w-md rounded-3xl border border-gold-400/30 bg-[rgb(var(--surface))] p-6 shadow-2xl">
-                        <h3 className="text-lg font-bold text-white mb-1">{t("search.saveAsScenario")}</h3>
-                        <p className="text-sm text-white/60 mb-4">{t("search.saveDialogDesc")}</p>
-                        <input
-                          type="text"
-                          value={saveSearchName}
-                          onChange={e => setSaveSearchName(e.target.value)}
-                          onKeyDown={e => e.key === "Enter" && handleSaveAsScenario()}
-                          placeholder={query}
-                          className="w-full rounded-2xl border border-white/10 bg-forest-950/80 px-4 py-3 text-white outline-none placeholder:text-forest-500 focus:border-gold-400 mb-4"
-                          autoFocus
-                        />
-                        <div className="flex gap-3 justify-end">
-                          <button
-                            type="button"
-                            onClick={() => { setShowSaveDialog(false); setSaveSearchName(""); }}
-                            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-white/60 hover:text-white transition"
-                          >
-                            {t("common.cancel")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleSaveAsScenario}
-                            className="rounded-xl bg-gold-400 px-4 py-2 text-sm font-semibold text-forest-950 hover:bg-gold-300 transition"
-                          >
-                            {t("search.save")}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Sort controls */}
-                  <div className="flex flex-wrap items-center gap-2 mb-2 mt-1">
-                    <span className="text-xs text-forest-500">{t("search.sortBy")}</span>
-                    {([
-                      ["relevance", t("search.sortRelevance")],
-                      ["year_desc", t("search.sortYearDesc")],
-                      ["year_asc", t("search.sortYearAsc")],
-                    ] as [typeof sortBy, string][]).map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        onClick={() => { setSortBy(val); setPage(1); }}
-                        className={`rounded-full border px-2.5 py-1 text-xs transition ${
-                          sortBy === val
-                            ? "border-brand-400/60 bg-brand-500/20 text-brand-300"
-                            : "border-white/10 bg-white/5 text-forest-400 hover:border-white/20 hover:text-white"
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_380px]">
-                    <div className="space-y-4">
-                      {pagedResults.map((result) => (
-                        <article
-                          key={`${result.documentId}-${result.chunkIndex}-${result.content}`}
-                          className={`rounded-3xl border bg-white/5 p-5 shadow-2xl transition ${
-                            selectedResult?.id === result.id
-                              ? "border-brand-400/60"
-                              : "border-white/10 hover:border-brand-400/40"
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-4">
-                            <button
-                              type="button"
-                              onClick={() => loadDocumentDetail(result)}
-                              className="text-left"
-                            >
-                              <h3 className="text-xl font-semibold text-white hover:text-brand-300">
-                                {result.title}
-                              </h3>
-                            </button>
-                            {result.url && (
-                              <a
-                                href={result.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-sm text-white/80 hover:bg-white/10"
-                              >
-                                {t("search.source")}
-                                <ExternalLink size={14} />
-                              </a>
-                            )}
-                          </div>
-
-                          <div className="mt-3 flex flex-wrap gap-2 text-xs text-forest-400">
-                            {/* Score sémantique (cosinus) - calculé pour TOUS les documents
-                                affichés (la recherche attend la fin du scoring). */}
-                            {searchScoreType && searchScoreType !== 'none' && (
-                              <span className={`rounded-full px-2 py-1 ${
-                                searchScoreType === 'hybrid' ? 'bg-violet-500/20 text-violet-300' :
-                                searchScoreType === 'semantic' ? 'bg-blue-500/20 text-blue-300' :
-                                'bg-white/5'
-                              }`} title={searchScoreLabel ?? undefined}>
-                                {searchScoreType === 'hybrid' ? '⊕' :
-                                 searchScoreType === 'semantic' ? '◎' :
-                                 '≡'} {(result.score ?? 0).toFixed(3)}
-                              </span>
-                            )}
-                            {/* Score de reranking (cross-encoder Cohere) quand présent - c'est
-                                LUI qui ordonne le sous-ensemble pertinent en tête de liste
-                                (échelle distincte du cosinus, d'où l'affichage des deux). */}
-                            {result.rerankScore != null && (
-                              <span className="rounded-full bg-violet-500/15 px-2 py-1 text-violet-300 border border-violet-500/25"
-                                title={t("search.rerankTooltip")}>
-                                ⊕ Rerank {(result.rerankScore).toFixed(2)}
-                              </span>
-                            )}
-                            {/* Décomposition (hybride uniquement : sinon redondant avec le score global) */}
-                            {searchScoreType === 'hybrid' && result.semanticScore != null && (
-                              <span className="rounded-full bg-blue-500/10 px-2 py-1 text-blue-300 border border-blue-500/20" title={t("search.semanticTooltip")}>
-                                {t("search.semanticShort")} {(result.semanticScore).toFixed(2)}
-                              </span>
-                            )}
-                            {searchScoreType === 'hybrid' && result.lexicalScore != null && (
-                              <span className="rounded-full bg-amber-500/10 px-2 py-1 text-amber-300 border border-amber-500/20" title={t("search.lexicalTooltip")}>
-                                {t("search.lexicalShort")} {(result.lexicalScore).toFixed(2)}
-                              </span>
-                            )}
-                            {result.source && (
-                              <span className="rounded-full bg-white/5 px-2 py-1">
-                                {result.source}
-                              </span>
-                            )}
-                            {result.year && (
-                              <span className="rounded-full bg-white/5 px-2 py-1">
-                                {result.year}
-                              </span>
-                            )}
-
-                            {result.scenarioType && (
-                              <span className="rounded-full bg-violet-500/10 px-2 py-1 text-violet-200">
-                                {result.scenarioType}
-                              </span>
-                            )}
-                            {result.evidenceCategory && (
-                              <span className="rounded-full bg-forest-700/60 px-2 py-1 text-forest-300">
-                                {result.evidenceCategory}
-                              </span>
-                            )}
-                            {/* Badge couverture textuelle - basé sur hasFulltext
-                                (présence d'un chunk plein texte), pas sur chunkType
-                                qui n'est pas renseigné pour les résultats du corpus. */}
-                            <span className={`rounded-full px-2 py-1 border text-[11px] font-semibold ${
-                              result.hasFulltext
-                                ? 'bg-brand-500/10 border-brand-500/20 text-brand-400'
-                                : 'bg-forest-800/50 border-white/5 text-forest-500'
-                            }`} title={result.hasFulltext ? t("search.fulltextIndexed") : t("search.titleAbstractOnly")}>
-                              {result.hasFulltext ? t("search.fullTextBadge") : t("search.abstractBadge")}
-                            </span>
-                            {/* Provenance : récupéré en direct / nouvel ajout à ce corpus / déjà en base */}
-                            {result.isLive ? (
-                              <span className="rounded-full px-2 py-1 border text-[11px] bg-amber-500/10 border-amber-500/30 text-amber-300"
-                                    title={t("search.liveApiBadgeTooltip")}>
-                                {t("search.liveApiBadge")}
-                              </span>
-                            ) : result.isNew ? (
-                              <span className="rounded-full px-2 py-1 border text-[11px] bg-brand-500/10 border-brand-500/30 text-brand-300"
-                                    title={t("search.newBadgeTooltip")}>
-                                {t("search.newBadge")}
-                              </span>
-                            ) : (
-                              <span className="rounded-full px-2 py-1 border text-[11px] bg-emerald-500/10 border-emerald-500/20 text-emerald-300"
-                                    title={t("search.localBaseBadgeTooltip")}>
-                                {t("search.localBaseBadge")}
-                              </span>
-                            )}
-                            {/* Statut d'embedding (vectorisation) */}
-                            {result.isEmbedded != null && (
-                              <span className={`rounded-full px-2 py-1 border text-[11px] ${
-                                result.isEmbedded
-                                  ? 'bg-violet-500/10 border-violet-500/20 text-violet-300'
-                                  : 'bg-forest-800/50 border-white/5 text-forest-500'
-                              }`} title={result.isEmbedded ? t("search.embeddedTooltip") : t("search.notEmbeddedTooltip")}>
-                                {result.isEmbedded ? t("search.embedded") : t("search.notEmbedded")}
-                              </span>
-                            )}
-                          </div>
-
-                          <p className="mt-4 text-sm leading-6 text-white/80">
-                            {result.highlight || result.content}
-                          </p>
-
-                          <div className="mt-5 flex flex-wrap gap-2">
-                            {(["pertinent", "non-pertinent", "incertain"] as RelevanceLabel[]).map(
-                              (tag) => {
-                                const isSelected = relevanceMap[result.id] === tag;
-                                const colorCls = tag === "pertinent"
-                                  ? isSelected ? "border-emerald-400 bg-emerald-500/20 text-emerald-300" : "border-white/10 bg-white/5 text-forest-400 hover:border-emerald-400/50 hover:text-emerald-300"
-                                  : tag === "non-pertinent"
-                                  ? isSelected ? "border-red-400 bg-red-500/20 text-red-300" : "border-white/10 bg-white/5 text-forest-400 hover:border-red-400/50 hover:text-red-300"
-                                  : isSelected ? "border-amber-400 bg-amber-500/20 text-amber-300" : "border-white/10 bg-white/5 text-forest-400 hover:border-amber-400/50 hover:text-amber-300";
-                                return (
-                                  <button
-                                    key={tag}
-                                    type="button"
-                                    onClick={() =>
-                                      setRelevanceMap((prev) => ({
-                                        ...prev,
-                                        [result.id]: tag,
-                                      }))
-                                    }
-                                    className={`rounded-full border px-3 py-1 text-xs transition font-medium ${colorCls}`}
-                                  >
-                                    {tag === "pertinent" ? t("search.relevanceRelevant") : tag === "non-pertinent" ? t("search.relevanceNotRelevant") : t("search.relevanceUncertain")}
-                                  </button>
-                                );
-                              },
-                            )}
-                          </div>
-                        </article>
-                      ))}
-
-                      {totalPages > 1 && (
-                        <div className="flex items-center justify-center gap-2 pt-2">
-                          <button
-                            type="button"
-                            disabled={page === 1}
-                            onClick={() => setPage((p) => p - 1)}
-                            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-forest-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            {t("search.previous")}
-                          </button>
-                          <span className="text-sm text-forest-400">
-                            {page} / {totalPages}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={page === totalPages}
-                            onClick={() => setPage((p) => p + 1)}
-                            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-forest-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            {t("search.next")}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <aside className="2xl:sticky 2xl:top-8 2xl:self-start">
-                      <div className="min-h-[220px] rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-                        {!selectedResult ? (
-                          <div className="text-sm leading-6 text-forest-300">
-                            {t("search.clickResult")}
-                          </div>
-                        ) : detailLoading ? (
-                          <div className="text-sm leading-6 text-forest-300">
-                            {t("search.loadingFullDocument")}
-                          </div>
-                        ) : (
-                          <div className="space-y-5 text-sm text-white/80">
-                            <div>
-                              <p className="text-xs uppercase tracking-[0.2em] text-brand-300">
-                                {t("search.selectedArticleDetail")}
-                              </p>
-                              <h2 className="mt-2 text-xl font-semibold text-white">
-                                {detailView?.title}
-                              </h2>
-                            </div>
-
-                            {detailView?.url && (
-                              <div>
-                                <a
-                                  href={detailView.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-sm text-white/80 hover:bg-white/10"
-                                >
-                                  {t("search.openSource")}
-                                  <ExternalLink size={16} />
-                                </a>
-                              </div>
-                            )}
-
-                            <section>
-                              <h3 className="mb-2 font-medium text-white">{t("search.excerpt")}</h3>
-                              <p className="rounded-2xl border border-white/10 bg-white/5 p-4 leading-6">
-                                {detailView?.excerpt || "-"}
-                              </p>
-                            </section>
-
-                            <section>
-                              <h3 className="mb-2 font-medium text-white">{t("search.abstract")}</h3>
-                              <p className="rounded-2xl border border-white/10 bg-white/5 p-4 leading-6">
-                                {detailView?.abstract || "-"}
-                              </p>
-                            </section>
-
-                            {/* Panneau « Signaux santé » (GESICA) retiré de la vue article :
-                                orienté réponse d'urgence / EMS (signaux de demande, horizon de
-                                prévision, scénarios détectés, transfrontalier FR-CH) - hors du
-                                cadre santé publique de cette page. Masqué comme les autres blocs
-                                désactivés du fichier ; la mécanique reste pour un usage futur. */}
-                            {SHOW_GESICA_SIGNALS && evidenceSummary && (
-                              <GesicaSignalsPanel summary={evidenceSummary} />
-                            )}
-
-                            <section>
-                              <h3 className="mb-2 font-medium text-white">{t("search.metadata")}</h3>
-                              <dl className="grid grid-cols-1 gap-3 rounded-2xl border border-white/10 bg-white/5 p-4">
-                                {/* Recentré « santé publique » : type d'article + devis
-                                    normalisés, condition, zone/pays, niveau de preuve, puis
-                                    bibliographie (auteurs, revue, année, source, DOI). Retirés :
-                                    ids internes (ID, external id, projet, chunks) et le champ
-                                    Scénario (orienté urgence/EMS). */}
-                                <div><dt className="text-forest-400">{t("search.metaType")}</dt><dd>{detailView?.articleType}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaStudyDesign")}</dt><dd>{detailView?.studyDesign}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaDisease")}</dt><dd>{detailView?.disease}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaGeography")}</dt><dd>{detailView?.geography}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaCountry")}</dt><dd>{detailView?.country}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaEvidence")}</dt><dd>{detailView?.evidence}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaAuthors")}</dt><dd>{detailView?.authors}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaJournal")}</dt><dd>{detailView?.journal}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaYear")}</dt><dd>{detailView?.year}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaSource")}</dt><dd>{detailView?.source}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaDoi")}</dt><dd>{detailView?.doi && detailView.doi !== "-" ? <a href={`https://doi.org/${detailView.doi}`} target="_blank" rel="noopener noreferrer" className="text-brand-300 hover:underline">{detailView.doi}</a> : "-"}</dd></div>
-                              </dl>
-                            </section>
-                          </div>
-                        )}
-                      </div>
-                    </aside>
-                  </div>
-                </>
+                <SearchResults
+                  crossEncoderOn={crossEncoderOn} query={query} detailLoading={detailLoading}
+                  selectedResult={selectedResult} page={page} setPage={setPage}
+                  saveSearchName={saveSearchName} setSaveSearchName={setSaveSearchName}
+                  setShowSaveDialog={setShowSaveDialog} showSaveDialog={showSaveDialog}
+                  currentSearchSid={currentSearchSid} searchSourceBreakdown={searchSourceBreakdown}
+                  searchTotalMatching={searchTotalMatching} searchRelevantCount={searchRelevantCount}
+                  searchRerank={searchRerank} setSearchRerank={setSearchRerank}
+                  searchFulltextDocs={searchFulltextDocs} searchAbstractDocs={searchAbstractDocs}
+                  searchLiveNewCount={searchLiveNewCount} searchScoreType={searchScoreType}
+                  liveRefreshing={liveRefreshing} refreshLabel={refreshLabel}
+                  searchUnranked={searchUnranked} sortBy={sortBy} setSortBy={setSortBy}
+                  reloadSearchTop={reloadSearchTop} dedupedResults={dedupedResults}
+                  uniqueDocCount={uniqueDocCount} totalPages={totalPages} pagedResults={pagedResults}
+                  loadDocumentDetail={loadDocumentDetail} saveAction={saveAction}
+                  closeSaveDialog={closeSaveDialog} detailView={detailView} />
               )}
             </section>
           </div>
+          </ErrorBoundary>
         )}
       </main>
     </div>

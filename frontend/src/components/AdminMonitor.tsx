@@ -16,6 +16,7 @@ import {
   fetchAdminMonitor,
   formatAge,
   formatClock,
+  formatDay,
   formatUsd,
   groupRolePauses,
   hasAdminKey,
@@ -25,6 +26,7 @@ import {
   putAdminLimits,
   resetAdminLimit,
   ripeLookupUrl,
+  scheduledSummary,
   setAdminKey,
   shareTone,
   spendLabel,
@@ -33,10 +35,15 @@ import {
   type LimitsPayload,
   type MonitorPayload,
   type MonitorProcess,
+  type ScheduledOverview,
   type SettingValue,
+  type WatchedSource,
 } from "../lib/adminMonitor";
 import { isAdminPause, pauseReasonText } from "../lib/llmPause";
 import { LimitsSection, SettingRow } from "./AdminLimits";
+import { AdminUsers } from "./AdminUsers";
+import { Backdrop } from "./Backdrop";
+import { useEscape } from "../lib/useEscape";
 
 /** What the server said of the stored key: fine, refused (401), or no admin key there (404). */
 type KeyState = "ok" | "refused" | "absent";
@@ -55,7 +62,7 @@ function Figure({ label, value, hint }: { label: string; value: string; hint?: s
     <div className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5">
       <p className="text-[10px] text-white/50">{label}</p>
       <p className="text-sm font-semibold tabular-nums text-white">{value}</p>
-      {hint && <p className="text-[10px] text-white/40">{hint}</p>}
+      {hint && <p className="text-[10px] text-muted">{hint}</p>}
     </div>
   );
 }
@@ -67,7 +74,7 @@ function CreatorAddress({ ip }: { ip: string | null | undefined }) {
   if (!ip) return null;
   const [before, after = ""] = t("admin.processes.createdFrom").split("{ip}");
   return (
-    <span className="font-mono text-[10px] text-white/40" data-testid="creator-address">
+    <span className="font-mono text-[10px] text-muted" data-testid="creator-address">
       {before}
       <a href={ripeLookupUrl(ip)} target="_blank" rel="noopener noreferrer" title={t("admin.processes.ripeLookup")}
         className="underline decoration-white/20 underline-offset-2 hover:text-white/70">{ip}</a>
@@ -92,13 +99,13 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
           {p.scenario_name ?? p.scenario_id ?? P("corpus")}
         </span>
         {p.scenario_id && <CreatorAddress ip={p.created_ip} />}
-        <span className="ml-auto text-white/45">{P("age").replace("{age}", formatAge(p.age_s, lang))}</span>
+        <span className="ml-auto text-muted">{P("age").replace("{age}", formatAge(p.age_s, lang))}</span>
       </div>
       <div className="mt-0.5 flex flex-wrap gap-x-2 text-white/50">
         {p.step && <span>{P("step").replace("{step}", p.step)}</span>}
         {p.progress && <span className="tabular-nums">{p.progress.done.toLocaleString()} / {p.progress.total.toLocaleString()}{pct != null ? ` (${pct} %)` : ""}</span>}
         {p.paused && <span className="text-amber-300">{P("pausedBy").replace("{reason}", pauseReasonText(p.paused, t))}</span>}
-        {lastError && <span className="text-white/40" data-testid="process-last-error">
+        {lastError && <span className="text-muted" data-testid="process-last-error">
           {P("lastError").replace("{error}", pauseReasonText(lastError, t))}</span>}
       </div>
       {p.progress && (
@@ -107,6 +114,88 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
         </div>
       )}
     </li>
+  );
+}
+
+/** The jobs the API runs once a day by itself (the living review, the model monitor, the alert
+ *  digests): each job's hour, today's runs, its last and next run, and the recent failures.
+ *  Times in Geneva, the schedule's zone. */
+/** The sources the worker watches: CORE's state, since when, and what it last said. */
+export function WatchedSources({ rows }: { rows: WatchedSource[] }) {
+  const { t, lang } = useI18n();
+  const W = (k: string) => t(`admin.sources.${k}`);
+  const when = (iso: string | null) => (iso ? `${formatDay(iso, lang)} ${formatClock(iso, lang)}` : "-");
+  const tone = (state: string) => (state === "up" ? "text-emerald-300" : state === "limited" ? "text-amber-300" : "text-rose-300");
+  return (
+    <ul className="space-y-1.5 text-[11px]" data-testid="admin-sources">
+      {rows.map((r) => (
+        <li key={r.source}>
+          <span className="font-semibold uppercase text-white/90">{r.source}</span>{" "}
+          <span className={tone(r.state)}>{W(`state.${r.state}`)}</span>{" "}
+          <span className="text-muted">{W("since").replace("{when}", when(r.since))}</span>
+          <span className="text-muted"> · {W("checked").replace("{when}", when(r.checked_at))}</span>
+          {r.state !== "up" && r.last_ok_at && (
+            <span className="text-muted"> · {W("lastOk").replace("{when}", when(r.last_ok_at))}</span>
+          )}
+          {r.alerted_at && <span className="text-muted"> · {W("emailed").replace("{when}", when(r.alerted_at))}</span>}
+          {r.last_said && <p className="break-words text-white/70">{r.last_said}</p>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function ScheduledJobs({ s }: { s: ScheduledOverview }) {
+  const { t, lang } = useI18n();
+  const S = (k: string) => t(`admin.scheduled.${k}`);
+  const named = (group: string, key: string) => {
+    const said = t(`admin.scheduled.${group}.${key}`);
+    return said.startsWith("admin.") ? key : said;
+  };
+  const when = (iso: string | null | undefined) =>
+    iso ? `${formatDay(iso, lang, s.timezone)} ${formatClock(iso, lang, s.timezone)}` : "-";
+  return (
+    <div className="space-y-1.5 text-[11px]" data-testid="admin-scheduled">
+      {!s.enabled && <p className="text-amber-300">{S("off")}</p>}
+      {s.error && <p className="text-rose-300">{S("readError").replace("{error}", s.error)}</p>}
+      <ul className="space-y-1.5">
+        {s.jobs.map((j) => {
+          const summary = scheduledSummary(j.today, (state) => named("states", state));
+          return (
+            <li key={j.job} className="rounded-lg border border-white/10 px-2.5 py-1.5 text-white/65">
+              <p className="flex flex-wrap items-baseline justify-between gap-x-2">
+                <span className="font-medium text-white">{named("jobs", j.job)}</span>
+                <span className="text-white/50">{j.at ? S("at").replace("{time}", j.at) : S("jobOff")}</span>
+              </p>
+              <p className="text-white/55">
+                {summary ? S("today").replace("{summary}", summary) : S("nothingToday")}
+                {j.new_papers_today > 0 && ` · ${S("newPapers").replace("{n}", String(j.new_papers_today))}`}
+              </p>
+              {j.last_run && (
+                <p className={j.last_run.state === "done" || j.last_run.state === "running" ? "text-white/50" : "text-amber-300"}>
+                  {S("lastRun").replace("{time}", when(j.last_run.finished_at ?? j.last_run.started_at))
+                    .replace("{state}", named("states", j.last_run.state))}
+                </p>
+              )}
+              {j.next_run_at && <p className="text-white/50">{S("nextRun").replace("{time}", when(j.next_run_at))}</p>}
+            </li>
+          );
+        })}
+      </ul>
+      {s.failures.length > 0 && (
+        <div>
+          <p className="font-medium text-white/80">{S("failures")}</p>
+          <ul className="mt-0.5 space-y-0.5 text-rose-300">
+            {s.failures.map((f) => (
+              <li key={f.id} className="break-words">
+                {S("failure").replace("{job}", named("jobs", f.job)).replace("{scenario}", f.scenario_id)
+                  .replace("{error}", f.error ?? named("states", f.state))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -200,12 +289,9 @@ export function AdminMonitor() {
     return () => clearTimeout(id);
   }, [open, loadLimits]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+  // Escape closes the key prompt when it is open, the panel otherwise: one dialog at a time.
+  useEscape(prompt, () => setPrompt(false));
+  useEscape(open && !prompt, () => setOpen(false));
 
   const saveKey = () => {
     if (!keyDraft.trim()) return;
@@ -267,10 +353,11 @@ export function AdminMonitor() {
 
   // ── Key prompt ────────────────────────────────────────────────────────────
   const promptView = prompt && (
-    <div role="dialog" aria-modal="true" aria-label={A("promptTitle")}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setPrompt(false)}>
-      <form onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); saveKey(); }}
-        className="w-full max-w-sm space-y-3 rounded-2xl border border-white/10 bg-[rgb(var(--surface))] p-4 shadow-2xl">
+    <Backdrop onClose={() => setPrompt(false)}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+      <div role="dialog" aria-modal="true" aria-label={A("promptTitle")} className="w-full max-w-sm">
+      <form onSubmit={(e) => { e.preventDefault(); saveKey(); }}
+        className="w-full space-y-3 rounded-2xl border border-white/10 bg-[rgb(var(--surface))] p-4 shadow-2xl">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-white"><KeyRound size={14} />{A("promptTitle")}</h2>
         <p className="text-[11px] leading-4 text-white/60">{A("promptBody")}</p>
         <input type="password" autoComplete="off" value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)}
@@ -288,7 +375,8 @@ export function AdminMonitor() {
             className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 ${SAVE_KEY_BUTTON}`}>{A("promptSave")}</button>
         </div>
       </form>
-    </div>
+      </div>
+    </Backdrop>
   );
 
   if (!hasKey || keyState === "absent") return promptView || null;
@@ -316,7 +404,7 @@ export function AdminMonitor() {
             <span className="font-semibold tabular-nums text-white">
               {spend ? spendLabel(spend.cost_today_usd, spend.daily_cost_budget_usd) : "…"}
             </span>
-            {spend && spend.daily_cost_budget_usd <= 0 && <span className="text-[10px] text-white/45">{A("noCeiling")}</span>}
+            {spend && spend.daily_cost_budget_usd <= 0 && <span className="text-[10px] text-muted">{A("noCeiling")}</span>}
           </div>
           <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/10">
             <div className={`h-full rounded-full ${brake ? "bg-rose-500" : TONE_BAR[tone]}`} style={{ width: `${barPercent(spend?.share_used)}%` }} />
@@ -363,13 +451,13 @@ export function AdminMonitor() {
   // refusal says so (an older server sends no `embeddings_allowed`: the general words).
   const refusingKey = pauses?.embeddings_allowed ? "pauses.refusingChat" : "pauses.refusing";
   const panel = open && (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setOpen(false)}>
-      <aside role="dialog" aria-modal="true" aria-label={A("title")} onClick={(e) => e.stopPropagation()}
+    <Backdrop onClose={() => setOpen(false)} className="fixed inset-0 z-50 flex justify-end bg-black/50">
+      <aside role="dialog" aria-modal="true" aria-label={A("title")}
         className="flex h-full w-full max-w-xl flex-col border-l border-white/10 bg-[rgb(var(--surface))] shadow-2xl">
         <header className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-white">{A("title")}</h2>
-            <p className="text-[10px] text-white/45">
+            <p className="text-[10px] text-muted">
               {data ? A("updatedAt").replace("{time}", formatClock(data.generated_at, lang, budgetTz)) : A("loading")}
               {/* Every time in the panel is written in the budget's zone, named once here. */}
               {data && budgetTz && ` · ${A("timesIn").replace("{zone}", budgetTz)}`}
@@ -398,11 +486,11 @@ export function AdminMonitor() {
             {brakeSetting
               ? <SettingRow setting={brakeSetting} context={context} busy={busyName === "OPENAI_PAUSED"}
                   error={fieldErrors.OPENAI_PAUSED ?? null} onSave={onSave} onReset={onReset} emphasis />
-              : <p className="text-[11px] text-white/40">{limitsError ?? A("loading")}</p>}
+              : <p className="text-[11px] text-muted">{limitsError ?? A("loading")}</p>}
           </Section>
 
           <Section title={A("spend.title")}>
-            {!spend ? <p className="text-[11px] text-white/40">{A("loading")}</p> : (
+            {!spend ? <p className="text-[11px] text-muted">{A("loading")}</p> : (
               <>
                 <div>
                   <div className="flex items-baseline justify-between gap-2">
@@ -480,12 +568,12 @@ export function AdminMonitor() {
                 </div>
                 <div>
                   <h4 className="mb-1 text-[11px] font-medium text-white/70">{A("spend.byPurpose")}</h4>
-                  {spendFailed ? <p className="text-[11px] text-white/40">{A("spend.byPurposeUnavailable")}</p>
-                    : spend.by_purpose.length === 0 ? <p className="text-[11px] text-white/40">{A("spend.none")}</p> : (
+                  {spendFailed ? <p className="text-[11px] text-muted">{A("spend.byPurposeUnavailable")}</p>
+                    : spend.by_purpose.length === 0 ? <p className="text-[11px] text-muted">{A("spend.none")}</p> : (
                     <div className="overflow-x-auto">
                       <table className="w-full text-[11px]">
                         <thead>
-                          <tr className="text-left text-white/45">
+                          <tr className="text-left text-muted">
                             <th className="py-0.5 pr-2 font-normal">{A("spend.purpose")}</th>
                             <th className="py-0.5 pr-2 text-right font-normal">{A("spend.calls")}</th>
                             <th className="py-0.5 pr-2 text-right font-normal">{A("spend.cost")}</th>
@@ -495,7 +583,7 @@ export function AdminMonitor() {
                         <tbody>
                           {spend.by_purpose.map((r) => (
                             <tr key={`${r.purpose}|${r.model}`} className="border-t border-white/5 text-white/75">
-                              <td className="max-w-[14rem] truncate py-0.5 pr-2" title={`${r.purpose} (${r.model})`}>{r.purpose}<span className="text-white/35"> · {r.model}</span></td>
+                              <td className="max-w-[14rem] truncate py-0.5 pr-2" title={`${r.purpose} (${r.model})`}>{r.purpose}<span className="text-faint"> · {r.model}</span></td>
                               <td className="py-0.5 pr-2 text-right tabular-nums">{r.calls.toLocaleString()}</td>
                               <td className="py-0.5 pr-2 text-right tabular-nums">{formatUsd(r.estimated_usd)}</td>
                               <td className="py-0.5 text-right tabular-nums text-white/50">{formatClock(r.last_call, lang, budgetTz)}</td>
@@ -511,7 +599,7 @@ export function AdminMonitor() {
           </Section>
 
           <Section title={A("processes.title")}>
-            {!proc ? <p className="text-[11px] text-white/40">{A("loading")}</p> : (
+            {!proc ? <p className="text-[11px] text-muted">{A("loading")}</p> : (
               <>
                 {proc.items.length === 0
                   ? <p className="text-[11px] text-white/50">{A("processes.none")}</p>
@@ -548,7 +636,7 @@ export function AdminMonitor() {
                     <ul className="mt-0.5 space-y-0.5 text-white/65">
                       {proc.budget_waiting.map((w) => (
                         <li key={w.scenario_id}>{w.scenario_name ?? w.scenario_id}
-                          <span className="text-white/45"> · {w.by === "brake"
+                          <span className="text-muted"> · {w.by === "brake"
                             ? (w.resumes_alone ? A("processes.waitingBrakeAuto") : A("processes.waitingBrakeManual"))
                             : (w.resumes_alone ? A("processes.waitingAuto") : A("processes.waitingManual"))}</span>
                           {w.created_ip && <> · <CreatorAddress ip={w.created_ip} /></>}</li>
@@ -562,7 +650,7 @@ export function AdminMonitor() {
                     <ul className="mt-0.5 space-y-0.5 text-white/65">
                       {proc.interrupted.map((w) => (
                         <li key={`${w.scenario_id}-${w.what}`}>{w.scenario_name ?? w.scenario_id}
-                          <span className="text-white/45"> · {w.what === "pipeline" ? A("processes.interruptedPipeline") : A("processes.interruptedSearch")}</span>
+                          <span className="text-muted"> · {w.what === "pipeline" ? A("processes.interruptedPipeline") : A("processes.interruptedSearch")}</span>
                           {w.created_ip && <> · <CreatorAddress ip={w.created_ip} /></>}</li>
                       ))}
                     </ul>
@@ -575,20 +663,35 @@ export function AdminMonitor() {
                     <p>{A("processes.uptime").replace("{age}", formatAge(sys.uptime_s, lang))}
                       {sys.threads != null && ` · ${A("processes.threads").replace("{n}", String(sys.threads))}`}
                       {sys.commit && ` · ${A("processes.commit").replace("{commit}", sys.commit)}`}</p>
-                    {sys.db_pool && <p className="break-words text-white/40">{sys.db_pool}</p>}
+                    {sys.db_pool && <p className="break-words text-muted">{sys.db_pool}</p>}
                   </div>
                 )}
               </>
             )}
           </Section>
 
+          {data?.scheduled && (
+            <Section title={A("scheduled.title")}>
+              <ScheduledJobs s={data.scheduled} />
+            </Section>
+          )}
+
+          {data?.sources && data.sources.length > 0 && (
+            <Section title={A("sources.title")}>
+              <WatchedSources rows={data.sources} />
+            </Section>
+          )}
+
+          <Section title={A("users.title")}>
+            <AdminUsers />
+          </Section>
           <Section title={t("admin.limits.title")}>
             <LimitsSection data={limits} context={context} busyName={busyName} errors={fieldErrors}
               generalError={limitsError} onSave={onSave} onReset={onReset} timeZone={budgetTz} />
           </Section>
         </div>
       </aside>
-    </div>
+    </Backdrop>
   );
 
   return (

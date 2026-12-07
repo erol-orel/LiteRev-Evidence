@@ -1,0 +1,448 @@
+{
+ "id": "CD011926",
+ "title": "Molecular assays for the diagnosis of sepsis in neonates",
+ "kind": "DTA",
+ "objective": "To assess the diagnostic accuracy of various molecular methods for the diagnosis of culture-positive bacterial and fungal sepsis in neonates and to explore heterogeneity among studies by analyzing subgroups classified by gestational age and type of sepsis onset and compare molecular tests with one another.",
+ "eligibility": "We included prospective or retrospective, cohort or cross-sectional studies that assessed the diagnostic accuracy of a molecular test in the clinical context of diagnosis of neonatal bacterial or fungal sepsis. We excluded studies that assessed the diagnostic accuracy of the test using only positive samples or healthy controls and not in the clinical context of suspected neonatal bacterial or fungal sepsis.",
+ "reference_query": "((((((((((( \"Sepsis/blood\"[Mesh] OR \"Sepsis/cerebrospinal fluid\"[Mesh] OR \"Sepsis/diagnosis\"[Mesh] ))) OR neonatal sepsis) OR neonatal bacteremia) OR neonatal infections)) AND \"Infant, Newborn\"[Mesh])) AND ((((((((((polymerase chain reaction) OR pcr) OR real time pcr) OR multiplex pcr) OR molecular probes) OR nucleic acid amplification) OR hybridization) OR sequencing) OR pyrosequencing) OR genechip))) AND (((((diagnosis) OR detection) OR identification) OR rapid identification) OR diagnostic tool) AND 1940/01/01:2016/01/19[crdt]",
+ "reference_query_syntax": "pubmed",
+ "search_window": {
+  "start": "1940-01-01",
+  "end": "2016-01-19",
+  "field": "crdt"
+ },
+ "candidates": 4050,
+ "included": [
+  {
+   "pmid": "19407210",
+   "doi": "10.1177/0009922809333972",
+   "title": "Rapid diagnosis of sepsis and bacterial meningitis in children with real-time fluorescent quantitative polymerase chain reaction amplification in the bacterial 16S rRNA gene.",
+   "year": 2009
+  },
+  {
+   "pmid": "17880793",
+   "doi": null,
+   "title": "[A broad-range 16S rRNA gene real-time PCR assay for the diagnosis of neonatal septicemia].",
+   "year": 2007
+  },
+  {
+   "pmid": "16085969",
+   "doi": null,
+   "title": "Polymerase chain reaction in rapid diagnosis of neonatal sepsis.",
+   "year": 2005
+  },
+  {
+   "pmid": "16825509",
+   "doi": "10.2353/jmoldx.2006.050138",
+   "title": "Evaluating the near-term infant for early onset sepsis: progress and challenges to consider with 16S rDNA polymerase chain reaction testing.",
+   "year": 2006
+  },
+  {
+   "pmid": "25102109",
+   "doi": "10.1016/j.mimet.2014.07.034",
+   "title": "Development of a multiplex real-time PCR assay for the rapid diagnosis of neonatal late onset sepsis.",
+   "year": 2014
+  },
+  {
+   "pmid": "18550744",
+   "doi": "10.1128/jcm.02237-07",
+   "title": "Gram stain-specific-probe-based real-time PCR for diagnosis and discrimination of bacterial neonatal sepsis.",
+   "year": 2008
+  },
+  {
+   "pmid": "16258155",
+   "doi": "10.1016/s1525-1578(10)60590-9",
+   "title": "Real-time polymerase chain reaction for detecting bacterial DNA directly from blood of neonates being evaluated for sepsis.",
+   "year": 2005
+  },
+  {
+   "pmid": "19279393",
+   "doi": "10.1159/000208791",
+   "title": "A novel diagnostic tool for detecting neonatal infections using multiplex polymerase chain reaction.",
+   "year": 2009
+  },
+  {
+   "pmid": "15985688",
+   "doi": "10.1203/01.pdr.0000169580.64191.8b",
+   "title": "Rapid diagnosis of bacterial sepsis with PCR amplification and microarray hybridization in 16S rRNA gene.",
+   "year": 2005
+  },
+  {
+   "pmid": "19152691",
+   "doi": "10.1186/1471-2431-9-5",
+   "title": "Comparison of broad range 16S rDNA PCR and conventional blood culture for diagnosis of sepsis in the newborn: a case control study.",
+   "year": 2009
+  },
+  {
+   "pmid": "19531943",
+   "doi": "10.1097/ccm.0b013e3181a554de",
+   "title": "Rapid identification and differentiation of Gram-negative and Gram-positive bacterial bloodstream infections by quantitative polymerase chain reaction in preterm infants.",
+   "year": 2009
+  },
+  {
+   "pmid": "10878046",
+   "doi": "10.1128/jcm.38.7.2574-2578.2000",
+   "title": "Comparison of 16S rRNA gene PCR and BACTEC 9240 for detection of neonatal bacteremia.",
+   "year": 2000
+  },
+  {
+   "pmid": "18624992",
+   "doi": "10.1111/j.1651-2227.2008.00924.x",
+   "title": "Real-time PCR of the 16S-rRNA gene in the diagnosis of neonatal bacteraemia.",
+   "year": 2008
+  },
+  {
+   "pmid": "16982493",
+   "doi": "10.1080/08035250600554250",
+   "title": "Values of C-reactive protein, procalcitonin, and Staphylococcus-specific PCR in neonatal late-onset sepsis.",
+   "year": 2006
+  },
+  {
+   "pmid": "20667142",
+   "doi": "10.1186/1471-2431-10-53",
+   "title": "Efficacy of bacterial ribosomal RNA-targeted reverse transcription-quantitative PCR for detecting neonatal sepsis: a case control study.",
+   "year": 2010
+  },
+  {
+   "pmid": "23137657",
+   "doi": "10.1016/j.eimc.2012.09.012",
+   "title": "[Evaluation of the LightCycler® SeptiFast test in newborns and infants with clinical suspicion of sepsis].",
+   "year": 2013
+  },
+  {
+   "pmid": "23485823",
+   "doi": "10.1159/000346365",
+   "title": "Molecular detection of late-onset neonatal sepsis in premature infants using small blood volumes: proof-of-concept.",
+   "year": 2013
+  },
+  {
+   "pmid": "22192484",
+   "doi": "10.1111/j.1469-0691.2011.03731.x",
+   "title": "Detection of fungal DNA in lysis-centrifugation blood culture for the diagnosis of invasive candidiasis in neonatal patients.",
+   "year": 2012
+  },
+  {
+   "pmid": "16145149",
+   "doi": "10.1128/jcm.43.9.4823-4825.2005",
+   "title": "PCR-based diagnosis of neonatal staphylococcal bacteremias.",
+   "year": 2005
+  },
+  {
+   "pmid": "21251558",
+   "doi": "10.1016/j.diagmicrobio.2010.10.022",
+   "title": "Diagnostic accuracy of a 16S ribosomal DNA gene-based molecular technique (RT-PCR, microarray, and sequencing) for bacterial meningitis, early-onset neonatal sepsis, and spontaneous bacterial peritonitis.",
+   "year": 2011
+  },
+  {
+   "pmid": "9350892",
+   "doi": "10.1111/j.1651-2227.1997.tb14815.x",
+   "title": "Rapid detection of neonatal sepsis using polymerase chain reaction.",
+   "year": 1997
+  },
+  {
+   "pmid": "25047415",
+   "doi": "10.1186/1471-2334-14-406",
+   "title": "A multiplex nested PCR for the detection and identification of Candida species in blood samples of critically ill paediatric patients.",
+   "year": 2014
+  },
+  {
+   "pmid": "22205207",
+   "doi": "10.1159/000334655",
+   "title": "Diagnosis of neonatal sepsis by broad-range 16S real-time polymerase chain reaction.",
+   "year": 2012
+  },
+  {
+   "pmid": "19273654",
+   "doi": "10.1099/jmm.0.003848-0",
+   "title": "Laboratory diagnosis of late-onset sepsis in newborns by multiplex real-time PCR.",
+   "year": 2009
+  },
+  {
+   "pmid": "23045950",
+   "doi": null,
+   "title": "The usefulness of the buffy coat smear and panbacterial polymerase chain reaction in early diagnosis of neonatal sepsis.",
+   "year": 2012
+  },
+  {
+   "pmid": "19124696",
+   "doi": "10.1001/archpediatrics.2008.513",
+   "title": "Diagnosis of neonatal sepsis using universal primer polymerase chain reaction before and after starting antibiotic drug therapy.",
+   "year": 2009
+  },
+  {
+   "pmid": "24388336",
+   "doi": "10.1016/j.arcped.2013.11.015",
+   "title": "Comparison of 16S rRNA gene PCR and blood culture for diagnosis of neonatal sepsis.",
+   "year": 2014
+  },
+  {
+   "pmid": "12673260",
+   "doi": "10.1038/sj.jp.7210868",
+   "title": "Detection of fungemia by polymerase chain reaction in critically ill neonates and children.",
+   "year": 2003
+  },
+  {
+   "pmid": "15482666",
+   "doi": null,
+   "title": "[Rapid diagnosis of neonatal sepsis by 16SrRNA genes PCR amplification and genechip hybridization].",
+   "year": 2004
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "16085969",
+   "doi": null,
+   "title": "Polymerase chain reaction in rapid diagnosis of neonatal sepsis.",
+   "year": 2005
+  },
+  {
+   "pmid": "20223606",
+   "doi": "10.1016/j.earlhumdev.2009.11.005",
+   "title": "The use of molecular techniques for bacterial detection in the analysis of gastric aspirates collected from infants on the first day of life.",
+   "year": 2010
+  },
+  {
+   "pmid": "20667142",
+   "doi": "10.1186/1471-2431-10-53",
+   "title": "Efficacy of bacterial ribosomal RNA-targeted reverse transcription-quantitative PCR for detecting neonatal sepsis: a case control study.",
+   "year": 2010
+  },
+  {
+   "pmid": "26130622",
+   "doi": "10.1093/tropej/fmv043",
+   "title": "Urine Nested Polymerase Chain Reaction in Neonatal Septicemia.",
+   "year": 2015
+  },
+  {
+   "pmid": "17984819",
+   "doi": "10.1097/inf.0b013e31812f5701",
+   "title": "Approach to term neonates born after maternal intrapartum fever and unknown maternal group B Streptococcus status: value of serum C-reactive protein and 16S rRNA gene PCR amplification.",
+   "year": 2007
+  },
+  {
+   "pmid": "22258624",
+   "doi": "10.1055/s-0031-1285878",
+   "title": "Results and relevance of molecular detection of pathogens by SeptiFast--a retrospective analysis in 75 critically ill children.",
+   "year": 2012
+  },
+  {
+   "pmid": "22740612",
+   "doi": "10.1099/jmm.0.042879-0",
+   "title": "Non-culture detection of Streptococcus agalactiae (Lancefield group B Streptococcus) in clinical samples by real-time PCR.",
+   "year": 2012
+  },
+  {
+   "pmid": "15681481",
+   "doi": "10.1016/s1525-1578(10)60015-3",
+   "title": "Use of pyrosequencing of 16S rRNA fragments to differentiate between bacteria responsible for neonatal sepsis.",
+   "year": 2005
+  },
+  {
+   "pmid": "19091813",
+   "doi": "10.1128/jcm.01991-08",
+   "title": "Utility of pyrosequencing in identifying bacteria directly from positive blood culture bottles.",
+   "year": 2009
+  },
+  {
+   "pmid": "15985688",
+   "doi": "10.1203/01.pdr.0000169580.64191.8b",
+   "title": "Rapid diagnosis of bacterial sepsis with PCR amplification and microarray hybridization in 16S rRNA gene.",
+   "year": 2005
+  },
+  {
+   "pmid": "19124696",
+   "doi": "10.1001/archpediatrics.2008.513",
+   "title": "Diagnosis of neonatal sepsis using universal primer polymerase chain reaction before and after starting antibiotic drug therapy.",
+   "year": 2009
+  },
+  {
+   "pmid": "22192484",
+   "doi": "10.1111/j.1469-0691.2011.03731.x",
+   "title": "Detection of fungal DNA in lysis-centrifugation blood culture for the diagnosis of invasive candidiasis in neonatal patients.",
+   "year": 2012
+  },
+  {
+   "pmid": "11236048",
+   "doi": "10.1080/080352501300049389",
+   "title": "Detection of bacterial DNA by PCR and reverse hybridization in the 16S rRNA gene with particular reference to neonatal septicemia.",
+   "year": 2001
+  },
+  {
+   "pmid": "19531943",
+   "doi": "10.1097/ccm.0b013e3181a554de",
+   "title": "Rapid identification and differentiation of Gram-negative and Gram-positive bacterial bloodstream infections by quantitative polymerase chain reaction in preterm infants.",
+   "year": 2009
+  },
+  {
+   "pmid": "16145149",
+   "doi": "10.1128/jcm.43.9.4823-4825.2005",
+   "title": "PCR-based diagnosis of neonatal staphylococcal bacteremias.",
+   "year": 2005
+  },
+  {
+   "pmid": "25047415",
+   "doi": "10.1186/1471-2334-14-406",
+   "title": "A multiplex nested PCR for the detection and identification of Candida species in blood samples of critically ill paediatric patients.",
+   "year": 2014
+  },
+  {
+   "pmid": "23137657",
+   "doi": "10.1016/j.eimc.2012.09.012",
+   "title": "[Evaluation of the LightCycler® SeptiFast test in newborns and infants with clinical suspicion of sepsis].",
+   "year": 2013
+  },
+  {
+   "pmid": "10878046",
+   "doi": "10.1128/jcm.38.7.2574-2578.2000",
+   "title": "Comparison of 16S rRNA gene PCR and BACTEC 9240 for detection of neonatal bacteremia.",
+   "year": 2000
+  },
+  {
+   "pmid": "21251558",
+   "doi": "10.1016/j.diagmicrobio.2010.10.022",
+   "title": "Diagnostic accuracy of a 16S ribosomal DNA gene-based molecular technique (RT-PCR, microarray, and sequencing) for bacterial meningitis, early-onset neonatal sepsis, and spontaneous bacterial peritonitis.",
+   "year": 2011
+  },
+  {
+   "pmid": "19273654",
+   "doi": "10.1099/jmm.0.003848-0",
+   "title": "Laboratory diagnosis of late-onset sepsis in newborns by multiplex real-time PCR.",
+   "year": 2009
+  },
+  {
+   "pmid": "16825509",
+   "doi": "10.2353/jmoldx.2006.050138",
+   "title": "Evaluating the near-term infant for early onset sepsis: progress and challenges to consider with 16S rDNA polymerase chain reaction testing.",
+   "year": 2006
+  },
+  {
+   "pmid": "23485823",
+   "doi": "10.1159/000346365",
+   "title": "Molecular detection of late-onset neonatal sepsis in premature infants using small blood volumes: proof-of-concept.",
+   "year": 2013
+  },
+  {
+   "pmid": "23045950",
+   "doi": null,
+   "title": "The usefulness of the buffy coat smear and panbacterial polymerase chain reaction in early diagnosis of neonatal sepsis.",
+   "year": 2012
+  },
+  {
+   "pmid": "22205207",
+   "doi": "10.1159/000334655",
+   "title": "Diagnosis of neonatal sepsis by broad-range 16S real-time polymerase chain reaction.",
+   "year": 2012
+  },
+  {
+   "pmid": "21471340",
+   "doi": "10.1128/jcm.02460-10",
+   "title": "Multiplex PCR allows rapid and accurate diagnosis of bloodstream infections in newborns and children with suspected sepsis.",
+   "year": 2011
+  },
+  {
+   "pmid": "15380273",
+   "doi": "10.1016/j.diagmicrobio.2004.04.021",
+   "title": "Evaluation of a real-time fluorescent PCR assay for rapid detection of Group B Streptococci in neonatal blood.",
+   "year": 2004
+  },
+  {
+   "pmid": "16982493",
+   "doi": "10.1080/08035250600554250",
+   "title": "Values of C-reactive protein, procalcitonin, and Staphylococcus-specific PCR in neonatal late-onset sepsis.",
+   "year": 2006
+  },
+  {
+   "pmid": "19407210",
+   "doi": "10.1177/0009922809333972",
+   "title": "Rapid diagnosis of sepsis and bacterial meningitis in children with real-time fluorescent quantitative polymerase chain reaction amplification in the bacterial 16S rRNA gene.",
+   "year": 2009
+  },
+  {
+   "pmid": "18550744",
+   "doi": "10.1128/jcm.02237-07",
+   "title": "Gram stain-specific-probe-based real-time PCR for diagnosis and discrimination of bacterial neonatal sepsis.",
+   "year": 2008
+  },
+  {
+   "pmid": "18624992",
+   "doi": "10.1111/j.1651-2227.2008.00924.x",
+   "title": "Real-time PCR of the 16S-rRNA gene in the diagnosis of neonatal bacteraemia.",
+   "year": 2008
+  },
+  {
+   "pmid": "24388336",
+   "doi": "10.1016/j.arcped.2013.11.015",
+   "title": "Comparison of 16S rRNA gene PCR and blood culture for diagnosis of neonatal sepsis.",
+   "year": 2014
+  },
+  {
+   "pmid": "16258155",
+   "doi": "10.1016/s1525-1578(10)60590-9",
+   "title": "Real-time polymerase chain reaction for detecting bacterial DNA directly from blood of neonates being evaluated for sepsis.",
+   "year": 2005
+  },
+  {
+   "pmid": "19279393",
+   "doi": "10.1159/000208791",
+   "title": "A novel diagnostic tool for detecting neonatal infections using multiplex polymerase chain reaction.",
+   "year": 2009
+  },
+  {
+   "pmid": "12673260",
+   "doi": "10.1038/sj.jp.7210868",
+   "title": "Detection of fungemia by polymerase chain reaction in critically ill neonates and children.",
+   "year": 2003
+  },
+  {
+   "pmid": "25102109",
+   "doi": "10.1016/j.mimet.2014.07.034",
+   "title": "Development of a multiplex real-time PCR assay for the rapid diagnosis of neonatal late onset sepsis.",
+   "year": 2014
+  },
+  {
+   "pmid": "9350892",
+   "doi": "10.1111/j.1651-2227.1997.tb14815.x",
+   "title": "Rapid detection of neonatal sepsis using polymerase chain reaction.",
+   "year": 1997
+  },
+  {
+   "pmid": "19152691",
+   "doi": "10.1186/1471-2431-9-5",
+   "title": "Comparison of broad range 16S rDNA PCR and conventional blood culture for diagnosis of sepsis in the newborn: a case control study.",
+   "year": 2009
+  },
+  {
+   "pmid": "17880793",
+   "doi": null,
+   "title": "[A broad-range 16S rRNA gene real-time PCR assay for the diagnosis of neonatal septicemia].",
+   "year": 2007
+  },
+  {
+   "pmid": "15482666",
+   "doi": null,
+   "title": "[Rapid diagnosis of neonatal sepsis by 16SrRNA genes PCR amplification and genechip hybridization].",
+   "year": 2004
+  },
+  {
+   "pmid": "15482667",
+   "doi": null,
+   "title": "[Rapid diagnosis of common pathogenic bacteria infection in newborn infants by 16SrDNA oligonucleotide array].",
+   "year": 2004
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, training set, DTA",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Training/DTA/topics/CD011926",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.abs.2019.qrels",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.content.2019.qrels",
+   "2019-TAR/Task1/Training/DTA/protocols/CD011926"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}

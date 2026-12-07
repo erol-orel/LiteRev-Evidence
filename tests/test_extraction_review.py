@@ -13,9 +13,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction_review as rv  # noqa: E402
-from test_extraction import HDR, SID, extracted, seeded  # noqa: E402,F401
+from api import extraction_review as rv
+from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
+from conftest import app_client as _client
 
 
 def _o(sheet="human_susc", cov="Male", quote="3 of 10 were male"):
@@ -115,9 +115,6 @@ def test_agreement_is_computed_for_every_pair_over_what_both_reviewed():
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _obs(c, aid=9701):
@@ -171,6 +168,11 @@ def test_accepting_editing_and_rejecting_never_touch_the_stored_extraction(clean
     r = _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "rejected", "note": "wrong group"}).json()
     o = r["observation"]
     assert o["review_status"] == "conflict" and {x["reviewer"] for x in o["reviews"]} == {"Ana", "Ben"}
+    # Behind each label, the key that wrote it (WP-39): here the master key, the gate off.
+    assert {x["by_name"] for x in o["reviews"]} == {"master"}
+    with clean_reviews.cursor() as cur:
+        cur.execute("SELECT DISTINCT written_by FROM extraction_review WHERE document_id = 9701")
+        assert cur.fetchall() == [("master",)]
     # Ben changes his mind, then clears: back to Ana's edit alone.
     assert _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "accepted"}).json()["observation"]["review_status"] == "edited"
     assert _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "clear"}).json()["observation"]["review_status"] == "edited"
@@ -188,7 +190,7 @@ def test_an_edit_that_moves_the_label_is_read_through_the_codebook(clean_reviews
 
 def test_bulk_accept_takes_the_verified_rows_and_leaves_decided_ones_alone(clean_reviews):
     c = _client()
-    obs = _obs(c)                                                    # 9701: one verified row, one not
+    _obs(c)                                                          # 9701: one verified row, one not
     url = f"/user-scenarios/{SID}/articles/9701/extraction/review/bulk"
     assert c.post(url, json={"reviewer": "Ana", "status": "accepted", "verified_only": True}).status_code in (401, 403)
     r = c.post(url, json={"reviewer": "Ana", "status": "accepted", "verified_only": True}, headers=HDR).json()
@@ -258,7 +260,7 @@ def test_the_exports_apply_corrections_and_leave_the_rejected_out(clean_reviews)
     def rows(url):
         wb = openpyxl.load_workbook(io.BytesIO(c.get(url).content))
         head = [x.value for x in wb["HUMAN_COV_SUSC"][1]]
-        return [{h: x.value for h, x in zip(head, r)} for r in wb["HUMAN_COV_SUSC"].iter_rows(min_row=2)]
+        return [{h: x.value for h, x in zip(head, r, strict=True)} for r in wb["HUMAN_COV_SUSC"].iter_rows(min_row=2)]
 
     mine = [r for r in rows(f"/user-scenarios/{SID}/extraction/export") if r["ID"] == "LR9701"]
     assert [r["COVARIATE_hum"] for r in mine] == ["Male"]            # the rejected "female" row is out

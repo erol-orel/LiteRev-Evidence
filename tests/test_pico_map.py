@@ -21,13 +21,10 @@ import pytest
 import llm_usage
 import main
 from api import pico_map
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+from conftest import patch_app, WRITE_HEADERS as HDR
 
 SID = "usr-findings-test"
 IDS = (8601, 8602, 8603, 8604, 8605, 8606)
-HDR = {"X-API-Key": "test-write-key"}
-
-
 def _completion(content: str, finish: str = "stop"):
     msg = types.SimpleNamespace(content=content)
     return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason=finish)])
@@ -223,11 +220,14 @@ def test_every_writer_goes_through_the_shared_map():
     # function, `pico_one`, which is the only one of them to call the map.
     for name, fn in (("batch", enrichment.extract_pico_batch),
                      ("pipeline", pipeline._run_user_scenario_full_pipeline),
-                     ("worker", schema_boot.startup_event)):
+                     ("worker", schema_boot._extract_pico_one)):
         src = inspect.getsource(fn)
         assert "run_pico_rows(" in src or "pico_one(" in src, f"the {name} writer has its own PICO call again"
         assert "extract_pico(" not in src, f"the {name} writer calls the map on its own again"
         assert "[:14000]" not in src, f"the {name} writer reads the head of the full text again"
+    # The worker's cycle hands each article to that writer and calls the map nowhere else.
+    cycle = inspect.getsource(schema_boot._enrichment_cycle)
+    assert "_extract_pico_one" in cycle and "extract_pico(" not in cycle and "[:14000]" not in cycle
     for name, fn in (("shared", enrichment.pico_one),
                      ("per-article", review.extract_user_scenario_article_pico)):
         src = inspect.getsource(fn)
@@ -251,39 +251,13 @@ def test_the_metadata_writers_ask_again_when_cut():
 
 
 # ── Integration: the writers store the fields, the pass completes the rest ───
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """8601 above the threshold, 8602 without an abstract but with a full text (relevant only
     because a reviewer included it: a record without an abstract never enters on its score),
     8603 included by hand below it, 8604 below it, 8605 excluded, 8606 above it and already
     carrying its finding. 8601-8605 hold a PICO written before the finding existed."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("pico_attempts", "INTEGER DEFAULT 0"), ("pico_extracted_at", "TIMESTAMP"),
-                         ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"), ("authors", "TEXT"),
-                         ("doi", "TEXT"), ("journal", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -347,7 +321,10 @@ def _pico_of(db_conn, doc_id):
 
 
 def _user(kw) -> str:
-    return kw["messages"][-1]["content"]
+    """The article the model was given, read inside the tags that delimit it (WP-31)."""
+    content = kw["messages"][-1]["content"]
+    assert content.startswith("<article>\n") and content.endswith("\n</article>"), content[:80]
+    return content[len("<article>\n"):-len("\n</article>")]
 
 
 def test_the_batch_writer_stores_the_finding_and_reads_the_full_text(seeded, monkeypatch):

@@ -31,10 +31,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import search as S  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+from api import relevance as R
+from api import search as S
+from conftest import patch_app, app_client as _client, WRITE_HEADERS
 
 SID = "usr-question-test"
 IDS = (9981, 9982)
@@ -160,37 +159,11 @@ def test_the_memory_cache_spares_the_second_call(model):
 
 # ── En base : qui en gagne une, qui n'en gagne jamais ─────────────────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
 
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Un scénario dont la requête est la stratégie booléenne, et deux articles."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, "
-                    "PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        main._ensure_score_pass_table()               # created on demand by the app, needed below
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("scoring_question", "TEXT"), ("scoring_question_by", "VARCHAR(16)")):
-            cur.execute(f"ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
@@ -211,8 +184,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = %s", (SID,))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _stored_question(conn):
@@ -343,10 +314,6 @@ def test_rewriting_the_question_makes_the_next_pass_a_full_one(seeded):
 
 # ── L'écran : lire la question, l'écrire, la retirer ──────────────────────────
 
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
 
 def test_the_endpoint_needs_the_key(seeded):
     r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": QUESTION})
@@ -361,9 +328,13 @@ def test_a_scored_review_refuses_the_first_call_and_says_what_it_would_cost(seed
     patch_app(monkeypatch, "_generate_scoring_question",
               lambda q: pytest.fail("le modèle a été appelé avant le refus"))
     r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.status_code == 409, r.text
-    assert "1 article scoré" in r.json()["detail"], r.text
+    assert "1 scored article" in r.json()["detail"], r.text
+    # In the interface's language (api/messages.py): the French one when it is French.
+    r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={},
+                      headers={**WRITE_HEADERS, "X-LiteRev-Lang": "fr"})
+    assert r.status_code == 409 and "1 article scoré" in r.json()["detail"], r.text
     assert _stored_question(seeded) == (None, None)
     assert R.scoring_query_text(SID, BOOLEAN) == BOOLEAN
 
@@ -374,7 +345,7 @@ def test_a_reviewer_writes_the_question_and_is_told_what_it_costs(seeded):
     R.note_full_score_pass(SID, BOOLEAN, "rerank")
     r = _client().put(f"/user-scenarios/{SID}/scoring-question",
                       json={"question": QUESTION, "confirm": True},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["question"] == QUESTION and body["scoring_question_by"] == "reviewer"
@@ -392,7 +363,7 @@ def test_a_reviewer_writes_the_question_and_is_told_what_it_costs(seeded):
 def test_an_empty_question_puts_the_strategy_back(seeded):
     R.store_scoring_question(SID, QUESTION, by="reviewer")
     body = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": ""},
-                         headers={"X-API-Key": "test-write-key"}).json()
+                         headers=WRITE_HEADERS).json()
     assert body["question"] is None and body["scoring_question_by"] == "query"
     assert R.scoring_query_text(SID, BOOLEAN) == BOOLEAN
 
@@ -400,7 +371,7 @@ def test_an_empty_question_puts_the_strategy_back(seeded):
 def test_asking_the_model_for_one_writes_it(seeded, monkeypatch):
     patch_app(monkeypatch, "_generate_scoring_question", lambda q: QUESTION)
     body = _client().put(f"/user-scenarios/{SID}/scoring-question", json={},
-                         headers={"X-API-Key": "test-write-key"}).json()
+                         headers=WRITE_HEADERS).json()
     assert body["question"] == QUESTION and body["scoring_question_by"] == "model"
     # Aucun score en base : rien n'est périmé, et le premier passage utilisera la phrase.
     assert body["scored_articles"] == 0 and body["scores_stale"] is False
@@ -409,7 +380,7 @@ def test_asking_the_model_for_one_writes_it(seeded, monkeypatch):
 def test_a_model_that_answers_nothing_is_said_not_guessed(seeded, monkeypatch):
     patch_app(monkeypatch, "_generate_scoring_question", lambda q: "")
     r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.status_code == 503
     assert _stored_question(seeded) == (None, None)
 
@@ -436,15 +407,13 @@ def test_a_sentence_has_no_question_to_propose(monkeypatch):
     assert body["question"] is None and body["input_kind"] == "natural"
 
 
-def test_the_question_read_at_the_search_travels_with_the_new_scenario(db_conn, monkeypatch):
+def test_the_question_read_at_the_search_travels_with_the_new_scenario(db_conn, monkeypatch, engine):
     """Ce sur quoi les scores jugeront est ce que l'utilisateur a vu, et a pu réécrire,
     avant de chercher : le premier populate n'a donc plus de question à poser."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     patch_app(monkeypatch, "_generate_scoring_question",
               lambda q: pytest.fail("le modèle a été appelé alors que la phrase était fournie"))
     patch_app(monkeypatch, "_launch_full_pipeline", lambda *a, **kw: None)
-    made = _client().post("/user-scenarios", headers={"X-API-Key": "test-write-key"},
+    made = _client().post("/user-scenarios", headers=WRITE_HEADERS,
                           json={"name": "Question portée", "query": BOOLEAN, "mode": "boolean",
                                 "filters": {}, "pinned": False,
                                 "scoring_question": QUESTION, "scoring_question_by": "reviewer"})
@@ -493,7 +462,7 @@ def test_changing_the_strategy_says_the_question_answers_the_old_one(seeded):
     R.store_scoring_question(SID, QUESTION, by="reviewer")
     body = _client().put(f"/user-scenarios/{SID}/search-strategy",
                          json={"general": '"avian influenza"[tiab] AND poultry[tiab]'},
-                         headers={"X-API-Key": "test-write-key"}).json()
+                         headers=WRITE_HEADERS).json()
     assert body["scoring_question_stale"] is True
     # Et la phrase n'a pas été réécrite dans le dos du relecteur.
     assert R.scenario_scoring_question(SID) == QUESTION
@@ -502,7 +471,7 @@ def test_changing_the_strategy_says_the_question_answers_the_old_one(seeded):
 def test_a_scenario_without_a_question_implies_nothing_when_the_strategy_changes(seeded):
     body = _client().put(f"/user-scenarios/{SID}/search-strategy",
                          json={"general": '"avian influenza"[tiab] AND poultry[tiab]'},
-                         headers={"X-API-Key": "test-write-key"}).json()
+                         headers=WRITE_HEADERS).json()
     assert body["scoring_question_stale"] is False
 
 
@@ -512,9 +481,12 @@ def test_the_refusal_says_the_threshold_has_to_be_chosen_again(seeded):
     d'articles retenus qui le passent change du simple au quintuple."""
     _score(seeded, 9981, 0.42)
     r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": QUESTION},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.status_code == 409
-    assert "seuil" in r.json()["detail"]
+    assert "threshold" in r.json()["detail"]
+    r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": QUESTION},
+                      headers={**WRITE_HEADERS, "X-LiteRev-Lang": "fr"})
+    assert r.status_code == 409 and "seuil" in r.json()["detail"]
 
 
 def test_the_strategy_tab_reads_the_question_beside_the_strategy(seeded):

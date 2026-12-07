@@ -19,10 +19,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
 
 QUERY = '("poultry worker" OR veterinarian) AND ("avian influenza" OR h5n1)'
 SID = "usr-rankedcap0001"
@@ -113,7 +112,6 @@ def federation(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     tag = str(int(time.time() * 1000))[-7:]
     fake = _EndlessSources(tag)
     monkeypatch.setattr(_real_requests, "get", fake.get)
@@ -150,9 +148,6 @@ def federation(db_conn, monkeypatch):
 
     yield run, fake, P
     _clean()
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_crossref_stops_at_its_ranked_cap_and_never_errors(federation):
@@ -190,12 +185,11 @@ def test_the_prisma_card_says_which_passes_keep_their_own_cap(federation, monkey
 
 
 def test_the_ranked_cap_never_passes_the_apis_own_bound(monkeypatch):
-    import importlib
-
     from api import search as S
+    # The constant is the reader's value at import (no RANKED_PASS_MAX in the tests).
+    monkeypatch.delenv("RANKED_PASS_MAX", raising=False)
+    assert S.RANKED_PASS_MAX == S.ranked_pass_max_from_env() == 2000
     monkeypatch.setenv("RANKED_PASS_MAX", "50000")
-    try:
-        assert importlib.reload(S).RANKED_PASS_MAX == 10000
-    finally:
-        monkeypatch.delenv("RANKED_PASS_MAX", raising=False)
-        importlib.reload(S)
+    assert S.ranked_pass_max_from_env() == 10000
+    monkeypatch.setenv("RANKED_PASS_MAX", "lots")
+    assert S.ranked_pass_max_from_env() == 2000

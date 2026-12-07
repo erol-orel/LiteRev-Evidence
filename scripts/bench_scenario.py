@@ -34,7 +34,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENDPOINTS: list[tuple[str, str, bool]] = [
     ("health", "/health", False),
     ("scenario list (user)", "/user-scenarios", False),
-    ("scenario list (dashboard)", "/gesica/scenarios", False),
     ("activity bar", "/activity", False),
     ("detail (header)", "/user-scenarios/{sid}/detail", False),
     ("counts (banner poll)", "/user-scenarios/{sid}/counts", False),
@@ -290,7 +289,7 @@ def run_compute(app_main, sid: str, query: str = "influenza surveillance", slow_
 
     def _clustering():
         app_main._clustering_jobs.pop(sid, None)
-        app_main._run_clustering_background(sid, True, "fr")
+        app_main._run_clustering_background(sid, "fr")
         job = app_main._clustering_jobs.get(sid) or {}
         res = job.get("result") or {}
         return f"status={job.get('status')} n_docs={res.get('n_docs')} method={res.get('method')} clusters={res.get('n_clusters')}"
@@ -361,7 +360,10 @@ def main() -> int:
         import urllib.request
 
         def get(path: str) -> tuple[int, int]:
-            req = urllib.request.Request(args.base.rstrip("/") + path, headers={"Accept-Encoding": "identity"})
+            # Every route needs a key since 31 October 2026 (api/core.py, `access_refusal`).
+            key = os.environ.get("LITEREV_API_KEY") or os.environ.get("WRITE_API_KEY") or ""
+            req = urllib.request.Request(args.base.rstrip("/") + path,
+                                         headers={"Accept-Encoding": "identity", **({"X-API-Key": key} if key else {})})
             try:
                 with urllib.request.urlopen(req, timeout=300) as r:
                     return r.status, len(r.read())
@@ -372,7 +374,7 @@ def main() -> int:
     sys.path.insert(0, ROOT)
     os.environ.setdefault("OPENAI_API_KEY", "")
     os.environ.setdefault("ANTHROPIC_API_KEY", "")
-    import main as app_main                                   # noqa: E402  (imports the API)
+    import main as app_main                                   # imports the API
     from fastapi.testclient import TestClient
 
     sid = args.scenario or f"usr-bench-{args.seed}"

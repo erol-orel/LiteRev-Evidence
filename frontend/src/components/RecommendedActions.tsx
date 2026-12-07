@@ -1,14 +1,14 @@
 import React from "react";
 import { RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { getRecommendedActions, type GesicaScenario } from "../lib/api";
+import { getRecommendedActions } from "../lib/api";
 import { pollJob } from "../lib/poll";
 import { StaleNote } from "./StaleNote";
 
 // Actions recommandées de la carte du tableau de bord. Composant à part (identité
 // stable, pas de remontage à chaque rendu) : c'est le seul endroit de la carte qui porte
 // des hooks, ce qui permet à renderScenarioCard d'être une simple fonction inline.
-export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScenario; isUser: boolean }) {
+export function RecommendedActions({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
   const [fetchedActions, setFetchedActions] = React.useState<string[] | null>(null);
   const [actionsGenerating, setActionsGenerating] = React.useState(false);
@@ -37,8 +37,6 @@ export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScena
     return () => obs.disconnect();
   }, []);
   React.useEffect(() => {
-    if (!isUser) return;
-    if (scenario.recommendedActions && scenario.recommendedActions.length > 0) return;
     if (!inView) return;
     // Réinitialiser avant de (re)charger : au changement de langue on ne veut pas
     // afficher les anciennes actions (autre langue) le temps de la régénération.
@@ -49,7 +47,7 @@ export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScena
     const job = pollJob({
       intervalMs: 4000,
       firstDelayMs: 0,
-      read: () => getRecommendedActions(scenario.id),
+      read: () => getRecommendedActions(scenarioId),
       running: (r) => r.status === "generating",
       onStatus: (r) => { generating = r.status === "generating"; setActionsGenerating(generating); },
     });
@@ -67,10 +65,8 @@ export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScena
     return () => job.cancel();
     // `lang` dans les deps : changer la langue de l'UI régénère les actions, pour la
     // carte en vue seulement (`inView`).
-  }, [isUser, scenario.id, lang, inView]);
-  const actions = (scenario.recommendedActions && scenario.recommendedActions.length > 0)
-    ? scenario.recommendedActions
-    : (fetchedActions ?? []);
+  }, [scenarioId, lang, inView]);
+  const actions = fetchedActions ?? [];
   // Le point d'ancrage reste rendu quand il n'y a rien à montrer : c'est lui qui dit
   // quand la carte entre dans l'écran.
   if (!(actions.length > 0 || actionsGenerating || lostWhileGenerating)) {
@@ -92,7 +88,7 @@ export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScena
           ))}
         </ul>
       ) : lostWhileGenerating ? (
-        <p className="text-xs text-white/45">{t("common.recommendedActionsStillRunning")}</p>
+        <p className="text-xs text-muted">{t("common.recommendedActionsStillRunning")}</p>
       ) : (
         <p className="text-xs text-forest-400 flex items-center gap-1.5">
           <RefreshCw size={11} className="animate-spin" /> {t("common.generatingRecommendedActions")}

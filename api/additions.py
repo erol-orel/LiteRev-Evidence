@@ -39,17 +39,18 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, File, HTTPException, UploadFile
+from fastapi import Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key, register_job_registry, say
 from .documents import _normalize_doi, sanitize_db_text
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
 from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
-from .scenario_store import _get_user_scenario_or_404
+from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, has_abstract,
+                             has_abstract_sql, in_gate_sql, mark_corpus_change)
 from .sources import _ingest_doc_direct
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -68,7 +69,7 @@ CSV_MAX_FIELD_BYTES = 8 * 1024 * 1024
 csv.field_size_limit(CSV_MAX_FIELD_BYTES)
 #: pdftotext on one file.
 PDF_TIMEOUT_S = 90
-#: Pages read to guess a PDF's metadata (the whole file is read for the full text).
+#: Pages read to guess a PDF's metadata: the first ones of the one pass over the whole file.
 PDF_METADATA_PAGES = 2
 #: Crossref, when a PDF carries a DOI: one short call, never a reason to fail the upload.
 CROSSREF_TIMEOUT_S = 8
@@ -223,7 +224,7 @@ def parse_ris(text_: str) -> list[dict]:
         recs.append(cur)
     out = []
     for r in recs:
-        def first(*tags: str) -> str | None:
+        def first(*tags: str, r: dict = r) -> str | None:
             for tg in tags:
                 for v in r.get(tg) or []:
                     if v:
@@ -483,7 +484,7 @@ def guess_pdf_metadata(text_: str) -> dict[str, Any]:
             abstract = cand[:4000]
     if abstract is None:
         after = title_end or 0
-        for first, b in [bl for bl in blocks if bl[0] >= after][:12]:
+        for _first, b in [bl for bl in blocks if bl[0] >= after][:12]:
             joined = " ".join(b)
             if len(joined) >= 400 and not _NOT_A_TITLE.search(joined[:80]):
                 abstract = joined[:4000]
@@ -510,26 +511,44 @@ class PdfReaderMissing(RuntimeError):
 def pdf_text(data: bytes, first_pages: int | None = None) -> str:
     """The text of a PDF: pdftotext (poppler), else pypdf when installed. Raises
     PdfReaderMissing when neither can run, ValueError when the file cannot be read."""
+    pages = pdf_pages(data)
+    return sanitize_db_text("\n\n".join(pages[:first_pages] if first_pages else pages)) or ""
+
+
+def pdf_text_and_head(data: bytes, head_pages: int = PDF_METADATA_PAGES) -> tuple[str, str]:
+    """The whole text of a PDF and that of its first `head_pages` pages, from ONE pass of
+    the reader: a large PDF was read twice, whole then its first pages (audit A4-35)."""
+    pages = pdf_pages(data)
+    return (sanitize_db_text("\n\n".join(pages)) or "",
+            sanitize_db_text("\n\n".join(pages[:head_pages])) or "")
+
+
+def pdf_pages(data: bytes) -> list[str]:
+    """The text of each page of a PDF: pdftotext (poppler), which ends each page with a form
+    feed, else pypdf when installed. Raises PdfReaderMissing when neither can run,
+    ValueError when the file cannot be read. Unsanitized: the form feeds are control
+    characters `sanitize_db_text` would take, so the pages are split first."""
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
         f.write(data)
         path = f.name
     try:
-        cmd = ["pdftotext"] + (["-l", str(first_pages)] if first_pages else []) + [path, "-"]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=PDF_TIMEOUT_S)
+            res = subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True,
+                                 timeout=PDF_TIMEOUT_S)
         except FileNotFoundError:
             res = None
         if res is not None:
             if res.returncode != 0:
                 raise ValueError((res.stderr or "pdftotext failed").strip()[:200])
-            return sanitize_db_text(res.stdout) or ""
+            pages = (res.stdout or "").split("\f")
+            if pages and not pages[-1].strip():
+                pages.pop()                                  # after the last page's form feed
+            return pages
         try:
             from pypdf import PdfReader
         except ImportError as e:
             raise PdfReaderMissing("pdftotext (poppler-utils) and pypdf are both missing") from e
-        reader = PdfReader(io.BytesIO(data))
-        pages = reader.pages[:first_pages] if first_pages else reader.pages
-        return sanitize_db_text("\n\n".join((p.extract_text() or "") for p in pages)) or ""
+        return [(p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages]
     except subprocess.TimeoutExpired as e:
         raise ValueError(f"pdftotext took more than {PDF_TIMEOUT_S} s") from e
     finally:
@@ -583,9 +602,8 @@ def crossref_by_doi(doi: str, strict_429: bool = False) -> dict[str, Any] | None
 def records_from_pdf(data: bytes) -> list[dict]:
     """The one record of a PDF: its metadata guessed from the first pages, completed from
     Crossref when a DOI was found, and its whole text as full text."""
-    full = pdf_text(data)
-    head = pdf_text(data, first_pages=PDF_METADATA_PAGES) if len(full) > 20000 else full
-    guess = guess_pdf_metadata(head)
+    full, head = pdf_text_and_head(data)
+    guess = guess_pdf_metadata(head if len(full) > 20000 else full)
     meta = dict(guess)
     meta["crossref"] = False
     if guess.get("doi"):
@@ -622,105 +640,143 @@ def records_from_file(kind: str, data: bytes) -> list[dict]:
 
 
 # ── Into the scenario ─────────────────────────────────────────────────────────
-def add_records(scenario_id: str, records: list[dict], filename: str, include: bool) -> list[dict]:
+def add_records(scenario_id: str, records: list[dict], filename: str, include: bool,
+                by: str | None = None) -> list[dict]:
     """Ingest each record (one row per work), link it to the scenario, remember the
     addition, include it by hand when asked, keep a PDF's text. Returns one report per
-    record."""
+    record. What the records did to the relevant subset is marked once, after the loop, the
+    strongest of them (`corpus_change`: one upsert per record before, audit A4-34). `by`:
+    who adds (WP-39, `core.actor_of`), the author of each inclusion by hand."""
     digest = hashlib.sha1(f"{scenario_id}|{filename}".encode()).hexdigest()[:12]
     out = []
-    for i, rec in enumerate(records):
-        pmid, doi = rec.get("pmid"), rec.get("doi")
-        ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
-        try:
-            doc_id, is_new = _ingest_doc_direct(
-                source="upload", title=rec["title"], abstract=rec.get("abstract"), year=rec.get("year"),
-                url=rec.get("url"), external_id=ext_id, doi=doi, authors=rec.get("authors"),
-                journal=rec.get("journal"))
-        except Exception as e:                               # noqa: BLE001 - one record, said
-            logger.warning(f"add_records {scenario_id}: {e}")
-            out.append({"title": rec["title"], "status": "failed", "error": str(e)[:200], "file": filename})
-            continue
-        if doc_id is None:
-            out.append({"title": rec["title"], "status": "failed", "error": "not ingested", "file": filename})
-            continue
-        included, kept_decision, fulltext_stored = False, False, False
-        with engine.begin() as c:
-            linked = c.execute(text("""
-                INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
-                VALUES (:d, :s, NULL)
-                ON CONFLICT (document_id, scenario_id) DO NOTHING
-                RETURNING document_id
-            """), {"d": doc_id, "s": scenario_id}).scalar()
-            c.execute(text("""
-                INSERT INTO scenario_additions (scenario_id, document_id, filename)
-                VALUES (:s, :d, :f)
-                ON CONFLICT (scenario_id, document_id) DO UPDATE
-                    SET filename = EXCLUDED.filename, added_at = NOW()
-            """), {"s": scenario_id, "d": doc_id, "f": filename[:200]})
-            if include:
-                status = c.execute(text("SELECT screening_status FROM article_scenarios "
-                                        "WHERE scenario_id = :s AND document_id = :d"),
-                                   {"s": scenario_id, "d": doc_id}).scalar()
-                if status in ("included", "excluded"):
-                    kept_decision = True
-                else:
-                    _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                         f"Added by hand from {filename[:120]}")
-                    included = True
-        if rec.get("fulltext"):
-            try:
-                with engine.connect() as c:
-                    has_ft = c.execute(text("SELECT has_fulltext FROM literature_document WHERE id = :d"),
-                                       {"d": doc_id}).scalar()
-                if is_new or not has_ft:
-                    chunks = _chunk_text_ft(rec["fulltext"])
-                    if chunks:
-                        _insert_fulltext_chunks_ft(doc_id, chunks, "upload")
-                        fulltext_stored = True
-            except Exception as e:                           # noqa: BLE001 - the record is in
-                logger.warning(f"add_records {scenario_id} full text of {doc_id}: {e}")
-        out.append({"id": int(doc_id), "title": rec["title"], "year": rec.get("year"), "doi": doi, "pmid": pmid,
-                    "status": "added" if linked is not None else "already_in_corpus",
-                    "new_document": bool(is_new), "included": included, "kept_decision": kept_decision,
-                    "fulltext_stored": fulltext_stored, "metadata_from": rec.get("metadata_from"),
-                    "file": filename})
+    change = CORPUS_KEPT
+    try:
+        for i, rec in enumerate(records):
+            change = max(change, _add_one_record(scenario_id, rec, i, digest, filename, include, out,
+                                                 by=by))
+    finally:
+        if change:
+            with engine.begin() as c:
+                mark_corpus_change(c, scenario_id, change)
     return out
 
 
-def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool) -> dict[str, Any]:
-    reports, articles = [], []
-    for name, data in files:
-        kind = detect_kind(name, data[:4096])
-        rep: dict[str, Any] = {"name": name, "kind": kind, "records": 0, "added": 0, "already_in_corpus": 0,
-                               "skipped": 0, "error": None}
-        if kind is None:
-            rep["error"] = "format not recognised (PDF, RIS, BibTeX, nbib, CSV, Excel .xlsx)"
-            reports.append(rep)
-            continue
+def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: str,
+                    include: bool, out: list, by: str | None = None) -> int:
+    """One record of `add_records`, its report appended to `out`. Returns what its link or
+    its inclusion did to the relevant subset (`corpus_change`): moved it (`in_gate_sql`),
+    or only reordered it (a paper already above the threshold, included by hand, leads the
+    relevance order)."""
+    change = CORPUS_KEPT
+    pmid, doi = rec.get("pmid"), rec.get("doi")
+    ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
+    try:
+        doc_id, is_new = _ingest_doc_direct(
+            source="upload", title=rec["title"], abstract=rec.get("abstract"), year=rec.get("year"),
+            url=rec.get("url"), external_id=ext_id, doi=doi, authors=rec.get("authors"),
+            journal=rec.get("journal"))
+    except Exception as e:                                   # noqa: BLE001 - one record, said
+        logger.warning(f"add_records {scenario_id}: {e}")
+        out.append({"title": rec["title"], "status": "failed", "error": str(e)[:200], "file": filename})
+        return CORPUS_KEPT
+    if doc_id is None:
+        out.append({"title": rec["title"], "status": "failed", "error": "not ingested", "file": filename})
+        return CORPUS_KEPT
+    included, kept_decision, fulltext_stored = False, False, False
+    with engine.begin() as c:
+        # A link made without a score stays outside the gate, unless the threshold is zero:
+        # the gate says whether it moved the relevant subset (`in_gate_sql`).
+        _link = c.execute(text(f"""
+            INSERT INTO article_scenarios AS ars (document_id, scenario_id, similarity_score)
+            VALUES (:d, :s, NULL)
+            ON CONFLICT (document_id, scenario_id) DO NOTHING
+            RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
+        """), {"d": doc_id, "s": scenario_id}).first()
+        linked = _link[0] if _link is not None else None
+        change = corpus_change(_link is not None and _link[1])
+        c.execute(text("""
+            INSERT INTO scenario_additions (scenario_id, document_id, filename)
+            VALUES (:s, :d, :f)
+            ON CONFLICT (scenario_id, document_id) DO UPDATE
+                SET filename = EXCLUDED.filename, added_at = NOW()
+        """), {"s": scenario_id, "d": doc_id, "f": filename[:200]})
+        if include:
+            status = c.execute(text("SELECT screening_status FROM article_scenarios "
+                                    "WHERE scenario_id = :s AND document_id = :d"),
+                               {"s": scenario_id, "d": doc_id}).scalar()
+            if status in ("included", "excluded"):
+                kept_decision = True
+            else:
+                change = max(change, _write_ars_screening(c, scenario_id, doc_id, "included", None,
+                                                          f"Added by hand from {filename[:120]}",
+                                                          mark_moved=False, by=by))
+                included = True
+    if rec.get("fulltext"):
         try:
-            records = records_from_file(kind, data)
-        except PdfReaderMissing as e:
-            raise HTTPException(status_code=503, detail=f"PDF reading is not available on this server: {e}") from e
-        except Exception as e:                               # noqa: BLE001 - one file, said
-            rep["error"] = f"could not be read: {str(e)[:200]}"
-            reports.append(rep)
-            continue
-        if len(records) > MAX_RECORDS_PER_FILE:
-            rep["error"] = f"{len(records)} records: at most {MAX_RECORDS_PER_FILE} per file"
-            reports.append(rep)
-            continue
-        rep["records"] = len(records)
-        if not records:
-            rep["skipped"] = 1 if kind == "pdf" else 0
-            rep["error"] = "no record with a title found" if kind != "pdf" else "no title could be read from the text"
-            reports.append(rep)
-            continue
-        done = add_records(scenario_id, records, name, include)
-        rep["added"] = sum(1 for d in done if d["status"] == "added")
-        rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
-        rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
-        articles.extend(done)
-        reports.append(rep)
+            # A text HELD is a stored chunk (`has_fulltext_chunk`), never the `has_fulltext`
+            # flag, which a link found by Unpaywall set with no text behind it: such an
+            # article refused the reviewer's own file.
+            with engine.connect() as c:
+                has_ft = c.execute(text("SELECT has_fulltext_chunk FROM literature_document WHERE id = :d"),
+                                   {"d": doc_id}).scalar()
+            if is_new or not has_ft:
+                chunks = _chunk_text_ft(rec["fulltext"])
+                if chunks:
+                    # A reviewer's own file is never refused as a landing page: the check
+                    # that guards the downloads is only logged here (api/fulltext_check.py).
+                    from .fulltext_check import fulltext_verdict
+                    _ok, _why, _signals = fulltext_verdict(rec["fulltext"], rec.get("title"),
+                                                           rec.get("abstract"), "upload")
+                    if not _ok:
+                        logger.info(f"add_records {scenario_id}: the full text of {doc_id} reads as "
+                                    f"{_why} ({_signals}); kept, a reviewer added it")
+                    _insert_fulltext_chunks_ft(doc_id, chunks, "upload")
+                    fulltext_stored = True
+        except Exception as e:                               # noqa: BLE001 - the record is in
+            logger.warning(f"add_records {scenario_id} full text of {doc_id}: {e}")
+    out.append({"id": int(doc_id), "title": rec["title"], "year": rec.get("year"), "doi": doi, "pmid": pmid,
+                "status": "added" if linked is not None else "already_in_corpus",
+                "new_document": bool(is_new), "included": included, "kept_decision": kept_decision,
+                "fulltext_stored": fulltext_stored, "metadata_from": rec.get("metadata_from"),
+                "file": filename})
+    return change
+
+
+def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
+                      by: str | None = None) -> tuple[dict, list[dict]]:
+    """One uploaded file read and its records added: its report and the reports of its
+    records."""
+    kind = detect_kind(name, data[:4096])
+    rep: dict[str, Any] = {"name": name, "kind": kind, "records": 0, "added": 0, "already_in_corpus": 0,
+                           "skipped": 0, "error": None}
+    if kind is None:
+        rep["error"] = "format not recognised (PDF, RIS, BibTeX, nbib, CSV, Excel .xlsx)"
+        return rep, []
+    try:
+        records = records_from_file(kind, data)
+    except PdfReaderMissing as e:
+        raise HTTPException(status_code=503, detail=say(f"PDF reading is not available on this server: {e}",
+                                                        f"La lecture des PDF n'est pas disponible sur ce serveur : {e}")) from e
+    except Exception as e:                                   # noqa: BLE001 - one file, said
+        rep["error"] = f"could not be read: {str(e)[:200]}"
+        return rep, []
+    if len(records) > MAX_RECORDS_PER_FILE:
+        rep["error"] = f"{len(records)} records: at most {MAX_RECORDS_PER_FILE} per file"
+        return rep, []
+    rep["records"] = len(records)
+    if not records:
+        rep["skipped"] = 1 if kind == "pdf" else 0
+        rep["error"] = "no record with a title found" if kind != "pdf" else "no title could be read from the text"
+        return rep, []
+    done = add_records(scenario_id, records, name, include, by=by)
+    rep["added"] = sum(1 for d in done if d["status"] == "added")
+    rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
+    rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
+    return rep, done
+
+
+def _upload_summary(scenario_id: str, include: bool, reports: list[dict], articles: list[dict]) -> dict[str, Any]:
+    """The totals of an upload, the scoring of its new links started, the queue taught."""
     totals = {
         "records": sum(r["records"] for r in reports),
         "added": sum(r["added"] for r in reports),
@@ -749,6 +805,7 @@ async def upload_scenario_articles(
     scenario_id: str,
     files: list[UploadFile] = File(...),
     include: bool = False,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Add outside papers to a scenario's corpus from uploaded files: PDFs, or reference
@@ -760,17 +817,45 @@ async def upload_scenario_articles(
     wanted as it is."""
     _get_user_scenario_or_404(scenario_id)
     if not files:
-        raise HTTPException(status_code=422, detail="No file")
+        raise HTTPException(status_code=422, detail=say("No file", "Aucun fichier"))
     if len(files) > MAX_FILES:
-        raise HTTPException(status_code=422, detail=f"At most {MAX_FILES} files per upload")
-    loaded: list[tuple[str, bytes]] = []
+        raise HTTPException(status_code=422, detail=say(f"At most {MAX_FILES} files per upload",
+                                                        f"Au plus {MAX_FILES} fichiers par envoi"))
+    # Every size is checked before anything is read or added: the multipart parser has
+    # already spooled each file (to disk past a megabyte), and its size is known there.
+    for f in files:
+        if _upload_size(f) > MAX_FILE_BYTES:
+            raise HTTPException(status_code=413,
+                                detail=say(f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB",
+                                           f"{f.filename} : plus de {MAX_FILE_BYTES // (1024 * 1024)} Mo"))
+    # Then ONE file in memory at a time: read, processed, released. All fifty were read
+    # first, up to 1.5 GB held by one request (audit A4-35).
+    reports: list[dict] = []
+    articles: list[dict] = []
     for f in files:
         data = await f.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
-            raise HTTPException(status_code=413,
-                                detail=f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
-        loaded.append((os.path.basename(f.filename or "upload"), data))
-    return await run_in_threadpool(_process_upload, scenario_id, loaded, include)
+        name = os.path.basename(f.filename or "upload")
+        rep, done = await run_in_threadpool(_process_one_file, scenario_id, name, data, include,
+                                            actor_of(request))
+        del data
+        await f.close()
+        reports.append(rep)
+        articles.extend(done)
+    return await run_in_threadpool(_upload_summary, scenario_id, include, reports, articles)
+
+
+def _upload_size(f: UploadFile) -> int:
+    """The size of an uploaded file, without reading it into memory."""
+    if getattr(f, "size", None) is not None:
+        return int(f.size)
+    try:
+        pos = f.file.tell()
+        f.file.seek(0, os.SEEK_END)
+        size = f.file.tell()
+        f.file.seek(pos)
+        return int(size)
+    except Exception:                                        # noqa: BLE001 - an unseekable stream
+        return 0
 
 
 @app.get("/user-scenarios/{scenario_id}/articles/added")
@@ -805,6 +890,7 @@ def list_scenario_additions(scenario_id: str, limit: int = 500) -> dict[str, Any
 # et Crossref ou OpenAlex le connaissent. Les chercher transforme du bruit en preuve.
 #: Un job par scénario, en mémoire, comme les autres travaux de fond.
 _abstract_jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("abstracts", _abstract_jobs)
 #: Pause entre deux appels, pour rester poli avec des API publiques et gratuites.
 ABSTRACT_FETCH_PAUSE_S = 0.2
 #: Les notices par PAGE de travail : Crossref une par une, puis UN appel OpenAlex pour ce
@@ -869,7 +955,6 @@ def _openalex_abstracts_by_dois(dois: list[str]) -> dict[str, str]:
 def _articles_missing_an_abstract(scenario_id: str) -> list[dict[str, Any]]:
     """Les articles de ce scénario sans résumé exploitable ET avec un DOI : les seuls
     qu'on puisse aller compléter."""
-    from .scenario_store import has_abstract_sql
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
             SELECT d.id, d.doi
@@ -950,7 +1035,7 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                     doi = (r.get("doi") or "").strip()
                     got = crossref_by_doi(doi, strict_429=True)
                     abstract = (got or {}).get("abstract") or None
-                    if abstract and len(abstract) > 30:
+                    if has_abstract(abstract):
                         found[int(r["id"])] = abstract
                     _t.sleep(ABSTRACT_FETCH_PAUSE_S)
             except SourceRateLimited as e:
@@ -975,16 +1060,16 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                                        f"Crossref continue")
                     for r in rest:
                         abstract = by_doi.get((r.get("doi") or "").strip().lower())
-                        if abstract and len(abstract) > 30:
+                        if has_abstract(abstract):
                             found[int(r["id"])] = abstract
             for r in page:
                 abstract = found.get(int(r["id"]))
                 if abstract:
                     try:
                         with engine.begin() as conn:
-                            n = conn.execute(text("""
-                                UPDATE literature_document SET abstract = :a
-                                WHERE id = :id AND (abstract IS NULL OR length(trim(abstract)) <= 30)
+                            n = conn.execute(text(f"""
+                                UPDATE literature_document d SET abstract = :a
+                                WHERE d.id = :id AND NOT {has_abstract_sql('d')}
                             """), {"a": abstract, "id": int(r["id"])}).rowcount
                         if n:
                             filled_ids.append(int(r["id"]))

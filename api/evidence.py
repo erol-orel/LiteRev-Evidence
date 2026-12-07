@@ -11,16 +11,16 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
-                   require_api_key)
+                   require_api_key, require_api_key_if_refresh, register_job_registry, say)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, relevant_gate_tail_sql,
-                             screening_status_sql)
-from .gesica import _get_scenario_name
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, _get_user_scenario_or_404,
+                             has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
+                             relevant_gate_tail_sql, screening_status_sql)
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from .pico_map import json_completion
 from llm_usage import model_for as _model
 from llm_usage import provenance as _provenance
+from llm_usage import writing_effort as _writing_effort
 
 # ─────────────────────────────────────────────────────────────────────────────
 # What a claim is allowed to assert
@@ -47,8 +47,8 @@ from llm_usage import provenance as _provenance
 # pour toute l'application. Ils vivaient ici, et une seconde copie en SQL vivait dans
 # `api/documents.py` : les deux ont divergé, et l'interface a fini par afficher une
 # distribution de niveaux à laquelle la notation des affirmations ne croyait pas.
-from .study_design import (LEVEL_HIGH, LEVEL_NA, LEVEL_ORDER, LEVEL_UNKNOWN,  # noqa: E402
-                           LEVEL_VERY_LOW, classify, design_label, grade_level,
+from .study_design import (LEVEL_HIGH, LEVEL_NA, LEVEL_ORDER, LEVEL_UNKNOWN,
+                           LEVEL_VERY_LOW, design_case, design_label, grade_level,
                            level_label, raw_design_sql, strongest, weaken)
 
 #: Le devis brut d'un article, écrit UNE fois (cf. api/study_design.raw_design_sql).
@@ -168,7 +168,8 @@ def claim_strength(designs, ceiling: str = LEVEL_HIGH) -> dict[str, Any]:
         return {"strength": LEVEL_UNKNOWN,
                 "basis": {"n_articles": 0, "designs": {}, "from_designs": LEVEL_UNKNOWN,
                           "downgraded_single_study": False, "capped_by_corpus": False,
-                          "note": "aucun article vérifiable cité"}}
+                          "note": say("no verifiable article cited",
+                                      "aucun article vérifiable cité")}}
     from_designs = strongest(design_level(d) for d in designs)
     level = from_designs
     # Une seule étude perd un niveau, sauf si le devis n'est pas sur l'échelle
@@ -250,20 +251,26 @@ def get_user_scenario_evidence_gaps(
     against outcome is usually the one worth reading: it answers which intervention
     nobody has measured against which outcome."""
     _get_user_scenario_or_404(scenario_id)
-    from .digest import concept_matrix
+    from .digest import concept_matrix, concept_types, default_axes
 
+    thr = _get_scenario_threshold(scenario_id)
+    types = None
     if not rows or not cols:
-        probe = concept_matrix(scenario_id, rows or "", cols or "", max_labels=max_labels)
-        types = [t["value"] for t in (probe.get("available_types") or [])]
-        rows = rows or (types[0] if types else "")
-        cols = cols or next((t for t in types if t != rows), rows)
+        # Les types disponibles UNE fois, puis la matrice sur eux : la vue par défaut
+        # calculait la matrice deux fois, la première avec des axes vides pour apprendre
+        # les types (audit A5-22).
+        types = concept_types(scenario_id, thr)
+        rows, cols = default_axes(types, rows, cols)
         if not rows:
             # Rien d'extrait : on le dit, au lieu de renvoyer une grille vide qui se lit
             # comme « aucune lacune ».
-            probe["note"] = ("aucun concept extrait sur ce corpus : la matrice ne peut "
-                             "rien affirmer, ni présence ni lacune")
+            probe = concept_matrix(scenario_id, "", "", thr, max_labels=max_labels, types=types)
+            probe["note"] = say("no concept extracted on this corpus: the matrix can assert "
+                                "nothing, neither presence nor gap",
+                                "aucun concept extrait sur ce corpus : la matrice ne peut "
+                                "rien affirmer, ni présence ni lacune")
             return probe
-    return concept_matrix(scenario_id, rows, cols, max_labels=max_labels)
+    return concept_matrix(scenario_id, rows, cols, thr, max_labels=max_labels, types=types)
 
 
 def evidence_brief_stamp(scenario_id: str) -> str:
@@ -276,22 +283,33 @@ def evidence_brief_stamp(scenario_id: str) -> str:
     sert les chiffres du corpus PRÉCÉDENT sous le corpus actuel. Une empreinte vide veut
     dire « je ne sais pas » et interdit de servir le cache. Ce que l'empreinte ne voit
     pas (un PICO, un texte intégral ou une extraction qui arrivent) est écrit par le
-    pipeline, qui recalcule le portrait à son étape Preuves, après ces enrichissements."""
+    pipeline, qui recalcule le portrait à son étape Preuves, après ces enrichissements.
+
+    Le PICO et le texte intégral, que le portrait compte, entrent désormais dans
+    l'empreinte : arrivés par le travail de fond ou un lot lancé à la main, hors du
+    pipeline, ils laissaient le portrait servir les comptes d'avant jusqu'au passage
+    suivant, et l'onglet n'avait aucun moyen de le recalculer (audit A5-25). Une jointure
+    sur les documents du scénario et une sonde d'index par article : quelques centaines
+    de millisecondes sur les plus gros corpus, contre dix secondes pour le portrait."""
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("""
+            row = conn.execute(text(f"""
                 SELECT COUNT(*) AS n,
-                       COUNT(*) FILTER (WHERE screening_status IS NOT NULL) AS screened,
-                       COUNT(*) FILTER (WHERE reviewer_1_status IS NOT NULL) AS r1,
-                       COUNT(*) FILTER (WHERE reviewer_2_status IS NOT NULL) AS r2,
-                       MAX(screened_at) AS last_at
-                FROM article_scenarios WHERE scenario_id = :sid
+                       COUNT(*) FILTER (WHERE ars.screening_status IS NOT NULL) AS screened,
+                       COUNT(*) FILTER (WHERE ars.reviewer_1_status IS NOT NULL) AS r1,
+                       COUNT(*) FILTER (WHERE ars.reviewer_2_status IS NOT NULL) AS r2,
+                       MAX(ars.screened_at) AS last_at,
+                       COUNT(d.pico_json) AS n_pico,
+                       COUNT(*) FILTER (WHERE d.id IS NOT NULL AND {has_fulltext_chunk_sql('d')}) AS n_ft
+                FROM article_scenarios ars
+                LEFT JOIN literature_document d ON d.id = ars.document_id
+                WHERE ars.scenario_id = :sid
             """), {"sid": scenario_id}).mappings().fetchone()
         thr = _get_scenario_threshold(scenario_id)
         if not row:
             return ""
         return (f"{row['n']}|{row['screened']}|{row['r1']}|{row['r2']}|"
-                f"{row['last_at']}|{thr}")
+                f"{row['last_at']}|{thr}|{row['n_pico']}|{row['n_ft']}")
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"evidence_brief_stamp {scenario_id}: {_e}")
         return ""
@@ -422,7 +440,8 @@ def store_evidence_brief(scenario_id: str, brief: dict[str, Any]) -> bool:
 
 
 @app.get("/user-scenarios/{scenario_id}/evidence-brief")
-def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
+def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False,
+                                     _: None = Depends(require_api_key_if_refresh)) -> dict[str, Any]:
     """Evidence Brief d'un scénario utilisateur, SERVI DEPUIS LE CACHE quand il existe.
 
     Le portrait tient en six agrégats sur tout le corpus : dix secondes sur les 52 765
@@ -430,7 +449,11 @@ def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False) ->
     Preuves les relançait à chaque ouverture, d'où « Chargement des statistiques du
     corpus… » à chaque visite. Ils ne dépendent que du corpus, donc ils se calculent une
     fois : le pipeline les écrit après un changement de seuil, et toute modification du
-    corpus efface le cache (FREE_CACHE_RESET : le portrait est du SQL, le refaire ne coûte rien). `refresh=1` force le recalcul."""
+    corpus efface le cache (FREE_CACHE_RESET : le portrait est du SQL, le refaire ne coûte rien). `refresh=1` force le recalcul.
+
+    The recount rewrites the portrait everyone is served: a write, so it needs a key and a
+    read-only key is refused it (403), as every other recomputation is
+    (`require_api_key_if_refresh`). The plain GET stays a read."""
     _get_user_scenario_or_404(scenario_id)
     if not refresh:
         hit = cached_evidence_brief(scenario_id)
@@ -442,10 +465,9 @@ def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False) ->
 
 
 def _build_evidence_brief(scenario_id: str) -> dict[str, Any]:
-    """Construit l'Evidence Brief d'un scénario, indépendamment de son type (user
-    ou GESICA) : un seul helper générique. Toutes les statistiques (designs,
-    sources, niveaux de preuve, couverture, citations) sont calculées sur le
-    SOUS-ENSEMBLE PERTINENT (au-dessus du seuil sémantique)."""
+    """Construit l'Evidence Brief d'un scénario : un seul helper générique. Toutes les
+    statistiques (designs, sources, niveaux de preuve, couverture, citations) sont calculées
+    sur le SOUS-ENSEMBLE PERTINENT (au-dessus du seuil sémantique)."""
     eff_thr = _get_scenario_threshold(scenario_id)
     with engine.connect() as conn:
         # `relevant*` = sous-ensemble PERTINENT (au-dessus du seuil sémantique) sur
@@ -462,16 +484,13 @@ def _build_evidence_brief(scenario_id: str) -> dict[str, Any]:
                 COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND {screening_status_sql('d', 'ars')} = 'included') AS included,
                 COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND {screening_status_sql('d', 'ars')} = 'excluded') AS excluded,
                 COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND ({screening_status_sql('d', 'ars')} = 'pending' OR {screening_status_sql('d', 'ars')} IS NULL)) AS pending,
-                COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND EXISTS (
-                    SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                )) AS with_fulltext,
+                COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE
+                                 AND {has_fulltext_chunk_sql('d')}) AS with_fulltext,
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}) AS relevant,
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}
                     AND d.pico_json IS NOT NULL) AS relevant_with_pico,
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}
-                    AND EXISTS (SELECT 1 FROM document_chunk c
-                        WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section')) AS relevant_with_fulltext,
+                    AND {has_fulltext_chunk_sql('d')}) AS relevant_with_fulltext,
                 -- Couverture & citations : calculées sur le SOUS-ENSEMBLE PERTINENT
                 -- (au-dessus du seuil), pas sur le corpus complet.
                 MIN(d.year) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}
@@ -500,9 +519,11 @@ def _build_evidence_brief(scenario_id: str) -> dict[str, Any]:
             WHERE ars.scenario_id = :sid
               AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
               AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-            ORDER BY
-                CASE WHEN {screening_status_sql('d', 'ars')} = 'included' THEN 0 ELSE 1 END,
-                d.citation_count DESC NULLS LAST, d.year DESC NULLS LAST
+            -- L'ordre de pertinence de l'application (`relevance_order_sql`) : le
+            -- portrait citait « les articles les plus pertinents » dans un ordre à lui,
+            -- inclusions puis citations, que ni le PDF ni la carte des concepts ne
+            -- reproduisaient (audit A5-15).
+            ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
             LIMIT 15
         """), {"sid": scenario_id, "thr": eff_thr}).mappings().fetchall()
 
@@ -675,20 +696,99 @@ def _pdf_text(value: Any, limit: int, fallback: str = "") -> str:
     return _esc(raw)
 
 
+#: Articles the brief's PDF lists, the most relevant first. It printed EVERY relevant article,
+#: synchronously (audit A5-16): thousands of entries for a large scenario, a PDF of hundreds
+#: of pages built inside the request. The PDF is a summary to hand over; the list of every
+#: relevant article is the export (`/relevant/export`), and the PDF says so under its list,
+#: with both counts, and in its X-Brief-Articles headers. The counts and the distribution
+#: above the list are counted over the whole relevant subset, as before.
+BRIEF_PDF_MAX_ARTICLES = 50
+
+#: Every text of the PDF, in the two languages of the interface.
+_PDF_TEXT = {
+    "fr": {
+        "tagline": "LiteRev : Evidence to Scenario",
+        "title": "Evidence Brief : {name}",
+        "generated": "Scénario utilisateur · Généré le {date} à {time} UTC",
+        "corpus": "Corpus documentaire", "indicator": "Indicateur", "value": "Valeur",
+        "total": "Articles du corpus (uniques)", "relevant": "Articles pertinents utilisés (≥ {thr})",
+        "included": "Articles inclus", "pending": "En attente", "with_pico": "Pertinents avec PICO",
+        "period": "Période (pertinents)", "designs": "Distribution par type d'étude",
+        "design": "Type d'étude", "count": "Nombre", "top": "Articles les plus pertinents",
+        "untitled": "Sans titre", "no_journal": "Journal inconnu",
+        "cut": ("Les {n} articles les plus pertinents sur {total}. La liste complète des articles "
+                "pertinents est dans l'export des articles pertinents (CSV, Excel, RIS, BibTeX, JSON "
+                "ou Markdown)."),
+        "all": "Les {n} articles pertinents, du plus pertinent au moins pertinent.",
+        "footer": "Ce document a été généré automatiquement par LiteRev.",
+    },
+    "en": {
+        "tagline": "LiteRev: Evidence to Scenario",
+        "title": "Evidence Brief: {name}",
+        "generated": "User scenario · Generated on {date} at {time} UTC",
+        "corpus": "Document corpus", "indicator": "Indicator", "value": "Value",
+        "total": "Articles in the corpus (unique)", "relevant": "Relevant articles used (≥ {thr})",
+        "included": "Included articles", "pending": "Pending", "with_pico": "Relevant with PICO",
+        "period": "Period (relevant)", "designs": "Distribution by study design",
+        "design": "Study design", "count": "Count", "top": "Most relevant articles",
+        "untitled": "Untitled", "no_journal": "Unknown journal",
+        "cut": ("The {n} most relevant of {total} articles. The complete list of the relevant "
+                "articles is in the export of the relevant articles (CSV, Excel, RIS, BibTeX, JSON "
+                "or Markdown)."),
+        "all": "The {n} relevant articles, the most relevant first.",
+        "footer": "This document was generated automatically by LiteRev.",
+    },
+}
+
+
+def _pdf_articles_from_where() -> str:
+    """The articles the brief's PDF can list: the relevant ones of the `literev` context that
+    carry an abstract."""
+    return f"""
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
+          AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
+          AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+    """
+
+
+def pdf_articles_sql(limit: int = BRIEF_PDF_MAX_ARTICLES) -> str:
+    """Les articles que le PDF du brief liste, dans l'ordre où il les liste : les `limit` plus
+    pertinents. Construit à l'appel : l'ordre lit l'interrupteur du cross-encoder.
+
+    « Articles les plus pertinents » : trier par qualité donnait une liste qui n'est pas
+    celle du tri par pertinence de l'application ; puis un COALESCE écrit à la main en
+    donnait une troisième. C'est l'ordre de l'application (`relevance_order_sql`), le même
+    que le brief et la carte des concepts (audit A5-15). Le devis de chaque article est celui
+    de la distribution au-dessus de la liste (`design_case`), donc traduisible : le texte
+    brut d'une source n'a pas de libellé anglais."""
+    return f"""
+        SELECT d.id, d.title, d.year, d.journal, d.authors,
+               {design_case(f"lower({_raw_design_d})")} AS design
+        {_pdf_articles_from_where()}
+        ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
+        LIMIT {max(1, int(limit))}
+    """
+
+
 @app.get("/user-scenarios/{scenario_id}/evidence-brief/pdf")
-def get_user_scenario_evidence_brief_pdf(scenario_id: str):
-    """PDF Evidence Brief pour un scénario utilisateur."""
+def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Query(None)):
+    """PDF Evidence Brief pour un scénario utilisateur, dans la langue de l'interface (`lang`,
+    le français par défaut), daté en UTC : les comptes et la distribution des devis sur tout
+    le sous-ensemble pertinent, puis les BRIEF_PDF_MAX_ARTICLES articles les plus pertinents,
+    avec une note qui dit combien la liste complète en compte et où la trouver."""
     row = _get_user_scenario_or_404(scenario_id)
-    # Injecter le scénario utilisateur dans user_scenarios avec is_system=True temporairement
-    # n'est plus nécessaire : get_evidence_brief_pdf lit maintenant depuis la DB via _get_db_gesica_scenario_or_404
-    # On crée une entrée temporaire dans user_scenarios si nécessaire
-    # Pour les user_scenarios, on appelle directement la logique PDF avec les données du scénario
+    from datetime import datetime as _dt, timezone as _tz
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.lib import colors
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
     import io as _io
+
+    want = "en" if _msg(lang, "fr", "en") == "en" else "fr"
+    T = _PDF_TEXT[want]
 
     # Comme le panneau Evidences à l'écran : tout porte sur le SOUS-ENSEMBLE
     # PERTINENT (≥ seuil sémantique, via article_scenarios), pas le corpus complet.
@@ -710,21 +810,10 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
             JOIN literature_document d ON d.id = ars.document_id
             WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
         """), {"sid": scenario_id, "thr": eff_thr}).mappings().first()
-        top_articles = _conn.execute(text(f"""
-            SELECT d.title, d.year, d.journal, d.authors,
-                   COALESCE((d.pico_json->>'study_design'), d.study_design, 'N/A') AS design
-            FROM article_scenarios ars
-            JOIN literature_document d ON d.id = ars.document_id
-            WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
-              AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
-              AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-            -- « Articles les plus pertinents » dans le PDF : trier par qualité donnait une
-            -- liste qui n'est pas celle du tri par pertinence de l'application.
-            ORDER BY ({screening_status_sql('d', 'ars')} = 'included') IS TRUE DESC,
-                     COALESCE(ars.rerank_score, ars.similarity_score, 0) DESC NULLS LAST,
-                     d.quality_score DESC NULLS LAST, d.year DESC NULLS LAST
-            LIMIT 100000
-        """), {"sid": scenario_id, "thr": eff_thr}).mappings().all()
+        top_articles = _conn.execute(text(pdf_articles_sql()),
+                                     {"sid": scenario_id, "thr": eff_thr}).mappings().all()
+        n_listable = int(_conn.execute(text(f"SELECT COUNT(*) {_pdf_articles_from_where()}"),
+                                       {"sid": scenario_id, "thr": eff_thr}).scalar() or 0)
         # ── La MÊME distribution que l'écran ─────────────────────────────────
         # Celle-ci combinait les deux champs à la main, dans l'autre ordre, sans écarter
         # les marqueurs d'absence, et coupait à huit lignes : le PDF remis au partenaire
@@ -756,10 +845,12 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     _body_style = ParagraphStyle("UB", parent=_styles["Normal"], fontSize=9, textColor=_light_text, spaceAfter=4, leading=14)
     _small_style = ParagraphStyle("US", parent=_styles["Normal"], fontSize=7, textColor=colors.HexColor("#6b7280"), spaceAfter=2)
 
+    _now = _dt.now(_tz.utc)
     _story = []
-    _story.append(Paragraph("LiteRev : Evidence to Scenario", _small_style))
-    _story.append(Paragraph(f"Evidence Brief : {row['name']}", _title_style))
-    _story.append(Paragraph(f"Scénario utilisateur · Généré le {__import__('datetime').datetime.now().strftime('%d/%m/%Y à %H:%M')}", _small_style))
+    _story.append(Paragraph(_pdf_text(T["tagline"], 200), _small_style))
+    _story.append(Paragraph(_pdf_text(T["title"].format(name=row["name"]), 300), _title_style))
+    _story.append(Paragraph(T["generated"].format(
+        date=_now.strftime("%d/%m/%Y" if want == "fr" else "%d %b %Y"), time=_now.strftime("%H:%M")), _small_style))
     _story.append(HRFlowable(width="100%", thickness=2, color=_brand_green, spaceAfter=12))
 
     _total = int(corpus_stats["total"] or 0)
@@ -769,11 +860,11 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     _year_min = corpus_stats["year_min"] or "N/A"
     _year_max = corpus_stats["year_max"] or "N/A"
 
-    _story.append(Paragraph("Corpus documentaire", _h2_style))
-    _stats_data = [["Indicateur", "Valeur"], ["Articles du corpus (uniques)", str(_total)],
-                   [f"Articles pertinents utilisés (≥ {eff_thr:.2f})", str(_relevant)],
-                   ["Articles inclus", str(_included) if _included > 0 else "En attente"], ["Pertinents avec PICO", str(_with_pico)],
-                   ["Période (pertinents)", f"{_year_min} – {_year_max}"]]
+    _story.append(Paragraph(T["corpus"], _h2_style))
+    _stats_data = [[T["indicator"], T["value"]], [T["total"], str(_total)],
+                   [T["relevant"].format(thr=f"{eff_thr:.2f}"), str(_relevant)],
+                   [T["included"], str(_included) if _included > 0 else T["pending"]], [T["with_pico"], str(_with_pico)],
+                   [T["period"], f"{_year_min} – {_year_max}"]]
     _st = Table(_stats_data, colWidths=[10*cm, 6*cm])
     _st.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
                               ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("FONTSIZE", (0,0), (-1,-1), 9),
@@ -782,38 +873,45 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     _story.append(_st)
 
     if study_designs:
-        _story.append(Paragraph("Distribution par type d'étude", _h2_style))
-        _dd = [["Type d'étude", "Nombre"]] + [[str(d["design"]), str(d["n"])] for d in study_designs]
-        _dt = Table(_dd, colWidths=[10*cm, 6*cm])
-        _dt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+        _story.append(Paragraph(T["designs"], _h2_style))
+        _dd = [[T["design"], T["count"]]] + [[design_label(str(d["design"]), want), str(d["n"])] for d in study_designs]
+        _dt_ = Table(_dd, colWidths=[10*cm, 6*cm])
+        _dt_.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
                                   ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("FONTSIZE", (0,0), (-1,-1), 9),
                                   ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.HexColor("#f9fafb"), colors.white]),
                                   ("GRID", (0,0), (-1,-1), 0.5, colors.HexColor("#e5e7eb")), ("PADDING", (0,0), (-1,-1), 6)]))
-        _story.append(_dt)
+        _story.append(_dt_)
 
     if top_articles:
-        _story.append(Paragraph("Articles les plus pertinents", _h2_style))
+        _story.append(Paragraph(T["top"], _h2_style))
         for _i, _art in enumerate(top_articles, 1):
-            _story.append(Paragraph(f"<b>{_i}. {_pdf_text(_art['title'], 120, 'Sans titre')}</b>",
+            _story.append(Paragraph(f"<b>{_i}. {_pdf_text(_art['title'], 120, T['untitled'])}</b>",
                                     ParagraphStyle("at", parent=_body_style, fontSize=9, textColor=_dark_green)))
             _story.append(Paragraph(_pdf_text(_art['authors'], 80), _small_style))
             _story.append(Paragraph(
-                f"{_art['year'] or 'N/A'} · {_pdf_text(_art['journal'], 120, 'Journal inconnu')}"
-                f" · {_pdf_text(_art['design'], 60)}", _small_style))
+                f"{_art['year'] or 'N/A'} · {_pdf_text(_art['journal'], 120, T['no_journal'])}"
+                f" · {_pdf_text(design_label(str(_art['design']), want), 60)}", _small_style))
             _story.append(Spacer(1, 4))
+        # What the list leaves out, said under it: the PDF is read on its own.
+        _note = (T["cut"].format(n=len(top_articles), total=n_listable) if n_listable > len(top_articles)
+                 else T["all"].format(n=len(top_articles)))
+        _story.append(Paragraph(f"<i>{_pdf_text(_note, 600)}</i>", _small_style))
 
     _story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#e5e7eb"), spaceBefore=16))
-    _story.append(Paragraph("Ce document a été généré automatiquement par LiteRev.", _small_style))
+    _story.append(Paragraph(T["footer"], _small_style))
     _doc.build(_story)
     _buf.seek(0)
     from fastapi.responses import Response as _Resp
     return _Resp(content=_buf.read(), media_type="application/pdf",
-                 headers={"Content-Disposition": f'attachment; filename="evidence_brief_{scenario_id}.pdf"'})
+                 headers={"Content-Disposition": f'attachment; filename="evidence_brief_{scenario_id}.pdf"',
+                          "X-Brief-Articles": str(len(top_articles)),
+                          "X-Brief-Articles-Total": str(n_listable)})
 
 
 # ─── EVIDENCE BRIEF LLM AUTOMATIQUE ──────────────────────────────────────────
 
 _BRIEF_GENERATION_JOBS: dict[str, dict] = {}
+register_job_registry("brief", _BRIEF_GENERATION_JOBS)
 
 # Version du CONTEXTE du brief, partagée par l'écrivain et le lecteur du cache. Une SEULE
 # constante, parce que les deux ont divergé une fois (« v4 » écrit, « v3 » cherché) :
@@ -1060,11 +1158,15 @@ Retourne UNIQUEMENT le JSON valide."""
         # and the provenance below names what this generation asked for. Each answer is kept:
         # the last one is the text of the brief, and it names the model that served it.
         write_model = _model("write")
+        # The writing's own effort (the panel's LLM_REASONING_EFFORT_WRITING), read once with the
+        # model: the shorter retry is asked at the same one, and the provenance names it.
+        write_effort = _writing_effort()
         answers: list[Any] = []
 
         def _ask(messages):
             answer = client.chat.completions.create(
                 model=write_model,
+                reasoning_effort=write_effort,
                 messages=messages,
                 temperature=0.2,
                 # 3000 coupait le brief EN PLEINE CHAÎNE : les dix-sept champs demandés
@@ -1122,7 +1224,7 @@ Retourne UNIQUEMENT le JSON valide."""
             # in `fallback_from`), its provider, and the effort the request was actually sent
             # at (`llm_usage.provenance`): `model`, `provider`, `reasoning_effort`, and for
             # Claude `thinking`.
-            **_provenance(answers[-1] if answers else None, write_model),
+            **_provenance(answers[-1] if answers else None, write_model, write_effort),
             # Le plafond que le barème des affirmations a appliqué : sans lui, une force
             # « Faible » ne se distingue pas d'un plafonnement par le corpus.
             "grade_ceiling": _ceiling_label,
@@ -1162,9 +1264,9 @@ Retourne UNIQUEMENT le JSON valide."""
 def generate_evidence_brief(scenario_id: str, force: bool = False, lang: str | None = Query(None), _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Déclenche la génération asynchrone de l'Evidence Brief LLM.
-    Fonctionne pour GESICA et user_scenarios.
     """
-    import threading, time
+    import threading
+    import time
 
     # Le job bat entre ses phases et n'est tenu pour mort qu'après GENERATION_JOB_STALE_S de
     # silence : avec les 180 s communes comptées depuis le départ, un brief de trois minutes
@@ -1201,7 +1303,8 @@ def get_brief_generation_status(scenario_id: str) -> dict[str, Any]:
     return _BRIEF_GENERATION_JOBS.get(scenario_id, {"status": "idle"})
 
 
-def with_resolved_references(brief: dict, scenario_id: str) -> dict:
+def with_resolved_references(brief: dict, scenario_id: str,
+                             relevant: list[dict] | None = None) -> dict:
     """The brief with its citations renumbered and a reference list attached.
 
     The model is asked to cite by article id, which is the only handle it has. Left
@@ -1211,14 +1314,18 @@ def with_resolved_references(brief: dict, scenario_id: str) -> dict:
 
     The same three helpers the citable report uses, so the numbering on screen, in the
     PDF and in the document agree. An id the corpus cannot resolve is left visible and
-    counted, never quietly dropped."""
+    counted, never quietly dropped.
+
+    `relevant`: the relevant rows the caller has already loaded (`full_rows=0`, at the
+    scenario's threshold). The brief's GET loaded them for its fingerprint and this
+    function loaded them again, twice per poll (audit A5-18)."""
     from .relevance import _get_above_threshold_articles          # lazy: chargé après
     from .report import cited_ids, renumber                       # lazy: chargé après
 
     ids = cited_ids(brief)
     if not ids:
         return brief
-    rows = _get_above_threshold_articles(scenario_id, full_rows=0) or []
+    rows = relevant if relevant is not None else (_get_above_threshold_articles(scenario_id, full_rows=0) or [])
     by_id = {int(a["id"]): a for a in rows if a.get("id") is not None}
 
     numbers: dict[int, int] = {}
@@ -1306,7 +1413,7 @@ def get_llm_evidence_brief(scenario_id: str, lang: str | None = Query(None)) -> 
         # sans être régénérés.
         if brief.get("evidence_level"):
             brief["evidence_level"] = brief_level(brief["evidence_level"], lang)
-        return with_resolved_references(brief, scenario_id)
+        return with_resolved_references(brief, scenario_id, articles)
 
     # Si un job précédent a ÉCHOUÉ, renvoyer l'erreur au lieu de relancer la
     # génération à chaque appel : sinon un échec persistant (mauvaise sortie LLM,

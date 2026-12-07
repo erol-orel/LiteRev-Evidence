@@ -42,9 +42,18 @@ and the interface says how many articles they draw.
 - The integration tests truncate the tables of `DB_URL`: never point them at a database
   whose data matters.
 - Every merge to `main` deploys to production and restarts the API, which cuts the
-  searches and pipelines in flight (only those of new scenarios are relaunched at startup:
-  never through a full pipeline, created less than 48 hours ago; an existing scenario's
-  are left interrupted, to relaunch from its card). Do not merge during a presentation.
+  searches and pipelines in flight. A pipeline the restart cut resumes on its own a minute
+  after the start, from the first step its pass left unfinished, taking over what that pass
+  finished instead of paying for it again; a pipeline the AI provider cut (credit, quota, key,
+  outage) waits and resumes the same way once a chat call is answered again. A search alone is
+  relaunched at startup only for a new scenario (never through a full pipeline, created less
+  than 48 hours ago); an existing scenario's is left interrupted, to relaunch from its card. An
+  extraction a reviewer or a pipeline asked for keeps its request on its scenario and resumes
+  on its own after a restart or the daily budget pause, until every relevant article is read or
+  given up with its reason. Do not merge during a presentation.
+- Python versions are frozen in `constraints.txt` (from the server's venv): every `pip install`,
+  CI's and `deploy.sh`'s, passes `-c constraints.txt`. A new or moved package needs its pin
+  there; `requirements-dev.txt` is production plus the test tools.
 - Frontend strings live in `frontend/src/i18n/locales/{fr,en}.ts`; both files must carry
   the same keys and the same `{placeholders}`.
 - The interface has two themes, and **no colour is written in stone**. Tailwind's hues are
@@ -79,6 +88,17 @@ and the interface says how many articles they draw.
   `redact_keys` (`api/core.py`) before it is logged or stored. Without the key, OpenAlex
   draws on a small daily budget shared by the server's IP address and answers 429
   "Insufficient budget" once it is spent, until midnight UTC.
+- `CORE_API_KEY` (CORE, the search source and the full-text step) is written into the canonical
+  file by the deploy job from the GitHub environment "production" (secret `CORE_API_KEY` or
+  `CORE_KEY`), and was copied there once from `/opt/literev-api/secrets.env`, where it lived
+  alone. CORE is watched: `GET /sources/health` and the owner's monitor say its state in its own
+  words, and `SOURCES_WATCH_EMAIL` (a variable of that environment) is emailed when it has been
+  down for hours, and when an AI provider (OpenAI, Claude) refuses its calls for want of credit. Runbook, "CORE, once and for all".
+- `SMTP_PASS`, the password of the mailbox LiteRev sends from (digests, forecast levels, CORE's
+  outages, a provider out of credit), is a secret of the GitHub environment "production" (or `SMTP_PASSWORD`), written by
+  the deploy job the same way; change it there, never over SSH or in a chat. The other mail
+  settings (`SMTP_HOST`, `SMTP_USER`, `SMTP_PORT`, `SMTP_SECURITY`) were copied once from
+  `/opt/literev-api/secrets.env` to the canonical file.
 - `ADMIN_API_KEY` (the owner's live monitor and limits, opened in the app with `#admin`) is
   a secret of the GitHub environment "production", written by the deploy job the same way;
   unset or shorter than 32 characters, `/admin/monitor` and `/admin/limits` answer 404. A limit changed
@@ -88,5 +108,9 @@ and the interface says how many articles they draw.
   embeddings stay on OpenAI) is a secret of the GitHub environment "production" too (or
   `CLAUDE_API_KEY`), never a variable, written by the deploy job the same way. Without it the
   panel refuses the switch. `redact_keys` masks its value and any `Bearer` credential.
+- Every route but `/health` needs a key (api/core.py, `access_refusal`): `WRITE_API_KEY` is the
+  master key (everything), and each user has its own key, issued from `#admin` and stored as
+  its SHA-256 only (`api_users`), which sees the shared library and its own scenarios
+  (`user_scenarios.owner_user_id`). Runbook section 22.
 - Never print, commit or paste a key: check presence, never values. More in
   `docs/ops-runbook.md`, "Keys".

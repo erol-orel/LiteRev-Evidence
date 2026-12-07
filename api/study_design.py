@@ -101,54 +101,56 @@ def grade_note(lang: str = "fr") -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # The rules
 # ─────────────────────────────────────────────────────────────────────────────
-# Ordered: the first rule whose keywords match wins, and `none_of` is checked first. The
-# order IS the content, because the hard cases are all precedence:
+# Ordered: the first rule whose keywords match wins. The order IS the content, because the
+# hard cases are all precedence:
 #   "Non-randomized controlled trial"  contains "randomi"
 #   "meta-analysis of cohort studies"  is a synthesis AND observational
 #   "clinical trial"                   says nothing about allocation
-# A keyword table without `none_of` got the first of these exactly backwards and graded a
-# non-randomised trial as the strongest evidence there is.
-_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-    # key,                  any_of,                                           none_of
+# A table that read "randomi" before "non-randomi" got the first of these exactly backwards
+# and graded a non-randomised trial as the strongest evidence there is. Each rule was a
+# triple with a `none_of` list of exclusions, always empty, since the order does that job:
+# the column is gone (audit A7-45).
+_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # key,                  any_of
     ("synthesis", ("meta-analys", "méta-analys", "metaanalys", "systematic review",
                    "revue systématique", "revue systematique", "pooled analysis",
-                   "umbrella review", "scoping review", "revue de portée"), ()),
+                   "umbrella review", "scoping review", "revue de portée")),
     ("nonrandomised_trial", ("non-randomi", "non randomi", "nonrandomi", "non-randomisé",
                              "non randomisé", "quasi-exper", "quasi exper",
                              "quasi-expérim", "quasi expérim", "interrupted time series",
                              "controlled before", "avant-après", "before-after",
-                             "single-arm", "bras unique"), ()),
-    ("rct", ("randomi", "rct", "randomisé", "essai aléatoire"), ()),
+                             "single-arm", "bras unique")),
+    ("rct", ("randomi", "rct", "randomisé", "essai aléatoire")),
     ("clinical_trial", ("controlled trial", "clinical trial", "essai contrôlé",
                         "essai clinique", "intervention study", "étude d'intervention",
-                        "trial"), ()),
+                        "trial")),
     ("case_report", ("case report", "case series", "cas clinique", "série de cas",
-                     "serie de cas", "case-report"), ()),
-    ("cohort", ("cohort", "cohorte", "longitudinal", "follow-up study"), ()),
-    ("case_control", ("case-control", "case control", "cas-témoins", "cas temoins"), ()),
+                     "serie de cas", "case-report")),
+    ("cohort", ("cohort", "cohorte", "longitudinal", "follow-up study")),
+    ("case_control", ("case-control", "case control", "cas-témoins", "cas temoins")),
     ("cross_sectional", ("cross-sectional", "cross sectional", "transversal",
-                         "prevalence survey", "enquête de prévalence"), ()),
+                         "prevalence survey", "enquête de prévalence")),
     ("surveillance", ("surveillance", "registry", "registre", "ecological",
                       "écologique", "routine data", "administrative data",
-                      "database study", "record linkage"), ()),
+                      "database study", "record linkage")),
     # AVANT « modelling » : « murine model », « animal model » et « mouse model »
     # contiennent « model » et sont des études précliniques, pas des simulations.
     ("preclinical", ("in vitro", "in vivo", "animal", "murine", " mice", "laboratory",
-                     "préclinique", "preclinical", "experimental infection"), ()),
+                     "préclinique", "preclinical", "experimental infection")),
     ("modelling", ("model", "modélis", "modelis", "simulation", "forecast", "projection",
                    "in silico", "machine learning", "apprentissage automatique",
-                   "predictive", "prédictif"), ()),
+                   "predictive", "prédictif")),
     ("qualitative", ("qualitative", "interview", "entretien", "focus group",
-                     "ethnograph", "grounded theory"), ()),
+                     "ethnograph", "grounded theory")),
     ("guideline", ("guideline", "recommandation", "recommendation", "practice guideline",
-                   "consensus statement", "consensus", "position statement"), ()),
+                   "consensus statement", "consensus", "position statement")),
     ("narrative_review", ("narrative review", "literature review", "revue narrative",
                           "revue de la littérature", "editorial", "éditorial",
                           "commentary", "commentaire", "opinion", "letter", "lettre",
-                          "perspective", "viewpoint", "review", "revue"), ()),
+                          "perspective", "viewpoint", "review", "revue")),
     # Observational sans plus de précision : APRÈS les sous-types, jamais avant.
     ("observational", ("observational", "observationnel", "prospective", "retrospective",
-                       "rétrospectiv", "survey", "enquête"), ()),
+                       "rétrospectiv", "survey", "enquête")),
 )
 
 #: key -> label, GRADE ceiling, MeSH provenance, and why. `grade` is None where the level
@@ -266,9 +268,7 @@ def classify(raw: str | None) -> str:
     blob = _norm(raw)
     if not blob:
         return "not_stated"
-    for key, any_of, none_of in _RULES:
-        if none_of and any(k in blob for k in none_of):
-            continue
+    for key, any_of in _RULES:
         if any(k in blob for k in any_of):
             return key
     return "not_stated"
@@ -463,15 +463,26 @@ def _like(column: str, keywords) -> str:
     return " OR ".join(f"{column} LIKE {_sql_literal('%' + k + '%')}" for k in keywords)
 
 
+def synthesis_design_sql(column: str = "d") -> str:
+    """VRAI quand le devis brut `column` (en minuscules) se lit comme une SYNTHÈSE, par la
+    règle même de `classify`. Le recalcul des scores de qualité s'en sert, avec les mots
+    des paliers retirés (`design_words_sql`), pour retrouver les articles dont le palier a
+    changé quand il est passé par le niveau GRADE (audit A5-14). Pur."""
+    any_of = next(a for key, a in _RULES if key == "synthesis")
+    return f"({_like(column, any_of)})"
+
+
+def design_words_sql(column: str, words) -> str:
+    """VRAI quand le devis brut `column` (en minuscules) contient l'un de ces mots. Pur."""
+    return f"({_like(column, words)})"
+
+
 def design_case(column: str = "d") -> str:
     """CASE mapping a lowercased raw design to its French vocabulary label."""
     unknown = _sql_literal(STUDY_TYPES["not_stated"]["fr"])
     parts = [f"CASE WHEN {column} = '' THEN {unknown}"]
-    for key, any_of, none_of in _RULES:
-        guard = _like(column, any_of)
-        if none_of:
-            guard = f"({guard}) AND NOT ({_like(column, none_of)})"
-        parts.append(f"WHEN {guard} THEN {_sql_literal(STUDY_TYPES[key]['fr'])}")
+    for key, any_of in _RULES:
+        parts.append(f"WHEN {_like(column, any_of)} THEN {_sql_literal(STUDY_TYPES[key]['fr'])}")
     parts.append(f"ELSE {unknown} END")
     return "\n        ".join(parts)
 
@@ -479,8 +490,7 @@ def design_case(column: str = "d") -> str:
 def grade_case(column: str = "d") -> str:
     """CASE mapping a lowercased raw design to its GRADE ceiling, synthesis included."""
     parts = [f"CASE WHEN {column} = '' THEN {_sql_literal(LEVEL_UNKNOWN)}"]
-    synthesis_any, synthesis_none = next(
-        (a, n) for k, a, n in _RULES if k == "synthesis")
+    synthesis_any = next(a for k, a in _RULES if k == "synthesis")
     # La synthèse d'abord, et à l'intérieur l'observationnel avant les essais : même ordre
     # que `grade_level`, pour la même raison.
     parts.append(
@@ -490,12 +500,9 @@ def grade_case(column: str = "d") -> str:
         f"WHEN ({_like(column, synthesis_any)}) AND ({_like(column, _SYNTHESIS_OF_TRIALS)})"
         f" THEN {_sql_literal(LEVEL_HIGH)}")
     parts.append(f"WHEN {_like(column, synthesis_any)} THEN {_sql_literal(LEVEL_LOW)}")
-    for key, any_of, none_of in _RULES:
+    for key, any_of in _RULES:
         if key == "synthesis":
             continue
-        guard = _like(column, any_of)
-        if none_of:
-            guard = f"({guard}) AND NOT ({_like(column, none_of)})"
-        parts.append(f"WHEN {guard} THEN {_sql_literal(STUDY_TYPES[key]['grade'])}")
+        parts.append(f"WHEN {_like(column, any_of)} THEN {_sql_literal(STUDY_TYPES[key]['grade'])}")
     parts.append(f"ELSE {_sql_literal(LEVEL_UNKNOWN)} END")
     return "\n        ".join(parts)

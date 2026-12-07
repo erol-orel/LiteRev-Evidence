@@ -1,0 +1,48 @@
+# The lint gate CI runs on the backend (`ruff check api tests scripts`, the "Build & checks"
+# job of .github/workflows/deploy.yml), at the version pinned in constraints.txt. The rules are
+# listed here, never left to ruff's defaults, which change from one release to the next.
+
+# Production runs Python 3.10 (docs/INFRASTRUCTURE.md): a fix that needs 3.11, such as
+# `datetime.UTC` in place of `timezone.utc`, must never be suggested.
+target-version = "py310"
+
+[lint]
+select = [
+    "E4",      # imports: one per line, at the top of the module
+    "E7",      # statements: comparisons to None or True, bare except, ...
+    "E9",      # the file does not parse
+    "F",       # pyflakes: undefined names, unused imports and variables, redefinitions
+    "B",       # bugbear: likely bugs (exception chains, zip, closures over a loop variable)
+    "RUF100",  # a `noqa` that silences nothing
+]
+ignore = [
+    # Layout, not defects: several short statements on one line, a lambda given a name,
+    # `l` or `I` as a name. The code base uses them knowingly and renaming is churn.
+    "E701", "E702", "E731", "E741",
+]
+# Not selected, on purpose: the pyupgrade rules (UP). They modernise the style of annotations
+# and imports (`Optional[X]` to `X | None`, `typing.List` to `list`), which changes no
+# behaviour, and the one class the audit counted, UP017 (`datetime.UTC`), needs Python 3.11.
+
+# Codes of rules this gate does not select, kept in `noqa` comments as a statement of intent
+# at the site, so RUF100 leaves them alone: BLE001 marks a blind `except Exception` that is
+# meant (some four hundred sites), A002 and ANN00x a test double whose signature copies the
+# library it stands in for, N813 an import alias chosen on purpose.
+external = ["BLE001", "A002", "ANN001", "ANN002", "ANN003", "N813"]
+
+[lint.per-file-ignores]
+# A test module skips itself (`pytest.importorskip`) when what it tests cannot be imported,
+# so its imports come after that line.
+"tests/**" = ["E402"]
+# These modules take fixtures from another test module (`from test_extraction import seeded`)
+# and name them as parameters of their tests, which pyflakes reads as a redefinition.
+"tests/{test_article_ids_and_item_exports,test_codebook,test_concept_annotation,test_extraction_reads_whole_papers,test_extraction_report,test_extraction_review,test_geography,test_pooling}.py" = ["F811"]
+
+[lint.flake8-bugbear]
+# Called in a default argument by design, and immutable: FastAPI's dependency markers, and
+# python-pptx's lengths (int subclasses) in scripts/make_deck.py.
+extend-immutable-calls = [
+    "fastapi.Depends", "fastapi.Query", "fastapi.Path", "fastapi.Body", "fastapi.Header",
+    "fastapi.File", "fastapi.Form", "fastapi.Security",
+    "pptx.util.Inches", "pptx.util.Pt", "pptx.util.Emu",
+]

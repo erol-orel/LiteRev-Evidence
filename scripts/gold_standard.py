@@ -36,7 +36,6 @@ import hashlib
 import json
 import os
 import random
-import re
 import sys
 from datetime import datetime, timezone
 
@@ -373,7 +372,7 @@ def _kappa(a: list[bool], b: list[bool]) -> float | None:
     n = len(a)
     if n == 0:
         return None
-    agree = sum(1 for x, y in zip(a, b) if x == y) / n
+    agree = sum(1 for x, y in zip(a, b, strict=False) if x == y) / n
     pa, pb = sum(a) / n, sum(b) / n
     chance = pa * pb + (1 - pa) * (1 - pb)
     if abs(1 - chance) < 1e-12:
@@ -430,7 +429,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             ra = [A[i]["values"].get(p, ("none", None))[0] == "value" for i in common]
             rb = [B[i]["values"].get(p, ("none", None))[0] == "value" for i in common]
             k = _kappa(ra, rb)
-            agree = sum(1 for x, y in zip(ra, rb) if x == y) / len(common) if common else 0
+            agree = sum(1 for x, y in zip(ra, rb, strict=True) if x == y) / len(common) if common else 0
             report["agreement"][p] = {"n": len(common), "percent_agreement": round(agree, 3),
                                       "kappa": None if k is None else round(k, 3),
                                       "n_reported": {names[0]: sum(ra), names[1]: sum(rb)}}
@@ -473,7 +472,7 @@ def cmd_score(args: argparse.Namespace) -> int:
     in_with_value = [i for i in in_ids
                      if any(gold[i]["values"].get(p, ("none", None))[0] == "value" for p in params)]
     pop = sample["population"]
-    print(f"\n── The screen (regex over title and abstract)")
+    print("\n── The screen (regex over title and abstract)")
     print(f"   accepted {pop['screened_in']} of {pop['screened_in'] + pop['screened_out']} "
           f"relevant articles")
     if out_ids:
@@ -507,7 +506,7 @@ def cmd_score(args: argparse.Namespace) -> int:
     for p in params:
         r = score_parameter(gold, pred, in_ids, p)
         report["extraction"][p] = r
-        _f = lambda x: "    n/a" if x is None else f"{x:7.3f}"            # noqa: E731
+        _f = lambda x: "    n/a" if x is None else f"{x:7.3f}"
         print(f"   {p:26} {r['tp']:>4} {r['fp']:>4} {r['fn']:>4} "
               f"{_f(r['precision'])} {_f(r['recall'])} {_f(r['f1'])}"
               + (f"   values within {VALUE_TOLERANCE:.0%}: {r['within_tolerance']:.0%} "

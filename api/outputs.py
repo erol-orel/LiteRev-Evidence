@@ -38,18 +38,20 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query
-from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, require_api_key
+from .core import (_norm_lang, app, both, engine, logger, pick, require_api_key,
+                   register_job_registry, say)
 from .digest import _rows
 from .enrichment import pico_extractable_sql
 from .extraction import extraction_possible_sql
 from .knowledge_graph import concepts_annotatable_sql
 from . import relevance as _rel
-from .relevance import rerank_scorable_sql
+from .relevance import rerank_scorable_sql, semantic_scorable_sql
+from .variables import epi_has_value_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
-                             capabilities_for, normalise_kind, relevant_gate_sql)
+                             capabilities_for, fulltext_settled_sql, has_fulltext_chunk_sql,
+                             normalise_kind, relevant_gate_sql)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The vocabulary of the contract
@@ -163,14 +165,20 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "knowledge_graph", FREE,
               "Similarity graph", "Graphe de similarité",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+    # The map is a count of the concepts stored on each article: free to recount, dropped
+    # when the corpus moves and recomputed on read (FREE_CACHE_RESET). What it costs, one
+    # annotation per article, is the `concepts` coverage below, with its own endpoint.
     _artefact("concept_graph", "concept_graph_json", "concept_graph_generated_at",
-              "knowledge_graph", ONE_PASS,
+              "knowledge_graph", FREE,
               "Concept map", "Carte des concepts",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+    # The predictive half, like the spec below: a literature review's pipeline skips them, and
+    # a switch to predictive starts them (`scenarios.start_predictive_steps`).
     _artefact("actions", "recommended_actions_json", "actions_generated_at",
               "actions", ONE_CALL,
               "Recommended actions", "Actions recommandées",
-              "POST /user-scenarios/{id}/outputs/rebuild", "review"),
+              "POST /user-scenarios/{id}/outputs/rebuild", "review",
+              needs=CAP_MODEL),
     _artefact("variables", "variables_json", SPEC_CURRENT_AT,
               "variables", ONE_CALL,
               "Variables and model spec", "Variables et spec du modèle",
@@ -188,10 +196,14 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # décrit : le rescore complet oublie les passages enregistrés et renvoie au plongement
     # tout ce qui n'était pas vectorisé, ce qui n'est ni gratuit ni ce que demande une
     # ligne « scores manquants » (audit A3-04).
+    # `done` : ce que le scoring PEUT noter. Une notice sans assez de texte pour un chunk
+    # n'aura jamais de score, et la ligne ne pouvait pas être prête sur un vrai corpus
+    # (audit A3-15) ; `n` reste le fait, les articles notés.
     _coverage("scores", "ars.similarity_score IS NOT NULL", OF_CORPUS,
               "semantic_scoring", FREE,
               "Relevance scores", "Scores de pertinence",
-              "POST /scenarios/{id}/rerank?missing_only=true", "review"),
+              "POST /scenarios/{id}/rerank?missing_only=true", "review",
+              done=f"ars.similarity_score IS NOT NULL OR NOT ({semantic_scorable_sql('d')})"),
     # Le cross-encoder est de COHERE, et Cohere facture la requête et ses documents, par
     # lots d'une centaine d'articles : combler 9 772 scores manquants sur les quatre revues
     # des partenaires, c'est une centaine d'appels facturés, pas rien. L'annoncer gratuit
@@ -216,10 +228,18 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "POST /scenarios/{id}/rerank?missing_only=true", "review",
               done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})",
               off=lambda: not _rel.CROSS_ENCODER_ENABLED),
-    _coverage("fulltext", "d.has_fulltext IS TRUE", OF_RELEVANT,
+    # Le texte DÉTENU (un morceau de texte intégral en base), et non le drapeau d'un lien
+    # Unpaywall ; et le travail, c'est l'essai : un article que l'étape a déjà cherché
+    # (`fulltext_checked_at`, WP-10) sans trouver de texte en accès ouvert ne le trouvera
+    # pas en le redemandant demain (audit A3-16). « Fait » est l'issue DÉFINITIVE que
+    # l'extraction attend pour lire l'article une fois (`fulltext_settled_sql`) : un article
+    # tombé une fois en erreur n'est pas encore tranché, le panneau et l'extraction le disent
+    # ensemble.
+    _coverage("fulltext", has_fulltext_chunk_sql("d"), OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
-              "POST /fulltext/fetch", "enrichment"),
+              "POST /fulltext/fetch", "enrichment",
+              done=fulltext_settled_sql("d")),
     # Les trois passes payantes qui LISENT un article. Chacune a sa règle pour « il n'y a
     # rien à lire » et son plafond d'essais, et chacune les écrit là où vit son worker : le
     # panneau les LIT (`done`) au lieu d'en tenir une quatrième copie. Sans cela il réclamait
@@ -241,7 +261,7 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     _coverage("concepts", "jsonb_typeof(d.concepts_json->'concepts') = 'array'",
               OF_RELEVANT, "knowledge_graph", ONE_PASS,
               "Concepts of each paper", "Concepts de chaque article",
-              "POST /user-scenarios/{id}/outputs/rebuild", "viz",
+              "POST /user-scenarios/{id}/concept-graph/annotate", "viz",
               done=f"jsonb_typeof(d.concepts_json->'concepts') = 'array'"
                    f" OR NOT ({concepts_annotatable_sql('d')})"),
     # `n` reste le RENDEMENT : combien d'articles rapportent un paramètre (221 sur 819 sur
@@ -249,7 +269,7 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # CHAQUE article pertinent qu'elle a examiné, celui qui ne mesure rien compris : sans
     # cela, 598 articles qui n'ont aucun terme de mesure dans leur texte restaient un
     # manque à combler, à un appel de modèle par article, pour toujours.
-    _coverage("epi_params", "jsonb_typeof(d.epi_params_json) = 'object'", OF_RELEVANT,
+    _coverage("epi_params", epi_has_value_sql("d"), OF_RELEVANT,
               "extraction", ONE_PASS,
               "Epidemiological parameters", "Paramètres épidémiologiques",
               "POST /scenarios/{id}/epidemic-parameters/extract", "evidence",
@@ -285,6 +305,10 @@ NOT_AN_OUTPUT = {
     "variables_proposal_json": "a draft of the spec, not the spec",
     "variables_i18n": "a translation cache of an output declared above",
     "seir_observed_json": "data a reviewer uploads, not something we produce",
+    "extraction_request": "the state of an extraction someone asked for, carried to its end; "
+                          "its result is the extraction declared above",
+    "concept_request": "the state of a concept annotation someone asked for, carried to its end; "
+                       "its result is the concepts declared above",
 }
 
 
@@ -450,12 +474,12 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
                 else:
                     settings = got
 
-    # `corpus_moved_at` est la seule de ces dates qui bouge quand une passe de scoring
-    # écrit un score : ni le lien, ni la décision, ni le seuil ne changent alors, et un
-    # résultat payé construit avant serait annoncé « à jour ».
-    touched = max([t for t in (_naive(counts.get("last_arrival")),
-                               _naive(counts.get("last_decision")),
-                               _naive(settings.get("corpus_moved_at")),
+    # Ce qui périme un artefact : le sous-ensemble pertinent a BOUGÉ (`corpus_moved_at`,
+    # posé par chacun des chemins qui déplacent la porte, une décision qui change un
+    # article de côté comprise) ou le seuil a été réglé. Le dernier lien arrivé et la
+    # dernière décision en faisaient partie : un article hors de la porte, ou une décision
+    # réenregistrée telle quelle, datait « périmé » chaque résultat payé (audit A3-18).
+    touched = max([t for t in (_naive(settings.get("corpus_moved_at")),
                                _naive(settings.get("similarity_threshold_set_at"))) if t],
                   default=None)
     rows = []
@@ -527,6 +551,7 @@ _SPEND_LADDER = {FREE: (FREE,), ONE_CALL: (FREE, ONE_CALL), ONE_PASS: (FREE, ONE
 #: le pipeline. Rien n'est persisté, parce que l'état DURABLE est le résultat lui-même,
 #: que `GET /outputs` lit en base.
 _REBUILD_JOBS: dict[str, dict[str, Any]] = {}
+register_job_registry("outputs", _REBUILD_JOBS)
 
 
 def _rebuild_steps(scenario_id: str, lang: str) -> dict[str, Any]:
@@ -544,15 +569,17 @@ def _rebuild_steps(scenario_id: str, lang: str) -> dict[str, Any]:
 
     def _clustering() -> None:
         from .clustering import _run_clustering_background
-        _run_clustering_background(scenario_id, True, lang)
+        _run_clustering_background(scenario_id, lang)
 
     def _kg() -> None:
         from .knowledge_graph import _precompute_user_kg
         _precompute_user_kg(scenario_id)
 
     def _concepts() -> None:
+        # The recount only: the annotation each article lacks is the `concepts` coverage,
+        # paid on its own endpoint, never by rebuilding a free map.
         from .knowledge_graph import _precompute_concept_graph
-        _precompute_concept_graph(scenario_id, extract=True)
+        _precompute_concept_graph(scenario_id, extract=False)
 
     def _actions() -> None:
         from .actions import _generate_recommended_actions
@@ -610,7 +637,10 @@ def _run_rebuild(scenario_id: str, keys: list[str], lang: str) -> None:
                 job["steps"][key] = {"status": "done"}
             except Exception as e:                           # noqa: BLE001
                 logger.warning(f"rebuild {key} {scenario_id}: {e}")
-                job["steps"][key] = {"status": "error", "error": str(e)[:300]}
+                # Both languages kept: this thread has no request, and the status route
+                # serves the reason in the language of the screen that polls it.
+                job["steps"][key] = {"status": "error", "error": str(e)[:300],
+                                     "error_i18n": both(e, 300)}
     finally:
         # TOUJOURS : un travail qui reste « en cours » après la mort de son fil interdit
         # de refaire ce scénario, et rien ne dirait pourquoi.
@@ -642,7 +672,7 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
     asked = [k.strip() for k in keys.split(",") if k.strip()] if keys else list(state["todo"])
     unknown = [k for k in asked if k not in OUTPUT_KEYS]
     if unknown:
-        raise HTTPException(status_code=422, detail=f"Résultats inconnus : {unknown}")
+        raise HTTPException(status_code=422, detail=say(f"Unknown outputs: {unknown}", f"Résultats inconnus : {unknown}"))
 
     # Ce qui ne se refait PAS d'ici, chacun avec sa raison : la réponse le dit plutôt que
     # de laisser croire qu'un bouton a tout couvert.
@@ -673,7 +703,8 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
         if pipe.get("overall_status") in ("running", "starting"):
             return {"scenario_id": scenario_id, "status": "pipeline_running",
                     "current": pipe.get("current_step"),
-                    "message": "Un pipeline complet écrit les mêmes résultats : attendez qu'il finisse."}
+                    "message": say("A full pipeline writes the same outputs: wait for it to finish.",
+                                   "Un pipeline complet écrit les mêmes résultats : attendez qu'il finisse.")}
         if not run:
             return {"scenario_id": scenario_id, "status": "nothing_to_do",
                     "refused": refused, "spend": spend,
@@ -687,7 +718,8 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
         # Le fil n'a pas démarré : le travail ne doit pas rester « en cours » pour autant.
         _REBUILD_JOBS[scenario_id]["status"] = "error"
         _REBUILD_JOBS[scenario_id]["error"] = str(e)[:300]
-        raise HTTPException(status_code=503, detail=f"Rebuild non démarré : {e}")
+        raise HTTPException(status_code=503, detail=say(f"The rebuild did not start: {e}",
+                                                        f"La reconstruction n'a pas démarré : {e}")) from e
     return {"scenario_id": scenario_id, "status": "started", "started": run,
             "refused": refused, "spend": spend, "n_relevant": state["n_relevant"]}
 
@@ -699,4 +731,10 @@ def get_rebuild_status(scenario_id: str) -> dict[str, Any]:
     job = _REBUILD_JOBS.get(scenario_id)
     if not job:
         return {"scenario_id": scenario_id, "status": "not_started", "steps": {}}
-    return {"scenario_id": scenario_id, **job}
+    steps = {}
+    for key, step in (job.get("steps") or {}).items():
+        if isinstance(step, dict) and "error_i18n" in step:
+            step = {**{k: v for k, v in step.items() if k != "error_i18n"},
+                    "error": pick(step["error_i18n"])}
+        steps[key] = step
+    return {"scenario_id": scenario_id, **job, "steps": steps}

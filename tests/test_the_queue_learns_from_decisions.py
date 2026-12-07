@@ -16,13 +16,12 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
-from api import learning  # noqa: E402
+import main
+from api import learning
+from conftest import WRITE_HEADERS as KEY, app_client as _client, vector_literal
 
 SID = "queue-learns"
 R1, R2 = "R-4444", "R-5555"
-KEY = {"X-API-Key": "test-write-key"}
-
 EXPOSURE = ("Occupational exposure of poultry workers to avian influenza H5N1: a seroprevalence survey "
             "of farm workers, cullers and veterinarians with protective equipment use and risk factors.")
 VACCINE = ("A recombinant vaccine candidate protects mice against lethal influenza challenge: "
@@ -95,56 +94,17 @@ def test_a_pgvector_literal_is_read_as_floats():
 
 
 # ── With a database ──────────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     from conftest import patch_app
     scheduled: list[str] = []
     # The decision endpoints train in a background thread; here they only record the
     # call, and each test trains when it wants to, in the request.
     patch_app(monkeypatch, "schedule_retrain", lambda sid: scheduled.append(sid) or True)
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, year int, journal text, external_id text,"
-            "title_norm text, is_duplicate boolean DEFAULT false, screening_status text,"
-            "project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "learned_score double precision,"
-            "screening_status text, screening_reason text, screening_notes text,"
-            "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
-            "reviewer_2_status varchar(20), reviewer_2_reason text,"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            "cluster_id integer, cluster_label text,"
-            "PRIMARY KEY (scenario_id, document_id))")
-        # The embedding column is text here: CI's Postgres has no pgvector, and the
-        # loader reads the column as text whatever its type.
-        cur.execute(
-            "CREATE TABLE document_chunk (id serial PRIMARY KEY, document_id bigint,"
-            "chunk_index int, content text, chunk_type text, embedding text)")
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        main._ensure_learning_tables()
         cur.execute("DELETE FROM scenario_learning WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         # The settings row outlives the tables above, and the audit sample is one of its
         # columns: left on by a run that switched it on, it draws every below-threshold
         # article into the blind sample and the queue tests read a different queue than
@@ -158,7 +118,7 @@ def seeded(db_conn, monkeypatch):
         cur.executemany("INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)"
                         " VALUES (%s, %s, %s)", [(SID, R1, 1), (SID, R2, 2)])
         cur.executemany(
-            "INSERT INTO literature_document (id, title, source, abstract, year) VALUES (%s, %s, 'pubmed', %s, 2024)",
+            "INSERT INTO literature_document (id, title, source, abstract, year, project_context) VALUES (%s, %s, 'pubmed', %s, 2024, 'literev')",
             [(d, t, a) for d, t, a, _, _ in _docs()])
         # The six decided articles were judged by both reviewers, who agreed: the review's
         # status is set and neither reviewer has them in the queue any more.
@@ -173,14 +133,10 @@ def seeded(db_conn, monkeypatch):
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM scenario_learning WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _scores(conn) -> dict[int, float | None]:
@@ -291,14 +247,14 @@ def test_the_export_is_the_whole_queue_not_one_side_of_the_threshold(seeded):
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/csv")
     body = r.content.decode("utf-8-sig")
-    assert ("rank,id,title,year,journal,doi,learned_score,similarity_score,rerank_score,"
+    assert ("ID,rank,title,year,journal,doi,learned_score,similarity_score,rerank_score,"
             "above_threshold,url") in body
     rows = [ln for ln in body.splitlines() if ln and not ln.startswith("#")][1:]
     # Both sides of the threshold are in it, and nothing already decided.
     assert any(",yes," in ln for ln in rows) and any(",no," in ln for ln in rows)
     assert len(rows) == state["remaining_relevant"] + state["below_threshold_suggested"] \
         or len(rows) >= state["remaining_relevant"], "every article left to screen that the model scored"
-    assert str(state["suggested"][0]["id"]) in body
+    assert f'LR{state["suggested"][0]["id"]},' in body, "the ID the screen shows, first"
     # The limit is bounded: a caller asking for a million does not get a million rows.
     assert len(c.get(f"/user-scenarios/{SID}/learned-ranking",
                      params={"limit": 10 ** 9}).json()["suggested"]) <= main.SUGGESTED_LIMIT_MAX
@@ -312,7 +268,7 @@ def test_embeddings_are_read_when_the_scenario_has_them(seeded):
         rows = []
         for i, (d, _, abstract, _, _) in enumerate(_docs()):
             v = [1.0, 0.05 * i, 0.0] if abstract == EXPOSURE else [0.05 * i, 1.0, 0.0]
-            rows.append((d, "[" + ",".join(str(x) for x in v) + "]"))
+            rows.append((d, vector_literal(*v)))
         cur.executemany("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding)"
                         " VALUES (%s, 0, 'x', 'title_abstract', %s)", rows)
         conn.commit()
@@ -371,18 +327,20 @@ def test_the_retrain_endpoint_needs_the_key_and_returns_the_state(seeded):
 
 def test_one_training_runs_at_a_time_and_a_decision_during_it_runs_it_again(monkeypatch):
     """The scheduler, without a database: a second call while one runs makes the worker
-    loop once more at the end, never start a second thread."""
+    loop once more at the end, never start a second thread. (No interval between two
+    starts here: that one has its own test, in test_the_learned_ranking_retrains_fast.py.)"""
     import threading
     runs: list[str] = []
     gate = threading.Event()
 
-    def fake_retrain(sid):
+    def fake_retrain(sid, **_kw):
         runs.append(sid)
         if len(runs) == 1:
             gate.wait(5)
         return {}
 
     monkeypatch.setattr(learning, "retrain", fake_retrain)
+    monkeypatch.setattr(learning, "RETRAIN_MIN_INTERVAL_S", 0.0)
     assert learning.schedule_retrain("s") is True
     import time
     for _ in range(50):                               # until the first run is inside retrain

@@ -9,8 +9,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
 
 SID = "usr-corpus-sort"
 # id: (year, similarity). The most relevant article is the oldest; the newest is the
@@ -21,23 +20,7 @@ ROWS = {9801: (2001, 0.95), 9802: (2010, 0.90), 9803: (2024, 0.20), 9804: (None,
 
 @pytest.fixture()
 def seeded(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        # A fresh database, or one an earlier test left without them (several drop them).
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ROWS),))
@@ -54,8 +37,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ROWS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _ids(client, **params):

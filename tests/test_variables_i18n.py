@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("pandas")   # main is import-only; keep parity with other suites
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 def _sample_variables():

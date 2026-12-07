@@ -23,19 +23,25 @@ Everything here is deterministic: the same corpus gives the same digest.
 """
 from __future__ import annotations
 
-from typing import Any
+import copy
+import threading
+import time
+from typing import Any, Callable
 
 from sqlalchemy import text
 
-from .core import engine, logger
+from .core import _env_int, engine, logger
 from .pico_map import FINDING_DIRECTIONS
-from .study_design import raw_design_sql
+from .study_design import design_case, raw_design_sql
 
 #: Le devis brut d'un article, écrit une seule fois.
 _raw_design_d = raw_design_sql("d")
 
-from .scenario_store import (_get_scenario_threshold, relevant_gate_sql,
-                             screening_status_sql)
+from .scenario_store import (_get_scenario_threshold, has_fulltext_chunk_sql,  # noqa: E402
+                             relevant_gate_sql, screening_status_sql)
+from .concept_gaps import (GAP_MAX_SHARED, GAP_MIN_SUPPORT, default_gap_axes, gap_grid,  # noqa: E402
+                           grid_from_counts)
+from .concept_table import ensure_scenario_concepts  # noqa: E402
 
 # Sous-ensemble PERTINENT : même porte que partout ailleurs (jamais les exclus ; inclus
 # manuellement OU au-dessus du seuil). Une seule définition, reprise par chaque agrégat.
@@ -80,10 +86,13 @@ def _rows(conn, sql: str, sid: str, thr: float, **extra) -> list[dict]:
 # beside the digest, in SQL, with no LLM: a gap asserted by a model is an opinion, and a
 # gap counted over every relevant article is a finding about the corpus.
 #
-# The axes are two concept TYPES from `concepts_json` (intervention, outcome, pathogen,
-# vector, population, ...), extracted once per article by the map step. Intervention
-# against outcome is the PICO cross-tab a reviewer actually wants: it answers "which
-# intervention has nobody measured against which outcome".
+# The axes are two concept TYPES (intervention, outcome, pathogen, vector, population, ...),
+# extracted once per article by the map step and read in the concept table
+# (api/concept_table.py) with the scenario's synonyms, as the gap map of the concept
+# section reads them. Intervention against outcome is the PICO cross-tab a reviewer actually
+# wants: it answers "which intervention has nobody measured against which outcome". A gap
+# is the one rule of the application (`concept_gaps.is_gap`): two concepts each carried by
+# at least GAP_MIN_SUPPORT relevant papers, none carrying both, none naming both in its text.
 
 #: How many labels each axis keeps. The matrix is for reading, and a 40x40 grid is not
 #: read. The COUNTS are over the full corpus; only the axes are truncated, and
@@ -91,23 +100,17 @@ def _rows(conn, sql: str, sid: str, thr: float, **extra) -> list[dict]:
 _MATRIX_MAX_LABELS = 10
 
 
-def concept_matrix(scenario_id: str, row_type: str, col_type: str,
-                   threshold: float | None = None,
-                   max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
-    """Articles pairing each `row_type` concept with each `col_type` concept.
+def concept_types(scenario_id: str, threshold: float | None = None) -> dict[str, Any]:
+    """What the gap matrix can be drawn from: how many relevant articles carry concepts
+    (`coverage`) and the concept types they carry, most common first (`available_types`).
 
-    Every relevant article is counted. An article is counted once per (row, col) pair it
-    carries, and `DISTINCT` guards the case of an article carrying the same label twice.
-
-    What an empty cell means, exactly, and what it does not: no article in this corpus
-    carries both labels. It is not evidence that the pairing is unstudied in the
-    literature, and it cannot be, because the corpus is one search over a few sources. It
-    also cannot see articles whose concepts were never extracted, which is why
-    `coverage` reports how many relevant articles the matrix could read at all. A gap
-    figure that hides its own denominator is the thing this is meant to replace."""
+    It was computed inside every `concept_matrix` call, and the default view of the gaps
+    and the evidence report each called the matrix twice, once with empty axes only to
+    learn the types: the coverage, the types and a pair query that could match nothing, all
+    run twice (audit A5-22, A7-36). The callers now ask for the types once and hand them to
+    the matrix (`types=`). Never raises: a failure comes back as `complete: False`."""
     thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
-    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
-                           "row_type": row_type, "col_type": col_type}
+    out: dict[str, Any] = {"threshold": thr}
     try:
         with engine.connect() as conn:
             cov = _rows(conn, f"""
@@ -135,22 +138,72 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
                   AND c->>'t' IS NOT NULL
                 GROUP BY 1 ORDER BY n DESC
             """, scenario_id, thr)
+        out["complete"] = True
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"concept_types {scenario_id}: {e}")
+        out.update({"complete": False, "error": str(e)[:300]})
+    return out
 
-            pairs = _rows(conn, f"""
-                SELECT r->>'en' AS row_label, c->>'en' AS col_label,
-                       COUNT(DISTINCT d.id) AS n
-                FROM literature_document d
-                JOIN article_scenarios ars ON ars.document_id = d.id
-                CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS r
-                CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS c
-                WHERE ars.scenario_id = :sid
-                  AND {relevant_gate_sql('d', 'ars', ':thr')}
-                  AND jsonb_typeof(d.concepts_json->'concepts') = 'array'
-                  AND r->>'t' = :row_type AND c->>'t' = :col_type
-                  AND r->>'en' IS NOT NULL AND c->>'en' IS NOT NULL
-                GROUP BY 1, 2
-            """, scenario_id, thr, row_type=row_type, col_type=col_type)
-        out.update(build_matrix(pairs, max_labels=max_labels))
+
+def default_axes(types: dict[str, Any], rows: str | None = None, cols: str | None = None) -> tuple[str, str]:
+    """The axes the matrix is drawn on when the caller names none: those of the gap map
+    (`concept_gaps.default_gap_axes`: intervention x outcome, else exposure x outcome, else
+    the two most populated types), so that the Evidence tab and the concept section open on
+    the same grid. A single axis named keeps it, and the other is the default's or the most
+    populated type distinct from it. Pure."""
+    names = [t["value"] for t in (types.get("available_types") or [])]
+    d_rows, d_cols = default_gap_axes({t["value"]: int(t.get("n") or 0) for t in (types.get("available_types") or [])})
+    rows = rows or (d_rows if d_rows != cols else next((t for t in names if t != cols), d_rows))
+    cols = cols or (d_cols if d_cols != rows else next((t for t in names if t != rows), rows))
+    return rows, cols
+
+
+def concept_matrix(scenario_id: str, row_type: str, col_type: str,
+                   threshold: float | None = None,
+                   max_labels: int = _MATRIX_MAX_LABELS,
+                   types: dict[str, Any] | None = None,
+                   min_support: int = GAP_MIN_SUPPORT) -> dict[str, Any]:
+    """Articles pairing each `row_type` concept with each `col_type` concept.
+
+    Every relevant article is counted, in the concept table (api/concept_table.py) with
+    the scenario's synonyms, by the grid of the gap map (`concept_gaps.gap_grid`): the
+    Evidence tab and the concept section count the same papers and call the same cells
+    gaps. An article is counted once per (row, col) pair it carries.
+
+    What an empty cell means, exactly, and what it does not: no article in this corpus
+    carries both labels. It is not evidence that the pairing is unstudied in the
+    literature, and it cannot be, because the corpus is one search over a few sources. It
+    also cannot see articles whose concepts were never extracted, which is why
+    `coverage` reports how many relevant articles the matrix could read at all. A gap
+    figure that hides its own denominator is the thing this is meant to replace. And an
+    empty cell is a GAP only by the one rule (`concept_gaps.is_gap`): both concepts carried
+    by at least `min_support` relevant papers, and no relevant title or abstract naming
+    both (those are `index_artefacts`).
+
+    `types`: what `concept_types` already returned for this scenario and threshold, so the
+    coverage and the types are not read a second time. Without an axis there is no pair to
+    count, and the pair query is not sent: its answer could only be empty."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
+                           "row_type": row_type, "col_type": col_type,
+                           "min_support": max(1, int(min_support)), "max_shared": GAP_MAX_SHARED}
+    if types is None or not types.get("complete") or float(types.get("threshold", thr)) != thr:
+        types = concept_types(scenario_id, thr)
+    if not types.get("complete"):
+        out.update({"complete": False, "error": types.get("error"), "rows": [], "cols": [],
+                    "cells": [], "gaps": []})
+        return out
+    out["coverage"] = types["coverage"]
+    out["available_types"] = types["available_types"]
+    try:
+        grid = None
+        if row_type and col_type:
+            ensure_scenario_concepts(scenario_id, thr)
+            with engine.connect() as conn:
+                grid = gap_grid(conn, scenario_id, thr, row_type, col_type, rows_limit=max_labels,
+                                cols_limit=max_labels, min_support=min_support,
+                                n_relevant=int((types.get("coverage") or {}).get("relevant") or 0))
+        out.update(matrix_view(grid) if grid else build_matrix([], max_labels=max_labels))
         out["complete"] = True
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"concept_matrix {scenario_id} {row_type}x{col_type}: {e}")
@@ -159,15 +212,43 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
     return out
 
 
-def build_matrix(pairs, max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
+def matrix_view(grid: dict[str, Any]) -> dict[str, Any]:
+    """The Evidence tab's matrix from a gap map grid (`concept_gaps.grid_from_counts`):
+    the concepts by their labels, every cell of the shown grid with its count, the gaps and
+    the index artefacts by their labels. Pure."""
+    rows, cols = grid["rows"], grid["cols"]
+    counts = {(c["r"], c["c"]): c["n"] for c in grid["cells"]}
+    cells = [{"row": r["label"]["en"], "col": c["label"]["en"], "n": counts.get((i, j), 0)}
+             for i, r in enumerate(rows) for j, c in enumerate(cols)]
+    return {
+        "rows": [{"label": r["label"]["en"], "n": r["n"]} for r in rows],
+        "cols": [{"label": c["label"]["en"], "n": c["n"]} for c in cols],
+        "rows_total": grid["rows_total"], "cols_total": grid["cols_total"],
+        "cells": cells,
+        "gaps": [{"row": rows[g["r"]]["label"]["en"], "col": cols[g["c"]]["label"]["en"]} for g in grid["gaps"]],
+        "index_artefacts": [{"row": rows[g["r"]]["label"]["en"], "col": cols[g["c"]]["label"]["en"],
+                             "mentioned": g["mentioned"]} for g in grid.get("index_artefacts", [])],
+        "gaps_beyond": grid.get("gaps_beyond", 0),
+        "pairs_observed": len([c for c in cells if c["n"] > 0]),
+        "cells_shown": len(cells),
+    }
+
+
+def build_matrix(pairs, max_labels: int = _MATRIX_MAX_LABELS, *, min_support: int = GAP_MIN_SUPPORT,
+                 support: dict[str, dict[str, int]] | None = None,
+                 mentioned: dict[tuple[str, str], int] | None = None) -> dict[str, Any]:
     """The grid, from (row_label, col_label, n) triples. Pure, so it is testable.
 
-    Axes are ordered by how many articles carry the label, descending, and truncated to
-    `max_labels`. `rows_total` keeps the untruncated count, because an axis silently cut
-    to its ten biggest labels would make the matrix look more complete than it is.
+    Axes are ordered by how many articles carry the label, descending, ties by label, and
+    truncated to `max_labels`. `rows_total` keeps the untruncated count, because an axis
+    silently cut to its ten biggest labels would make the matrix look more complete than it
+    is. `support` ({"rows": {label: n}, "cols": {...}}): the articles carrying each label;
+    without it, the sum of its pairs.
 
-    `gaps` lists the empty cells of the SHOWN grid, which is the only region where an
-    empty cell is informative: outside it, a zero may simply be a label that was cut."""
+    `gaps` lists the cells of the SHOWN grid that the one rule calls gaps
+    (`concept_gaps.is_gap`, at `min_support`, `mentioned` its text check), which is the only
+    region where an empty cell is informative: outside it, a zero may simply be a label
+    that was cut."""
     row_totals: dict[str, int] = {}
     col_totals: dict[str, int] = {}
     counts: dict[tuple[str, str], int] = {}
@@ -178,22 +259,17 @@ def build_matrix(pairs, max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
         counts[(row, col)] = counts.get((row, col), 0) + n
         row_totals[row] = row_totals.get(row, 0) + n
         col_totals[col] = col_totals.get(col, 0) + n
+    if support:
+        row_totals = {**row_totals, **(support.get("rows") or {})}
+        col_totals = {**col_totals, **(support.get("cols") or {})}
 
     def _axis(totals):
-        return [label for label, _ in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))]
+        return [{"key": label, "label": {"en": label, "fr": label}, "n": n}
+                for label, n in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))]
 
-    all_rows, all_cols = _axis(row_totals), _axis(col_totals)
-    rows, cols = all_rows[:max_labels], all_cols[:max_labels]
-    cells = [{"row": r, "col": c, "n": counts.get((r, c), 0)} for r in rows for c in cols]
-    return {
-        "rows": [{"label": r, "n": row_totals[r]} for r in rows],
-        "cols": [{"label": c, "n": col_totals[c]} for c in cols],
-        "rows_total": len(all_rows), "cols_total": len(all_cols),
-        "cells": cells,
-        "gaps": [{"row": c["row"], "col": c["col"]} for c in cells if c["n"] == 0],
-        "pairs_observed": len([c for c in cells if c["n"] > 0]),
-        "cells_shown": len(cells),
-    }
+    grid = grid_from_counts(_axis(row_totals), _axis(col_totals), counts, rows_limit=max_labels,
+                            cols_limit=max_labels, min_support=min_support, mentioned=mentioned)
+    return matrix_view(grid)
 
 
 def _findings(conn, scenario_id: str, thr: float) -> dict[str, Any]:
@@ -290,7 +366,8 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
                        COUNT(*) FILTER (WHERE {screening_status_sql('d', 'ars')} = 'included') AS n_included,
                        COUNT(*) FILTER (WHERE d.pico_json IS NOT NULL) AS n_with_pico,
                        COUNT(*) FILTER (WHERE d.concepts_json IS NOT NULL) AS n_with_concepts,
-                       COUNT(*) FILTER (WHERE d.has_fulltext IS TRUE) AS n_with_fulltext,
+                       -- Le texte DÉTENU, et non le drapeau d'un lien trouvé (A5-11).
+                       COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS n_with_fulltext,
                        COUNT(*) FILTER (WHERE d.abstract IS NOT NULL) AS n_with_abstract,
                        MIN(d.year) AS year_min, MAX(d.year) AS year_max,
                        -- Une moyenne sur les seuls articles NOTÉS, et leur nombre. La
@@ -320,13 +397,27 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
             """, scenario_id, thr)
 
             # Devis d'étude : l'expression COMMUNE (cf. api/study_design.raw_design_sql),
-            # qui traite les marqueurs d'absence comme une absence des deux côtés.
-            out["by_design"] = _rows(conn, f"""
-                SELECT LOWER({_raw_design_d}) AS value, COUNT(*) AS n
-                {_relevant()}
-                GROUP BY 1 HAVING LOWER({_raw_design_d}) <> ''
-                ORDER BY n DESC LIMIT :top
+            # rangée dans le VOCABULAIRE que l'écran affiche (`design_case`). Le brief
+            # recevait le texte libre (« retrospective cohort study », « cohort »,
+            # « a cohort of 200 patients » : trois lignes pour un devis), là où le profil de
+            # preuve en montrait une (audit A5-09). Ce que la coupe à `_TOP_N` laisse est
+            # compté (`by_design_total`) et dit dans le prompt (« +N more »).
+            # Les articles SANS devis sont gardés, comme à l'écran : `design_case` les range
+            # dans « Devis non précisé » avec ceux dont le devis ne se reconnaît pas. Les
+            # écarter laissait sous ce libellé les seuls devis non reconnus, et le brief
+            # annonçait un compte que l'écran ne montrait pas.
+            _by_design = _rows(conn, f"""
+                WITH b AS (
+                    SELECT LOWER({_raw_design_d}) AS raw_design
+                    {_relevant()}
+                )
+                SELECT {design_case("raw_design")} AS value, COUNT(*) AS n,
+                       COUNT(*) OVER () AS n_values
+                FROM b
+                GROUP BY 1 ORDER BY n DESC, 1 LIMIT :top
             """, scenario_id, thr, top=_TOP_N)
+            out["by_design_total"] = int(_by_design[0]["n_values"]) if _by_design else 0
+            out["by_design"] = [{"value": r["value"], "n": r["n"]} for r in _by_design]
 
             out["by_country"] = _rows(conn, f"""
                 SELECT UPPER(TRIM(d.country)) AS value, COUNT(*) AS n
@@ -390,6 +481,57 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
         out["complete"] = False
         out["error"] = str(e)[:300]
     return out
+
+
+# ── The digests the assistant reads, kept per state of the corpus (audit A7-05) ──
+# Every question to the assistant recomputed the corpus digest (nine aggregates over the
+# relevant subset) and the extraction digest (three more) before the first token. They
+# depend on the relevant subset, which moves only when `corpus_moved_at` moves (a threshold,
+# a rescore, a decision, a search: `scenario_store.mark_corpus_moved`), and on the facts the
+# map step caches per article, which the background workers keep adding without moving it.
+# So a digest is kept per (kind, scenario, threshold, corpus_moved_at, cross-encoder switch,
+# extraction run dates) and for at most DIGEST_CACHE_TTL_S seconds: a conversation's
+# questions share one computation, and what a worker has extracted since reaches the next
+# conversation within the TTL. Only a complete digest is kept; a failed one is recomputed.
+DIGEST_CACHE_TTL_S = _env_int("DIGEST_CACHE_TTL_S", 300, 0)
+_DIGEST_CACHE_MAX = 128
+_DIGEST_CACHE: dict[tuple, tuple[float, dict]] = {}
+_digest_cache_lock = threading.Lock()
+
+
+def corpus_state(scenario_id: str) -> tuple:
+    """What dates the relevant subset of a scenario and its extraction: one row of its
+    settings, plus the cross-encoder switch the gate reads. The key of the digest cache."""
+    from .scenario_store import cross_encoder_enabled
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT corpus_moved_at, extraction_started_at, extraction_finished_at "
+                "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+    except Exception as e:                                   # noqa: BLE001 - never blocks an answer
+        # Unreadable: a key no later call shares, so nothing is served from the cache.
+        logger.warning(f"corpus_state {scenario_id}: {e}")
+        return ("unreadable", time.time())
+    stamps = tuple(t.isoformat() if t else None for t in (row or (None, None, None)))
+    return (*stamps, bool(cross_encoder_enabled()))
+
+
+def memo_digest(kind: str, scenario_id: str, threshold: float, state: tuple,
+                compute: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """`compute()`, or the copy kept for the same scenario, threshold and `corpus_state`."""
+    key = (kind, scenario_id, float(threshold), state)
+    now = time.time()
+    with _digest_cache_lock:
+        hit = _DIGEST_CACHE.get(key)
+    if hit and now - hit[0] < DIGEST_CACHE_TTL_S:
+        return copy.deepcopy(hit[1])
+    value = compute()
+    if value.get("complete"):
+        with _digest_cache_lock:
+            _DIGEST_CACHE[key] = (now, copy.deepcopy(value))
+            while len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+                _DIGEST_CACHE.pop(min(_DIGEST_CACHE, key=lambda k: _DIGEST_CACHE[k][0]))
+    return value
 
 
 def _quality_and_citation_lines(d: dict) -> list[str]:
@@ -534,6 +676,9 @@ def digest_to_prompt(digest: dict, max_chars: int = PROMPT_BLOCK_CHARS) -> str:
             sections.append((label, f"{label}: " + ", ".join(fmt(r) for r in rows if r.get("value"))))
 
     _dist("Devis d'etude", d.get("by_design"))
+    _more_designs = int(d.get("by_design_total") or 0) - len(d.get("by_design") or [])
+    if d.get("by_design") and _more_designs > 0:
+        sections[-1] = (sections[-1][0], sections[-1][1] + f" (+{_more_designs} more)")
     _dist("Pays", d.get("by_country"))
     totals = d.get("concepts_total") or {}
     for t, items in (d.get("concepts") or {}).items():

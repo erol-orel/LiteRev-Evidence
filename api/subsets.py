@@ -27,15 +27,17 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query, Response
+from fastapi import Depends, HTTPException, Query, Request, Response
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import TwoLanguageError, actor_of, app, coded, engine, logger, require_api_key, say
 from .scenario_store import (
     mark_corpus_moved,
     _get_scenario_threshold,
     _get_user_scenario_or_404,
+    in_gate_sql,
     relevant_gate_sql,
+    relevant_ids_among,
 )
 
 # Ce préfixe est la SIGNATURE des exclusions posées ici : l'annulation ne défait que
@@ -89,9 +91,10 @@ def plan_subset(
     défaut, parce qu'une projection plafonnée n'est pas un avis).
     """
     if combine not in ("all", "any"):
-        raise ValueError("combine doit valoir 'all' ou 'any'")
+        raise TwoLanguageError("combine must be 'all' or 'any'", "combine doit valoir 'all' ou 'any'")
     if unassigned not in ("keep", "exclude"):
-        raise ValueError("unassigned doit valoir 'keep' ou 'exclude'")
+        raise TwoLanguageError("unassigned must be 'keep' or 'exclude'",
+                               "unassigned doit valoir 'keep' ou 'exclude'")
 
     verdicts: list[tuple[str, Any]] = []
     unclustered = 0
@@ -164,9 +167,12 @@ def plan_subset(
         verdicts.append((str(name), fn))
 
     if not verdicts:
-        raise ValueError("aucune dimension de sélection : donnez des clusters, des concepts, "
-                         "des devis d'étude, des niveaux de preuve, des pays, ou une condition "
-                         "sur une variable du registre")
+        raise TwoLanguageError(
+            "no dimension of selection: give clusters, concepts, study designs, levels of "
+            "evidence, countries, or a condition on a variable of the register",
+            "aucune dimension de sélection : donnez des clusters, des concepts, "
+            "des devis d'étude, des niveaux de preuve, des pays, ou une condition "
+            "sur une variable du registre")
 
     keep: list[int] = []
     drop: list[int] = []
@@ -375,14 +381,15 @@ def _cluster_membership(scenario_id: str) -> tuple[dict[int, int], dict[int, str
         # qui passe, dire d'attendre.
         from .clustering import _clustering_jobs
         if (_clustering_jobs.get(scenario_id) or {}).get("status") == "running":
-            raise HTTPException(status_code=409,
-                                detail="Le clustering est en cours de recalcul pour ce "
-                                       "scénario : les groupes affichés sont ceux d'avant. "
-                                       "Attendez la fin du calcul, puis refaites la sélection "
-                                       "sur les nouveaux groupes.")
-        raise HTTPException(status_code=404,
-                            detail="Aucun clustering en cache pour ce scénario : ouvrez "
-                                   "l'onglet Clusters pour le calculer, puis réessayez.")
+            raise HTTPException(status_code=409, detail=coded(
+                "clustering_running",
+                "Le clustering est en cours de recalcul pour ce scénario : les groupes affichés "
+                "sont ceux d'avant. Attendez la fin du calcul, puis refaites la sélection sur "
+                "les nouveaux groupes."))
+        raise HTTPException(status_code=404, detail=coded(
+            "clustering_missing",
+            "Aucun clustering en cache pour ce scénario : ouvrez l'onglet Clusters pour le "
+            "calculer, puis réessayez."))
     # UN CLUSTERING PÉRIMÉ NE SÉLECTIONNE RIEN. Le numéro d'un groupe n'a de sens que
     # dans la projection qui l'a produit : le « groupe 0 » d'un corpus d'avant n'est pas
     # celui d'aujourd'hui, et découper dessus exclurait les mauvais articles. Le cache
@@ -391,12 +398,16 @@ def _cluster_membership(scenario_id: str) -> tuple[dict[int, int], dict[int, str
     # écrit. C'est la même réponse qu'une absence, et elle est plus juste qu'elle : le
     # clustering est là, il décrit simplement autre chose.
     if cache.get("stale"):
-        raise HTTPException(status_code=404,
-                            detail="Le clustering en cache décrit le corpus d'avant "
-                                   f"(construit le {str(cache.get('built_at'))[:10]}, le corpus a "
-                                   f"bougé le {str(cache.get('corpus_moved_at'))[:10]}) : les numéros "
-                                   "de groupe ne correspondent plus. Recalculez le clustering, "
-                                   "puis refaites la sélection sur les nouveaux groupes.")
+        # Codé (WP-25) : la phrase était française dans l'interface anglaise (relevé de
+        # l'équipe ISS, 5 novembre 2026).
+        built = str(cache.get("built_at"))[:10]
+        moved = str(cache.get("corpus_moved_at"))[:10]
+        raise HTTPException(status_code=404, detail=coded(
+            "clustering_stale",
+            f"Le clustering en cache décrit le corpus d'avant (construit le {built}, le corpus a "
+            f"bougé le {moved}) : les numéros de groupe ne correspondent plus. Recalculez le "
+            "clustering, puis refaites la sélection sur les nouveaux groupes.",
+            built=built, moved=moved))
     of: dict[int, int] = {}
     names: dict[int, str] = {}
     for c in cache["clusters"]:
@@ -527,6 +538,7 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
     excluait les articles de tous les concepts que l'écran ne montrait pas. Deux formes :
     `concepts` (liste explicite, union ou intersection selon `mode`), ou `concept_filter`
     ({exclude_types, min_count, exclude}), la carte telle que l'utilisateur l'a composée."""
+    from .concept_table import scenario_synonyms  # lazy, as the other concept readings
     from .knowledge_graph import _concept_rows, parse_concept_refs, select_concepts
 
     cf = concept_filter if isinstance(concept_filter, dict) else None
@@ -534,23 +546,27 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
         wanted = parse_concept_refs(list(concepts or []))
         removed = parse_concept_refs(list((cf or {}).get("exclude") or []))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if not wanted and cf is None:
-        raise HTTPException(status_code=400, detail="Aucun concept demandé.")
+        raise HTTPException(status_code=400, detail=say("No concept was asked for.", "Aucun concept demandé."))
     try:
         floor = max(1, int((cf or {}).get("min_count") or 1))
     except (TypeError, ValueError):
-        raise HTTPException(status_code=422, detail="concept_filter.min_count doit être un entier.")
+        raise HTTPException(status_code=422, detail=say("concept_filter.min_count must be an integer.",
+                                                        "concept_filter.min_count doit être un entier.")) from None
 
     rows, n_total = _concept_rows(scenario_id)
     known = {int(r["id"]) for r in rows if r.get("concepts_json")}
     sel = select_concepts(rows, concepts=wanted or None, mode=mode,
                           exclude_types={str(t) for t in ((cf or {}).get("exclude_types") or [])},
-                          min_count=floor, exclude=removed)
+                          min_count=floor, exclude=removed, synonyms=scenario_synonyms(scenario_id))
     if sel["missing"]:
         raise HTTPException(status_code=404,
-                            detail=f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
-                                   f"Les libellés sont ceux de la carte (anglais canonique).")
+                            detail=say(f"Concept(s) not found in the relevant articles: "
+                                       f"{', '.join(sel['missing'])}. The labels are the map's "
+                                       "(canonical English).",
+                                       f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
+                                       "Les libellés sont ceux de la carte (anglais canonique)."))
     # Le motif nomme les concepts gardés ; pour une carte composée, la règle qui la définit.
     labels = sel["labels"] if wanted else [f"de la carte composée : {sel['description']}"]
     meta = {"labels": labels, "concept_mode": mode if wanted else "any",
@@ -579,13 +595,15 @@ def _fold_conditions(payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict
     if raw is None:
         return payload, []
     if not isinstance(raw, list):
-        raise HTTPException(status_code=422, detail="`conditions` doit être une liste.")
+        raise HTTPException(status_code=422, detail=say("`conditions` must be a list.",
+                                                        "`conditions` doit être une liste."))
     folded = dict(payload)
     generic: list[dict[str, Any]] = []
     for i, c in enumerate(raw, 1):
         if not isinstance(c, dict) or not str(c.get("variable") or "").strip():
             raise HTTPException(status_code=422,
-                                detail=f"condition {i} : il faut `variable`.")
+                                detail=say(f"condition {i}: `variable` is required.",
+                                           f"condition {i} : il faut `variable`."))
         var = str(c["variable"]).strip()
         values = c.get("values")
         slot = ROUTED_TO_SUBSETS.get(var)
@@ -596,7 +614,8 @@ def _fold_conditions(payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict
                 values = [EUROPE_KEY]
             if not values:
                 raise HTTPException(status_code=422,
-                                    detail=f"condition {i} ({var}) : il faut `values`.")
+                                    detail=say(f"condition {i} ({var}): `values` is required.",
+                                               f"condition {i} ({var}) : il faut `values`."))
             folded[slot] = list(folded.get(slot) or []) + list(values)
             continue
         generic.append({"variable": var, "values": values,
@@ -622,39 +641,47 @@ def _generic_conditions(scenario_id: str, threshold: float,
         if "." not in var and var not in allowed:
             raise HTTPException(
                 status_code=404,
-                detail=f"La variable « {var} » ne se filtre pas. Filtrables : "
-                       f"{', '.join(sorted(allowed))}, ou un groupe du codebook (sheet.group).")
+                detail=say(f"The variable '{var}' cannot be filtered on. Filterable: "
+                           f"{', '.join(sorted(allowed))}, or a codebook group (sheet.group).",
+                           f"La variable « {var} » ne se filtre pas. Filtrables : "
+                           f"{', '.join(sorted(allowed))}, ou un groupe du codebook (sheet.group)."))
         try:
             got = variable_membership(scenario_id, var, threshold)
         except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+            raise HTTPException(status_code=404, detail=str(e)) from e
         kind, of, labels = got["kind"], got["of"], got["labels"]
         lo = hi = None
         asked: set[str] = set()
         if kind == "number":
             if c.get("min") is None and c.get("max") is None:
                 raise HTTPException(status_code=422,
-                                    detail=f"« {var} » est un nombre : donnez `min` et/ou `max`.")
+                                    detail=say(f"'{var}' is a number: give `min`, `max` or both.",
+                                               f"« {var} » est un nombre : donnez `min` et/ou `max`."))
             try:
                 lo = None if c.get("min") is None else float(c["min"])
                 hi = None if c.get("max") is None else float(c["max"])
             except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail=f"« {var} » : `min` et `max` sont des nombres.")
+                raise HTTPException(status_code=422, detail=say(f"'{var}': `min` and `max` are numbers.",
+                                                                f"« {var} » : `min` et `max` sont des nombres.")) from None
             if lo is not None and hi is not None and lo > hi:
-                raise HTTPException(status_code=422, detail=f"« {var} » : `min` dépasse `max`.")
+                raise HTTPException(status_code=422, detail=say(f"'{var}': `min` is above `max`.",
+                                                                f"« {var} » : `min` dépasse `max`."))
             bounds = " ".join(filter(None, [f"à partir de {lo:g}" if lo is not None else "",
                                             f"jusqu'à {hi:g}" if hi is not None else ""]))
             phrases.append(f"{var} {bounds}")
         else:
             asked = {str(v) for v in (c.get("values") or []) if str(v).strip()}
             if not asked:
-                raise HTTPException(status_code=422, detail=f"« {var} » : aucune valeur demandée.")
+                raise HTTPException(status_code=422, detail=say(f"'{var}': no value was asked for.",
+                                                                f"« {var} » : aucune valeur demandée."))
             missing = sorted(asked - set(got["present"]))
             if missing:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"Valeur(s) absente(s) de ce corpus pour « {var} » : {missing} "
-                           f"(présentes : {', '.join(got['present'][:25]) or 'aucune'}).")
+                    detail=say(f"Value(s) not in this corpus for '{var}': {missing} "
+                               f"(present: {', '.join(got['present'][:25]) or 'none'}).",
+                               f"Valeur(s) absente(s) de ce corpus pour « {var} » : {missing} "
+                               f"(présentes : {', '.join(got['present'][:25]) or 'aucune'})."))
             phrases.append(f"{var} " + ", ".join(labels.get(v, v) for v in sorted(asked)))
         out.append((var, condition_verdict(of, kind, asked, lo, hi)))
         meta[var] = {"kind": kind, "n_with_value": len(of), "n_values": len(got["present"])}
@@ -673,13 +700,17 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     unassigned = str(payload.get("unassigned") or "keep")
     concept_mode = str(payload.get("concept_mode") or "any")
     if concept_mode not in ("any", "all"):
-        raise HTTPException(status_code=422, detail="concept_mode doit valoir 'any' ou 'all'")
+        raise HTTPException(status_code=422, detail=say("concept_mode must be 'any' or 'all'",
+                                                        "concept_mode doit valoir 'any' ou 'all'"))
     if not clusters and not concepts and not concept_filter and not designs and not levels \
             and not countries and not generic:
         raise HTTPException(status_code=422,
-                            detail="Donnez au moins une condition (`conditions`), ou `clusters`, "
-                                   "`concepts`, `concept_filter`, `designs`, `levels` ou `countries` : "
-                                   "sans dimension de sélection il n'y a rien à découper.")
+                            detail=say("Give at least one condition (`conditions`), or `clusters`, "
+                                       "`concepts`, `concept_filter`, `designs`, `levels` or `countries`: "
+                                       "without a dimension of selection there is nothing to cut.",
+                                       "Donnez au moins une condition (`conditions`), ou `clusters`, "
+                                       "`concepts`, `concept_filter`, `designs`, `levels` ou `countries` : "
+                                       "sans dimension de sélection il n'y a rien à découper."))
 
     threshold = _get_scenario_threshold(scenario_id)
     relevant = _relevant_ids(scenario_id, threshold)
@@ -691,13 +722,16 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             wanted_clusters = {int(c) for c in clusters}
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="`clusters` doit être une liste d'entiers.")
+            raise HTTPException(status_code=422, detail=say("`clusters` must be a list of integers.",
+                                                            "`clusters` doit être une liste d'entiers.")) from None
         cluster_of, cluster_names, cmeta = _cluster_membership(scenario_id)
         unknown_ids = sorted(wanted_clusters - set(cluster_names))
         if unknown_ids:
             raise HTTPException(status_code=404,
-                                detail=f"Cluster(s) inconnu(s) : {unknown_ids} "
-                                       f"(disponibles : {sorted(cluster_names)}).")
+                                detail=say(f"Unknown cluster(s): {unknown_ids} "
+                                           f"(available: {sorted(cluster_names)}).",
+                                           f"Cluster(s) inconnu(s) : {unknown_ids} "
+                                           f"(disponibles : {sorted(cluster_names)})."))
         meta["clustering"] = cmeta
 
     concept_match = concept_known = None
@@ -722,8 +756,10 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             unknown_labels = sorted(wanted_designs - known)
             if unknown_labels:
                 raise HTTPException(status_code=404,
-                                    detail=f"Devis inconnu(s) dans ce corpus : {unknown_labels} "
-                                           f"(disponibles : {sorted(known)}).")
+                                    detail=say(f"Study design(s) not in this corpus: {unknown_labels} "
+                                               f"(available: {sorted(known)}).",
+                                               f"Devis inconnu(s) dans ce corpus : {unknown_labels} "
+                                               f"(disponibles : {sorted(known)})."))
             design_of = design_map
         if levels:
             wanted_levels = {str(x) for x in levels}
@@ -731,8 +767,10 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             unknown_levels = sorted(wanted_levels - known_levels)
             if unknown_levels:
                 raise HTTPException(status_code=404,
-                                    detail=f"Niveau(x) inconnu(s) dans ce corpus : {unknown_levels} "
-                                           f"(disponibles : {sorted(known_levels)}).")
+                                    detail=say(f"Level(s) not in this corpus: {unknown_levels} "
+                                               f"(available: {sorted(known_levels)}).",
+                                               f"Niveau(x) inconnu(s) dans ce corpus : {unknown_levels} "
+                                               f"(disponibles : {sorted(known_levels)})."))
             level_of = level_map
 
     country_of = None
@@ -743,7 +781,8 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             countries = [p for p in countries.split(",") if p.strip()]
         asked = {str(x).strip().upper() for x in countries if str(x).strip()}
         if not asked:
-            raise HTTPException(status_code=422, detail="`countries` ne nomme aucun pays.")
+            raise HTTPException(status_code=422, detail=say("`countries` names no country.",
+                                                            "`countries` ne nomme aucun pays."))
         country_of, cnmeta = _country_membership(scenario_id, threshold)
         from .geography import COUNTRY_NAME, NUTS_ISO
 
@@ -761,8 +800,10 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             if code not in present:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"Aucun article placé en « {code} » dans ce corpus "
-                           f"(disponibles : {', '.join(sorted(present)) or 'aucun'}).")
+                    detail=say(f"No article placed in '{code}' in this corpus "
+                               f"(available: {', '.join(sorted(present)) or 'none'}).",
+                               f"Aucun article placé en « {code} » dans ce corpus "
+                               f"(disponibles : {', '.join(sorted(present)) or 'aucun'})."))
             wanted_countries.add(code)
             labels.append(COUNTRY_NAME.get(code, code))
         country_labels = labels
@@ -783,7 +824,7 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                            combine=combine, unassigned=unassigned,
                            included_ids=_manually_included_ids(scenario_id))
     except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
     plan["meta"] = meta
     plan["kept_phrase"] = selection_phrase(
@@ -807,7 +848,9 @@ def _reset_corpus_caches(conn, scenario_id: str) -> None:
     décrivent celui d'avant. MÊME chemin que le curseur de seuil et que les passes de
     scoring (`mark_corpus_moved`), pour qu'un résultat ajouté demain ne soit pas traité
     d'une façon ici et d'une autre là : ce qui se refait pour rien est effacé, ce qui se
-    paie est gardé et daté."""
+    paie est gardé et daté. Appelée quand un article a changé de côté de la porte
+    (`in_gate_sql`), la règle de tous les chemins : un découpage qui n'exclut que des
+    articles déjà dehors, ou une annulation qui n'en fait rentrer aucun, ne date rien."""
     mark_corpus_moved(conn, scenario_id)
 
 
@@ -847,31 +890,34 @@ def export_scenario_subset(scenario_id: str, payload: dict[str, Any],
     (`_build_plan`), donc le fichier contient exactement ce que l'aperçu annonce, et le
     fichier porte sa propre définition dans `coverage` : une liste d'articles qui circule
     sans dire de quelle sélection elle vient n'est pas une donnée, c'est une rumeur."""
-    from .exports import articles_by_ids, articles_export_response
+    from .exports import _normalize_format, _snapshot_response, articles_export_response, open_rows_by_ids
 
+    fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
     plan = _build_plan(scenario_id, payload)
     ids = [int(i) for i in plan["keep_ids"]]
-    articles = articles_by_ids(scenario_id, ids) if ids else []
     undecided = int(plan.get("undecided") or 0)
+    # Les lignes lues au fil du fichier, comptées d'abord (WP-19) : la liste des articles
+    # gardés n'est jamais tenue entière en mémoire.
+    snap = open_rows_by_ids(scenario_id, ids, include_abstract)
     coverage = (f"Articles gardés par la sélection : {plan['kept_phrase'] or 'tous'}. "
-                f"{len(articles)} article(s) sur les {plan['relevant']} pertinents"
+                f"{snap.count} article(s) sur les {plan['relevant']} pertinents"
                 + (f", dont {undecided} que la sélection ne sait pas juger (gardés)."
                    if undecided else ".")
                 + " Aucun découpage n'a été appliqué au scénario.")
-    return articles_export_response(
-        scenario_id, format, articles, include_abstract,
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="selection", subset_label="selection",
         coverage=coverage,
         extra_meta={"selection": plan["kept_phrase"], "exclusion_reason": plan["reason"],
-                    "kept": len(articles),
+                    "kept": snap.count,
                     "relevant": plan["relevant"], "undecided": undecided,
                     "combine": str(payload.get("combine") or "all"),
-                    "applied": False})
+                    "applied": False}))
 
 
 @app.post("/user-scenarios/{scenario_id}/subset/apply")
-def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
+def apply_scenario_subset(scenario_id: str, payload: dict[str, Any], request: Request = None,
                           _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Applique le découpage : les articles écartés passent à `excluded` SUR CE SCÉNARIO.
 
@@ -886,17 +932,21 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
 
     Les artefacts calculés sur le corpus (clustering, graphe, carte des concepts, actions
     recommandées) sont invalidés, parce qu'ils décrivent un corpus qui vient de changer.
-    Le clustering affiché disparaît donc : c'est voulu, il portait sur l'ancien corpus."""
+    Le clustering affiché disparaît donc : c'est voulu, il portait sur l'ancien corpus.
+    Ces exclusions à la main gardent la clé qui les a posées (`screened_by`, WP-39)."""
     _get_user_scenario_or_404(scenario_id)
     plan = _build_plan(scenario_id, payload)
     ids = plan["exclude_ids"]
     if not ids:
         return {**_public(plan), "applied": 0, "status": "noop",
-                "message": "La sélection ne retire aucun article : rien n'a été écrit."}
+                "message": say("The selection removes no article: nothing was written.",
+                               "La sélection ne retire aucun article : rien n'a été écrit.")}
     if plan["keep"] == 0:
         raise HTTPException(status_code=422,
-                            detail="Cette sélection ne laisserait aucun article. Un corpus vide "
-                                   "n'est pas un découpage : élargissez la sélection.")
+                            detail=say("This selection would leave no article. An empty corpus "
+                                       "is not a cut: widen the selection.",
+                                       "Cette sélection ne laisserait aucun article. Un corpus vide "
+                                       "n'est pas un découpage : élargissez la sélection."))
     reason = str(payload.get("reason") or plan["reason"])
     if not reason.startswith(SUBSET_REASON_PREFIX):
         reason = f"{SUBSET_REASON_PREFIX} {reason}"
@@ -914,16 +964,19 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
         # NULL, si bien qu'un article rescapé à la main puis exclu par un découpage
         # revenait « en attente, sans motif » : sous le seuil et sans inclusion, il
         # quittait le corpus pertinent, et le travail du relecteur avec lui.
+        _was = relevant_ids_among(conn, scenario_id, ids)
         n = conn.execute(text("""
             UPDATE article_scenarios
             SET prior_screening_status = COALESCE(prior_screening_status, screening_status),
                 prior_screening_reason = COALESCE(prior_screening_reason, screening_reason),
                 screening_status = 'excluded',
                 screening_reason = :reason,
-                screened_at = NOW()
+                screened_at = NOW(),
+                screened_by = :by
             WHERE scenario_id = :sid AND document_id = ANY(:ids)
-        """), {"sid": scenario_id, "ids": ids, "reason": reason}).rowcount or 0
-        _reset_corpus_caches(conn, scenario_id)
+        """), {"sid": scenario_id, "ids": ids, "reason": reason, "by": actor_of(request)}).rowcount or 0
+        if _was != relevant_ids_among(conn, scenario_id, ids):
+            _reset_corpus_caches(conn, scenario_id)
     logger.info(f"subset apply {scenario_id}: {n} articles excluded ({reason}); "
                 f"{plan['kept_manual']} inclusion(s) manuelle(s) laissée(s) en place")
     return {**_public(plan), "applied": int(n), "status": "applied", "reason": reason,
@@ -947,7 +1000,7 @@ def get_scenario_subset(scenario_id: str) -> dict[str, Any]:
 
 
 @app.post("/user-scenarios/{scenario_id}/subset/undo")
-def undo_scenario_subset(scenario_id: str, reason: str | None = None,
+def undo_scenario_subset(scenario_id: str, reason: str | None = None, request: Request = None,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Annule les découpages : remet à `pending` les articles que CE mécanisme a exclus.
 
@@ -955,7 +1008,9 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None,
     elle, toutes. Les exclusions posées à la main par un relecteur ne sont jamais touchées:
     elles ne portent pas le préfixe, et ce travail-là ne se refait pas."""
     _get_user_scenario_or_404(scenario_id)
-    params: dict[str, Any] = {"sid": scenario_id, "pfx": SUBSET_REASON_PREFIX + "%"}
+    # The article goes back by the hand that undoes (WP-39), as its date is today's.
+    params: dict[str, Any] = {"sid": scenario_id, "pfx": SUBSET_REASON_PREFIX + "%",
+                              "by": actor_of(request)}
     extra = ""
     if reason:
         extra = " AND screening_reason = :reason"
@@ -965,17 +1020,22 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None,
         # inclusion manuelle recouverte par une restriction de portée revient
         # inclusion, avec son motif. À défaut d'état conservé (découpage appliqué par
         # une version antérieure), on retombe sur 'pending', l'ancien comportement.
-        n = conn.execute(text(f"""
-            UPDATE article_scenarios
+        # Un article exclu est hors de la porte : il n'a changé de côté que s'il y rentre.
+        back = conn.execute(text(f"""
+            UPDATE article_scenarios ars
             SET screening_status = COALESCE(prior_screening_status, 'pending'),
                 screening_reason = prior_screening_reason,
                 prior_screening_status = NULL,
                 prior_screening_reason = NULL,
-                screened_at = NOW()
+                screened_at = NOW(),
+                screened_by = :by
             WHERE scenario_id = :sid AND screening_status = 'excluded'
               AND screening_reason LIKE :pfx{extra}
-        """), params).rowcount or 0
-        _reset_corpus_caches(conn, scenario_id)
+            RETURNING {in_gate_sql('ars')} AS inside
+        """), params).fetchall()
+        n = len(back)
+        if any(r[0] for r in back):
+            _reset_corpus_caches(conn, scenario_id)
     logger.info(f"subset undo {scenario_id}: {n} articles restored")
     return {"scenario_id": scenario_id, "restored": int(n),
             "status": "restored" if n else "noop"}

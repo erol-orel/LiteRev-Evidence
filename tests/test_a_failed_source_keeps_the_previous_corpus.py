@@ -24,12 +24,12 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.scenario_store import relevant_gate_sql, reviewer_decision_sql  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api.scenario_store import relevant_gate_sql, reviewer_decision_sql
+from conftest import patch_app
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SID = "usr-keepprev-0001"
@@ -80,11 +80,17 @@ class _Sources:
         self.epmc_down = False
         self.epmc_records = [98904]
         self.epmc_calls = 0
+        # What someone else does while the federation runs: called once, at Europe PMC's
+        # first call, between the start of the populate and its freeze.
+        self.during_federation = None
 
     def get(self, url, params=None, **kw):
         url, params = str(url), dict(params or {})
         if "europepmc" in url or "ebi.ac.uk" in url:
             self.epmc_calls += 1
+            if self.during_federation is not None:
+                meanwhile, self.during_federation = self.during_federation, None
+                meanwhile()
             if self.epmc_down:
                 return _Resp(503, body="Service Temporarily Unavailable")
             res = [] if "SRC:PPR" in str(params.get("query", "")) else [
@@ -142,8 +148,6 @@ def scenario(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    main._ensure_scenario_settings_table()
     fake = _Sources()
     monkeypatch.setattr(_real_requests, "get", fake.get)
     monkeypatch.setattr(_real_requests, "post", fake.post)
@@ -187,8 +191,6 @@ def scenario(db_conn, monkeypatch):
     yield run, fake, db_conn
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
     main._RERANK_JOBS.pop(SID, None)
 
 
@@ -317,6 +319,63 @@ def test_the_rebuild_keeps_the_decisions_too(scenario, monkeypatch):
     assert fig["records_screened"] == 5 and _adds_up(fig), fig
 
 
+# ── the search dates its own move, and only its own ──────────────────────────
+
+def _moved_at(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT corpus_moved_at FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def test_a_move_a_reviewer_dated_during_the_federation_is_not_dated_again(scenario):
+    """Review of WP-13. The search took a digest of the relevant subset at its start and
+    compared it at its freeze, minutes later (longer on a relaunch at startup). A reviewer
+    who included a paper below the threshold during the federation dated the corpus then,
+    rightly. The freeze, whose own writes moved nothing relevant, found the inclusion in its
+    comparison and dated it again as its own: the actions paid for in between read STALE
+    and the panel offered a paid rebuild of a subset that had not moved since."""
+    run, fake, conn = scenario
+    fake.epmc_down = True                 # the freeze keeps every link: it moves nothing itself
+    with conn.cursor() as cur:            # a paper of the corpus, below the threshold
+        cur.execute("UPDATE article_scenarios SET similarity_score = 0.1"
+                    " WHERE scenario_id = %s AND document_id = 98902", (SID,))
+    dated: list = []
+
+    def _a_reviewer_includes_it():
+        from api.double_blind import _write_ars_screening
+        with main.engine.begin() as c:
+            _write_ars_screening(c, SID, 98902, "included", "on topic after all")
+        dated.append(_moved_at(conn))
+    fake.during_federation = _a_reviewer_includes_it
+    run()
+    assert dated and dated[0] is not None, "the inclusion entered the relevant subset, and was dated"
+    assert _linked(conn) == EVERY
+    assert _moved_at(conn) == dated[0], "the search dated, as its own, a move it did not make"
+
+
+def test_under_a_zero_threshold_a_link_laid_during_the_federation_dates_itself(scenario):
+    """Without a score a link is outside the gate, unless the threshold is zero: then the
+    local match laid down before the federation enters the relevant subset at once. The
+    freeze no longer compares with a digest from the start, so that link dates its own
+    move, in its own transaction."""
+    run, fake, conn = scenario
+    fake.epmc_down = True                 # the freeze keeps every link: it moves nothing itself
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO literature_document (id, title, abstract, year, source, project_context,"
+                    " is_duplicate) VALUES (98909, 'Wombat fever among zookeeper apprentices', %s,"
+                    " 2022, 'pubmed', 'literev', false)", ("Wombat fever" + LONG,))
+        # An upsert: a thread of the scenario's earlier runs may have written its settings
+        # row already (CI met the duplicate key once on the faster suite).
+        cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold,"
+                    " similarity_threshold_set_at) VALUES (%s, 0, NOW())"
+                    " ON CONFLICT (scenario_id) DO UPDATE SET similarity_threshold = 0,"
+                    " similarity_threshold_set_at = NOW()", (SID,))
+    run()
+    assert 98909 in _linked(conn)
+    assert _moved_at(conn) is not None, "a link laid inside the gate left the corpus undated"
+
+
 # ── the primitive ────────────────────────────────────────────────────────────
 
 def test_set_scenario_corpus_keeps_what_it_is_told_to_and_every_decision(scenario):
@@ -365,7 +424,6 @@ def test_the_search_criteria_apply_with_the_semantics_of_the_old_deletes(db_conn
     """Years and preprints, now applied before the corpus is written: a document leaves only
     when the condition says so (an unknown year is not out of range, a preprint predicate
     that cannot decide is not a preprint)."""
-    ensure_search_tables(db_conn.cursor())
     rows = [  # (id, year, source, doi)
         (98911, 1987, "pubmed", "10.5555/old"),
         (98912, 2020, "pubmed", "10.5555/recent"),
@@ -426,7 +484,7 @@ def test_a_search_that_kept_nothing_says_nothing_about_it():
 # ── the interface (source pinned) ────────────────────────────────────────────
 
 def test_the_card_says_how_many_were_kept_why_and_what_to_do():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "ident.kept_previous_links" in page and "ident.kept_reviewed_links" in page
     assert "scenarioDetail.prisma.keptPreviousNote" in page
     api_ts = (ROOT / "frontend" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")

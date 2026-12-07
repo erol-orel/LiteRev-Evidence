@@ -1,5 +1,11 @@
 # What to test, 2026-10-08
 
+> **Status, 4 November 2026: a dated checklist, kept as it was written.** Two of its premises no
+> longer hold. Every route needs a key since 31 October 2026, reads and downloads included (items
+> 29 and 31 below; docs/ops-runbook.md, section 22). And its open items (section H, with items 16,
+> 26, 28 and 35) were checked against the code and moved to docs/ops-runbook.md, section 27
+> ("Known issues"), which says which of them are closed and which remain.
+
 Everything below is merged to `main` and deployed. Two bodies of work landed the same afternoon from
 two separate sessions, so this list covers both, plus the HPAI scenario specifically.
 
@@ -148,7 +154,7 @@ figures and the field inventory.
 
 ## H. Pre-existing issues, not from this week
 
-31. **`/ask/stream` and `/ask/stream/filtered` take no API key**, so the only guard on those paid model
+31. **`/ask/stream/filtered` takes no API key** (`/ask/stream` was deleted, WP-31), so the only guard on those paid model
     calls is the rate limiter at 30 expensive calls a minute. A June commit on an abandoned branch would
     have closed this, and its own message explains why it was never merged: the browser has no way to
     send the key, so guarding them would break the app for everyone. A real decision, not a quick patch.

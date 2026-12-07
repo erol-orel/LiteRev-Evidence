@@ -18,19 +18,19 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import clustering as CL  # noqa: E402
-from api import core as C  # noqa: E402
-from api import enrichment as E  # noqa: E402
-from api import extraction as X  # noqa: E402
-from api import knowledge_graph as KG  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api import search as S  # noqa: E402
-from api import variables as V  # noqa: E402
-from api.pico_map import PicoUnreadable  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import llm_usage
+import main
+from api import clustering as CL
+from api import core as C
+from api import enrichment as E
+from api import extraction as X
+from api import knowledge_graph as KG
+from api import pipeline as P
+from api import schema_boot as SB
+from api import search as S
+from api import variables as V
+from api.pico_map import PicoUnreadable
+from conftest import patch_app, WRITE_HEADERS
 
 SID = "usr-wp07-gives-up"
 IDS = (9801, 9802, 9803, 9804)
@@ -184,7 +184,7 @@ def test_an_embedding_model_refused_does_not_stop_the_chat_passes(monkeypatch):
     C._pause_after_llm_error(_Http(404), role="embedding")
     assert C._openai_pause_reason("embedding") == "a longer pause"
     # Each embedding writer pauses the embedding role, and the worker reads each role's pause.
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert 'if _chunks and _openai_pause_reason("embedding") is None:' in worker
     assert '_openai_pause_reason("bulk") is None' in worker and "_openai_in_cooldown()" not in worker
     from api import corpus as CO
@@ -215,42 +215,10 @@ def test_a_watch_stopped_by_the_pause_says_which_pause(monkeypatch):
 
 # ── The database fixture: one relevant scenario, four articles ───────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect() as c:
-            c.exec_driver_sql("SELECT 1")
-        return True
-    except Exception:
-        return False
-
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("metadata_attempts", "INTEGER DEFAULT 0"), ("pico_attempts", "INTEGER DEFAULT 0"),
-                         ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"), ("pico_json", "JSONB"),
-                         ("metadata_json", "JSONB"), ("pico_extracted_at", "TIMESTAMP"),
-                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"), ("study_design", "TEXT"),
-                         ("sample_size", "INTEGER"), ("quality_score", "DOUBLE PRECISION"),
-                         ("citation_count", "INTEGER"), ("open_access", "BOOLEAN")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_status", "TEXT"),
-                         ("screening_reason", "TEXT"), ("screening_notes", "TEXT"),
-                         ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
-        main._ensure_extraction_columns()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -273,6 +241,9 @@ def seeded(db_conn):
                     "ON CONFLICT (scenario_id) DO UPDATE SET similarity_threshold = 0.45", (SID,))
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
                     "(9802, 0, %s, 'fulltext_section')", ("Methods. " + ABSTRACT * 8,))
+        # Read once (Cost PR C): the full-text step found no open-access text for the others.
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found' "
+                    "WHERE id IN (9801, 9803, 9804)")
     E.release_pico_rows([{"id": i} for i in IDS])
     yield db_conn
     E.release_pico_rows([{"id": i} for i in IDS])
@@ -282,8 +253,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _col(conn, table, col, i):
@@ -355,23 +324,29 @@ def test_extract_article_names_the_double_cut():
 
 def test_given_up_covers_the_reread_that_failed():
     from_abstract = {"v": X.EXTRACTION_VERSION, "source": "abstract"}
+    # Read once (Cost PR C): a paper read from its abstract whose text arrived later is no
+    # longer read again by itself, so it is neither pending nor given up.
     row = {"abstract": ABSTRACT, "has_fulltext_chunk": True, "extraction_json": from_abstract,
            "extraction_attempts": X._MAX_ATTEMPTS}
-    assert X._would_need_extraction(row) and not X._needs_extraction(row)
-    assert X._given_up(row), "read from the abstract, re-read from the full text failed: given up"
+    assert not X._would_need_extraction(row) and not X._given_up(row)
+    # A newer version, re-read and failed three times: given up, and counted as a re-read.
+    older = dict(row, extraction_json={**from_abstract, "v": X.EXTRACTION_VERSION - 1})
+    assert X._would_need_extraction(older) and not X._needs_extraction(older)
+    assert X._given_up(older)
     # Extracted from the full text and left alone: nothing to re-read, nothing given up.
     done = dict(row, extraction_json={"v": X.EXTRACTION_VERSION, "source": "fulltext"})
     assert not X._given_up(done)
-    # Never read, attempts spent: given up, as before.
+    # Never read, attempts spent: given up, as before, whatever its full text became.
     assert X._given_up({"abstract": ABSTRACT, "extraction_attempts": X._MAX_ATTEMPTS})
     # Nothing to read: never given up (nothing would be read).
     assert not X._given_up({"abstract": "short", "extraction_attempts": X._MAX_ATTEMPTS})
 
 
 def test_the_panel_splits_the_given_up_and_the_reset_gives_them_back(seeded):
+    # 9802 holds an extraction of an older version that its re-read failed to replace.
     with seeded.cursor() as cur:
         cur.execute("UPDATE literature_document SET extraction_json = %s, extraction_attempts = 3 WHERE id = 9802",
-                    (json.dumps({"v": X.EXTRACTION_VERSION, "source": "abstract", "observations": []}),))
+                    (json.dumps({"v": X.EXTRACTION_VERSION - 1, "source": "abstract", "observations": []}),))
         cur.execute("UPDATE literature_document SET extraction_attempts = 3 WHERE id = 9804")
     status = X.extraction_status(SID)
     assert status["n_given_up"] == 2
@@ -491,7 +466,7 @@ def test_the_pico_rule_is_written_once_and_the_panel_counts_what_the_batch_takes
     assert "pico_todo_sql('ld')" in pipeline and "run_pico_rows(" in pipeline
     assert "pico_attempts, 0) < 3" not in pipeline, "the pipeline carries no PICO literal of its own"
     assert "pico_json IS NULL OR (ld.pico_json->>'pico_confidence')" not in pipeline
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle) + inspect.getsource(SB._extract_pico_one)
     assert "pico_one(" in worker and "claim_pico_rows(" in worker and "release_pico_rows(" in worker
     assert '_openai_pause_reason("bulk")' in inspect.getsource(E.pico_one), "the pause is read before every call"
     assert "run_pico_rows(" in batch and "ProviderWatch(" in batch
@@ -535,6 +510,77 @@ def test_the_worker_the_batch_and_the_panel_take_the_same_articles(seeded):
     assert worker == batch == {9801}
     assert counts["relevant_pico_todo"] == 1 and counts["relevant_pico_done"] == 1
     assert counts["relevant_pico_done"] + counts["relevant_pico_todo"] <= counts["relevant_total"]
+
+
+def test_a_flag_with_no_text_stored_is_not_a_full_text_to_read(seeded, monkeypatch):
+    """`has_fulltext` was long set as soon as Unpaywall returned a link, with no text stored.
+    An article so flagged, holding a confident PICO read from its abstract, was counted "to
+    do" by the panel, taken by the scenario and global batches, read again from the same
+    abstract, and marked tried: its full text, downloaded later, was never read (review of
+    WP-07). "The full text arrived" is asked of the stored chunks, as the extraction does."""
+    from sqlalchemy import text
+    _cooldown_off(monkeypatch)
+    with seeded.cursor() as cur:
+        # Both flagged, both read from the abstract; only 9802 has its text stored.
+        for i in (9801, 9802):
+            cur.execute("UPDATE literature_document SET pico_attempts = 0, has_fulltext = TRUE, pico_json ="
+                        " '{\"pico_confidence\": 0.9, \"pico_source\": \"abstract\"}' WHERE id = %s", (i,))
+        cur.execute("UPDATE literature_document SET pico_attempts = 3 WHERE id = 9804")
+
+    taken: dict = {}
+
+    def _capture(name):
+        def run(rows, client, **kw):
+            taken[name] = {int(r["id"]) for r in rows} & set(IDS)
+            return {"done": 0, "failed": 0, "transient": 0, "skipped": 0, "busy": 0}
+        return run
+
+    def _state():
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **k: object())
+        monkeypatch.setattr(E, "run_pico_rows", _capture("scenario"))
+        E.extract_pico_batch(scenario_id=SID, scope="all")
+        monkeypatch.setattr(E, "run_pico_rows", _capture("global"))
+        E.extract_pico_batch()
+        with main.engine.connect() as c:
+            counts = c.execute(text(E._scope_counts_sql()), {"sid": SID}).mappings().first()
+            worker = {r["id"] for r in c.execute(text(SB.background_pico_sql()), {"lim": 1_000_000}).mappings()
+                      if r["id"] in IDS}
+        return counts, worker
+    counts, worker = _state()
+    assert taken["scenario"] == taken["global"] == worker == {9802}
+    assert counts["all_pico_todo"] == 1 and counts["all_pico_done"] == 1, "9801 is done, not to do"
+
+    # Given the row anyway, the abstract is read again, and nothing marks a full text tried.
+    row = {"id": 9801, "title": "t", "abstract": ABSTRACT, "has_fulltext": True}
+    read: list = []
+
+    def answer(source):
+        def extract(client, title, abstract, chunks, **kw):
+            read.append(list(chunks))
+            return {"P": "poultry workers", "pico_confidence": 0.9, "pico_source": source}, source
+        return extract
+    monkeypatch.setattr(E, "extract_pico", answer("abstract"))
+    assert E.pico_one(row, client=None, label="test") == "done" and read == [[]]
+    assert _col(seeded, "literature_document", "pico_fulltext_attempted", 9801) is not True
+    monkeypatch.setattr(E, "extract_pico", lambda *a, **k: (_ for _ in ()).throw(PicoUnreadable("garbage")))
+    assert E.pico_one(row, client=None, label="test") == "failed"
+    assert _col(seeded, "literature_document", "pico_fulltext_attempted", 9801) is not True
+    assert _col(seeded, "literature_document", "pico_attempts", 9801) == 2
+
+    # Its text stored at last: to do, read from the full text once, then tried and done.
+    with seeded.cursor() as cur:
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
+                    "(9801, 0, %s, 'fulltext_section')", ("Methods. " + ABSTRACT * 8,))
+    counts, worker = _state()
+    assert taken["scenario"] == taken["global"] == worker == {9801, 9802}
+    assert counts["all_pico_todo"] == 2 and counts["all_pico_done"] == 0
+    monkeypatch.setattr(E, "extract_pico", answer("fulltext"))
+    assert E.pico_one(row, client=None, label="test") == "done" and read[-1] and read[-1][0].startswith("Methods.")
+    assert _col(seeded, "literature_document", "pico_fulltext_attempted", 9801) is True
+    counts, worker = _state()
+    assert taken["scenario"] == taken["global"] == worker == {9802}
+    assert counts["all_pico_todo"] == 1 and counts["all_pico_done"] == 1
 
 
 def test_the_batch_takes_exactly_the_panels_todo(seeded, monkeypatch):
@@ -636,7 +682,8 @@ def test_the_embed_step_reuses_the_resilient_writer_and_charges_attempts():
     loop = inspect.getsource(P._embed_scenario_chunks)
     assert "_embed_scenario_chunks(" in step and "_embed_chunks_resilient" in loop
     assert "embeddings.create(" not in step + loop, "no second embedding loop in the pipeline"
-    assert "embedding_attempts, 0) < 3" in P._EMB_TODO_SQL and "SET embedding_attempts" in loop
+    assert "embedding_attempts, 0) < 3" in P.pending_embedding_sql("c") and "SET embedding_attempts" in loop
+    assert "{pending_embedding_sql('c')}" in loop, "the step reads the one pending rule"
     assert "LIMIT :n" in loop, "the chunks are read by page, never all at once"
     # A watch reads the embedding's pause before every page, and the client has a timeout.
     assert 'cooldown=lambda: _openai_pause_reason("embedding")' in step and ".preflight(" in step
@@ -717,14 +764,45 @@ def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch)
     def refused(client, rows, batch_size=100):
         raise D.EmbeddingStopped(_Http(401, "Error code: 401 - invalid api key"), 0, [])
     monkeypatch.setattr(CO, "_embed_chunks_resilient", refused)
-    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers={"X-API-Key": "test-write-key"}).json()
+    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers=WRITE_HEADERS).json()
     assert body["embedded"] == 0 and "401" in body["error"] and "quarantined" not in body
     assert _col(seeded, "document_chunk", "embedding_attempts", chunk) == 0
     assert "configuration" in C._openai_pause_reason(), "the refused key pauses the other passes shortly"
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= time.time() + C.OPENAI_SHORT_COOLDOWN_S + 5
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert "except EmbeddingStopped as _stop:" in worker
     assert '_pause_after_llm_error(_stop.cause, role="embedding")' in worker
+
+
+def test_the_admin_route_says_which_pause_holds_it(monkeypatch):
+    """Force index answered "Paused (OpenAI quota)" for any pause of the embedding, a model
+    the provider refuses (a 404) included: the operator waited on a quota that was not the
+    cause, and the reason held by the pause was thrown away (review of WP-07)."""
+    import pathlib
+
+    from fastapi.testclient import TestClient
+
+    from api import corpus as CO
+    _cooldown_off(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    calls: list = []
+    monkeypatch.setattr(CO, "_embed_chunks_resilient", lambda *a, **k: calls.append(1) or (0, []))
+    C._pause_after_llm_error(NotFoundError("The model `text-embedding-9` does not exist"), role="embedding")
+    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers=WRITE_HEADERS).json()
+    assert body["cooldown"] is True and body["embedded"] == 0 and calls == []
+    assert "text-embedding-9" in body["reason"] and "quota" not in body["reason"]
+    # The button shows that reason, and the cause of a stop met on the way, in both languages.
+    root = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "src"
+    for lang in ("en", "fr"):
+        lines = (root / "i18n" / "locales" / f"{lang}.ts").read_text(encoding="utf-8").splitlines()
+        cooldown = next(ln for ln in lines if "forceIndexCooldown:" in ln)
+        stopped = next(ln for ln in lines if "forceIndexStopped:" in ln)
+        assert "{reason}" in cooldown and "quota" not in cooldown.lower(), cooldown
+        assert "{error}" in stopped, stopped
+    # The button lives in the Corpus page's module since WP-37.
+    stats = (root / "components" / "StatsView.tsx").read_text(encoding="utf-8")
+    assert '.replace("{reason}", r.reason' in stats and '.replace("{error}", r.error)' in stats
+    assert "reason?: string;" in (root / "lib" / "api.ts").read_text(encoding="utf-8")
 
 
 # ── A1-14 (review): an outage met mid-page does not skip the rest of the page ──
@@ -861,7 +939,7 @@ def test_the_embed_step_completes_while_the_ceiling_refuses_the_chat_calls(seede
         client.chat.completions.create(model="gpt-5.6-luna", messages=[])
     # The worker's embedding phase reads the same role, and is not held either.
     assert C._openai_pause_reason("embedding") is None
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert 'if _chunks and _openai_pause_reason("embedding") is None:' in worker
 
 
@@ -884,9 +962,7 @@ def test_the_global_metadata_batch_takes_what_the_global_status_counts():
 
 # ── A2-20: a refused scoring question and a failed translation are remembered ─
 
-def test_an_unusable_scoring_question_is_remembered_with_the_prompt_version(monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_an_unusable_scoring_question_is_remembered_with_the_prompt_version(monkeypatch, engine):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     strategy = f'("avian influenza"[tiab] OR H5N1[tiab]) AND exposure[tiab] AND wp07-{int(time.time())}[tiab]'
     seen: list = []
@@ -991,13 +1067,11 @@ def claude_answers(monkeypatch):
     assert openai.chat_calls == [], "every chat call went to Claude"
 
 
-def test_an_unusable_scoring_question_from_claude_is_asked_again_not_remembered(claude_answers, monkeypatch):
+def test_an_unusable_scoring_question_from_claude_is_asked_again_not_remembered(claude_answers, monkeypatch, engine):
     """Claude is sent no temperature and no seed: one unusable answer (the strategy copied back)
     left the scenario ranked on its raw boolean string for good, though a second call would very
     likely have answered. Nothing is remembered, in memory or in the table; a good answer is."""
     from claude_fakes import message
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     strategy = f'("avian influenza"[tiab] OR H5N1[tiab]) AND claude-{int(time.time())}[tiab]'
     key = S._scoring_question_cache_key(strategy)
     monkeypatch.setattr(S, "_SCORING_QUESTION_CACHE", {})

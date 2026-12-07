@@ -1,7 +1,7 @@
 -- ============================================================
 -- LiteRev-Evidence - Schéma PostgreSQL
--- Généré automatiquement par generate_schema.py
--- Enrichi manuellement : type vector, séquences, trigger function, index GIN
+-- Tenu à la main (le générateur d'origine, scripts/generate_schema.py, écrasait les ajouts
+-- manuels et a été supprimé) : type vector, séquences, trigger function, index GIN
 -- ============================================================
 
 -- Extensions requises
@@ -236,7 +236,8 @@ BEGIN
           INTO v_body
           FROM document_chunk
          WHERE document_id = p_id
-           AND chunk_type IS DISTINCT FROM 'title_abstract';
+           AND chunk_type IS DISTINCT FROM 'title_abstract'
+           AND chunk_type IS DISTINCT FROM 'fulltext_refused';
     EXCEPTION WHEN program_limit_exceeded THEN
         v_body := NULL;
     END;

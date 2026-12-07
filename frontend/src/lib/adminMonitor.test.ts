@@ -84,7 +84,7 @@ describe("the admin key", () => {
     await putAdminLimits({ LLM_DAILY_COST_BUDGET_USD: 12.5 });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/admin/monitor");
-    expect((init as RequestInit).headers).toEqual({ "X-Admin-Key": "k".repeat(64) });
+    expect((init as RequestInit).headers).toEqual({ "X-Admin-Key": "k".repeat(64), "X-LiteRev-Lang": "en" });
     const [putUrl, putInit] = fetchMock.mock.calls[2];
     expect(putUrl).toBe("/api/admin/limits");
     expect((putInit as RequestInit).method).toBe("PUT");

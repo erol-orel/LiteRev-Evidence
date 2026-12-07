@@ -14,7 +14,6 @@ Usage : .venv/bin/python3 backfill_bibliographic_metadata.py [--limit N] [--sour
 """
 
 import os
-import sys
 import time
 import json
 import argparse
@@ -65,7 +64,7 @@ def safe_get(url: str, params: dict = None, timeout: int = 15) -> Optional[dict]
 
 # ─── PubMed ───────────────────────────────────────────────────────────────────
 
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # noqa: E402
 
 
 def _xml_text(el, path: str, default: str = "") -> str:
@@ -94,7 +93,7 @@ def fetch_pubmed_metadata(pmid: str) -> dict:
             if r.status_code == 200 and r.text.strip().startswith("<"):
                 break
             elif r.status_code == 429:
-                log.warning(f"Rate limit PubMed, attente 10s...")
+                log.warning("Rate limit PubMed, attente 10s...")
                 time.sleep(10)
             else:
                 return {}
@@ -473,7 +472,7 @@ def main():
                 log.info(f"  → Mis à jour : {list(merged.keys())}")
             else:
                 skipped += 1
-                log.debug(f"  → Aucune métadonnée trouvée")
+                log.debug("  → Aucune métadonnée trouvée")
             
             # Commit toutes les 50 lignes
             if (i + 1) % 50 == 0:

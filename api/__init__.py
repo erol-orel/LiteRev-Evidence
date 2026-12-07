@@ -5,8 +5,14 @@ functions). `main` at the repository root is the composition root and entry poin
 """
 MODULES = (
     "core",
+    # A record's language as ISO 639-1, from its source or its title and abstract. Pure: read
+    # by the ingestion (sources), the corpus filters and the bulk exclusion.
+    "languages",
     "study_design",
     "pico_map",
+    # The terms of measure of an epidemiological parameter, and the flag kept per article
+    # (WP-18): read by schema_boot (its DDL), relevance (the threshold curve) and variables.
+    "param_terms",
     "documents",
     "scenario_store",
     "schema_boot",
@@ -14,23 +20,42 @@ MODULES = (
     "search",
     "sources",
     "corpus",
+    # Un texte rapporté est-il l'article ? Pur, plus le nettoyage des pages d'accueil rangées
+    # comme textes intégraux (Cost PR C) ; lu par le pipeline et par additions à l'appel.
+    "fulltext_check",
     "enrichment",
-    "gesica",
     "terrain",
     "living_review",
     "clustering",
     "knowledge_graph",
+    # The concepts of every article as a table, kept by triggers and read again by the
+    # worker; the concept filter of the Corpus tab and its counts read it in SQL.
+    "concept_table",
+    # The evidence gap map, the one gap rule (read by digest and alerts), and the concepts
+    # around one concept by lift: SQL over the concept table.
+    "concept_gaps",
     "double_blind",
+    # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
+    "fulltext_stage",
     "alerts",
     "scenarios",
+    "members",
     "pipeline",
     "relevance",
     "digest",
     "exports",
+    # Each reviewer's screening decisions, for a public deposit: reads the double blind's
+    # votes and kappa and the exports' snapshot and workbook helpers.
+    "screening_export",
     "review",
+    # The nearest neighbours of each article: near-duplicates, possibly missed papers,
+    # outliers, the neighbours of one article. Reads double_blind's writer and exports' IDs.
+    "neighbours",
     "learning",
     "additions",
     "review_import",
+    # The corpus filters on a record's properties and the bulk exclusion by a rule, undoable.
+    "bulk_screening",
     "subsets",
     "evidence",
     "report",
@@ -43,7 +68,15 @@ MODULES = (
     "seir",
     "situation_reports",
     "model_training",
-    "gesica_routes",
+    # The jobs the API runs once a day by itself (the living review, the alert digests, the
+    # monitor of each model), each run locked and recorded; it reads the three lazily.
+    "scheduled_jobs",
+    # The forecast workspace: a place, its services, its feeds kept as versions, a run a day
+    # kept as it was made, and the scores on past seasons; reads scheduled_jobs at import.
+    "forecasts",
+    # Who shares a forecast (viewers, deciders, invitations) and who hears of its alert levels
+    # by email; reads forecasts, members and alerts at import.
+    "forecast_sharing",
     "diseases",
     "codebook",
     "extraction_review",
@@ -51,6 +84,11 @@ MODULES = (
     "extraction",
     "pooling",
     "extraction_report",
+    # What the papers report, item by item, as files: reads extraction and extraction_report.
+    "extraction_items",
+    # A review's own Excel extraction template, filled per paper with quotes, and the
+    # reviewers' workbook given back filled; reads extraction's text and checks at import.
+    "extraction_templates",
     # Le registre des variables d'intérêt lit tous les précédents (codebook, extraction,
     # géographie, devis, clusters, pooling) : il vient donc en dernier, et peut les
     # importer au niveau du module.
@@ -61,6 +99,7 @@ MODULES = (
     # Il ne lit que core, digest et scenario_store, mais il DÉCRIT tous les autres : en
     # dernier, pour que la liste puisse nommer n'importe quelle étape du pipeline.
     "outputs",
+    "costs",
     # Le moniteur d'administration : il lit les registres de tâches de tous les autres.
     "admin",
 )

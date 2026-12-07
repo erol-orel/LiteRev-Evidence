@@ -1,5 +1,6 @@
 import { Clock } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
+import { formatDate } from "../lib/formatDate";
 
 /** « Ceci décrit le corpus d'avant. »
  *
@@ -20,7 +21,7 @@ export function StaleNote({ builtAt, movedAt, className = "" }: {
 }) {
   const { t, lang } = useI18n();
   const day = (iso?: string | null) => (
-    iso ? new Date(iso).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US") : "?"
+    formatDate(iso, lang, undefined, "?")
   );
   return (
     <div className={`rounded-xl border border-gold-400/25 bg-gold-400/[0.05] px-3 py-2 ${className}`}>
@@ -32,7 +33,7 @@ export function StaleNote({ builtAt, movedAt, className = "" }: {
             .replace("{moved}", day(movedAt))}
         </span>
       </p>
-      <p className="mt-0.5 pl-[18px] text-[10px] leading-4 text-white/45">
+      <p className="mt-0.5 pl-[18px] text-[10px] leading-4 text-muted">
         {t("scenarioDetail.staleNote.how")}
       </p>
     </div>

@@ -30,6 +30,12 @@ export default {
         // `text-white/70` est du texte, `bg-white/[0.03]` un panneau, `border-white/10`
         // un filet. C'est donc l'encre du thème, blanche en sombre, presque noire en clair.
         white: 'rgb(var(--ink) / <alpha-value>)',
+        // Les deux encres secondaires, pour les libellés, les dates, les notes : `text-muted`
+        // (ce qui s'écrivait `text-white/40` et `/45`) et `text-faint` (de `/20` à `/35`).
+        // Des couleurs pleines tirées de l'encre, à 4,5:1 au moins dans les deux thèmes
+        // (scripts/gen-theme.mjs) ; `text-white/40` restait sous ce seuil partout.
+        muted: 'rgb(var(--ink-muted) / <alpha-value>)',
+        faint: 'rgb(var(--ink-faint) / <alpha-value>)',
         // Le blanc qui doit RESTER blanc : le texte posé sur un bouton plein de couleur,
         // dont le fond ne change pas avec le thème.
         onsolid: '#ffffff',

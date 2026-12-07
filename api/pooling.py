@@ -47,8 +47,13 @@ from typing import Any
 from fastapi import Query
 from sqlalchemy import text
 
+# The random-effects statistics, written once for this module and for the epidemiological
+# parameters of seir_model: re-exported here under their names.
+from meta_analysis import chi2_sf, heterogeneity_band, pool_effects, t975  # noqa: F401
+
 from .codebook import Index, get_index
 from .core import app, engine, logger
+from .exports import article_ref
 from .diseases import disease_key, disease_spellings, fold_disease, spellings_text
 from .extraction_review import load_reviews, overlay_annotated
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
@@ -58,74 +63,6 @@ MIN_STUDIES = 3
 _MAX_GROUPS = 120
 _MAX_PAIRS_PER_GROUP = 15     # LISTED per group in the served page; every pair is computed and counted
 _MAX_PAIRS = 40
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Distribution helpers (no scipy at runtime)
-# ─────────────────────────────────────────────────────────────────────────────
-#: Two-sided 95% critical values of Student's t. Exact to 4 decimals up to 30 degrees of
-#: freedom; beyond that interpolated in 1/df between the usual table points (error < 0.002).
-_T975 = {1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706, 6: 2.4469, 7: 2.3646, 8: 2.3060,
-         9: 2.2622, 10: 2.2281, 11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
-         16: 2.1199, 17: 2.1098, 18: 2.1009, 19: 2.0930, 20: 2.0860, 21: 2.0796, 22: 2.0739,
-         23: 2.0687, 24: 2.0639, 25: 2.0595, 26: 2.0555, 27: 2.0518, 28: 2.0484, 29: 2.0452,
-         30: 2.0423}
-_T_TAIL = [(30, 2.0423), (40, 2.0211), (60, 2.0003), (120, 1.9799), (10 ** 9, 1.9600)]
-
-
-def t975(df: int) -> float:
-    if df < 1:
-        raise ValueError("degrees of freedom must be at least 1")
-    if df in _T975:
-        return _T975[df]
-    for (d0, t0), (d1, t1) in zip(_T_TAIL, _T_TAIL[1:]):
-        if d0 <= df <= d1:
-            f = (1 / df - 1 / d0) / (1 / d1 - 1 / d0)
-            return t0 + f * (t1 - t0)
-    return 1.96
-
-
-def _gammainc_lower_series(a: float, x: float) -> float:
-    term = total = 1.0 / a
-    n = a
-    for _ in range(500):
-        n += 1
-        term *= x / n
-        total += term
-        if abs(term) < abs(total) * 1e-14:
-            break
-    return total * math.exp(-x + a * math.log(x) - math.lgamma(a))
-
-
-def _gammainc_upper_cf(a: float, x: float) -> float:
-    tiny = 1e-300
-    b = x + 1.0 - a
-    c = 1.0 / tiny
-    d = 1.0 / b
-    h = d
-    for i in range(1, 500):
-        an = -i * (i - a)
-        b += 2.0
-        d = an * d + b
-        d = tiny if abs(d) < tiny else d
-        c = b + an / c
-        c = tiny if abs(c) < tiny else c
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < 1e-14:
-            break
-    return math.exp(-x + a * math.log(x) - math.lgamma(a)) * h
-
-
-def chi2_sf(x: float, df: int) -> float:
-    """P(chi-square with `df` degrees of freedom > x): the p-value of the heterogeneity test."""
-    if df < 1 or x <= 0:
-        return 1.0
-    a, half = df / 2.0, x / 2.0
-    if half < a + 1:
-        return max(0.0, min(1.0, 1.0 - _gammainc_lower_series(a, half)))
-    return max(0.0, min(1.0, _gammainc_upper_cf(a, half)))
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # One study
@@ -161,48 +98,8 @@ def log_odds_ratio(x1: float, n1: float, x2: float, n2: float) -> tuple[float, f
 # ─────────────────────────────────────────────────────────────────────────────
 # Pooling
 # ─────────────────────────────────────────────────────────────────────────────
-def pool_effects(ys: list[float], vs: list[float]) -> dict[str, Any]:
-    """Random-effects pooling of effects `ys` with variances `vs`.
-
-    tau2 by DerSimonian-Laird. The interval is Hartung-Knapp-Sidik-Jonkman, on k-1 degrees of
-    freedom, never narrower than the DerSimonian-Laird interval. The prediction interval (k >= 3)
-    uses k-2 degrees of freedom. Returns the weights (percent) too."""
-    k = len(ys)
-    if k < 2 or len(vs) != k or any(v <= 0 for v in vs):
-        raise ValueError("pooling needs at least two effects with positive variances")
-    w = [1.0 / v for v in vs]
-    sw = sum(w)
-    y_fe = sum(wi * yi for wi, yi in zip(w, ys)) / sw
-    q = sum(wi * (yi - y_fe) ** 2 for wi, yi in zip(w, ys))
-    df = k - 1
-    c = sw - sum(wi * wi for wi in w) / sw
-    tau2 = max(0.0, (q - df) / c) if c > 0 else 0.0
-    ws = [1.0 / (v + tau2) for v in vs]
-    sws = sum(ws)
-    mu = sum(wi * yi for wi, yi in zip(ws, ys)) / sws
-    se_dl = math.sqrt(1.0 / sws)
-    q_hk = sum(wi * (yi - mu) ** 2 for wi, yi in zip(ws, ys)) / df
-    se = math.sqrt(max(q_hk, 1.0) / sws)
-    tc = t975(df)
-    out: dict[str, Any] = {
-        "k": k, "mu": mu, "se": se, "se_dl": se_dl, "ci": (mu - tc * se, mu + tc * se),
-        "tau2": tau2, "Q": q, "df": df, "p_Q": chi2_sf(q, df),
-        "I2": max(0.0, (q - df) / q * 100.0) if q > 0 else 0.0,
-        "weights_pct": [wi / sws * 100.0 for wi in ws], "pi": None,
-    }
-    if k >= 3:
-        half = t975(k - 2) * math.sqrt(tau2 + se * se)
-        out["pi"] = (mu - half, mu + half)
-    return out
-
-
 def _expit(y: float) -> float:
     return 1.0 / (1.0 + math.exp(-y))
-
-
-def heterogeneity_band(i2: float) -> str:
-    """I2 in words (Higgins), so the number is not read without its meaning."""
-    return "low" if i2 < 25 else "moderate" if i2 < 50 else "substantial" if i2 < 75 else "considerable"
 
 
 def _het(p: dict[str, Any]) -> dict[str, Any]:
@@ -214,14 +111,14 @@ def pool_proportions(studies: list[dict[str, Any]]) -> dict[str, Any]:
     """Pool studies carrying `x` (cases) and `n` (group size). Returns the pooled proportion with
     its interval and prediction interval, the heterogeneity, and each study with its own Wilson
     interval and weight."""
-    ys, vs = zip(*(logit_proportion(s["x"], s["n"]) for s in studies))
+    ys, vs = zip(*(logit_proportion(s["x"], s["n"]) for s in studies), strict=True)
     p = pool_effects(list(ys), list(vs))
     lo, hi = p["ci"]
     pooled = {"p": _expit(p["mu"]), "ci_low": _expit(lo), "ci_high": _expit(hi),
               "pi_low": _expit(p["pi"][0]) if p["pi"] else None,
               "pi_high": _expit(p["pi"][1]) if p["pi"] else None}
     rows = []
-    for s, wt in zip(studies, p["weights_pct"]):
+    for s, wt in zip(studies, p["weights_pct"], strict=True):
         l, h = wilson(s["x"], s["n"])
         rows.append({**s, "p": s["x"] / s["n"], "ci_low": l, "ci_high": h, "weight_pct": wt})
     return {"pooled": pooled, "heterogeneity": _het(p), "studies": rows}
@@ -229,14 +126,14 @@ def pool_proportions(studies: list[dict[str, Any]]) -> dict[str, Any]:
 
 def pool_odds_ratios(studies: list[dict[str, Any]]) -> dict[str, Any]:
     """Pool studies carrying (`x1`, `n1`) and (`x2`, `n2`): the odds ratio of group 1 against 2."""
-    ys, vs = zip(*(log_odds_ratio(s["x1"], s["n1"], s["x2"], s["n2"]) for s in studies))
+    ys, vs = zip(*(log_odds_ratio(s["x1"], s["n1"], s["x2"], s["n2"]) for s in studies), strict=True)
     p = pool_effects(list(ys), list(vs))
     lo, hi = p["ci"]
     pooled = {"or": math.exp(p["mu"]), "ci_low": math.exp(lo), "ci_high": math.exp(hi),
               "pi_low": math.exp(p["pi"][0]) if p["pi"] else None,
               "pi_high": math.exp(p["pi"][1]) if p["pi"] else None}
     rows = []
-    for s, y, v, wt in zip(studies, ys, vs, p["weights_pct"]):
+    for s, y, v, wt in zip(studies, ys, vs, p["weights_pct"], strict=True):
         se = math.sqrt(v)
         rows.append({**s, "or": math.exp(y), "ci_low": math.exp(y - 1.96 * se), "ci_high": math.exp(y + 1.96 * se),
                      "weight_pct": wt})
@@ -397,8 +294,12 @@ def _study(r: dict[str, Any]) -> dict[str, Any]:
             "x": r["x"], "n": r["n"], "review_status": r["review_status"]}
 
 
-def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, split_disease: bool = True) -> list[dict[str, Any]]:
-    groups, _ = build_groups(rows, split_disease)
+def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, split_disease: bool = True,
+                  groups: dict[tuple, list[dict]] | None = None) -> list[dict[str, Any]]:
+    """`groups`: what `build_groups(rows, split_disease)` already returned, so the rows are
+    not grouped again (audit A7-35)."""
+    if groups is None:
+        groups, _ = build_groups(rows, split_disease)
     out = []
     for (sheet, g, label, disease), items in groups.items():
         studies = [{**_study(r), "composition": r["composition"]} for r in items]
@@ -429,12 +330,14 @@ def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, sp
 
 
 def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_studies: int = MIN_STUDIES,
-                       split_disease: bool = True) -> list[dict[str, Any]]:
+                       split_disease: bool = True, groups: dict[tuple, list[dict]] | None = None) -> list[dict[str, Any]]:
     """Odds ratios between two labels of one group, over the papers that report both. The pair is
     ordered as the codebook orders its labels (male before female). A paper whose row for either
     label gives the composition of its sample is left out of the pair, and counted in
-    `excluded_composition`: 142 men and 81 women among 225 people are not two groups with cases."""
-    groups, _ = build_groups(rows, split_disease)
+    `excluded_composition`: 142 men and 81 women among 225 people are not two groups with cases.
+    `groups`: what `build_groups(rows, split_disease)` already returned (audit A7-35)."""
+    if groups is None:
+        groups, _ = build_groups(rows, split_disease)
     out = []
     for (sheet, g, disease), labels in _by_category(groups).items():
         pairs = []
@@ -479,7 +382,7 @@ def collect_rows(scenario_id: str, reviewed_only: bool = False, verified_only: b
             FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate} AND jsonb_typeof(d.extraction_json->'observations') = 'array'
         """), {"sid": scenario_id, "thr": thr}).mappings().all()
-    reviews = load_reviews([int(a["id"]) for a in arts])
+    reviews = load_reviews([int(a["id"]) for a in arts], scenario_id)
     excl = {"rejected": 0, "conflict": 0, "not_reviewed": 0, "quote_not_found": 0, "missing_counts": 0, "invalid_counts": 0}
     rows: list[dict] = []
     for a in arts:
@@ -540,12 +443,14 @@ def pooled_estimates(scenario_id: str, reviewed_only: bool = False, verified_onl
     rows, excl, index = collect_rows(scenario_id, reviewed_only, verified_only)
     order = {(n["sheet"], n["l1"], n["l2"]): i for i, n in enumerate(index.nodes) if n.get("l2")}
     names = display_names(index, lang)
+    # The rows grouped ONCE: the proportions, the odds ratios and the count of composition
+    # pairs each grouped them again (audit A7-35). Read-only from here on.
     _groups, dropped = build_groups(rows, split_disease)
     # Pairs, where the other reasons count rows: a row that gives the composition of a sample
     # still counts in the proportions, marked, and only the odds ratios leave it out.
     excl = {**excl, "composition": composition_pairs(_groups)}
-    _all_pooled = pooled_groups(rows, min_studies, split_disease)
-    _all_comps = pooled_comparisons(rows, order, min_studies, split_disease)
+    _all_pooled = pooled_groups(rows, min_studies, split_disease, groups=_groups)
+    _all_comps = pooled_comparisons(rows, order, min_studies, split_disease, groups=_groups)
     # Le nom lisible, à côté de la clé qui reste la clé : rien en aval ne change de
     # regroupement, seul l'affichage cesse de montrer l'identifiant interne.
     for g in _all_pooled:
@@ -620,16 +525,19 @@ def _listed_comparisons(comps: list[dict[str, Any]]) -> tuple[list[dict[str, Any
 
 POOLED_LABEL_HEADER = ["Sheet", "Group", "Label", "Codebook label", "Disease", "Studies", "Cases", "People",
                        "Pooled proportion", "95% CI low", "95% CI high", "95% PI low", "95% PI high",
-                       "I2 (%)", "tau2", "Disagreement", "Pooled", "Studies (first author year: cases/people)",
+                       "I2 (%)", "tau2", "Disagreement", "Pooled", "Studies (first author year [ID]: cases/people)",
                        "Studies giving the composition of the sample", "Disease as written (studies)"]
 COMPARISON_HEADER = ["Sheet", "Group", "Disease", "Label A", "Label B", "Papers", "Odds ratio (A against B)",
                      "95% CI low", "95% CI high", "95% PI low", "95% PI high", "I2 (%)", "tau2", "Disagreement",
-                     "Studies (first author year: A cases/people vs B cases/people)",
+                     "Studies (first author year [ID]: A cases/people vs B cases/people)",
                      "Papers left out (composition of the sample)", "Disease as written (studies)"]
 
 
 def _who(s: dict[str, Any]) -> str:
-    return f"{s.get('first_author') or '?'} {s.get('year') or ''}".strip()
+    """`Smith 2021 [LR123]`: the study as a reader names it, and the LiteRev ID that finds it in
+    the app and in every other export."""
+    who = f"{s.get('first_author') or '?'} {s.get('year') or ''}".strip()
+    return f"{who} [{article_ref(s['article_id'])}]" if s.get("article_id") is not None else who
 
 
 def pooled_label_rows(groups: list[dict[str, Any]]) -> list[list[Any]]:

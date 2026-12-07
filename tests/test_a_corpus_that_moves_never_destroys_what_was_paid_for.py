@@ -12,10 +12,12 @@ again three days later on the COVID exposure review, which lost its corpus portr
 The rule now picks by price, and these tests pin it:
 
   - what costs nothing is DROPPED (the portrait, the similarity graph, the SEIR
-    projection): their own tab recomputes them on finding them absent, so dropping them
-    is how they refresh;
-  - what was paid for is KEPT and DATED (the clustering's summaries, the concept map's
-    annotation pass, the recommended actions);
+    projection, the concept map): their own tab recomputes them on finding them absent,
+    so dropping them is how they refresh. The concept map is a count of the concepts
+    stored on each article (`concepts_json`, the paid annotation, never dropped), so
+    recounting them costs nothing (6 November 2026);
+  - what was paid for is KEPT and DATED (the clustering's summaries, the recommended
+    actions);
   - and the third thing, the one that makes keeping them honest, never happens: a kept
     artefact is served with its own date and with the date the corpus last moved, so no
     tab can present the previous corpus's answer as the current one's.
@@ -29,57 +31,26 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import (  # noqa: E402
+import main
+from api.scenario_store import (
     FREE_CACHE_RESET,
     corpus_moved_at,
     is_stale,
     mark_corpus_moved,
 )
-from conftest import ensure_document_columns  # noqa: E402
 
 SID = "usr-corpus-moves"
 IDS = (9771, 9772)
 
 #: Ce que le clustering coûte à refaire, en une phrase : c'est tout l'enjeu.
-PAID = ("clustering_json", "concept_graph_json", "recommended_actions_json")
-FREE = ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json")
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
+PAID = ("clustering_json", "recommended_actions_json")
+FREE = ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json", "concept_graph_json")
 
 
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Un scénario dont les six artefacts sont là, datés d'hier."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        # Toutes les colonnes que le panneau de complétude lit : sans elles sa lecture
-        # échoue et il répond « non mesuré », ce qui ferait passer ce fichier pour vert
-        # ou rouge selon l'ordre des tests.
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("country", "TEXT"),
-                         ("has_fulltext", "BOOLEAN"), ("pico_json", "JSONB"),
-                         ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),
-                         ("epi_params_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION"),
-                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -112,15 +83,13 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _columns(conn, *names):
     with conn.cursor() as cur:
         cur.execute(f"SELECT {', '.join(names)} FROM scenario_settings WHERE scenario_id = %s",
                     (SID,))
-        return dict(zip(names, cur.fetchone()))
+        return dict(zip(names, cur.fetchone(), strict=True))
 
 
 # ── The headline ────────────────────────────────────────────────────────────
@@ -253,29 +222,46 @@ def test_the_search_dates_the_corpus_it_changed():
     freeze and the dating sit together, which is the thing that was missing."""
     import inspect
 
-    from api import pipeline as P
+    from api import pipeline as P, search as S
+
+    from api.scenario_store import date_own_move, gate_rows_written
 
     src = inspect.getsource(P._run_user_scenario_populate)
     assert "_set_scenario_corpus(" in src, "the fixture reads the right function"
-    assert "mark_corpus_moved(" in src, (
-        "a search that changes the corpus must date it, like every other path that moves it")
+    # In the transaction of the freeze and of the dedup, not tens of seconds after them: a
+    # restart in between kept the move and lost the date (review of WP-13).
+    assert src.count("undated=_move_undated") == 2, "the freeze and the dedup date their own move"
+    assert "date_left_undated(scenario_id, _move_undated)" in src, (
+        "the net writes a date the freeze or the dedup could not write")
     # And it must be conditional: a replay that changes nothing dates nothing, or it would
-    # drop the free caches on every re-run for no reason.
-    assert "_previous_links" in src and "!= set(_previous_links)" in src, (
-        "the dating must compare the membership before and after, not fire unconditionally")
+    # drop the free caches on every re-run for no reason. What it reads is the RELEVANT
+    # subset, not the raw link set: links arriving unscored are outside the gate, and
+    # dating them staled every paid artefact on every search (audit A3-18). And it reads
+    # the freeze's OWN rows, not a digest of the whole subset taken when the search began:
+    # that dated, as the search's, what a reviewer moved during the federation.
+    freeze = inspect.getsource(S._set_scenario_corpus)
+    assert freeze.count("gate_rows_written(") == 2 and "date_own_move(" in freeze
+    assert "mark_corpus_moved(" in inspect.getsource(date_own_move)
+    written = inspect.getsource(gate_rows_written)
+    assert "RETURNING *" in written and "in_gate_sql(" in written
+    assert "relevant_subset_digest" not in src, "a digest taken at the start is someone else's move"
 
 
 def test_every_path_that_moves_a_corpus_goes_through_the_one_function():
     """The list, so a path added tomorrow cannot date the corpus one way here and another
-    way there. Nine now: the search is the ninth."""
+    way there. Nine now: the search is the ninth. A path reaches it directly, or through
+    the doors `scenario_store` opens on it: `mark_corpus_change` (a write that moved the
+    subset, or only reordered it), `date_own_move` (a bulk write, read on its own rows)
+    and `date_left_undated` (the net of a bulk write whose date failed)."""
     import pathlib
 
+    doors = ("mark_corpus_moved(", "mark_corpus_change(", "date_own_move(", "date_left_undated(")
     root = pathlib.Path(__file__).resolve().parent.parent
     callers = {
         p.name
         for p in list(root.glob("api/*.py")) + [root / "living_review_scheduler.py"]
-        if p.exists() and "mark_corpus_moved(" in p.read_text(encoding="utf-8")
-        and p.name != "scenario_store.py"            # where it is defined
+        if p.exists() and any(d in p.read_text(encoding="utf-8") for d in doors)
+        and p.name != "scenario_store.py"            # where they are defined
     }
     assert "pipeline.py" in callers, "the search is one of them"
     for expected in ("relevance.py", "double_blind.py", "subsets.py",

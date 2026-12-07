@@ -29,57 +29,23 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "double-blind-works"
 R1, R2 = "R-1111", "R-2222"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, "
-                    "literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, year int, journal text, external_id text,"
-            "title_norm text, is_duplicate boolean DEFAULT false, screening_status text,"
-            "project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "learned_score double precision,"
-            "screening_status text, screening_reason text, screening_notes text,"
-            "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
-            "reviewer_2_status varchar(20), reviewer_2_reason text,"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            "cluster_id integer, cluster_label text,"
-            "PRIMARY KEY (scenario_id, document_id))")
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Double blind', 'avian influenza', 'boolean', '{}')", (SID,))
         cur.executemany(
-            "INSERT INTO literature_document (id, title, source, abstract, year)"
-            " VALUES (%s, %s, 'pubmed', %s, 2024)",
+            "INSERT INTO literature_document (id, title, source, abstract, year, project_context)"
+            " VALUES (%s, %s, 'pubmed', %s, 2024, 'literev')",
             [(700 + i, f"Paper {i}", "an abstract long enough to be screened") for i in range(4)])
         cur.executemany(
             "INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
@@ -89,16 +55,9 @@ def seeded(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
-KEY = {"X-API-Key": "test-write-key"}
 
 
 def _vote(c, doc_id: int, status: str, code: str):
@@ -165,7 +124,10 @@ def test_a_decision_without_a_reviewer_code_is_refused(seeded):
 
 
 def test_the_client_cannot_choose_its_own_role(seeded):
-    """`reviewer` est encore accepté dans le corps, et doit être IGNORÉ."""
+    """`reviewer` n'est plus un champ du vote : un corps qui en porte un encore est lu sans
+    lui, et le rôle reste celui du registre."""
+    from api.double_blind import DoubleBlindDecisionIn
+    assert "reviewer" not in DoubleBlindDecisionIn.model_fields
     c = _client()
     _vote(c, 700, "included", R1)                      # R-1111 devient relecteur 1
     r = c.post(f"/user-scenarios/{SID}/double-blind/decision", headers=KEY,
@@ -336,8 +298,11 @@ def test_a_decision_can_be_changed_and_says_what_it_undoes(seeded):
                     " WHERE scenario_id = %s AND document_id = 700", (SID,))
         status, reason, resolved, final = cur.fetchone()
     assert (status, reason) == ("excluded", "wrong outcome")
-    assert resolved is False and final is None, (
-        "l'accord et l'arbitrage portaient sur l'ancien vote : ils ne tiennent plus")
+    # L'accord portait sur l'ancien vote : il ne tient plus, et la paire est réglée de
+    # nouveau aussitôt, « exclu » contre « inclus », un conflit à arbitrer (audit A3-21).
+    assert resolved is False and final == "conflict", (
+        "l'accord portait sur l'ancien vote : la paire doit être réglée de nouveau")
+    assert body["final_status"] == "conflict" and body["screening_status"] == "pending"
     assert _history(c, R1)["decisions"][0]["changes"] == 1
 
 
@@ -354,3 +319,70 @@ def test_undoing_a_decision_puts_the_article_back_in_the_queue(seeded):
 
 def test_changing_a_decision_nobody_made_is_refused(seeded):
     assert _change(_client(), 701, "excluded", R1).status_code == 409
+
+
+# ── 6. Un vote changé règle la paire de nouveau (audit A3-21) ────────────────
+# Le vote réglait la paire, le changement de vote non : après « inclus, inclus », un
+# relecteur qui passait à « exclu » laissait la revue sur « inclus », sans conflit à
+# arbitrer, et le modèle de la file n'apprenait pas le nouveau vote.
+
+def _pair(conn, doc_id: int):
+    with conn.cursor() as cur:
+        cur.execute("SELECT screening_status, kappa_resolved, kappa_final_status FROM article_scenarios"
+                    " WHERE scenario_id = %s AND document_id = %s", (SID, doc_id))
+        return cur.fetchone()
+
+
+def test_include_include_then_one_change_gives_pending_and_one_conflict(seeded, monkeypatch):
+    from conftest import patch_app
+    retrained: list[str] = []
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: retrained.append(sid) or True)
+    c = _client()
+    _vote(c, 701, "included", R1)
+    _vote(c, 701, "included", R2)
+    assert _pair(seeded, 701) == ("included", True, "included")
+    retrained.clear()
+    r = _change(c, 701, "excluded", R2, reason="wrong outcome")
+    assert r.status_code == 200, r.text
+    assert (r.json()["agreement"], r.json()["final_status"]) == (False, "conflict")
+    assert _pair(seeded, 701) == ("pending", False, "conflict"), (
+        "la revue restait sur « inclus » après un désaccord")
+    conflicts = c.get(f"/user-scenarios/{SID}/double-blind/conflicts").json()
+    assert [x["id"] for x in conflicts] == [701], "exactement un conflit, à arbitrer"
+    assert retrained == [SID], "un vote changé enseigne la file comme un vote nouveau"
+
+
+def test_a_change_that_restores_agreement_settles_the_pair_again(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _vote(c, 702, "included", R1)
+    _vote(c, 702, "excluded", R2)
+    assert _pair(seeded, 702) == ("pending", False, "conflict")
+    body = _change(c, 702, "excluded", R1).json()
+    assert (body["agreement"], body["final_status"], body["screening_status"]) == (True, "excluded", "excluded")
+    assert _pair(seeded, 702) == ("excluded", True, "excluded")
+    assert c.get(f"/user-scenarios/{SID}/double-blind/conflicts").json() == []
+
+
+def test_withdrawing_one_vote_of_a_settled_pair_unsettles_the_review(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _vote(c, 703, "excluded", R1)
+    _vote(c, 703, "excluded", R2)
+    assert _pair(seeded, 703) == ("excluded", True, "excluded")
+    body = _change(c, 703, "undecided", R1).json()
+    assert (body["agreement"], body["final_status"]) == (None, None)
+    assert _pair(seeded, 703) == ("pending", False, None), (
+        "une seule voix ne décide rien : l'exclusion de la paire ne tient plus")
+
+
+def test_a_change_of_a_lone_vote_decides_nothing(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _vote(c, 700, "included", R1)
+    assert _pair(seeded, 700) == (None, False, None)
+    assert _change(c, 700, "excluded", R1).status_code == 200
+    assert _pair(seeded, 700) == (None, False, None), "un vote seul ne touche pas la revue"

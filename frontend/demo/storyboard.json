@@ -38,17 +38,17 @@
     "takeaway"
   ],
   "en": {
-    "question": "Avian influenza in people exposed at work: poultry, dairy and veterinary workers",
-    "assistantQuestion": "Which protective measures do the studies report for poultry and dairy workers?",
+    "question": "Which early signals, lead times and forecasting models predict emergency calls, emergency department visits, hospital admissions and bed occupancy during influenza, RSV and COVID-19 epidemics?",
+    "assistantQuestion": "How many days before hospital admissions do emergency calls start to rise?",
     "demoBadge": "Demo data · synthetic corpus",
     "intro": {
       "title": "LiteRev · Evidence to Scenario",
-      "subtitle": "A real scenario: avian influenza at work",
+      "subtitle": "A real scenario: respiratory epidemics and emergency demand",
       "lines": [
         "Filmed on the live application, read-only",
         "What the AI writes here is a draft that a reviewer checks"
       ],
-      "narration": "LiteRev turns a research question into reviewed evidence and a predictive scenario. Here is a real one: avian influenza in people exposed at work. What the AI writes is a draft that a reviewer checks."
+      "narration": "LiteRev turns a research question into reviewed evidence and a predictive scenario. Here is a real one, from the HEADSTART project in Geneva: forecasting the demand that influenza, RSV and COVID-19 put on emergency services. What the AI writes is a draft that a reviewer checks."
     },
     "outro": {
       "title": "LiteRev · Evidence to Scenario",
@@ -142,8 +142,8 @@
       "corpus": {
         "step": "3",
         "title": "Score and select",
-        "body": "Each record gets a semantic score and a Cohere rerank against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept.",
-        "narration": "Each record gets a semantic score and a Cohere rerank against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept."
+        "body": "Each record gets a semantic score against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept.",
+        "narration": "Each record gets a semantic score against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept."
       },
       "sources": {
         "step": "3",
@@ -304,17 +304,17 @@
     }
   },
   "fr": {
-    "question": "Grippe aviaire chez les personnes exposées au travail : volailles, élevages laitiers, vétérinaires",
-    "assistantQuestion": "Quelles mesures de protection les études rapportent-elles pour les travailleurs de la volaille et du lait ?",
+    "question": "Quels signaux précoces, délais d'avance et modèles de prévision prédisent les appels d'urgence, les passages aux urgences, les hospitalisations et l'occupation des lits pendant les épidémies de grippe, de VRS et de COVID-19 ?",
+    "assistantQuestion": "Combien de jours avant les hospitalisations les appels d'urgence commencent-ils à monter ?",
     "demoBadge": "Données de démonstration · corpus synthétique",
     "intro": {
       "title": "LiteRev · Evidence to Scenario",
-      "subtitle": "Un scénario réel : la grippe aviaire au travail",
+      "subtitle": "Un scénario réel : les épidémies respiratoires et la demande aux urgences",
       "lines": [
         "Filmé sur l'application en ligne, en lecture seule",
         "Ce que l'IA écrit ici est un brouillon qu'un relecteur vérifie"
       ],
-      "narration": "LiteRev transforme une question de recherche en preuves revues et en scénario prédictif. Voici un cas réel : la grippe aviaire chez les personnes exposées au travail. Ce qu'écrit l'IA est un brouillon qu'un relecteur vérifie."
+      "narration": "LiteRev transforme une question de recherche en preuves revues et en scénario prédictif. Voici un cas réel, tiré du projet HEADSTART à Genève : prévoir la demande que la grippe, le VRS et la COVID-19 font peser sur les services d'urgence. Ce qu'écrit l'IA est un brouillon qu'un relecteur vérifie."
     },
     "outro": {
       "title": "LiteRev · Evidence to Scenario",
@@ -408,8 +408,8 @@
       "corpus": {
         "step": "3",
         "title": "Évaluer et sélectionner",
-        "body": "Chaque notice reçoit un score sémantique et un score Cohere face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées.",
-        "narration": "Chaque notice reçoit un score sémantique et un score Cohere face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées."
+        "body": "Chaque notice reçoit un score sémantique face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées.",
+        "narration": "Chaque notice reçoit un score sémantique face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées."
       },
       "sources": {
         "step": "3",

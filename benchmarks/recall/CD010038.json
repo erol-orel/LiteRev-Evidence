@@ -1,0 +1,223 @@
+{
+ "id": "CD010038",
+ "title": "Face‐to‐face interventions for informing or educating parents about early childhood vaccination",
+ "kind": "Intervention",
+ "reference_query": "immunotherapy/\nexp immunization/\nImmunization Programs/\nexp vaccines/\n(vaccin* or revaccinat* or immuniz* or immunis* or immunother* or inoculat* or innoculat* or prophyla* or immunoprophyla*).ti,ab,kf.\nor/1-5\nexp child/\nexp infant/\nexp perinatal care/\nexp parents/\n(child* or infan* or toddler* or newborn or neonat* or baby or babies or preschool* or pre-school* or kindergarten* or boy* or girl* or schoolchild* or pediatric* or paediatric* or parent* or mother* or father* or maternal or paternal).mp.\nor/7-11\n6 and 12\nexp communication/\n(communicat* or messag* or face to face or verbal* or nonverbal* or written or writing or reading or language* or speech* or speak* or spoken or talk* or conversation* or listen* or negotiat* or narrat* or dialog* or question* or promot* or marketing or adverti* or persua* or signage* or cartoon* or humo?r* or music* or interpreter* or translator*).mp.\n(readability or intelligibility or credibility).mp.\n(trust* or truth* or deceiv* or deception or misinform*).mp.\nexp interpersonal relations/\nhospital patient relations/\ncommunity institutional relations/\n((professional or physician or doctor or clinician or nurse or provider) adj1 (patient or client or family)).mp.\n((improv* or increas* or enhanc* or rais*) adj3 (knowledge or understanding or comprehension or aware*)).ti,ab,kf.\n((health or patient* or client*) adj2 knowledge).mp.\n(educat* or teach* or instruct* or train* or coach* or learn*).mp.\n((community or family or office or work* or school or faith or church) adj based).ti,ab,kf.\n(information* adj (service* or disseminat* or seek* or transfer* or campaign* or provid* or provision or aid or material* or sheet* or pack*)).mp.\n((patient or client or health or medical or written or print* or visual* or provid* or present* or vaccin* or immuni*) adj2 inform*).mp.\n((oral or text* or data or numerical or statistical or visual or graphic*) adj (format* or presentation* or display*)).mp.\n(counsel* or advis* or advice* or social support or psychosocial or ((social or pastoral or spiritual) adj care)).mp.\n((support or peer) adj2 (intervention* or group* or program*)).mp.\n((social or community) adj2 network*).mp.\n((print* adj (material* or based or media)) or paper-based or (paper adj1 pen*) or publication* or newsletter* or brochure* or booklet* or pamphlet* or leaflet* or flyer* or handout* or poster* or illustrat* or picture* or pictogram*).mp.\n((home* adj3 visit*) or interview* or session* or lecture* or meeting* or presentation*).mp.\n(cultural* adj3 (service* or care or intervention* or appropriate* or sensitiv*)).mp.\nchoice behavior/\n(decision adj (making or support or aid*)).mp.\nexp informed consent/\n(informed adj (consent or choice* or decision*)).ti,ab,kf.\n((patient or person or family or client) adj (cent*red or focus*ed or oriented)).mp.\nor/14-39\n13 and 40\nrandomized controlled trial.pt.\ncontrolled clinical trial.pt.\nrandomized.ab.\nplacebo.ab.\ndrug therapy.fs.\nrandomly.ab.\ntrial.ab.\ngroups.ab.\nor/42-49\n41 and 50\nlimit 51 to ed = \"19480101-20170703\"",
+ "reference_query_syntax": "ovid",
+ "search_window": {
+  "start": "1948-01-01",
+  "end": "2017-07-03",
+  "field": "ed"
+ },
+ "candidates": 8867,
+ "included": [
+  {
+   "pmid": "9549449",
+   "doi": "10.1136/bmj.316.7134.805",
+   "title": "The effects of postnatal health education for mothers on infant care and family planning practices in Nepal: a randomised controlled trial.",
+   "year": 1998
+  },
+  {
+   "pmid": "21159080",
+   "doi": "10.1111/j.1365-3156.2010.02698.x",
+   "title": "Randomized controlled trial to improve childhood immunization adherence in rural Pakistan: redesigned immunization card and maternal education.",
+   "year": 2011
+  },
+  {
+   "pmid": "18996423",
+   "doi": "10.1016/j.vaccine.2008.10.048",
+   "title": "Redesigned immunization card and center-based education to reduce childhood immunization dropouts in urban Pakistan: a randomized controlled trial.",
+   "year": 2009
+  },
+  {
+   "pmid": "9458569",
+   "doi": "10.1007/bf03403916",
+   "title": "Assessment of parent education methods for infant immunization.",
+   "year": 1997
+  },
+  {
+   "pmid": "21679432",
+   "doi": "10.1186/1471-2458-11-475",
+   "title": "Randomised cluster trial to support informed parental decision-making for the MMR vaccine.",
+   "year": 2011
+  },
+  {
+   "pmid": "12648967",
+   "doi": "10.1016/s0140-6736(03)12770-5",
+   "title": "Postnatal home visits in teenage mothers: a randomised controlled trial.",
+   "year": 2003
+  },
+  {
+   "pmid": "9529460",
+   "doi": "10.1001/archpedi.152.3.238",
+   "title": "Reducing missed opportunities to vaccinate during child health visits. How effective are parent education and case management?",
+   "year": 1998
+  },
+  {
+   "pmid": "23524116",
+   "doi": "10.1016/j.ypmed.2013.03.003",
+   "title": "Perinatal immunization education improves immunization rates and knowledge: a randomized controlled trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "9424040",
+   "doi": "10.1001/jama.279.1.29",
+   "title": "Increasing immunization rates among inner-city, African American children. A randomized trial of case management.",
+   "year": 1998
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "26936901",
+   "doi": "10.1136/bmjopen-2015-009203",
+   "title": "Lay support for pregnant women with social risk: a randomised controlled trial.",
+   "year": 2016
+  },
+  {
+   "pmid": "9549449",
+   "doi": "10.1136/bmj.316.7134.805",
+   "title": "The effects of postnatal health education for mothers on infant care and family planning practices in Nepal: a randomised controlled trial.",
+   "year": 1998
+  },
+  {
+   "pmid": "23782816",
+   "doi": "10.1186/1745-6215-14-132",
+   "title": "Community resource centres to improve the health of women and children in Mumbai slums: study protocol for a cluster randomized controlled trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "21159080",
+   "doi": "10.1111/j.1365-3156.2010.02698.x",
+   "title": "Randomized controlled trial to improve childhood immunization adherence in rural Pakistan: redesigned immunization card and maternal education.",
+   "year": 2011
+  },
+  {
+   "pmid": "26395786",
+   "doi": "10.1007/s10900-015-0092-3",
+   "title": "Effects of Community Health Nurse-Led Intervention on Childhood Routine Immunization Completion in Primary Health Care Centers in Ibadan, Nigeria.",
+   "year": 2016
+  },
+  {
+   "pmid": "18996423",
+   "doi": "10.1016/j.vaccine.2008.10.048",
+   "title": "Redesigned immunization card and center-based education to reduce childhood immunization dropouts in urban Pakistan: a randomized controlled trial.",
+   "year": 2009
+  },
+  {
+   "pmid": "9458569",
+   "doi": "10.1007/bf03403916",
+   "title": "Assessment of parent education methods for infant immunization.",
+   "year": 1997
+  },
+  {
+   "pmid": "21679432",
+   "doi": "10.1186/1471-2458-11-475",
+   "title": "Randomised cluster trial to support informed parental decision-making for the MMR vaccine.",
+   "year": 2011
+  },
+  {
+   "pmid": "25996456",
+   "doi": "10.1111/risa.12418",
+   "title": "Risk Communication, Values Clarification, and Vaccination Decisions.",
+   "year": 2015
+  },
+  {
+   "pmid": "24793941",
+   "doi": "10.1016/j.vaccine.2014.04.057",
+   "title": "Cluster randomized trial of a toolkit and early vaccine delivery to improve childhood influenza vaccination rates in primary care.",
+   "year": 2014
+  },
+  {
+   "pmid": "12648967",
+   "doi": "10.1016/s0140-6736(03)12770-5",
+   "title": "Postnatal home visits in teenage mothers: a randomised controlled trial.",
+   "year": 2003
+  },
+  {
+   "pmid": "9529460",
+   "doi": "10.1001/archpedi.152.3.238",
+   "title": "Reducing missed opportunities to vaccinate during child health visits. How effective are parent education and case management?",
+   "year": 1998
+  },
+  {
+   "pmid": "26232904",
+   "doi": "10.1016/j.amepre.2015.04.029",
+   "title": "Encouraging Influenza Vaccination Among Text4baby Pregnant Women and Mothers.",
+   "year": 2015
+  },
+  {
+   "pmid": "24011750",
+   "doi": "10.1016/j.acap.2013.03.011",
+   "title": "A randomized trial to increase acceptance of childhood vaccines by vaccine-hesitant parents: a pilot study.",
+   "year": 2013
+  },
+  {
+   "pmid": "23524116",
+   "doi": "10.1016/j.ypmed.2013.03.003",
+   "title": "Perinatal immunization education improves immunization rates and knowledge: a randomized controlled trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "22372918",
+   "doi": "10.1111/j.1365-2214.2012.01370.x",
+   "title": "Infant health effects of a nurse-community health worker home visitation programme: a randomized controlled trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "26435190",
+   "doi": "10.1016/j.vaccine.2015.09.070",
+   "title": "An enriched medical home intervention using community health workers improves adherence to immunization schedules.",
+   "year": 2015
+  },
+  {
+   "pmid": "22375895",
+   "doi": "10.1186/1471-2393-12-11",
+   "title": "Evaluation of Lay Support in Pregnant women with Social risk (ELSIPS): a randomised controlled trial.",
+   "year": 2012
+  },
+  {
+   "pmid": "26384721",
+   "doi": "10.1136/bmjopen-2015-007972",
+   "title": "Interventions to increase immunisation coverage among children 12-23 months of age in India through participatory learning and community engagement: pilot study for a cluster randomised trial.",
+   "year": 2015
+  },
+  {
+   "pmid": "26034248",
+   "doi": "10.1542/peds.2014-2955",
+   "title": "Medical-Legal Strategies to Improve Infant Health Care: A Randomized Trial.",
+   "year": 2015
+  },
+  {
+   "pmid": "26034240",
+   "doi": "10.1542/peds.2014-3199",
+   "title": "Physician Communication Training and Parental Vaccine Hesitancy: A Randomized Trial.",
+   "year": 2015
+  },
+  {
+   "pmid": "9424040",
+   "doi": "10.1001/jama.279.1.29",
+   "title": "Increasing immunization rates among inner-city, African American children. A randomized trial of case management.",
+   "year": 1998
+  },
+  {
+   "pmid": "24590751",
+   "doi": "10.1542/peds.2013-2365",
+   "title": "Effective messages in vaccine promotion: a randomized trial.",
+   "year": 2014
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, testing set, Intervention",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Testing/Intervention/topics/CD010038",
+   "2019-TAR/Task2/Testing/Intervention/qrels/full.test.intervention.abs.2019.qrels",
+   "2019-TAR/Task2/Testing/Intervention/qrels/full.test.intervention.content.2019.qrels"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}

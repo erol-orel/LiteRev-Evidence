@@ -15,12 +15,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "retry-failed-sources"
-KEY = {"X-API-Key": "test-write-key"}
-
-
 # ── Pure: how Europe PMC is called ───────────────────────────────────────────
 class _FakeResponse:
     def __init__(self, status_code=200):
@@ -68,12 +66,6 @@ def test_a_server_that_refuses_the_post_is_asked_in_the_url_again():
 
 
 # ── With a database: the endpoints ───────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
 
 
 FIGURES = {
@@ -91,9 +83,7 @@ FIGURES = {
 
 
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     from conftest import patch_app
     launched: list[dict] = []
     patch_app(monkeypatch, "_launch_populate_job",
@@ -102,9 +92,6 @@ def seeded(db_conn, monkeypatch):
                   {"sid": sid, "include_live": include_live, "force_live": force_live,
                    "auto_pipeline": auto_pipeline}) or "started")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Retry', 'avian influenza AND occupational', 'boolean', '{}')", (SID,))
@@ -114,11 +101,6 @@ def seeded(db_conn, monkeypatch):
     main._user_scenario_populate_jobs.pop(SID, None)
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_card_says_which_sources_failed_and_why(seeded):
@@ -168,9 +150,7 @@ def test_a_search_already_running_is_not_disturbed(seeded):
     assert launched == []
 
 
-def test_an_unknown_scenario_is_a_404():
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_an_unknown_scenario_is_a_404(engine):
     c = _client()
     assert c.get("/user-scenarios/usr-nope-nope/sources/failed").status_code == 404
     assert c.post("/user-scenarios/usr-nope-nope/sources/retry-failed", headers=KEY).status_code == 404

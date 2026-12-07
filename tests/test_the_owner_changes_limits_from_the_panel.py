@@ -27,17 +27,16 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
-
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-import runtime_settings as RS  # noqa: E402
-from api import admin as AD  # noqa: E402
-from api import core as C  # noqa: E402
-from api import extraction as EX  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import llm_usage
+import main
+import runtime_settings as RS
+from api import admin as AD
+from api import core as C
+from api import extraction as EX
+from api import pipeline as P
+from api import scenarios as SC
+from api import schema_boot as SB
+from conftest import app_client as _client
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = secrets.token_hex(32)
@@ -79,10 +78,6 @@ def admin(monkeypatch, db_conn):
     _reset()
 
 
-def _client() -> TestClient:
-    return TestClient(main.app)
-
-
 def _put(changes, key=KEY, header="X-Admin-Key"):
     return _client().put("/admin/limits", json=changes, headers={header: key})
 
@@ -103,12 +98,14 @@ def test_the_allowlist_is_fixed_and_holds_no_article_cap():
     assert set(RS.SETTINGS) == {
         "LLM_DAILY_COST_BUDGET_USD", "OPENAI_PAUSED", "PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH",
         "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS",
-        "LLM_PROVIDER"}
+        "LLM_PROVIDER", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION", "LLM_FLEX_BACKGROUND"}
     for cap in ("EPI_PARAM_MAX_ARTICLES", "CONCEPT_MAX_ARTICLES", "CONCEPT_GRAPH_MAX_ARTICLES",
                 "EXTRACTION_MAX_ARTICLES", "FINDINGS_MAX_ARTICLES"):
         assert cap not in RS.SETTINGS, cap
     # The efforts are llm_usage's, plus `default` (send none).
     assert RS.REASONING_CHOICES == llm_usage._REASONING_EFFORTS + ("default",)
+    # The writing's and the extraction's: `same` (the general one), then llm_usage's.
+    assert RS.OWN_EFFORT_CHOICES == ("same",) + llm_usage._REASONING_EFFORTS
     bounds = {n: (s.minimum, s.maximum) for n, s in RS.SETTINGS.items() if s.kind in ("usd", "int")}
     assert bounds == {"LLM_DAILY_COST_BUDGET_USD": (0, 500), "EXTRACTION_WORKERS": (1, 16),
                       "EXTRACTION_MAX_CHARS": (4000, 1000000), "RELAUNCH_NEW_SCENARIO_HOURS": (0, 720)}
@@ -174,6 +171,9 @@ READERS = {
     "LLM_REASONING_EFFORT": lambda: RS.value("LLM_REASONING_EFFORT"),
     "RELAUNCH_NEW_SCENARIO_HOURS": lambda: SB.relaunch_new_scenario_hours(),
     "LLM_PROVIDER": lambda: llm_usage.llm_provider(),
+    "LLM_REASONING_EFFORT_WRITING": lambda: RS.value("LLM_REASONING_EFFORT_WRITING"),
+    "LLM_REASONING_EFFORT_EXTRACTION": lambda: RS.value("LLM_REASONING_EFFORT_EXTRACTION"),
+    "LLM_FLEX_BACKGROUND": lambda: llm_usage.flex_background(),
 }
 #: (code default, environment value as written in the file, its reading, the override)
 CASES = {
@@ -186,6 +186,9 @@ CASES = {
     "LLM_REASONING_EFFORT": ("none", "low", "low", "high"),
     "RELAUNCH_NEW_SCENARIO_HOURS": (48, "100", 100, 12),
     "LLM_PROVIDER": ("openai", "anthropic", "anthropic", "openai"),
+    "LLM_REASONING_EFFORT_WRITING": ("same", "high", "high", "medium"),
+    "LLM_REASONING_EFFORT_EXTRACTION": ("same", "low", "low", "high"),
+    "LLM_FLEX_BACKGROUND": (True, "off", False, True),
 }
 
 
@@ -368,7 +371,6 @@ def test_the_limits_list_says_value_source_fallback_bounds_and_effect(admin):
 def paused_scenarios(admin):
     """NEW (created now) and OLD (ten days old), both stopped by the ceiling a minute ago."""
     conn = admin
-    main._ensure_user_scenarios_table()                     # idempotent: the columns read below too
     SC._ensure_pipeline_done_at()
     with conn.cursor() as cur:
         for sid in (NEW, OLD):
@@ -388,7 +390,9 @@ def paused_scenarios(admin):
 
 
 def _spend_today(conn, usd_of_output: float):
-    """Rows of gpt-5.6-luna output costing `usd_of_output` dollars, a minute ago."""
+    """Rows of gpt-5.6-luna output costing `usd_of_output` dollars, a minute ago: today's only
+    with `day_started_two_hours_ago`, or in the first minute after midnight in Geneva they were
+    yesterday's."""
     tokens = int(round(usd_of_output / 1.20 * 1_000_000))
     with conn.cursor() as cur:
         cur.execute("INSERT INTO llm_usage (ts, purpose, model, prompt_tokens, completion_tokens, total_tokens) "
@@ -396,7 +400,7 @@ def _spend_today(conn, usd_of_output: float):
 
 
 def test_raising_the_ceiling_above_the_spend_lifts_the_refusal_and_relaunches_only_new_scenarios(
-        paused_scenarios, monkeypatch):
+        paused_scenarios, monkeypatch, day_started_two_hours_ago):
     conn = paused_scenarios
     started: list = []
     monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
@@ -430,7 +434,8 @@ def test_raising_the_ceiling_above_the_spend_lifts_the_refusal_and_relaunches_on
         llm_usage.check_allowed("test")
 
 
-def test_a_ceiling_raised_but_still_under_the_spend_lifts_nothing(paused_scenarios, monkeypatch):
+def test_a_ceiling_raised_but_still_under_the_spend_lifts_nothing(paused_scenarios, monkeypatch,
+                                                                  day_started_two_hours_ago):
     started: list = []
     monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
     monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
@@ -645,7 +650,6 @@ def test_the_age_of_a_new_scenario_changed_from_the_panel_relaunches_nothing(pau
     steps, though their cards and the panel said "relaunch it from the scenario". Lowered, it
     dropped those whose cards promised "resumes on its own". Each keeps the decision written at
     its refusal; the setting applies to the next restart and the next refusal."""
-    conn = paused_scenarios
     started: list = []
     monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
     # Both stopped by the ceiling 30 hours ago, on an earlier day: OLD ten days old then.
@@ -825,12 +829,11 @@ def test_the_limits_say_how_many_papers_a_higher_text_limit_reads_again(admin):
         assert isinstance(got, list)
         return {g["max_chars"]: g["papers"] for g in got}
     with admin.cursor() as cur:
-        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_json JSONB")
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ids),))
     before = counted()
     try:
         with admin.cursor() as cur:
-            for i, (js,) in zip(ids, rows):
+            for i, (js,) in zip(ids, rows, strict=True):
                 cur.execute("INSERT INTO literature_document (id, title, source, project_context, extraction_json) "
                             "VALUES (%s, 'cut', 'test', 'literev', CAST(%s AS jsonb))", (i, js))
         after = counted()

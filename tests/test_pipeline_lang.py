@@ -12,7 +12,7 @@ steps use it, and the pipeline generates the actions too. Pure: the workers are 
 import time
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app, WRITE_HEADERS
 
 SID = "usr-pipeline-lang-test"
 
@@ -67,6 +67,6 @@ def test_the_pipeline_endpoint_and_the_pin_forward_the_toggle_language(monkeypat
     patch_app(monkeypatch, "_get_user_scenario_or_404",
               lambda sid: {"id": sid, "query": "q", "filters": {}, "name": "n", "pinned": True})
     client = TestClient(main.app)
-    r = client.post(f"/user-scenarios/{SID}/pipeline?lang=en", headers={"X-API-Key": "test-write-key"})
+    r = client.post(f"/user-scenarios/{SID}/pipeline?lang=en", headers=WRITE_HEADERS)
     assert r.status_code == 200, r.text
     assert seen[-1] == (SID, "en")

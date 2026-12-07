@@ -1,0 +1,529 @@
+{
+ "id": "CD009069",
+ "title": "Prophylactic vaccination against human papillomaviruses to prevent cervical cancer and its precursors",
+ "kind": "Intervention",
+ "reference_query": "exp Papillomavirus Infections/\nexp Papillomaviridae/\nHPV*.mp.\nhuman papillomavirus*.mp.\nhuman papilloma virus*.mp.\nor/1-5\nexp Papillomavirus Vaccines/\ngardasil.mp.\ncervarix.mp.\nvaccin*.mp.\nimmuni*.mp.\nor/7-11\n6 and 12\nrandomised controlled trial.pt.\ncontrolled clinical trial.pt.\nrandomized.ab.\nplacebo.ab.\ndrug therapy.fs.\nrandomly.ab.\ntrial.ab.\ngroups.ab.\nor/14-21\n13 and 22\n(animals not (humans and animals)).sh.\n23 not 24\nlimit 25 to ed =\"19480101-20170615\"",
+ "reference_query_syntax": "ovid",
+ "search_window": {
+  "start": "1948-01-01",
+  "end": "2017-06-15",
+  "field": "ed"
+ },
+ "candidates": 1757,
+ "included": [
+  {
+   "pmid": "19236279",
+   "doi": "10.1086/597307",
+   "title": "The impact of quadrivalent human papillomavirus (HPV; types 6, 11, 16, and 18) L1 virus-like particle vaccine on infection and disease due to oncogenic nonvaccine HPV types in generally HPV-naive women aged 16-26 years.",
+   "year": 2009
+  },
+  {
+   "pmid": "21865087",
+   "doi": "10.1016/s1470-2045(11)70213-3",
+   "title": "Efficacy of a bivalent HPV 16/18 vaccine against anal HPV 16/18 infection among young women: a nested analysis within the Costa Rica Vaccine Trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "20647284",
+   "doi": "10.1136/bmj.c3493",
+   "title": "Four year efficacy of prophylactic human papillomavirus quadrivalent vaccine against low grade cervical, vulvar, and vaginal intraepithelial neoplasia and anogenital warts: randomised controlled trial.",
+   "year": 2010
+  },
+  {
+   "pmid": "18008221",
+   "doi": "10.1086/522864",
+   "title": "Prophylactic efficacy of a quadrivalent human papillomavirus (HPV) vaccine in women with virological evidence of HPV infection.",
+   "year": 2007
+  },
+  {
+   "pmid": "19236277",
+   "doi": "10.1086/597309",
+   "title": "The impact of quadrivalent human papillomavirus (HPV; types 6, 11, 16, and 18) L1 virus-like particle vaccine on infection and disease due to oncogenic nonvaccine HPV types in sexually active women aged 16-26 years.",
+   "year": 2009
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "19236279",
+   "doi": "10.1086/597307",
+   "title": "The impact of quadrivalent human papillomavirus (HPV; types 6, 11, 16, and 18) L1 virus-like particle vaccine on infection and disease due to oncogenic nonvaccine HPV types in generally HPV-naive women aged 16-26 years.",
+   "year": 2009
+  },
+  {
+   "pmid": "21157180",
+   "doi": "10.4161/hv.6.12.13399",
+   "title": "Correlation between levels of human papillomavirus (HPV)-16 and 18 antibodies in serum and cervicovaginal secretions in girls and women vaccinated with the HPV-16/18 AS04-adjuvanted vaccine.",
+   "year": 2010
+  },
+  {
+   "pmid": "21970896",
+   "doi": "10.1136/sextrans-2011-050234",
+   "title": "The near disappearance of genital warts in young women 4 years after commencing a national human papillomavirus (HPV) vaccination programme.",
+   "year": 2011
+  },
+  {
+   "pmid": "11319684",
+   "doi": "10.1086/320190",
+   "title": "A Phase 1 study of a recombinant viruslike particle vaccine against human papillomavirus type 11 in healthy adult volunteers.",
+   "year": 2001
+  },
+  {
+   "pmid": "21226933",
+   "doi": "10.1186/1471-2334-11-13",
+   "title": "Efficacy and safety of prophylactic vaccines against cervical HPV infection and diseases among women: a systematic review & meta-analysis.",
+   "year": 2011
+  },
+  {
+   "pmid": "18000825",
+   "doi": "10.1002/ijc.23260",
+   "title": "Safety, immunogenicity, and efficacy of quadrivalent human papillomavirus (types 6, 11, 16, 18) L1 virus-like-particle vaccine in Latin American women.",
+   "year": 2008
+  },
+  {
+   "pmid": "23723319",
+   "doi": "10.1136/annrheumdis-2013-203429",
+   "title": "Immunogenicity and safety of the bivalent HPV vaccine in female patients with juvenile idiopathic arthritis: a prospective controlled observational cohort study.",
+   "year": 2014
+  },
+  {
+   "pmid": "21712645",
+   "doi": "10.4161/hv.7.7.15579",
+   "title": "Safety and reactogenicity of a quadrivalent human papillomavirus (types 6, 11, 16, 18) L1 viral-like-particle vaccine in older adolescents and young adults.",
+   "year": 2011
+  },
+  {
+   "pmid": "21801604",
+   "doi": "10.5732/cjc.010.10564",
+   "title": "Safety and immunogenicity of human papillomavirus-16/18 AS04-adjuvanted vaccine in healthy Chinese females aged 15 to 45 years: a phase I trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "19952980",
+   "doi": "10.1097/inf.0b013e3181c177fb",
+   "title": "An open-label, randomized, multicenter study of the safety, tolerability, and immunogenicity of quadrivalent human papillomavirus (types 6/11/16/18) vaccine given concomitantly with diphtheria, tetanus, pertussis, and poliomyelitis vaccine in healthy adolescents 11 to 17 years of age.",
+   "year": 2010
+  },
+  {
+   "pmid": "17544766",
+   "doi": "10.1016/s0140-6736(07)60852-6",
+   "title": "Effect of prophylactic human papillomavirus L1 virus-like-particle vaccine on risk of cervical intraepithelial neoplasia grade 2, grade 3, and adenocarcinoma in situ: a combined analysis of four randomised clinical trials.",
+   "year": 2007
+  },
+  {
+   "pmid": "23770335",
+   "doi": "10.1016/j.vaccine.2013.06.034",
+   "title": "A pilot randomized study to assess immunogenicity, reactogenicity, safety and tolerability of two human papillomavirus vaccines administered intramuscularly and intradermally to females aged 18-26 years.",
+   "year": 2013
+  },
+  {
+   "pmid": "23873171",
+   "doi": "10.1371/journal.pone.0068329",
+   "title": "Reduced prevalence of oral human papillomavirus (HPV) 4 years after bivalent HPV vaccination in a randomized clinical trial in Costa Rica.",
+   "year": 2013
+  },
+  {
+   "pmid": "21865087",
+   "doi": "10.1016/s1470-2045(11)70213-3",
+   "title": "Efficacy of a bivalent HPV 16/18 vaccine against anal HPV 16/18 infection among young women: a nested analysis within the Costa Rica Vaccine Trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "15297048",
+   "doi": "10.1016/j.vaccine.2004.02.020",
+   "title": "A phase I study to evaluate a human papillomavirus (HPV) type 18 L1 VLP vaccine.",
+   "year": 2004
+  },
+  {
+   "pmid": "17955433",
+   "doi": "10.1086/521679",
+   "title": "Impact of baseline covariates on the immunogenicity of a quadrivalent (types 6, 11, 16, and 18) human papillomavirus virus-like-particle vaccine.",
+   "year": 2007
+  },
+  {
+   "pmid": "17512854",
+   "doi": "10.1016/s0140-6736(07)60777-6",
+   "title": "Efficacy of a quadrivalent prophylactic human papillomavirus (types 6, 11, 16, and 18) L1 virus-like-particle vaccine against high-grade vulval and vaginal lesions: a combined analysis of three randomised clinical trials.",
+   "year": 2007
+  },
+  {
+   "pmid": "25149765",
+   "doi": "10.1186/1471-2458-14-867",
+   "title": "HPV catch-up vaccination of young women: a systematic review and meta-analysis.",
+   "year": 2014
+  },
+  {
+   "pmid": "27541373",
+   "doi": "10.1002/ijc.30391",
+   "title": "Prior human papillomavirus-16/18 AS04-adjuvanted vaccination prevents recurrent high grade cervical intraepithelial neoplasia after definitive surgical therapy: Post-hoc analysis from a randomized controlled trial.",
+   "year": 2016
+  },
+  {
+   "pmid": "19789295",
+   "doi": "10.1158/1940-6207.capr-09-0031",
+   "title": "A pooled analysis of continued prophylactic efficacy of quadrivalent human papillomavirus (Types 6/11/16/18) vaccine against high-grade cervical and external genital lesions.",
+   "year": 2009
+  },
+  {
+   "pmid": "21288094",
+   "doi": "10.1056/nejmoa0909537",
+   "title": "Efficacy of quadrivalent HPV vaccine against HPV Infection and disease in males.",
+   "year": 2011
+  },
+  {
+   "pmid": "26343499",
+   "doi": "10.1016/j.vaccine.2015.08.072",
+   "title": "Immunogenicity and safety of Gardasil among mid-adult aged men (27-45 years)--The MAM Study.",
+   "year": 2015
+  },
+  {
+   "pmid": "24455618",
+   "doi": "10.4103/2278-330x.119877",
+   "title": "Efficacy and safety of human papillomavirus vaccine for primary prevention of cervical cancer: A review of evidence from phase III trials and national programs.",
+   "year": 2013
+  },
+  {
+   "pmid": "21734063",
+   "doi": "10.1128/cvi.00539-10",
+   "title": "Randomized trial of the immunogenicity and safety of the Hepatitis B vaccine given in an accelerated schedule coadministered with the human papillomavirus type 16/18 AS04-adjuvanted cervical cancer vaccine.",
+   "year": 2011
+  },
+  {
+   "pmid": "22155768",
+   "doi": "10.1128/cvi.05208-11",
+   "title": "Immunogenicity of the quadrivalent human papillomavirus (type 6/11/16/18) vaccine in males 16 to 26 years old.",
+   "year": 2012
+  },
+  {
+   "pmid": "17531764",
+   "doi": "10.1016/j.jadohealth.2007.02.015",
+   "title": "Immunization of early adolescent females with human papillomavirus type 16 and 18 L1 virus-like particle vaccine containing AS04 adjuvant.",
+   "year": 2007
+  },
+  {
+   "pmid": "23732901",
+   "doi": "10.4161/hv.24904",
+   "title": "HPV vaccination coverage among women aged 18-20 years in Germany three years after recommendation of HPV vaccination for adolescent girls: results from a cross-sectional survey.",
+   "year": 2013
+  },
+  {
+   "pmid": "26467666",
+   "doi": "10.1093/jnci/djv302",
+   "title": "Multisite HPV16/18 Vaccine Efficacy Against Cervical, Anal, and Oral HPV Infection.",
+   "year": 2016
+  },
+  {
+   "pmid": "20647284",
+   "doi": "10.1136/bmj.c3493",
+   "title": "Four year efficacy of prophylactic human papillomavirus quadrivalent vaccine against low grade cervical, vulvar, and vaginal intraepithelial neoplasia and anogenital warts: randomised controlled trial.",
+   "year": 2010
+  },
+  {
+   "pmid": "17699008",
+   "doi": "10.1001/jama.298.7.743",
+   "title": "Effect of human papillomavirus 16/18 L1 viruslike particle vaccine among young women with preexisting infection: a randomized trial.",
+   "year": 2007
+  },
+  {
+   "pmid": "20439595",
+   "doi": "10.1542/peds.2009-2336",
+   "title": "Safety, tolerability, and immunogenicity of gardasil given concomitantly with Menactra and Adacel.",
+   "year": 2010
+  },
+  {
+   "pmid": "23571174",
+   "doi": "10.4161/hv.24340",
+   "title": "Cross-protective vaccine efficacy of the bivalent HPV vaccine against HPV31 is associated with humoral immune responses: results from the Costa Rica Vaccine Trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "20189491",
+   "doi": "10.1016/j.vaccine.2010.02.045",
+   "title": "Safety and immunogenicity of one dose of MenACWY-CRM, an investigational quadrivalent meningococcal glycoconjugate vaccine, when administered to adolescents concomitantly or sequentially with Tdap and HPV vaccines.",
+   "year": 2010
+  },
+  {
+   "pmid": "24644063",
+   "doi": "10.1002/pds.3554",
+   "title": "Pooled analysis of large and long-term safety data from the human papillomavirus-16/18-AS04-adjuvanted vaccine clinical trial programme.",
+   "year": 2014
+  },
+  {
+   "pmid": "23924220",
+   "doi": "10.1080/07359683.2013.814486",
+   "title": "Preventive innovation: an Australian case study on HPV vaccination.",
+   "year": 2013
+  },
+  {
+   "pmid": "19101456",
+   "doi": "10.1016/j.jadohealth.2008.10.002",
+   "title": "Immunogenicity and safety of human papillomavirus (HPV)-16/18 AS04-adjuvanted vaccine in healthy boys aged 10-18 years.",
+   "year": 2009
+  },
+  {
+   "pmid": "20629576",
+   "doi": "10.1089/jwh.2009.1753",
+   "title": "Randomized trial of an alternate human papillomavirus vaccine administration schedule in college-aged women.",
+   "year": 2010
+  },
+  {
+   "pmid": "26211489",
+   "doi": "10.1080/21645515.2015.1058458",
+   "title": "Evaluation of the immunogenicity of the quadrivalent HPV vaccine using 2 versus 3 doses at month 21: An epidemiological surveillance mechanism for alternate vaccination schemes.",
+   "year": 2016
+  },
+  {
+   "pmid": "24391768",
+   "doi": "10.1371/journal.pone.0083431",
+   "title": "Long-term follow-up observation of the safety, immunogenicity, and effectiveness of Gardasil™ in adult women.",
+   "year": 2013
+  },
+  {
+   "pmid": "22433961",
+   "doi": "10.1016/j.vaccine.2012.02.079",
+   "title": "Safety and immunogenicity of a vaccine targeting human papillomavirus types 6, 11, 16 and 18: a randomized, double-blind, placebo-controlled trial in Chinese males and females.",
+   "year": 2012
+  },
+  {
+   "pmid": "24978856",
+   "doi": "10.1097/inf.0000000000000460",
+   "title": "Long-term immunogenicity and safety of the HPV-16/18 AS04-adjuvanted vaccine in 10- to 14-year-old girls: open 6-year follow-up of an initial observer-blinded, randomized trial.",
+   "year": 2014
+  },
+  {
+   "pmid": "26902666",
+   "doi": "10.1586/14760584.2016.1124763",
+   "title": "Human papillomavirus (HPV)-16/18 AS04-adjuvanted vaccine for the prevention of cervical cancer and HPV-related diseases.",
+   "year": 2016
+  },
+  {
+   "pmid": "26176261",
+   "doi": "10.1080/21645515.2015.1065363",
+   "title": "Sustained immunogenicity of the HPV-16/18 AS04-adjuvanted vaccine administered as a two-dose schedule in adolescent girls: Five-year clinical data and modeling predictions from a randomized study.",
+   "year": 2016
+  },
+  {
+   "pmid": "21942919",
+   "doi": "10.2165/11205060-000000000-00000",
+   "title": "Spotlight on quadrivalent human papillomavirus (types 6, 11, 16, 18) recombinant vaccine(Gardasil®) in the prevention of premalignant genital lesions, genital cancer, and genital warts in women.",
+   "year": 2011
+  },
+  {
+   "pmid": "21892005",
+   "doi": "10.4161/hv.7.9.15999",
+   "title": "Persistence of immune response to HPV-16/18 AS04-adjuvanted cervical cancer vaccine in women aged 15-55 years.",
+   "year": 2011
+  },
+  {
+   "pmid": "26062002",
+   "doi": "10.1080/21645515.2015.1050570",
+   "title": "Comparative immunogenicity and safety of human papillomavirus (HPV)-16/18 AS04-adjuvanted vaccine and HPV-6/11/16/18 vaccine administered according to 2- and 3-dose schedules in girls aged 9-14 years: Results to month 12 from a randomized trial.",
+   "year": 2015
+  },
+  {
+   "pmid": "24342252",
+   "doi": "10.1016/j.vaccine.2013.11.098",
+   "title": "Randomized controlled trial of two dosing schedules for human papillomavirus vaccination among college age males.",
+   "year": 2014
+  },
+  {
+   "pmid": "21486975",
+   "doi": "10.1001/jama.2011.407",
+   "title": "Immunogenicity and reactogenicity of alternative schedules of HPV vaccine in Vietnam: a cluster randomized noninferiority trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "19022320",
+   "doi": "10.1016/j.vaccine.2008.10.088",
+   "title": "Immunogenicity and tolerability of an HPV-16/18 AS04-adjuvanted prophylactic cervical cancer vaccine in women aged 15-55 years.",
+   "year": 2009
+  },
+  {
+   "pmid": "23632723",
+   "doi": "10.1001/jama.2013.1625",
+   "title": "Immunogenicity of 2 doses of HPV vaccine in younger adolescents vs 3 doses in young women: a randomized clinical trial.",
+   "year": 2013
+  },
+  {
+   "pmid": "15246630",
+   "doi": "10.1016/j.vaccine.2003.11.059",
+   "title": "Early assessment of the efficacy of a human papillomavirus type 16 L1 virus-like particle vaccine.",
+   "year": 2004
+  },
+  {
+   "pmid": "18008221",
+   "doi": "10.1086/522864",
+   "title": "Prophylactic efficacy of a quadrivalent human papillomavirus (HPV) vaccine in women with virological evidence of HPV infection.",
+   "year": 2007
+  },
+  {
+   "pmid": "19684472",
+   "doi": "10.4161/hv.5.10.9518",
+   "title": "Comparison of the immunogenicity and safety of Cervarix and Gardasil human papillomavirus (HPV) cervical cancer vaccines in healthy women aged 18-45 years.",
+   "year": 2009
+  },
+  {
+   "pmid": "23901077",
+   "doi": "10.1093/infdis/jit363",
+   "title": "Immunogenicity of quadrivalent HPV vaccine among girls 11 to 13 Years of age vaccinated using alternative dosing schedules: results 29 to 32 months after third dose.",
+   "year": 2013
+  },
+  {
+   "pmid": "26075018",
+   "doi": "10.1186/s13027-015-0012-2",
+   "title": "Vaccines against human papillomavirus in low and middle income countries: a review of safety, immunogenicity and efficacy.",
+   "year": 2015
+  },
+  {
+   "pmid": "19236277",
+   "doi": "10.1086/597309",
+   "title": "The impact of quadrivalent human papillomavirus (HPV; types 6, 11, 16, and 18) L1 virus-like particle vaccine on infection and disease due to oncogenic nonvaccine HPV types in sexually active women aged 16-26 years.",
+   "year": 2009
+  },
+  {
+   "pmid": "26908726",
+   "doi": "10.1093/infdis/jiw036",
+   "title": "Randomized Open Trial Comparing 2-Dose Regimens of the Human Papillomavirus 16/18 AS04-Adjuvanted Vaccine in Girls Aged 9-14 Years Versus a 3-Dose Regimen in Women Aged 15-25 Years.",
+   "year": 2016
+  },
+  {
+   "pmid": "21817954",
+   "doi": "10.1097/inf.0b013e31822d28df",
+   "title": "Immunogenicity and safety of human papillomavirus-16/18 AS04-adjuvanted vaccine coadministered with tetanus toxoid, reduced diphtheria toxoid, and acellular pertussis vaccine and/or meningococcal conjugate vaccine to healthy girls 11 to 18 years of age: results from a randomized open trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "23667266",
+   "doi": "10.1093/cid/cit319",
+   "title": "Immunogenicity and safety of the human papillomavirus 6, 11, 16, 18 vaccine in HIV-infected young women.",
+   "year": 2013
+  },
+  {
+   "pmid": "22209292",
+   "doi": "10.1016/j.jcv.2011.12.009",
+   "title": "Evidence of immune memory 8.5 years following administration of a prophylactic human papillomavirus type 16 vaccine.",
+   "year": 2012
+  },
+  {
+   "pmid": "24355090",
+   "doi": "10.1016/j.vaccine.2013.11.059",
+   "title": "Overcoming barriers to HPV vaccination: non-inferiority of antibody response to human papillomavirus 16/18 vaccine in adolescents vaccinated with a two-dose vs. a three-dose schedule at 21 months.",
+   "year": 2014
+  },
+  {
+   "pmid": "15887427",
+   "doi": "10.4065/80.5.601",
+   "title": "Immunogenicity and reactogenicity of a novel vaccine for human papillomavirus 16: a 2-year randomized controlled clinical trial.",
+   "year": 2005
+  },
+  {
+   "pmid": "19855170",
+   "doi": "10.4161/hv.5.10.9515",
+   "title": "Evaluation of quadrivalent HPV 6/11/16/18 vaccine efficacy against cervical and anogenital disease in subjects with serological evidence of prior vaccine type HPV infection.",
+   "year": 2009
+  },
+  {
+   "pmid": "21285408",
+   "doi": "10.1345/aph.1p396",
+   "title": "Safety of the HPV Bivalent and Quadrivalent Vaccines During Pregnancy.",
+   "year": 2011
+  },
+  {
+   "pmid": "21939712",
+   "doi": "10.1016/j.vaccine.2011.09.021",
+   "title": "Neutralization of non-vaccine human papillomavirus pseudoviruses from the A7 and A9 species groups by bivalent HPV vaccine sera.",
+   "year": 2011
+  },
+  {
+   "pmid": "22048173",
+   "doi": "10.4161/hv.7.12.18281",
+   "title": "Comparative immunogenicity and safety of human papillomavirus (HPV)-16/18 vaccine and HPV-6/11/16/18 vaccine: follow-up from months 12-24 in a Phase III randomized study of healthy women aged 18-45 years.",
+   "year": 2011
+  },
+  {
+   "pmid": "24091311",
+   "doi": "10.1016/j.vaccine.2013.09.032",
+   "title": "Safety and immunogenicity of the HPV-16/18 AS04-adjuvanted vaccine in HIV-positive women in South Africa: a partially-blind randomised placebo-controlled study.",
+   "year": 2013
+  },
+  {
+   "pmid": "21491420",
+   "doi": "10.1002/ijc.25940",
+   "title": "Impact of an HPV6/11/16/18 L1 virus-like particle vaccine on progression to cervical intraepithelial neoplasia in seropositive women with HPV16/18 infection.",
+   "year": 2011
+  },
+  {
+   "pmid": "17484215",
+   "doi": "10.1097/01.inf.0000253970.29190.5a",
+   "title": "Safety and persistent immunogenicity of a quadrivalent human papillomavirus types 6, 11, 16, 18 L1 virus-like particle vaccine in preadolescents and adolescents: a randomized controlled trial.",
+   "year": 2007
+  },
+  {
+   "pmid": "24958910",
+   "doi": "10.1093/infdis/jiu357",
+   "title": "Reduced prevalence of vulvar HPV16/18 infection among women who received the HPV16/18 bivalent vaccine: a nested analysis within the Costa Rica Vaccine Trial.",
+   "year": 2014
+  },
+  {
+   "pmid": "23650505",
+   "doi": "10.1371/journal.pone.0061825",
+   "title": "A randomized, observer-blinded immunogenicity trial of Cervarix(®) and Gardasil(®) Human Papillomavirus vaccines in 12-15 year old girls.",
+   "year": 2013
+  },
+  {
+   "pmid": "24273179",
+   "doi": "10.1093/infdis/jit657",
+   "title": "Comparison of the immunogenicity and reactogenicity of Cervarix and Gardasil human papillomavirus vaccines in HIV-infected adults: a randomized, double-blind clinical trial.",
+   "year": 2014
+  },
+  {
+   "pmid": "25587221",
+   "doi": "10.2147/ijwh.s50365",
+   "title": "Long-term efficacy and safety of human papillomavirus vaccination.",
+   "year": 2014
+  },
+  {
+   "pmid": "22920953",
+   "doi": "10.1016/s1473-3099(12)70187-1",
+   "title": "Cross-protective efficacy of two human papillomavirus vaccines: a systematic review and meta-analysis.",
+   "year": 2012
+  },
+  {
+   "pmid": "22029979",
+   "doi": "10.1056/nejmoa1010971",
+   "title": "HPV vaccine against anal HPV infection and anal intraepithelial neoplasia.",
+   "year": 2011
+  },
+  {
+   "pmid": "11181775",
+   "doi": "10.1093/jnci/93.4.284",
+   "title": "Safety and immunogenicity trial in adult volunteers of a human papillomavirus 16 L1 virus-like particle vaccine.",
+   "year": 2001
+  },
+  {
+   "pmid": "19221517",
+   "doi": "10.4161/hv.5.5.7211",
+   "title": "Safety of human papillomavirus (HPV)-16/18 AS04-adjuvanted vaccine for cervical cancer prevention: a pooled analysis of 11 clinical trials.",
+   "year": 2009
+  },
+  {
+   "pmid": "22194637",
+   "doi": "10.1093/jjco/hyr173",
+   "title": "Safety and immunogenicity profile of human papillomavirus-16/18 AS04 adjuvant cervical cancer vaccine: a randomized controlled trial in healthy adolescent girls of Bangladesh.",
+   "year": 2012
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, testing set, Intervention",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Testing/Intervention/topics/CD009069",
+   "2019-TAR/Task2/Testing/Intervention/qrels/full.test.intervention.abs.2019.qrels",
+   "2019-TAR/Task2/Testing/Intervention/qrels/full.test.intervention.content.2019.qrels"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}

@@ -2,8 +2,15 @@
 
 The relevant articles are the same set every tab uses (`_get_above_threshold_articles`:
 included by a reviewer, or scored above the scenario threshold, never the excluded).
-The formatters are pure functions over plain dicts, tested offline; the endpoint adds
-the bibliographic fields the relevance query does not carry (PMID, source, URL, keywords).
+The formatters are pure generators over plain dicts, tested offline; the endpoint reads
+the rows with every bibliographic field the file needs (PMID, source, URL, keywords) in
+one statement.
+
+Nothing is held whole in memory (WP-19, audit A7-18): the article count is read first,
+for the `X-Article-Count` header, the JSON `meta` and the Markdown heading, then the rows
+come over a server-side cursor in the same snapshot, a few hundred at a time, and each
+text format leaves row by row. The workbook is written in openpyxl's write-only mode to a
+spooled file (memory up to `XLSX_SPOOL_BYTES`, then disk) and sent from there.
 """
 from __future__ import annotations
 
@@ -11,17 +18,20 @@ import csv
 import io
 import json
 import re
-from typing import Any
+import tempfile
+from typing import Any, Iterable, Iterator
 
 from fastapi import HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import text
+from starlette.background import BackgroundTask
 
-from .core import app, engine, logger
-from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
+from .core import app, engine, logger, say
+from .search import _combined_query_text
+from .scenario_store import (CORPUS_IDS_MAX, _get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevance_order_sql,
                              relevant_gate_sql, screening_status_sql, threshold_provenance)
-from .relevance import _get_above_threshold_articles
+from .study_design import raw_design_sql
 
 EXPORT_FORMATS = ("csv", "xlsx", "ris", "bibtex", "json", "md")
 _CONTENT_TYPES = {
@@ -34,12 +44,43 @@ _CONTENT_TYPES = {
 }
 _EXTENSIONS = {"csv": "csv", "xlsx": "xlsx", "ris": "ris", "bibtex": "bib", "json": "json", "md": "md"}
 
+#: Rows read from the server-side cursor per round trip.
+EXPORT_FETCH_ROWS = 500
+#: Characters of a text file gathered before a chunk leaves for the client.
+EXPORT_CHUNK_CHARS = 64 * 1024
+#: Bytes of a workbook kept in memory before its spooled file moves to disk.
+XLSX_SPOOL_BYTES = 8 * 1024 * 1024
+#: Bytes of a workbook read from its file per chunk sent.
+XLSX_SEND_BYTES = 256 * 1024
+#: Seconds an export's snapshot may wait, idle in its transaction, between two reads of its
+#: rows before the server ends it. A response never read to its end (a client gone, an
+#: object kept alive by an error) otherwise held its connection and its locks until the
+#: garbage collector came, and a schema change on the table waited behind it.
+EXPORT_IDLE_IN_TRANSACTION_S = 600
+
+#: The article's LiteRev ID, as every screen shows it (the chip beside each article) and as
+#: every file that lists articles writes it, in a column of this name: `LR` and the article's
+#: id, the same in the corpus, cluster, concept, selection, screening and extraction files.
+#: A reviewer finds a row of the cluster workbook from the screen, and the other way round,
+#: by this one value. The extraction workbook takes the same prefix by default.
+ARTICLE_ID_PREFIX = "LR"
+ARTICLE_ID_COLUMN = "ID"
+
+
+def article_ref(doc_id: Any, prefix: str = ARTICLE_ID_PREFIX) -> str:
+    """`LR12345` for the article 12345, "" without an id. Pure."""
+    if doc_id is None or str(doc_id).strip() == "":
+        return ""
+    return f"{prefix}{int(doc_id)}"
+
+
 # One row per article, the same columns in every tabular format. `rerank_score` sits next
 # to the cosine because a file that carries a score the screen shows can be checked
 # against it. It no longer drives the order: with the cross-encoder off the rows follow the
 # cosine (relevance_order_sql), and the column is then the record of what was once paid for.
+# The ID comes first, the key a lookup between two files (VLOOKUP, a join) needs.
 EXPORT_COLUMNS = (
-    "rank", "id", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
+    ARTICLE_ID_COLUMN, "rank", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
     "study_design", "similarity_score", "rerank_score", "quality_score", "citation_count",
     "screening_status", "keywords", "pico_population", "pico_intervention", "pico_comparator",
     "pico_outcome", "abstract",
@@ -93,40 +134,51 @@ def _article_url(a: dict) -> str:
     return ""
 
 
-def export_rows(articles: list[dict], include_abstract: bool = True) -> list[dict]:
+def export_rows(articles: Iterable[dict], include_abstract: bool = True) -> list[dict]:
     """Plain export rows (strings and numbers only), in relevance order. Pure."""
-    rows = []
+    return list(iter_export_rows(articles, include_abstract))
+
+
+def iter_export_rows(articles: Iterable[dict], include_abstract: bool = True) -> Iterator[dict]:
+    """`export_rows` one row at a time: the routes hand it the rows of a server-side cursor,
+    so that no list of the subset is ever built. Pure."""
     for i, a in enumerate(articles, 1):
-        rows.append({
-            "rank": i,
-            "id": a.get("id"),
-            "title": (a.get("title") or "").strip(),
-            "authors": (a.get("authors") or "").strip(),
-            "year": a.get("year"),
-            "journal": (a.get("journal") or "").strip(),
-            "doi": (a.get("doi") or "").strip(),
-            "pmid": str(a.get("pmid") or "").strip(),
-            "url": _article_url(a),
-            "source": (a.get("source") or "").strip(),
-            "study_design": (a.get("study_design") or _pico(a, "study_design") or "").strip(),
-            "similarity_score": (round(float(a["similarity_score"]), 4)
-                                 if a.get("similarity_score") is not None else None),
-            "rerank_score": (round(float(a["rerank_score"]), 4)
-                             if a.get("rerank_score") is not None else None),
-            "language": (a.get("language") or "").strip(),
-            "quality_score": (round(float(a["quality_score"]), 3)
-                              if a.get("quality_score") is not None else None),
-            "citation_count": a.get("citation_count"),
-            "screening_status": a.get("screening_status") or "",
-            "keywords": (a.get("keywords") or "").strip() if isinstance(a.get("keywords"), str)
-                        else "; ".join(str(k) for k in (a.get("keywords") or [])),
-            "pico_population": _pico(a, "P"),
-            "pico_intervention": _pico(a, "I"),
-            "pico_comparator": _pico(a, "C"),
-            "pico_outcome": _pico(a, "O"),
-            "abstract": (a.get("abstract") or "").strip() if include_abstract else "",
-        })
-    return rows
+        yield _export_row(i, a, include_abstract)
+
+
+def _export_row(i: int, a: dict, include_abstract: bool) -> dict:
+    """The export row of article `a`, ranked `i`. Pure."""
+    return {
+        ARTICLE_ID_COLUMN: article_ref(a.get("id")),
+        "rank": i,
+        # The database integer, kept for the JSON and the BibTeX key; the files show the ID.
+        "id": a.get("id"),
+        "title": (a.get("title") or "").strip(),
+        "authors": (a.get("authors") or "").strip(),
+        "year": a.get("year"),
+        "journal": (a.get("journal") or "").strip(),
+        "doi": (a.get("doi") or "").strip(),
+        "pmid": str(a.get("pmid") or "").strip(),
+        "url": _article_url(a),
+        "source": (a.get("source") or "").strip(),
+        "study_design": (a.get("study_design") or _pico(a, "study_design") or "").strip(),
+        "similarity_score": (round(float(a["similarity_score"]), 4)
+                             if a.get("similarity_score") is not None else None),
+        "rerank_score": (round(float(a["rerank_score"]), 4)
+                         if a.get("rerank_score") is not None else None),
+        "language": (a.get("language") or "").strip(),
+        "quality_score": (round(float(a["quality_score"]), 3)
+                          if a.get("quality_score") is not None else None),
+        "citation_count": a.get("citation_count"),
+        "screening_status": a.get("screening_status") or "",
+        "keywords": (a.get("keywords") or "").strip() if isinstance(a.get("keywords"), str)
+                    else "; ".join(str(k) for k in (a.get("keywords") or [])),
+        "pico_population": _pico(a, "P"),
+        "pico_intervention": _pico(a, "I"),
+        "pico_comparator": _pico(a, "C"),
+        "pico_outcome": _pico(a, "O"),
+        "abstract": (a.get("abstract") or "").strip() if include_abstract else "",
+    }
 
 
 #: Ce qu'un tableur lit comme une formule en tête de cellule : `=`, `+`, `-`, `@`, ou une
@@ -146,17 +198,43 @@ def _formula_safe(value: Any) -> Any:
     return value
 
 
-def to_csv(rows: list[dict]) -> str:
+def to_csv(rows: Iterable[dict]) -> str:
+    return "\ufeff" + "".join(iter_csv(rows))      # BOM: Excel opens UTF-8 accents correctly
+
+
+def iter_csv(rows: Iterable[dict]) -> Iterator[str]:
+    """The CSV body (header, then one line per row), a chunk of about EXPORT_CHUNK_CHARS
+    characters at a time; the BOM is the caller's, at the first byte. Pure."""
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=list(EXPORT_COLUMNS), extrasaction="ignore", lineterminator="\r\n")
     w.writeheader()
     for r in rows:
         w.writerow({k: ("" if r.get(k) is None else _formula_safe(r.get(k))) for k in EXPORT_COLUMNS})
-    return "﻿" + buf.getvalue()          # BOM: Excel opens UTF-8 accents correctly
+        if buf.tell() >= EXPORT_CHUNK_CHARS:
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate()
+    yield buf.getvalue()
 
 
-def to_json(rows: list[dict], meta: dict | None = None) -> str:
-    return json.dumps({"meta": meta or {}, "articles": rows}, ensure_ascii=False, indent=2, default=str)
+def to_json(rows: Iterable[dict], meta: dict | None = None) -> str:
+    return "".join(iter_json(rows, meta))
+
+
+def iter_json(rows: Iterable[dict], meta: dict | None = None) -> Iterator[str]:
+    """`json.dumps({"meta": meta, "articles": rows}, ensure_ascii=False, indent=2)` written
+    one article at a time, to the same characters: each article is dumped alone and
+    indented to its depth (a JSON string holds no raw line break, so indenting by line is
+    exact). Pure."""
+    def _dump(obj: Any) -> str:
+        return json.dumps(obj, ensure_ascii=False, indent=2, default=str)
+
+    yield "{\n  \"meta\": " + _dump(meta or {}).replace("\n", "\n  ") + ",\n  \"articles\": ["
+    first = True
+    for r in rows:
+        yield ("\n" if first else ",\n") + "    " + _dump(r).replace("\n", "\n    ")
+        first = False
+    yield "]\n}" if first else "\n  ]\n}"
 
 
 def _authors_list(authors: str) -> list[str]:
@@ -189,7 +267,11 @@ def _ris_type(r: dict) -> str:
     return "JOUR"
 
 
-def to_ris(rows: list[dict]) -> str:
+def to_ris(rows: Iterable[dict]) -> str:
+    return "".join(iter_ris(rows))
+
+
+def iter_ris(rows: Iterable[dict]) -> Iterator[str]:
     """RIS importable tel quel par Zotero, EndNote et Mendeley.
 
     Les écarts qui empêchaient Zotero de lire ces fichiers correctement :
@@ -205,56 +287,69 @@ def to_ris(rows: list[dict]) -> str:
 
     Le PMID suit la convention de l'export RIS de PubMed lui-même (`DB  - PubMed`,
     `AN  - <pmid>`), que Zotero range dans Archive et Loc. dans l'archive.
+
+    Un enregistrement à la fois (WP-19) : le fichier sort au fil des lignes lues.
     """
-    out = []
+    first = True
     for r in rows:
-        ty = _ris_type(r)
-        lines = [f"TY  - {ty}"]
-        title = _ris_value(r.get("title"))
-        if title:
-            lines.append(f"TI  - {title}")
-        for au in _authors_list(r.get("authors") or ""):
-            lines.append(f"AU  - {_ris_value(au)}")
-        if r.get("year"):
-            lines.append(f"PY  - {r['year']}")
-        journal = _ris_value(r.get("journal"))
-        if journal and ty == "JOUR":
-            # T2 pour Zotero (publicationTitle), JF pour les importeurs qui ne lisent
-            # que lui. JO est réservé à l'ABRÉVIATION et n'est donc plus écrit.
-            lines.append(f"T2  - {journal}")
-            lines.append(f"JF  - {journal}")
-        elif journal:
-            # Préprint ou rapport : le « journal » est le dépôt ou l'organisme.
-            lines.append(f"PB  - {journal}")
-        doi = _ris_doi(r.get("doi") or "")
-        if doi:
-            lines.append(f"DO  - {doi}")
-        if r.get("pmid"):
-            lines.append("DB  - PubMed")
-            lines.append(f"AN  - {_ris_value(r['pmid'])}")
-        if r.get("url"):
-            lines.append(f"UR  - {_ris_value(r['url'])}")
-        if r.get("language"):
-            lines.append(f"LA  - {_ris_value(r['language'])}")
-        # TOUS les mots-clés : le CSV, l'XLSX et le BibTeX les gardaient tous, le RIS
-        # s'arrêtait au vingtième sans le dire.
-        for kw in [k.strip() for k in (r.get("keywords") or "").split(";") if k.strip()]:
-            lines.append(f"KW  - {_ris_value(kw)}")
-        if r.get("abstract"):
-            lines.append(f"AB  - {_ris_value(r['abstract'])}")
-        notes = []
-        # Le cosinus est une similarité, pas « la pertinence » : l'ordre du fichier est
-        # celui du reclassement quand il existe, qui part avec lui.
-        if _score_note(r):
-            notes.append(_score_note(r))
-        if r.get("study_design"):
-            notes.append(f"design {_ris_value(r['study_design'])}")
-        if notes:
-            lines.append(f"N1  - LiteRev: {', '.join(notes)}")
-        lines.append("ER  - ")
-        out.append("\r\n".join(lines))
-    # Ligne vide entre deux enregistrements, et fin de fichier après le dernier.
-    return "\r\n\r\n".join(out) + ("\r\n" if out else "")
+        # Ligne vide entre deux enregistrements, et fin de fichier après le dernier.
+        yield ("" if first else "\r\n\r\n") + _ris_record(r)
+        first = False
+    if not first:
+        yield "\r\n"
+
+
+def _ris_record(r: dict) -> str:
+    """Les lignes RIS d'UN enregistrement, de `TY` à `ER`. Pur."""
+    ty = _ris_type(r)
+    lines = [f"TY  - {ty}"]
+    # `ID` is RIS's own reference identifier; the note below repeats it, since Zotero keeps
+    # the notes and not that tag.
+    if r.get(ARTICLE_ID_COLUMN):
+        lines.append(f"ID  - {r[ARTICLE_ID_COLUMN]}")
+    title = _ris_value(r.get("title"))
+    if title:
+        lines.append(f"TI  - {title}")
+    for au in _authors_list(r.get("authors") or ""):
+        lines.append(f"AU  - {_ris_value(au)}")
+    if r.get("year"):
+        lines.append(f"PY  - {r['year']}")
+    journal = _ris_value(r.get("journal"))
+    if journal and ty == "JOUR":
+        # T2 pour Zotero (publicationTitle), JF pour les importeurs qui ne lisent
+        # que lui. JO est réservé à l'ABRÉVIATION et n'est donc plus écrit.
+        lines.append(f"T2  - {journal}")
+        lines.append(f"JF  - {journal}")
+    elif journal:
+        # Préprint ou rapport : le « journal » est le dépôt ou l'organisme.
+        lines.append(f"PB  - {journal}")
+    doi = _ris_doi(r.get("doi") or "")
+    if doi:
+        lines.append(f"DO  - {doi}")
+    if r.get("pmid"):
+        lines.append("DB  - PubMed")
+        lines.append(f"AN  - {_ris_value(r['pmid'])}")
+    if r.get("url"):
+        lines.append(f"UR  - {_ris_value(r['url'])}")
+    if r.get("language"):
+        lines.append(f"LA  - {_ris_value(r['language'])}")
+    # TOUS les mots-clés : le CSV, l'XLSX et le BibTeX les gardaient tous, le RIS
+    # s'arrêtait au vingtième sans le dire.
+    for kw in [k.strip() for k in (r.get("keywords") or "").split(";") if k.strip()]:
+        lines.append(f"KW  - {_ris_value(kw)}")
+    if r.get("abstract"):
+        lines.append(f"AB  - {_ris_value(r['abstract'])}")
+    notes = [f"ID {r[ARTICLE_ID_COLUMN]}"] if r.get(ARTICLE_ID_COLUMN) else []
+    # Le cosinus est une similarité, pas « la pertinence » : l'ordre du fichier est
+    # celui du reclassement quand il existe, qui part avec lui.
+    if _score_note(r):
+        notes.append(_score_note(r))
+    if r.get("study_design"):
+        notes.append(f"design {_ris_value(r['study_design'])}")
+    if notes:
+        lines.append(f"N1  - LiteRev: {', '.join(notes)}")
+    lines.append("ER  - ")
+    return "\r\n".join(lines)
 
 
 def _bib_escape(s: str) -> str:
@@ -277,35 +372,60 @@ def _score_note(r: dict) -> str:
     return ", ".join(bits)
 
 
-def to_bibtex(rows: list[dict]) -> str:
-    out = []
+def _bib_note(r: dict) -> str:
+    """`LiteRev ID LR7, cosine similarity 0.81`: the ID a reference manager keeps in its note."""
+    bits = [f"ID {r[ARTICLE_ID_COLUMN]}"] if r.get(ARTICLE_ID_COLUMN) else []
+    if _score_note(r):
+        bits.append(_score_note(r))
+    return f"LiteRev {', '.join(bits)}" if bits else ""
+
+
+def to_bibtex(rows: Iterable[dict]) -> str:
+    return "".join(iter_bibtex(rows))
+
+
+def iter_bibtex(rows: Iterable[dict]) -> Iterator[str]:
+    """One `@article` per row, a blank line between two, a line break after the last. Pure."""
+    first = True
     for r in rows:
         fields = [("title", r["title"]), ("author", " and ".join(_authors_list(r["authors"]))),
                   ("year", str(r.get("year") or "")), ("journal", r.get("journal") or ""),
                   ("doi", r.get("doi") or ""), ("url", r.get("url") or ""),
                   ("keywords", r.get("keywords") or ""), ("abstract", r.get("abstract") or ""),
                   ("language", r.get("language") or ""),
-                  ("note", f"LiteRev {_score_note(r)}" if _score_note(r) else "")]
+                  ("note", _bib_note(r))]
         body = ",\n".join(f"  {k} = {{{_bib_escape(v)}}}" for k, v in fields if v)
-        out.append(f"@article{{{_bib_key(r)},\n{body}\n}}")
-    return "\n\n".join(out) + ("\n" if out else "")
+        yield ("" if first else "\n\n") + f"@article{{{_bib_key(r)},\n{body}\n}}"
+        first = False
+    if not first:
+        yield "\n"
 
 
-def to_markdown(rows: list[dict], title: str = "", provenance: list[str] | None = None) -> str:
+def to_markdown(rows: Iterable[dict], title: str = "", provenance: list[str] | None = None) -> str:
+    rows = list(rows)
+    return "".join(iter_markdown(rows, title, provenance, len(rows)))
+
+
+def iter_markdown(rows: Iterable[dict], title: str = "", provenance: list[str] | None = None,
+                  n: int = 0) -> Iterator[str]:
+    """The Markdown list, an article at a time. `n` is the number of rows, counted before
+    them: the heading states it. Pure."""
     lines = [f"# {title}".rstrip(), ""] if title else []
     # « relevant articles » quel que soit le sous-ensemble : un export fait à seuil zéro
     # s'annonçait ainsi, et un export par cluster aussi.
-    lines.append(f"{len(rows)} articles, most relevant first.")
+    lines.append(f"{int(n)} articles, most relevant first.")
     lines.append("")
     if provenance:
         lines += [f"> {ln}" for ln in provenance] + [""]
+    yield "\n".join(lines)
     for r in rows:
         head = f"{r['rank']}. **{r['title']}**"
         meta = ", ".join(x for x in (r.get("authors"), str(r.get("year") or ""), r.get("journal")) if x)
         link = f" [{r['doi'] or 'link'}]({r['url']})" if r.get("url") else ""
-        lines.append(f"{head}{link}")
-        if meta:
-            lines.append(f"   {meta}")
+        lines = [f"{head}{link}"]
+        ref = f"`{r[ARTICLE_ID_COLUMN]}`" if r.get(ARTICLE_ID_COLUMN) else ""
+        if meta or ref:
+            lines.append("   " + " · ".join(x for x in (ref, meta) if x))
         extras = []
         if _score_note(r):
             extras.append(_score_note(r))
@@ -314,7 +434,7 @@ def to_markdown(rows: list[dict], title: str = "", provenance: list[str] | None 
         if extras:
             lines.append(f"   _{' · '.join(extras)}_")
         lines.append("")
-    return "\n".join(lines)
+        yield "\n" + "\n".join(lines)
 
 
 #: Les caractères de contrôle qu'un classeur XML ne peut pas porter. openpyxl lève
@@ -329,39 +449,65 @@ def _xlsx_safe(value: Any) -> Any:
     return _XLSX_ILLEGAL.sub("", value) if isinstance(value, str) else value
 
 
-def to_xlsx(rows: list[dict], sheet_title: str = "Relevant articles",
+def to_xlsx(rows: Iterable[dict], sheet_title: str = "Relevant articles",
             provenance: list[str] | None = None) -> bytes:
+    buf = io.BytesIO()
+    write_xlsx(rows, buf, sheet_title, provenance)
+    return buf.getvalue()
+
+
+#: Column widths of the workbook; 12 for the others.
+_XLSX_WIDTHS = {"title": 60, "authors": 40, "journal": 28, "abstract": 80, "url": 36, "doi": 24,
+                "pico_population": 30, "pico_intervention": 30, "pico_comparator": 24,
+                "pico_outcome": 30}
+
+
+def xlsx_cell(ws, value: Any) -> Any:
+    """`value` as a cell of the write-only sheet `ws` can hold it: forbidden control characters
+    dropped (`_xlsx_safe`), and a string that starts with "=" kept as text. openpyxl records
+    such a string as a FORMULA: the cell stays text, shown as is and never evaluated (audit
+    A8-34)."""
+    value = _xlsx_safe(value)
+    if isinstance(value, str) and value.startswith("="):
+        from openpyxl.cell import WriteOnlyCell
+        cell = WriteOnlyCell(ws, value=value)
+        cell.data_type = "s"
+        return cell
+    return value
+
+
+def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles",
+               provenance: list[str] | None = None) -> int:
+    """The workbook of `rows`, written to the file object `out` in openpyxl's write-only
+    mode: each row goes to the sheet's own temporary file as it comes, and strings are
+    written inline, so the memory held does not grow with the rows (WP-19, audit A7-18).
+    Returns the number of rows written. Pure but for the temporary files."""
     from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
-    wb = Workbook()
+    wb = Workbook(write_only=True)
+    # Un titre de feuille refuse aussi []:*?/\ ; le nom du scénario peut en porter.
+    ws = wb.create_sheet(re.sub(r"[\[\]:*?/\\]", " ", _xlsx_safe(sheet_title))[:31].strip() or "Articles")
+    # En écriture seule, les largeurs et le volet figé se posent AVANT la première ligne.
+    for i, col in enumerate(EXPORT_COLUMNS, 1):
+        ws.column_dimensions[get_column_letter(i)].width = _XLSX_WIDTHS.get(col, 12)
+    ws.freeze_panes = "A2"
+    ws.append(list(EXPORT_COLUMNS))
+
+    n = 0
+    for r in rows:
+        ws.append([xlsx_cell(ws, r.get(k)) for k in EXPORT_COLUMNS])
+        n += 1
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(EXPORT_COLUMNS))}{n + 1}"
     # La provenance sur sa propre FEUILLE : en l'écrivant au-dessus du tableau, on
     # casserait le filtre automatique et la première ligne d'en-têtes.
     if provenance:
         _ps = wb.create_sheet("Provenance")
+        _ps.column_dimensions["A"].width = 120
         _ps.append(["LiteRev export"])
         for _ln in provenance:
             _ps.append([_xlsx_safe(_ln)])
-        _ps.column_dimensions["A"].width = 120
-    ws = wb.active
-    # Un titre de feuille refuse aussi []:*?/\ ; le nom du scénario peut en porter.
-    ws.title = re.sub(r"[\[\]:*?/\\]", " ", _xlsx_safe(sheet_title))[:31].strip() or "Articles"
-    ws.append(list(EXPORT_COLUMNS))
-    for r in rows:
-        ws.append([_xlsx_safe(r.get(k)) for k in EXPORT_COLUMNS])
-        # openpyxl enregistre une chaîne qui commence par « = » comme une FORMULE : la
-        # cellule reste du texte, affiché tel quel et jamais évalué (audit A8-34).
-        for cell in ws[ws.max_row]:
-            if isinstance(cell.value, str) and cell.value.startswith("="):
-                cell.data_type = "s"
-    widths = {"title": 60, "authors": 40, "journal": 28, "abstract": 80, "url": 36, "doi": 24,
-              "pico_population": 30, "pico_intervention": 30, "pico_comparator": 24, "pico_outcome": 30}
-    for i, col in enumerate(EXPORT_COLUMNS, 1):
-        ws.column_dimensions[get_column_letter(i)].width = widths.get(col, 12)
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = ws.dimensions
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    wb.save(out)
+    return n
 
 
 def provenance_lines(meta: dict | None) -> list[str]:
@@ -398,49 +544,79 @@ def provenance_lines(meta: dict | None) -> list[str]:
         out.append(f"Coverage: {m['coverage']}")
     if m.get("generated_at"):
         out.append(f"Generated: {m['generated_at']}")
+    if out:
+        out.append(f"{ARTICLE_ID_COLUMN}: {ARTICLE_ID_PREFIX} and the article's LiteRev id, as the app shows it "
+                   "beside each article and as every LiteRev export writes it.")
     return out
 
 
-def render_export(fmt: str, rows: list[dict], title: str, meta: dict | None = None) -> bytes:
-    """Bytes of the export in `fmt`. Pure (openpyxl for xlsx).
+def render_export(fmt: str, rows: Iterable[dict], title: str, meta: dict | None = None) -> bytes:
+    """Bytes of the export in `fmt`, whole. Pure (openpyxl for xlsx). The routes do not use
+    it: they stream (`stream_export`, `write_xlsx`); it is the same file in one piece."""
+    if fmt == "xlsx":
+        return to_xlsx(rows, title, provenance_lines(meta))
+    rows = list(rows)
+    return b"".join(stream_export(fmt, rows, title, meta, len(rows)))
+
+
+def stream_export(fmt: str, rows: Iterable[dict], title: str, meta: dict | None, n: int) -> Iterator[bytes]:
+    """The file in `fmt` (any but xlsx), in UTF-8 chunks of about EXPORT_CHUNK_CHARS
+    characters, as `rows` arrive. `n` is the number of rows, counted before them (the
+    Markdown heading states it; the JSON reads it in `meta`). Pure.
 
     Every format carries the provenance block, each in its own comment syntax: a file
     that travels on its own has to say what it is."""
+    return _chunked(_text_parts(fmt, rows, title, meta, n))
+
+
+def _text_parts(fmt: str, rows: Iterable[dict], title: str, meta: dict | None, n: int) -> Iterator[str]:
     prov = provenance_lines(meta)
     if fmt == "csv":
         # Le BOM reste au PREMIER octet : Excel ne détecte l'UTF-8 que là. Préfixer les
         # lignes de provenance devant lui faisait ouvrir « Rossi MÃ¼ller » au lieu de
-        # « Rossi Müller ». On le retire de `to_csv` et on le remet en tête.
-        body = to_csv(rows)
-        bom = "\ufeff"
-        if body.startswith(bom):
-            body = body[len(bom):]
-        head = "".join(f"# {ln}\n" for ln in prov)
-        return (bom + head + body).encode("utf-8")
-    if fmt == "json":
-        return to_json(rows, meta).encode("utf-8")
-    if fmt == "ris":
+        # « Rossi Müller ».
+        yield "\ufeff" + "".join(f"# {ln}\n" for ln in prov)
+        yield from iter_csv(rows)
+    elif fmt == "json":
+        yield from iter_json(rows, meta)
+    elif fmt == "ris":
         # RIS n'a pas de commentaire : on utilise une notice GEN (« generic ») en tête,
         # que Zotero importe comme une note et qu'aucun gestionnaire ne confond avec un
         # article.
-        head = ""
         if prov:
-            head = ("TY  - GEN\nTI  - LiteRev export provenance\n"
-                    + "".join(f"N1  - {ln}\n" for ln in prov) + "ER  - \n\n")
-        return (head + to_ris(rows)).encode("utf-8")
-    if fmt == "bibtex":
-        head = "".join(f"% {ln}\n" for ln in prov) + ("\n" if prov else "")
-        return (head + to_bibtex(rows)).encode("utf-8")
-    if fmt == "md":
-        return to_markdown(rows, title, prov).encode("utf-8")
-    if fmt == "xlsx":
-        return to_xlsx(rows, title, prov)
-    raise ValueError(fmt)
+            yield ("TY  - GEN\nTI  - LiteRev export provenance\n"
+                   + "".join(f"N1  - {ln}\n" for ln in prov) + "ER  - \n\n")
+        yield from iter_ris(rows)
+    elif fmt == "bibtex":
+        yield "".join(f"% {ln}\n" for ln in prov) + ("\n" if prov else "")
+        yield from iter_bibtex(rows)
+    elif fmt == "md":
+        yield from iter_markdown(rows, title, prov, n)
+    else:
+        raise ValueError(fmt)
+
+
+def _chunked(parts: Iterable[str]) -> Iterator[bytes]:
+    """`parts` gathered into chunks of about EXPORT_CHUNK_CHARS characters, in UTF-8: a
+    chunk per article would be thousands of tiny writes. Pure."""
+    pending: list[str] = []
+    size = 0
+    for part in parts:
+        if not part:
+            continue
+        pending.append(part)
+        size += len(part)
+        if size >= EXPORT_CHUNK_CHARS:
+            yield "".join(pending).encode("utf-8")
+            pending, size = [], 0
+    if pending:
+        yield "".join(pending).encode("utf-8")
 
 
 def _export_extra_fields(ids: list[int]) -> dict[int, dict]:
-    """PMID, source, URL, keywords and language of the articles: the relevance query does
-    not carry them (without the language, the RIS `LA` tag was never written)."""
+    """PMID, source, URL, keywords and language of the articles, for rows handed in without
+    them (`_complete_rows`): the routes' own statements carry them (without the language,
+    the RIS `LA` tag was never written)."""
     if not ids:
         return {}
     out: dict[int, dict] = {}
@@ -474,6 +650,39 @@ def _export_link_fields(scenario_id: str, ids: list[int]) -> dict[int, dict]:
     return out
 
 
+#: What a row needs beyond the relevance query's columns.
+_EXTRA_FIELDS = ("pmid", "source", "url", "keywords", "language")
+
+
+def _complete_rows(scenario_id: str, articles: Iterable[dict]) -> Iterator[dict]:
+    """The rows as `export_rows` reads them, in their order. The routes' statements carry
+    every field; a list handed in by another module may lack the bibliographic fields or
+    the rerank score, and gets them here, EXPORT_FETCH_ROWS rows at a time, never the whole
+    subset at once."""
+    batch: list[dict] = []
+    for a in articles:
+        batch.append(a)
+        if len(batch) >= EXPORT_FETCH_ROWS:
+            yield from _complete_batch(scenario_id, batch)
+            batch = []
+    if batch:
+        yield from _complete_batch(scenario_id, batch)
+
+
+def _complete_batch(scenario_id: str, batch: list[dict]) -> list[dict]:
+    lacking = [a["id"] for a in batch if any(k not in a for k in _EXTRA_FIELDS)]
+    if lacking:
+        extra = _export_extra_fields(lacking)
+        for a in batch:
+            a.update({k: v for k, v in (extra.get(int(a["id"])) or {}).items() if k != "id"})
+    _without_rerank = [a["id"] for a in batch if "rerank_score" not in a]
+    if _without_rerank:
+        links = _export_link_fields(scenario_id, _without_rerank)
+        for a in batch:
+            a.setdefault("rerank_score", (links.get(int(a["id"])) or {}).get("rerank_score"))
+    return batch
+
+
 def _slug(s: str) -> str:
     s = re.sub(r"[^A-Za-z0-9]+", "-", (s or "").strip()).strip("-").lower()
     return s[:60] or "scenario"
@@ -490,42 +699,137 @@ def _normalize_format(fmt: str) -> str:
     return fmt
 
 
-# Colonnes lues pour un export par identifiants. Mêmes noms que
-# `_get_above_threshold_articles`, pour que `export_rows` ne voie aucune différence
-# entre un sous-ensemble et le corpus pertinent. Construit à l'appel : l'ordre lit
-# l'interrupteur du cross-encoder, et une constante de module l'aurait figé à l'import,
-# donc un export aurait pu classer autrement que l'écran qui l'a déclenché.
-def _by_ids_sql() -> str:
-    return f"""
-    SELECT d.id, d.title, d.year, d.journal, d.authors, d.doi, d.study_design,
-           d.citation_count, d.quality_score, d.abstract, d.pico_json,
-           {screening_status_sql('d', 'ars')} AS screening_status,
-           ars.similarity_score, ars.rerank_score
+# ── The rows of a file: counted, then read, in ONE snapshot ──────────────────
+# Every column an export row reads, in one statement: the names of
+# `_get_above_threshold_articles`, so that `export_rows` sees no difference between a
+# subset and the relevant corpus, plus the bibliographic fields and the rerank score that a
+# second query used to fetch by identifiers. Built at the call: the order reads the
+# cross-encoder switch, and a module constant would have frozen it at import, so an export
+# could have ranked otherwise than the screen that asked for it.
+_EXPORT_FROM = """
     FROM literature_document d
-    JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-    WHERE d.id = ANY(:ids) AND d.is_duplicate IS NOT TRUE
-    ORDER BY {relevance_order_sql('d', 'ars')}
-"""
+    JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid"""
 
 
-def articles_by_ids(scenario_id: str, ids: list[int]) -> list[dict]:
+def _export_columns_sql(design: str = "d.study_design", include_abstract: bool = True) -> str:
+    abstract = "d.abstract" if include_abstract else "CAST(NULL AS TEXT) AS abstract"
+    return (f"d.id, d.title, d.year, d.journal, d.authors, d.doi, {design} AS study_design,"
+            f" d.citation_count, d.quality_score, {abstract}, d.pico_json,"
+            f" {screening_status_sql('d', 'ars')} AS screening_status,"
+            f" ars.similarity_score, ars.rerank_score,"
+            f" d.pmid, d.source, d.url, d.keywords, d.language")
+
+
+def open_snapshot():
+    """A connection whose reads all see ONE snapshot (REPEATABLE READ), ended by the server
+    after EXPORT_IDLE_IN_TRANSACTION_S idle in its transaction. The caller closes it."""
+    conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
+    try:
+        conn.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = "
+                          f"'{int(EXPORT_IDLE_IN_TRANSACTION_S)}s'"))
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+class SnapshotRows:
+    """The rows of one file, and their number, read in ONE snapshot (REPEATABLE READ): the
+    count goes in the `X-Article-Count` header, the JSON `meta` and the Markdown heading
+    before the first row leaves, and an article scored in between cannot make the file
+    disagree with its own heading. `counts` holds any further count asked (`extra_counts`,
+    named FILTER predicates over the same rows' FROM) and `ids` the identifiers of the rows
+    when asked (`want_ids`).
+
+    Iterating reads the rows over a server-side cursor, EXPORT_FETCH_ROWS at a time, and
+    gives the connection back at the end; `close()` gives it back at any point (the
+    response's background task calls it, in case the client left before the end)."""
+
+    def __init__(self, where: str, params: dict[str, Any], *, order: str,
+                 design: str = "d.study_design", include_abstract: bool = True,
+                 extra_counts: dict[str, str] | None = None, want_ids: bool = False):
+        self._sql = f"""
+            SELECT {_export_columns_sql(design, include_abstract)}
+            {_EXPORT_FROM}
+            WHERE {where}
+            ORDER BY {order}
+        """
+        counts = ", ".join(["COUNT(*) AS n"] + [f"COUNT(*) FILTER (WHERE {pred}) AS {name}"
+                                                 for name, pred in (extra_counts or {}).items()])
+        self._params = params
+        self._conn = open_snapshot()
+        try:
+            got = self._conn.execute(text(f"SELECT {counts} {_EXPORT_FROM} WHERE {where}"),
+                                     params).mappings().first() or {}
+            self.counts = {k: int(v or 0) for k, v in dict(got).items()}
+            self.count = self.counts.pop("n", 0)
+            self.ids: list[int] = ([int(i) for i in self._conn.execute(
+                text(f"SELECT d.id {_EXPORT_FROM} WHERE {where}"), params).scalars()]
+                if want_ids else [])
+        except BaseException:
+            self.close()
+            raise
+
+    def __iter__(self) -> Iterator[dict]:
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            result = conn.execute(text(self._sql), self._params,
+                                  execution_options={"stream_results": True,
+                                                     "max_row_buffer": EXPORT_FETCH_ROWS})
+            for part in result.mappings().partitions(EXPORT_FETCH_ROWS):
+                for r in part:
+                    yield dict(r)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        conn, self._conn = getattr(self, "_conn", None), None
+        if conn is not None:
+            try:
+                conn.close()                                  # rolls the read back
+            except Exception as e:                            # noqa: BLE001 - nothing was written
+                logger.debug(f"export snapshot close: {e}")
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def open_relevant_rows(scenario_id: str, threshold: float, include_abstract: bool = True) -> SnapshotRows:
+    """The relevant articles of a scenario at `threshold`: the gate and the order of
+    `_get_above_threshold_articles` (and so of the Corpus tab), the resolved design."""
+    return SnapshotRows(relevant_gate_sql("d", "ars", ":thr"), {"sid": scenario_id, "thr": threshold},
+                        order=relevance_order_sql("d", "ars", ":thr"),
+                        design=f"NULLIF({raw_design_sql('d')}, '')", include_abstract=include_abstract)
+
+
+def open_corpus_rows(scenario_id: str, threshold: float, include_abstract: bool = True) -> SnapshotRows:
+    """Every article of a scenario's corpus but the duplicates, relevant or not, and how many
+    are relevant at `threshold` (`counts["n_relevant"]`)."""
+    return SnapshotRows("d.is_duplicate IS NOT TRUE", {"sid": scenario_id, "thr": threshold},
+                        order=relevance_order_sql("d", "ars"), include_abstract=include_abstract,
+                        extra_counts={"n_relevant": relevant_gate_sql("d", "ars", ":thr")})
+
+
+def open_rows_by_ids(scenario_id: str, ids: list[int], include_abstract: bool = True,
+                     want_ids: bool = False) -> SnapshotRows:
     """Les articles de CE scénario parmi `ids`, dans l'ordre de pertinence de l'app.
 
     Bornée au scénario par le JOIN : un identifiant qui ne lui appartient pas est
     simplement absent du résultat, jamais exporté. C'est ce qui permet d'ouvrir un
     export générique par identifiants sans en faire une fuite du corpus entier."""
-    ids = [int(i) for i in ids if str(i).strip()]
-    if not ids:
-        return []
-    with engine.connect() as conn:
-        rows = conn.execute(text(_by_ids_sql()), {"sid": scenario_id, "ids": ids}).mappings().all()
-    return [dict(r) for r in rows]
+    return SnapshotRows("d.id = ANY(:ids) AND d.is_duplicate IS NOT TRUE",
+                        {"sid": scenario_id, "ids": [int(i) for i in ids]},
+                        order=relevance_order_sql("d", "ars"), include_abstract=include_abstract,
+                        want_ids=want_ids)
 
 
-def articles_export_response(scenario_id: str, fmt: str, articles: list[dict],
+def articles_export_response(scenario_id: str, fmt: str, articles: Iterable[dict],
                              include_abstract: bool, *, subset: str, subset_label: str,
                              coverage: str = "", extra_meta: dict | None = None,
-                             threshold: float | None = None) -> Response:
+                             threshold: float | None = None, n_articles: int | None = None,
+                             on_close=None) -> Response:
     """Rend N'IMPORTE QUEL sous-ensemble d'articles dans les six formats.
 
     Les formateurs étaient déjà purs ; seule la SÉLECTION des lignes était câblée sur le
@@ -536,18 +840,17 @@ def articles_export_response(scenario_id: str, fmt: str, articles: list[dict],
     `coverage` : ce que le sous-ensemble couvre ET ce qu'il ne couvre pas (un cluster est
     tiré d'une projection plafonnée, pas du corpus entier). Il part dans les métadonnées
     du fichier, pas seulement dans l'interface : un export qui circule seul doit porter
-    ses propres limites."""
+    ses propres limites.
+
+    `articles` may be a list, or the rows of a `SnapshotRows` with their number in
+    `n_articles` (counted first) and its `close` in `on_close`: the file then leaves as
+    the rows are read (WP-19). A list is a whole subset in memory; the routes of this
+    module never pass one."""
     fmt = _normalize_format(fmt)
     row = _get_user_scenario_or_404(scenario_id)
-    extra = _export_extra_fields([a["id"] for a in articles])
-    for a in articles:
-        a.update({k: v for k, v in (extra.get(int(a["id"])) or {}).items() if k != "id"})
-    _without_rerank = [a["id"] for a in articles if "rerank_score" not in a]
-    if _without_rerank:
-        links = _export_link_fields(scenario_id, _without_rerank)
-        for a in articles:
-            a.setdefault("rerank_score", (links.get(int(a["id"])) or {}).get("rerank_score"))
-    rows = export_rows(articles, include_abstract=include_abstract)
+    if n_articles is None:
+        articles = list(articles)
+        n_articles = len(articles)
     title = str(row.get("name") or scenario_id)
     from datetime import datetime as _dt, timezone as _tz
     # Les SEUILS qui ont défini ce sous-ensemble. Sans eux, `?threshold=0` rendait le
@@ -560,8 +863,10 @@ def articles_export_response(scenario_id: str, fmt: str, articles: list[dict],
     _prov = threshold_provenance(scenario_id)
     if threshold is not None:
         _prov["threshold_chosen"] = True
-    meta = {"scenario_id": scenario_id, "scenario": title, "query": row.get("query"),
-            "n_articles": len(rows), "format": fmt,
+    # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
+    meta = {"scenario_id": scenario_id, "scenario": title,
+            "query": _combined_query_text(row.get("query"), row.get("sub_queries"), row.get("combinator")),
+            "n_articles": int(n_articles), "format": fmt,
             "subset": subset, "subset_label": subset_label,
             "similarity_threshold": _thr, "rerank_threshold": _rthr,
             "threshold_chosen": _prov["threshold_chosen"], "unscored": _prov["unscored"],
@@ -571,27 +876,85 @@ def articles_export_response(scenario_id: str, fmt: str, articles: list[dict],
         meta["coverage"] = coverage
     meta.update(extra_meta or {})
     doc_title = title if subset == "relevant" else f"{title} - {subset_label}"
-    body = render_export(fmt, rows, doc_title, meta)
-    filename = f"{_slug(title)}_{_slug(subset_label)}_{len(rows)}.{_EXTENSIONS[fmt]}"
-    return Response(content=body, media_type=_CONTENT_TYPES[fmt],
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"',
-                             "X-Article-Count": str(len(rows)),
-                             "X-Export-Subset": subset})
+    rows = iter_export_rows(_complete_rows(scenario_id, articles), include_abstract=include_abstract)
+    filename = f"{_slug(title)}_{_slug(subset_label)}_{int(n_articles)}.{_EXTENSIONS[fmt]}"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"',
+               "X-Article-Count": str(int(n_articles)),
+               "X-Export-Subset": subset}
+    if fmt == "xlsx":
+        return _xlsx_response(rows, doc_title, provenance_lines(meta), headers, on_close)
+    return StreamingResponse(stream_export(fmt, rows, doc_title, meta, int(n_articles)),
+                             media_type=_CONTENT_TYPES[fmt], headers=headers,
+                             background=BackgroundTask(on_close) if on_close else None)
+
+
+def _xlsx_response(rows: Iterable[dict], title: str, provenance: list[str], headers: dict,
+                   on_close=None) -> Response:
+    """The workbook written to a spooled file (in memory up to XLSX_SPOOL_BYTES, then on
+    disk), the rows read to their end and the snapshot given back, then the file sent in
+    chunks of XLSX_SEND_BYTES. A zip cannot be streamed while it is being written: its
+    directory comes last."""
+    return send_spooled_xlsx(lambda out: write_xlsx(rows, out, title, provenance), headers, on_close)
+
+
+def send_spooled_xlsx(write, headers: dict, on_close=None) -> Response:
+    """The workbook `write(file)` writes, sent from a spooled file (memory up to
+    XLSX_SPOOL_BYTES, then disk) in chunks of XLSX_SEND_BYTES; `on_close` runs once it is
+    written, or failed (the snapshot given back)."""
+    spool = tempfile.SpooledTemporaryFile(max_size=XLSX_SPOOL_BYTES)
+    try:
+        write(spool)
+        spool.seek(0, io.SEEK_END)
+        size = spool.tell()
+        spool.seek(0)
+    except BaseException:
+        spool.close()
+        raise
+    finally:
+        if on_close:
+            on_close()
+
+    def _send() -> Iterator[bytes]:
+        try:
+            while True:
+                chunk = spool.read(XLSX_SEND_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            spool.close()
+
+    return StreamingResponse(_send(), media_type=_CONTENT_TYPES["xlsx"],
+                             headers={**headers, "Content-Length": str(size)},
+                             background=BackgroundTask(spool.close))
+
+
+def _snapshot_response(snap: SnapshotRows, build) -> Response:
+    """`build()`, with the snapshot given back if it raises before a response holds it."""
+    try:
+        return build()
+    except BaseException:
+        snap.close()
+        raise
 
 
 def relevant_articles_export(scenario_id: str, fmt: str, threshold: float | None,
                              include_abstract: bool) -> Response:
-    articles = _get_above_threshold_articles(scenario_id, threshold=threshold)
+    fmt = _normalize_format(fmt)
+    _get_user_scenario_or_404(scenario_id)
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
     # Le second seuil, dans la phrase de couverture aussi : elle définissait « pertinent »
     # par la seule similarité alors qu'un seuil de rerank posé retire des articles.
     _rthr = float(_get_scenario_rerank_threshold(scenario_id) or 0.0)
     _rerank = (f" et, quand il a été calculé, au-dessus du seuil de reclassement "
                f"(cross-encoder) {_rthr:.2f}" if _rthr > 0 else "")
-    return articles_export_response(
-        scenario_id, fmt, articles, include_abstract, threshold=threshold,
+    snap = open_relevant_rows(scenario_id, thr, include_abstract)
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, threshold=threshold,
+        n_articles=snap.count, on_close=snap.close,
         subset="relevant", subset_label="relevant-articles",
         coverage=(f"Tous les articles pertinents du scénario : au-dessus du seuil de "
-                  f"similarité{_rerank}, ou inclus par un relecteur, jamais les exclus."))
+                  f"similarité{_rerank}, ou inclus par un relecteur, jamais les exclus.")))
 
 
 @app.get("/user-scenarios/{scenario_id}/relevant/export")
@@ -606,17 +969,6 @@ def export_user_scenario_relevant(
     return relevant_articles_export(scenario_id, format, threshold, include_abstract)
 
 
-@app.get("/gesica/scenarios/{scenario_id}/relevant/export")
-def export_gesica_scenario_relevant(
-    scenario_id: str,
-    format: str = Query("csv"),
-    threshold: float | None = None,
-    include_abstract: bool = True,
-) -> Response:
-    """Same export for the built-in scenarios."""
-    return relevant_articles_export(scenario_id, format, threshold, include_abstract)
-
-
 # ── Le corpus ENTIER d'une recherche ─────────────────────────────────────────
 # La page de recherche exportait les 200 lignes de son aperçu, avec des colonnes
 # héritées que le corpus construit en direct ne porte pas (toutes vides). Elle passe
@@ -625,29 +977,20 @@ def export_gesica_scenario_relevant(
 # pas lieu : il garde la porte, donc écarte les exclus et ce que le seuil de rerank retire.
 
 def corpus_articles_export(scenario_id: str, fmt: str, include_abstract: bool) -> Response:
+    fmt = _normalize_format(fmt)
     _get_user_scenario_or_404(scenario_id)
     thr = float(_get_scenario_threshold(scenario_id) or 0.0)
-    with engine.connect() as conn:
-        ids = [int(i) for i in conn.execute(text(
-            "SELECT ars.document_id FROM article_scenarios ars "
-            "JOIN literature_document d ON d.id = ars.document_id "
-            "WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE"
-        ), {"sid": scenario_id}).scalars()]
-        n_relevant = int(conn.execute(text(
-            "SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars "
-            "JOIN literature_document d ON d.id = ars.document_id "
-            f"WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars')}"
-        ), {"sid": scenario_id, "thr": thr}).scalar() or 0)
-    articles = articles_by_ids(scenario_id, ids)
-    return articles_export_response(
-        scenario_id, fmt, articles, include_abstract,
+    snap = open_corpus_rows(scenario_id, thr, include_abstract)
+    n_relevant = snap.counts.get("n_relevant", 0)
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="corpus", subset_label="whole-corpus",
-        coverage=(f"Le corpus ENTIER de la recherche ({len(articles)} articles, doublons "
+        coverage=(f"Le corpus ENTIER de la recherche ({snap.count} articles, doublons "
                   f"retirés) : au-dessus du seuil ou non, exclus au screening compris "
                   f"(colonne screening_status). {n_relevant} sont pertinents (seuil de "
                   f"similarité {thr:.2f}, ou inclus à la main) : ce sont eux que lisent "
                   f"les analyses."),
-        extra_meta={"n_relevant": n_relevant})
+        extra_meta={"n_relevant": n_relevant}))
 
 
 @app.get("/user-scenarios/{scenario_id}/corpus/export")
@@ -655,13 +998,6 @@ def export_user_scenario_corpus(scenario_id: str, format: str = Query("csv"),
                                 include_abstract: bool = True) -> Response:
     """Every article a search found, relevant or not, in the six formats, in the
     relevance order of the app. The relevant subset is `/relevant/export`."""
-    return corpus_articles_export(scenario_id, format, include_abstract)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/corpus/export")
-def export_gesica_scenario_corpus(scenario_id: str, format: str = Query("csv"),
-                                  include_abstract: bool = True) -> Response:
-    """Same export for the built-in scenarios."""
     return corpus_articles_export(scenario_id, format, include_abstract)
 
 
@@ -691,24 +1027,28 @@ def export_scenario_cluster(
     pas comme « tous les articles de ce thème »."""
     from .clustering import CLUSTER_MAX_DOCS, _load_viz_cache
 
+    fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
     # `_load_viz_cache` prend la CLÉ du cache ("clustering"), pas le nom de colonne :
     # lui passer "clustering_json" levait un KeyError et l'export échouait toujours.
     cache = _load_viz_cache(scenario_id, "clustering")
     if not cache or not cache.get("clusters"):
         raise HTTPException(status_code=404,
-                            detail="Aucun clustering en cache pour ce scénario : ouvrez "
-                                   "l'onglet Clusters pour le calculer, puis réessayez.")
+                            detail=say("No clustering yet for this scenario: open the Clusters "
+                                       "tab to compute it, then try again.",
+                                       "Aucun clustering en cache pour ce scénario : ouvrez "
+                                       "l'onglet Clusters pour le calculer, puis réessayez."))
     match = next((c for c in cache["clusters"]
                   if isinstance(c, dict) and int(c.get("cluster_id", -99)) == int(cluster_id)), None)
     if match is None:
         _known = sorted(int(c.get("cluster_id")) for c in cache["clusters"]
                         if isinstance(c, dict) and c.get("cluster_id") is not None)
         raise HTTPException(status_code=404,
-                            detail=f"Cluster {cluster_id} inconnu (disponibles : {_known}).")
+                            detail=say(f"Unknown cluster {cluster_id} (available: {_known}).",
+                                       f"Cluster {cluster_id} inconnu (disponibles : {_known})."))
     ids = [int(p["id"]) for p in (match.get("points") or [])
            if isinstance(p, dict) and p.get("id") is not None]
-    articles = articles_by_ids(scenario_id, ids)
+    snap = open_rows_by_ids(scenario_id, ids, include_abstract)
     _name = str(match.get("cluster_name") or f"cluster-{cluster_id}")
     _n_clustered = int(cache.get("n_docs") or 0)
     _n_eligible = int(cache.get("n_docs_total") or _n_clustered)
@@ -716,22 +1056,34 @@ def export_scenario_cluster(
     # compris : ceux-là ne peuvent pas être placés sur la carte, et le fichier le dit.
     _no_abs = int(cache.get("n_docs_no_abstract") or 0)
     coverage = (
-        f"Articles du cluster « {_name} » ({len(articles)}). Le clustering porte sur "
+        f"Articles du cluster « {_name} » ({snap.count}). Le clustering porte sur "
         f"{_n_clustered} articles sur {_n_eligible} pertinents : c'est une projection "
         f"plafonnée à CLUSTER_MAX_DOCS={CLUSTER_MAX_DOCS} (les plus pertinents), pas le "
         f"corpus entier"
         + (f", et {_no_abs} article(s) sans résumé n'y figurent pas" if _no_abs else "")
         + ". Pour la liste complète des articles pertinents, utilisez l'export du corpus."
     )
-    return articles_export_response(
-        scenario_id, format, articles, include_abstract,
+    # Un clustering calculé AVANT le dernier mouvement du corpus décrit le corpus d'avant :
+    # il est refusé pour un découpage (`subsets._cluster_membership`), et il était exporté
+    # sans un mot (audit A7-17). Le fichier le dit, avec les deux dates.
+    _stale = bool(cache.get("stale"))
+    if _stale:
+        coverage += (f" ATTENTION : ce clustering a été calculé le {str(cache.get('built_at'))[:10]}, "
+                     f"avant le dernier mouvement du corpus ({str(cache.get('corpus_moved_at'))[:10]}) : "
+                     "ce groupe décrit le corpus d'avant, pas le sous-ensemble pertinent actuel. "
+                     "Recalculez le clustering pour un groupe à jour.")
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="cluster", subset_label=_slug(_name) or f"cluster-{cluster_id}",
         coverage=coverage,
         extra_meta={"cluster_id": int(cluster_id), "cluster_name": _name,
                     "clustering_lang": cache.get("lang") or lang,
                     "n_docs_clustered": _n_clustered, "n_docs_eligible": _n_eligible,
                     "top_words": match.get("top_words") or [],
-                    "cluster_summary": match.get("summary") or ""})
+                    "cluster_summary": match.get("summary") or "",
+                    "clustering_stale": _stale,
+                    "clustering_built_at": cache.get("built_at"),
+                    "corpus_moved_at": cache.get("corpus_moved_at")}))
 
 
 def _csv_set(value: str | None) -> set[str]:
@@ -766,41 +1118,45 @@ def export_scenario_concept_subset(
     dans le corpus). Les concepts sont désignés par `type:label` (le libellé canonique
     anglais, ou toute graphie qui s'y ramène) et non par leur identifiant de noeud, qui
     n'est qu'une position dans un calcul donné."""
+    from .concept_table import scenario_synonyms  # lazy, as the other concept readings
     from .knowledge_graph import _concept_rows, parse_concept_refs, select_concepts
 
+    fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
     try:
         wanted = parse_concept_refs((concepts or "").split("|"))
         removed = parse_concept_refs((exclude or "").split("|"))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if not wanted and not composed:
-        raise HTTPException(status_code=400, detail="Aucun concept demandé.")
+        raise HTTPException(status_code=400, detail=say("No concept was asked for.", "Aucun concept demandé."))
 
     rows, n_total = _concept_rows(scenario_id)
     sel = select_concepts(rows, concepts=wanted or None, mode=mode,
                           exclude_types=_csv_set(exclude_types), min_count=min_count,
-                          exclude=removed)
+                          exclude=removed, synonyms=scenario_synonyms(scenario_id))
     if sel["missing"]:
         raise HTTPException(
             status_code=404,
-            detail=f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
-                   f"Les libellés sont ceux de la carte (anglais canonique).")
-    articles = articles_by_ids(scenario_id, sorted(sel["ids"]))
+            detail=say(f"Concept(s) not found in the relevant articles: {', '.join(sel['missing'])}. "
+                       "The labels are the map's (canonical English).",
+                       f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
+                       "Les libellés sont ceux de la carte (anglais canonique)."))
+    snap = open_rows_by_ids(scenario_id, sorted(sel["ids"]), include_abstract)
     _basis = (f"Calculé sur l'index COMPLET des concepts des {sel['n_with_concepts']} articles "
               f"pertinents porteurs de concepts (sur {n_total}), sans les coupes d'affichage "
               f"de la carte (noeuds dessinés, concepts par type, articles par noeud).")
     if wanted:
         labels = sel["labels"]
-        coverage = f"Articles citant {sel['description']} ({len(articles)}). {_basis}"
+        coverage = f"Articles citant {sel['description']} ({snap.count}). {_basis}"
         subset_label = _slug("-".join(labels)) or "concepts"
     else:
         labels = []
-        coverage = (f"Articles de la carte des concepts telle que composée ({len(articles)}) : "
+        coverage = (f"Articles de la carte des concepts telle que composée ({snap.count}) : "
                     f"{sel['description']}, soit {sel['n_concepts']} concepts. {_basis}")
         subset_label = "concept-map"
-    return articles_export_response(
-        scenario_id, format, articles, include_abstract,
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="concepts", subset_label=subset_label,
         coverage=coverage,
         extra_meta={"concepts": labels, "mode": mode if wanted else "any",
@@ -811,7 +1167,7 @@ def export_scenario_concept_subset(
                                         "exclude": [f"{t}:{lab}" for t, lab in removed]}),
                     "n_concepts": sel["n_concepts"],
                     "n_with_concepts": sel["n_with_concepts"],
-                    "n_total": n_total})
+                    "n_total": n_total}))
 
 
 @app.get("/user-scenarios/{scenario_id}/articles/export")
@@ -837,7 +1193,8 @@ def export_scenario_article_ids(
     try:
         wanted = [int(x) for x in (ids or "").replace(" ", "").split(",") if x]
     except ValueError:
-        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers séparés par des virgules.")
+        raise HTTPException(status_code=400, detail=say("`ids` must be a list of integers separated by commas.",
+                                                        "`ids` doit être une liste d'entiers séparés par des virgules.")) from None
     return _article_ids_export(scenario_id, wanted, format, label, include_abstract)
 
 
@@ -853,7 +1210,8 @@ def export_scenario_article_ids_post(scenario_id: str, payload: dict[str, Any]) 
     try:
         wanted = [int(x) for x in (raw or []) if str(x).strip()]
     except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers.")
+        raise HTTPException(status_code=400, detail=say("`ids` must be a list of integers.",
+                                                        "`ids` doit être une liste d'entiers.")) from None
     return _article_ids_export(scenario_id, wanted, str(payload.get("format") or "csv"),
                                str(payload.get("label") or "selection"),
                                payload.get("include_abstract") is not False)
@@ -863,63 +1221,28 @@ def _article_ids_export(scenario_id: str, wanted: list[int], format: str, label:
                         include_abstract: bool) -> Response:
     """Le coeur partagé des deux variantes de l'export par identifiants."""
     if not wanted:
-        raise HTTPException(status_code=400, detail="Aucun identifiant fourni.")
-    if len(wanted) > 20000:
-        raise HTTPException(status_code=400, detail="Trop d'identifiants (maximum 20000).")
+        raise HTTPException(status_code=400, detail=say("No identifier was given.", "Aucun identifiant fourni."))
+    if len(wanted) > CORPUS_IDS_MAX:
+        raise HTTPException(status_code=400, detail=say(f"Too many identifiers (at most {CORPUS_IDS_MAX}).",
+                                                        f"Trop d'identifiants (maximum {CORPUS_IDS_MAX})."))
+    fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
-    articles = articles_by_ids(scenario_id, wanted)
-    _found = {int(a["id"]) for a in articles}
+    # Les identifiants trouvés, lus dans le même instantané que les lignes : la liste des
+    # écartés part dans l'en-tête, avant la première ligne.
+    snap = open_rows_by_ids(scenario_id, wanted, include_abstract, want_ids=True)
+    _found = set(snap.ids)
     _missing = [i for i in wanted if i not in _found]
     coverage = (
-        f"Sélection explicite de {len(articles)} article(s) sur {len(wanted)} demandé(s)."
+        f"Sélection explicite de {snap.count} article(s) sur {len(wanted)} demandé(s)."
         + (f" {len(_missing)} identifiant(s) n'appartiennent pas à ce scénario et ont été "
            f"écartés." if _missing else "")
     )
-    resp = articles_export_response(
-        scenario_id, format, articles, include_abstract,
+    resp = _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="selection", subset_label=_slug(label) or "selection",
         coverage=coverage,
-        extra_meta={"requested": len(wanted), "returned": len(articles),
-                    "missing_ids": _missing[:100]})
+        extra_meta={"requested": len(wanted), "returned": snap.count,
+                    "missing_ids": _missing[:100]}))
     if _missing:
         resp.headers["X-Missing-Ids"] = str(len(_missing))
     return resp
-
-
-# Les scénarios PRÉRÉGLÉS passent par /gesica/scenarios (cf. `scenarioBase` côté front) :
-# sans ces trois alias, leurs boutons d'export pointaient sur des routes inexistantes,
-# comme l'export des pertinents l'avait déjà prévu de son côté.
-@app.get("/gesica/scenarios/{scenario_id}/clusters/{cluster_id}/export")
-def export_gesica_cluster(scenario_id: str, cluster_id: int, format: str = Query("csv"),
-                          lang: str | None = Query(None),
-                          include_abstract: bool = True) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_cluster(scenario_id, cluster_id, format, lang, include_abstract)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/concepts/export")
-def export_gesica_concept_subset(scenario_id: str, concepts: str | None = Query(None),
-                                 mode: str = Query("any", pattern="^(any|all)$"),
-                                 format: str = Query("csv"),
-                                 include_abstract: bool = True,
-                                 composed: bool = Query(False),
-                                 exclude_types: str | None = Query(None),
-                                 min_count: int = Query(1, ge=1),
-                                 exclude: str | None = Query(None)) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_concept_subset(scenario_id, concepts, mode, format, include_abstract,
-                                          composed, exclude_types, min_count, exclude)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/articles/export")
-def export_gesica_article_ids(scenario_id: str, ids: str = Query(...),
-                              format: str = Query("csv"), label: str = Query("selection"),
-                              include_abstract: bool = True) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_article_ids(scenario_id, ids, format, label, include_abstract)
-
-
-@app.post("/gesica/scenarios/{scenario_id}/articles/export")
-def export_gesica_article_ids_post(scenario_id: str, payload: dict[str, Any]) -> Response:
-    """Idem pour les scénarios préréglés."""
-    return export_scenario_article_ids_post(scenario_id, payload)

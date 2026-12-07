@@ -12,9 +12,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import geography as G  # noqa: E402
-from test_extraction import HDR, SID, extracted, seeded  # noqa: E402,F401
+from api import geography as G
+from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
+from conftest import app_client as _client
 
 BUILTIN = G.NutsIndex(G._builtin_entries(), "builtin")
 
@@ -352,7 +352,7 @@ def test_the_gisco_file_is_parsed_and_the_country_rows_are_skipped():
     assert G.parse_nuts_csv("code,level,name\nITC4,2,Lombardia\n")[0][:4] == ("ITC4", 2, "IT", "Lombardia")
 
 
-def test_a_bad_file_says_what_is_wrong():
+def test_a_bad_file_says_what_is_wrong(as_a_script):
     with pytest.raises(ValueError, match="needs the columns"):
         G.parse_nuts_csv("a,b\n1,2\n")
     with pytest.raises(ValueError, match="no NUTS 1, 2 or 3 row"):
@@ -459,9 +459,6 @@ def test_bilingual_tagged_and_prefixed_official_names_match_as_papers_write_them
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 @pytest.fixture()
@@ -533,7 +530,7 @@ def test_the_ref_sheet_carries_the_nuts_codes(nuts_clean):
     _set_places(nuts_clean, {9701: ("Lombardy, Italy", None)})
     wb = openpyxl.load_workbook(io.BytesIO(_client().get(f"/user-scenarios/{SID}/extraction/export").content))
     head = [x.value for x in wb["REF"][1]]
-    rows = {r[0].value: {h: x.value for h, x in zip(head, r)} for r in wb["REF"].iter_rows(min_row=2)}
+    rows = {r[0].value: {h: x.value for h, x in zip(head, r, strict=True)} for r in wb["REF"].iter_rows(min_row=2)}
     assert rows["LR9701"]["study area NUTS level 1 "] == "ITC" and rows["LR9701"]["study area NUTS level 2 "] == "ITC4"
     assert rows["LR9701"]["study area NUTS level 3"] is None and rows["LR9701"]["geographic location and area"] == "Lombardy, Italy"
     readme = " ".join(str(r[0].value) for r in wb["README"].iter_rows())
@@ -546,3 +543,19 @@ def test_the_report_has_a_geography_section(nuts_clean):
     assert "## Where the evidence comes from" in md and "| Germany | DE | 2 |" in md and "| Italy | IT | 1 |" in md
     assert "Berlin DE3 (2)" in md and "Lombardia ITC4 (1)" in md
     assert "3 of the 3 extracted articles" in md
+
+
+def test_a_name_of_two_capitals_is_read_only_in_capitals():
+    """Folded, "US" was the word "us", and every sentence with it resolved to the United
+    States; "eu", French for "had", read as the European Union (audit A7-46). The two-capital
+    names of the tables now count only when the place writes them in capitals."""
+    idx = G.build_index([])
+    assert G._CAPITALS_ONLY == {"US", "UK", "HK", "NZ", "EU"}
+    for place in ("Data shared with us by hospitals", "ask us", "uk", "nz", "hk"):
+        assert G.resolve_location(place, index=idx)["country"] is None, place
+    assert G.resolve_location("il a eu lieu", index=idx)["in_europe"] is None
+    for place, iso in (("the US", "US"), ("US-based cohort", "US"), ("London, UK", "GB"), ("UK", "GB"),
+                       ("Auckland, NZ", "NZ"), ("HK", "HK"), ("US Virgin Islands", "VI"),
+                       ("U.S.", "US"), ("USA", "US"), ("u.s.", "US"), ("usa", "US")):
+        assert G.resolve_location(place, index=idx)["country"] == iso, place
+    assert G.resolve_location("EU", index=idx)["in_europe"] is True

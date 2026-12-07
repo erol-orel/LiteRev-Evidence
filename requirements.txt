@@ -5,7 +5,7 @@ pydantic>=2.0.0
 python-multipart>=0.0.6
 # ── Base de données ──────────────────────────────────────────────────────────
 sqlalchemy>=2.0.0
-psycopg>=3.1.0
+psycopg>=3.3.6
 # ── Clients externes / LLM ───────────────────────────────────────────────────
 requests>=2.31.0
 # The floor is not decorative. `chat.completions.create` in this SDK takes named
@@ -23,10 +23,12 @@ openai>=1.99.0
 # `output_config` (effort and format), `cache_control` and `transform_schema`. It requires Python
 # 3.10 or later, the server's version (docs/INFRASTRUCTURE.md, and the version CI tests with).
 anthropic>=2.3.0
-tiktoken>=0.5.0
+tiktoken>=0.14.0
 # ── Données & ML ─────────────────────────────────────────────────────────────
 numpy>=1.24.0
 scikit-learn>=1.2.0
+# One thread per forecast's training and scores (api/forecasts.py): the API's other work keeps the rest.
+threadpoolctl>=3.1.0
 scipy>=1.10.0
 pandas>=2.0.0
 openpyxl>=3.1.0
@@ -39,9 +41,18 @@ statsmodels>=0.14.0
 optuna>=3.4.0
 joblib>=1.3.0
 # ── Génération PDF (Evidence Brief) ──────────────────────────────────────────
-reportlab>=4.0.0
+reportlab>=5.1.0
+# The PNG of the PRISMA 2020 diagram (api/review.py, prisma_png), drawn with its object API.
+# Nothing new on the server: prophet already installs it, at the version constraints.txt pins.
+# Imported inside the function: without it, the PNG answers 501 and the SVG and Word remain.
+matplotlib>=3.7.0
+# The reader of a PDF added by hand (api/additions.py) when pdftotext (poppler-utils) is
+# missing: imported there, so installed where the API runs.
+pypdf>=4.0.0
 # ── Climat (Copernicus CDS, optionnel mais importé en garde) ─────────────────
 cdsapi>=0.6.1
 # ── Migrations ───────────────────────────────────────────────────────────────
+# deploy.sh and the server command run `alembic upgrade` (alembic/env.py).
 alembic>=1.12.0
-python-dotenv>=1.0.0
+# Each line here is imported by the code it serves, or says why not:
+# tests/test_requirements_are_used.py.

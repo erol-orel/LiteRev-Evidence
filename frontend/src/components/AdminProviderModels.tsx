@@ -9,7 +9,7 @@ const ROLES = ["bulk", "write", "chat", "embedding"] as const;
 function Price({ card }: { card: PriceCard | null | undefined }) {
   const { t } = useI18n();
   if (!card) return null;
-  return <span data-testid="provider-price" className="block font-sans text-[10px] text-white/45">{priceCardLabel(card, t)}</span>;
+  return <span data-testid="provider-price" className="block font-sans text-[10px] text-muted">{priceCardLabel(card, t)}</span>;
 }
 
 /** Under a Claude model: the effort and the thinking it is sent, which the panel's reasoning
@@ -17,7 +17,7 @@ function Price({ card }: { card: PriceCard | null | undefined }) {
 function Settings({ settings }: { settings: ClaudeSettings | null | undefined }) {
   const { t } = useI18n();
   if (!settings) return null;
-  return <span data-testid="provider-claude-settings" className="block font-sans text-[10px] text-white/45">{claudeSettingsLabel(settings, t)}</span>;
+  return <span data-testid="provider-claude-settings" className="block font-sans text-[10px] text-muted">{claudeSettingsLabel(settings, t)}</span>;
 }
 
 /** Under the provider switch of the limits: the model each role uses under each provider and
@@ -33,14 +33,14 @@ export function ProviderModels({ provider }: { provider: ProviderContext | null 
     const said = t(`admin.pauses.roles.${role}`);
     return said.startsWith("admin.") ? role : said;
   };
-  const cell = (active: boolean) => `py-0.5 pr-2 font-mono ${active ? "font-medium text-white" : "text-white/45"}`;
+  const cell = (active: boolean) => `py-0.5 pr-2 font-mono ${active ? "font-medium text-white" : "text-muted"}`;
   return (
     <div data-testid="provider-models" className="rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2">
       <p className="text-[11px] font-medium text-white/70">{P("title")}</p>
       <div className="overflow-x-auto">
         <table className="mt-1 w-full text-[11px]">
           <thead>
-            <tr className="text-left text-white/45">
+            <tr className="text-left text-muted">
               <th className="py-0.5 pr-2 font-normal">{P("role")}</th>
               {(["openai", "anthropic"] as const).map((p) => (
                 <th key={p} className="py-0.5 pr-2 font-normal" data-active={provider.current === p}>
@@ -64,7 +64,7 @@ export function ProviderModels({ provider }: { provider: ProviderContext | null 
                     {m.anthropic != null
                       ? <><span>{m.anthropic}</span><Price card={price?.anthropic} />
                           <Settings settings={provider.claude_settings?.[role]} /></>
-                      : <span className="font-sans italic text-white/45">{P("embeddingsStay")}</span>}
+                      : <span className="font-sans italic text-muted">{P("embeddingsStay")}</span>}
                   </td>
                 </tr>
               );
@@ -72,8 +72,8 @@ export function ProviderModels({ provider }: { provider: ProviderContext | null 
           </tbody>
         </table>
       </div>
-      {provider.prices && <p className="mt-1 text-[10px] text-white/45">{P("pricesNote")}</p>}
-      {provider.claude_settings && <p data-testid="provider-effort-note" className="mt-1 text-[10px] text-white/45">{P("effortNote")}</p>}
+      {provider.prices && <p className="mt-1 text-[10px] text-muted">{P("pricesNote")}</p>}
+      {provider.claude_settings && <p data-testid="provider-effort-note" className="mt-1 text-[10px] text-muted">{P("effortNote")}</p>}
       {!provider.anthropic_key
         ? <p role="status" className="mt-1 text-[11px] text-amber-300">{P("noKey")}</p>
         : !provider.anthropic_sdk && <p role="status" className="mt-1 text-[11px] text-amber-300">{P("noSdk")}</p>}

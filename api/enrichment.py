@@ -17,12 +17,13 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
-                   require_api_key)
+                   require_api_key, register_job_registry, say)
 from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
 from .scenario_store import (SCOPES, _get_scenario_threshold, _get_user_scenario_or_404,
-                             relevance_order_sql, relevant_gate_sql, scenario_scope_sql)
+                             has_fulltext_chunk_sql, relevance_order_sql,
+                             relevant_gate_sql, scenario_scope_sql)
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -54,20 +55,57 @@ def pico_extractable_sql(doc: str = "d") -> str:
             f" AND COALESCE({doc}.pico_attempts, 0) < {PICO_MAX_ATTEMPTS}, FALSE)")
 
 
+#: Une extraction PICO dont la confiance est sous ce seuil est reprise par le lot. Le 0.5
+#: était recopié dans six requêtes (audit A4-29) : il vit ici, et les trois prédicats
+#: ci-dessous sont les seuls à le lire.
+PICO_WEAK_CONFIDENCE = 0.5
+
+
+def pico_confidence_sql(doc: str = "ld") -> str:
+    """La confiance du PICO de `doc`, en nombre, ou NULL quand elle manque ou n'est pas un
+    nombre. Le cast direct (`(pico_json->>'pico_confidence')::float`) levait sur une valeur
+    comme "high", et la route qui comptait répondait 500. Pur."""
+    return (f"(CASE WHEN jsonb_typeof({doc}.pico_json->'pico_confidence') = 'number'"
+            f" THEN ({doc}.pico_json->>'pico_confidence')::float END)")
+
+
+def weak_pico_sql(doc: str = "ld") -> str:
+    """VRAI quand le PICO de `doc` a une confiance chiffrée sous PICO_WEAK_CONFIDENCE ;
+    FAUX sinon, jamais NULL. Un PICO sans confiance lisible n'est pas faible : le rédacteur
+    en écrit toujours une (pico_map), une ligne qui n'en a pas date d'avant cette règle, et
+    la repayer n'est pas une décision qu'un prédicat de comptage peut prendre. NULL faisait
+    disparaître l'article des « faits » ET des « à faire » (audit A4-29). Pur."""
+    return f"COALESCE({pico_confidence_sql(doc)} < {PICO_WEAK_CONFIDENCE}, FALSE)"
+
+
+def pico_done_sql(doc: str = "ld") -> str:
+    """Un PICO fait : présent, et pas faible. VRAI ou FAUX, jamais NULL. Pur. Le panneau en
+    retire ce que la passe reprendra encore (`pico_todo_sql` : un PICO lu dans le résumé
+    dont le texte intégral est arrivé depuis), pour que fait et à faire ne se recouvrent pas."""
+    return f"({doc}.pico_json IS NOT NULL AND NOT {weak_pico_sql(doc)})"
+
+
 def pico_todo_sql(doc: str = "ld") -> str:
     """Les articles qu'une passe PICO PREND, et encore extractibles (`pico_extractable_sql`) :
     sans PICO ; d'un PICO de faible confiance ; ou d'un PICO lu dans le résumé alors que le
-    texte intégral est disponible depuis, et pas encore tenté (une seule fois :
+    texte intégral est arrivé depuis, et pas encore tenté (une seule fois :
     `pico_fulltext_attempted`).
 
     LA règle, lue par le lot, par l'étape du pipeline, par le worker de fond
     (`schema_boot.background_pico_sql`), par le panneau de complétude et par le statut
     global : chacun avait ses littéraux, le panneau annonçait un « à faire » que le lot ne
     prenait pas (audit A5-10), et le worker en avait une autre encore, qui reprenait le
-    texte intégral arrivé mais jamais un PICO faible (A1-08). VRAI ou FAUX, jamais NULL."""
+    texte intégral arrivé mais jamais un PICO faible (A1-08). VRAI ou FAUX, jamais NULL.
+
+    « Le texte intégral est arrivé » se demande aux MORCEAUX rangés, ceux que `pico_one`
+    lit (`pico_fulltext_chunks`), par la colonne que la base tient juste
+    (`has_fulltext_chunk_sql`), jamais au drapeau `has_fulltext` : un lien Unpaywall l'a
+    longtemps posé sans qu'aucun texte soit rangé (`extraction._needs_extraction`). Un
+    article ainsi marqué était repris par le lot, relu dans le même résumé, et marqué tenté :
+    son texte intégral, téléchargé plus tard, n'aurait jamais été lu."""
     return (f"COALESCE(({doc}.pico_json IS NULL"
-            f" OR ({doc}.pico_json->>'pico_confidence')::float < 0.5"
-            f" OR ({doc}.has_fulltext IS TRUE"
+            f" OR {weak_pico_sql(doc)}"
+            f" OR ({has_fulltext_chunk_sql(doc)}"
             f" AND ({doc}.pico_json->>'pico_source') IS DISTINCT FROM 'fulltext'"
             f" AND {doc}.pico_fulltext_attempted IS NOT TRUE))"
             f" AND {pico_extractable_sql(doc)}, FALSE)")
@@ -214,17 +252,18 @@ def release_pico_rows(rows) -> None:
             _pico_in_flight.discard(int(r["id"]))
 
 
-def _charge_pico_attempt(article_id: int, has_fulltext: bool) -> None:
+def _charge_pico_attempt(article_id: int, read_fulltext: bool) -> None:
     """Une tentative de plus (réponse inutilisable, déterministe à température 0) ; jamais
-    bloquant. `pico_fulltext_attempted` avec, quand le texte intégral a été lu."""
+    bloquant. `pico_fulltext_attempted` avec, quand des morceaux de texte intégral ont été
+    lus (`read_fulltext`), jamais sur le seul drapeau `has_fulltext` de la ligne."""
     try:
         with engine.begin() as conn:
             conn.execute(text("""
                 UPDATE literature_document
                 SET pico_attempts = COALESCE(pico_attempts, 0) + 1,
-                    pico_fulltext_attempted = CASE WHEN :hf THEN TRUE ELSE pico_fulltext_attempted END
+                    pico_fulltext_attempted = CASE WHEN :ft THEN TRUE ELSE pico_fulltext_attempted END
                 WHERE id = :id
-            """), {"hf": bool(has_fulltext), "id": article_id})
+            """), {"ft": bool(read_fulltext), "id": article_id})
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"pico attempts {article_id}: {e}")
 
@@ -242,11 +281,16 @@ def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
     (la pause commune ou celle du rôle « bulk » est en cours, ou `watch` a arrêté la passe ;
     un embedding refusé ne l'arrête pas). La pause est lue ICI, avant chaque appel : le
     worker la lisait une fois pour cinquante articles. `watch` d'abord,
-    pour qu'une passe arrêtée par la pause dise laquelle."""
+    pour qu'une passe arrêtée par la pause dise laquelle.
+
+    `pico_fulltext_attempted` est posé quand des morceaux de texte intégral ont été LUS,
+    la question même de `pico_todo_sql`, et non sur le drapeau `has_fulltext` de la ligne :
+    un article marqué sans texte rangé était déclaré tenté, et son texte intégral, arrivé
+    ensuite, jamais lu."""
     aid = int(row["id"])
     if (watch is not None and watch.stopped()) or _openai_pause_reason("bulk"):
         return "skipped"
-    has_fulltext = bool(row.get("has_fulltext")) if hasattr(row, "get") else False
+    chunks: list[str] = []
     try:
         with engine.connect() as conn:
             chunks = pico_fulltext_chunks(conn, aid)
@@ -256,7 +300,7 @@ def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
         if watch is not None:
             watch.success()                                  # le fournisseur a répondu
         logger.warning(f"{label} {aid}: {bad}")
-        _charge_pico_attempt(aid, has_fulltext)
+        _charge_pico_attempt(aid, bool(chunks))
         return "failed"
     except Exception as e:                                   # noqa: BLE001 - un article n'arrête pas la passe
         if is_transient_llm_error(e):
@@ -268,7 +312,7 @@ def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
         if watch is not None:
             watch.success()
         logger.warning(f"{label} {aid}: {type(e).__name__}: {str(e)[:160]}")
-        _charge_pico_attempt(aid, has_fulltext)
+        _charge_pico_attempt(aid, bool(chunks))
         return "failed"
     if watch is not None:
         watch.success()
@@ -277,11 +321,11 @@ def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
             conn.execute(text("""
                 UPDATE literature_document
                 SET pico_json = CAST(:pico AS jsonb), pico_extracted_at = :ts,
-                    pico_fulltext_attempted = CASE WHEN :hf THEN TRUE ELSE pico_fulltext_attempted END,
+                    pico_fulltext_attempted = CASE WHEN :ft THEN TRUE ELSE pico_fulltext_attempted END,
                     pico_attempts = COALESCE(pico_attempts, 0) + 1
                 WHERE id = :id
             """), {"pico": json.dumps(pico), "ts": datetime.now(timezone.utc),
-                   "hf": has_fulltext, "id": aid})
+                   "ft": bool(chunks), "id": aid})
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"{label} {aid} write: {e}")
         return "failed"
@@ -318,7 +362,8 @@ def _scope(scope: Optional[str]) -> str:
     if value not in SCOPES:
         raise HTTPException(
             status_code=400,
-            detail=f"Portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})")
+            detail=say(f"Unknown scope: {scope!r} (expected: {', '.join(SCOPES)})",
+                       f"Portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})"))
     return value
 
 
@@ -354,7 +399,8 @@ def extract_pico_batch(
     scope = _scope(scope)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
 
     # Les articles que le lot prend : LA règle (`pico_todo_sql`), celle du panneau.
     with engine.connect() as conn:
@@ -385,13 +431,15 @@ def extract_pico_batch(
     watch = ProviderWatch(cooldown=_openai_pause_reason)
     if watch.preflight("pico batch"):
         return {"extracted": 0, "skipped": len(rows), "errors": 0, "transient": 0,
-                "paused": watch.reason, "message": f"aucun appel : {watch.reason}"}
+                "paused": watch.reason, "message": say(f"no call: {watch.reason}",
+                                                       f"aucun appel : {watch.reason}")}
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch")
+        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch", background=True)
         counts = run_pico_rows(rows, _client, label="PICO batch", watch=watch, progress=progress)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}")
+        raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
+                                                        f"Erreur LLM batch : {e}")) from e
 
     extracted = counts["done"]
     skipped = counts["skipped"] + counts["busy"]
@@ -402,8 +450,10 @@ def extract_pico_batch(
         "errors": errors,
         "transient": counts["transient"],
         "paused": watch.reason,
-        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
-                   + (f" ; passe arrêtée : {watch.reason}" if watch.reason else ""),
+        "message": say(f"{extracted} articles enriched, {skipped} skipped, {errors} errors"
+                       + (f"; pass stopped: {watch.reason}" if watch.reason else ""),
+                       f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
+                       + (f" ; passe arrêtée : {watch.reason}" if watch.reason else "")),
     }
 
 
@@ -424,7 +474,8 @@ def extract_metadata_batch(
     scope = _scope(scope)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
 
     # Ce que la ligne sait déjà entre dans le score : année, citations, accès ouvert, et
     # le devis ou l'effectif qu'une extraction précédente aurait laissés. Les articles pris :
@@ -465,11 +516,12 @@ def extract_metadata_batch(
     watch = ProviderWatch(cooldown=_openai_pause_reason)
     if watch.preflight("metadata batch"):
         return {"extracted": 0, "skipped": len(rows), "errors": 0, "transient": 0,
-                "paused": watch.reason, "message": f"aucun appel : {watch.reason}"}
+                "paused": watch.reason, "message": say(f"no call: {watch.reason}",
+                                                       f"aucun appel : {watch.reason}")}
     system_prompt = metadata_system_prompt()
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="metadata_batch")
+        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="metadata_batch", background=True)
 
         for row in _tracked(rows, progress):
             outcome = metadata_one(row, _client, system_prompt, label="metadata batch", watch=watch)
@@ -483,7 +535,8 @@ def extract_metadata_batch(
             else:
                 errors += 1
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}")
+        raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
+                                                        f"Erreur LLM batch : {e}")) from e
 
     return {
         "extracted": extracted,
@@ -491,8 +544,10 @@ def extract_metadata_batch(
         "errors": errors,
         "transient": transient,
         "paused": watch.reason,
-        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
-                   + (f" ; passe arrêtée : {watch.reason}" if watch.reason else ""),
+        "message": say(f"{extracted} articles enriched, {skipped} skipped, {errors} errors"
+                       + (f"; pass stopped: {watch.reason}" if watch.reason else ""),
+                       f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
+                       + (f" ; passe arrêtée : {watch.reason}" if watch.reason else "")),
     }
 
 
@@ -510,8 +565,9 @@ def fetch_fulltext_batch(
 
     Le lot ne trouvait que des LIENS (Unpaywall) et n'en téléchargeait aucun : seul le
     pipeline complet savait télécharger, et sur tout le scénario. Le lien d'Unpaywall reste
-    rangé (`oa_url`), même quand son PDF ne se lit pas. Un article qui gagne un texte est
-    relu par la prochaine extraction.
+    rangé (`oa_url`), même quand son PDF ne se lit pas. Chaque tentative écrit son issue
+    (`fulltext_outcome`) : un article qui attendait son texte pour être extrait est lu une
+    fois, depuis lui ; un article déjà lu depuis son résumé n'est relu que sur demande.
 
     `scope` : `relevant` pour le sous-ensemble pertinent, `all` pour tout le scénario.
     Sans scénario : la bibliothèque entière, ce que seul un administrateur demande.
@@ -520,7 +576,8 @@ def fetch_fulltext_batch(
     premiers articles sans texte, et chaque lot de la semaine les écartait sans aller plus
     loin. `retry_recent` : les redemander quand même.
     """
-    from .pipeline import download_fulltext, fulltext_todo_sql, rows_without_fulltext  # lazy: pipeline imports this module's neighbours
+    from .pipeline import (FULLTEXT_ROW_COLUMNS, download_fulltext, fulltext_todo_sql,  # lazy: pipeline imports this module's neighbours
+                           rows_without_fulltext)
 
     scope = _scope(scope)
     if scenario_id:
@@ -528,7 +585,7 @@ def fetch_fulltext_batch(
     else:
         with engine.connect() as conn:
             rows = [dict(r) for r in conn.execute(text(f"""
-                SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url
+                SELECT {FULLTEXT_ROW_COLUMNS}
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev' AND {fulltext_todo_sql(retry_recent)}
                 ORDER BY ld.id
@@ -545,16 +602,40 @@ def fetch_fulltext_batch(
     # des articles sans accès ouvert : le lot disait `errors: 0` quoi qu'il arrive (A5-26).
     _errors = int(res.get("errors") or 0)
     _skipped = int(res.get("skipped_recent") or 0)
+    # Les articles PERTINENTS du scénario restés en erreur non tranchée (ce lot-ci, ou un
+    # passage d'avant encore dans son délai) sont redemandés tout de suite : l'extraction les
+    # attend, et le panneau de complétude les comptait à faire quand ce lot n'en prenait
+    # aucun (`pipeline.settle_waiting_fulltexts`). Une erreur qui se répète aussitôt ne
+    # tranche rien (la même panne) : elle ne compte qu'espacée de FULLTEXT_ERROR_RETRY_S, et
+    # la relance de fond reprend l'article à ce terme. Seulement les erreurs : la borne du
+    # lot vaut pour les articles jamais cherchés.
+    _retried = {"total": 0, "fetched": 0, "failed": 0, "errors": 0}
+    if scenario_id:
+        from .pipeline import settle_waiting_fulltexts  # lazy: pipeline imports this module's neighbours
+        try:
+            _retried = settle_waiting_fulltexts(scenario_id, errors_only=True)
+        except Exception as _e:                              # noqa: BLE001 - le lot a fait son travail
+            logger.warning(f"fetch_fulltext_batch {scenario_id}: settling the errors: {_e}")
     return {
         "fetched": res["fetched"],
         "not_available": res["failed"],
         "errors": _errors,
         "skipped_recent": _skipped,
         "total": total,
-        "message": f"{res['fetched']} textes intégraux téléchargés sur {total} articles sans texte, "
-                   f"{res['failed']} sans accès ouvert lisible"
-                   + (f", {_errors} en erreur" if _errors else "")
-                   + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else ""),
+        "retried_errors": int(_retried.get("total") or 0),
+        "retried_fetched": int(_retried.get("fetched") or 0),
+        "message": say(f"{res['fetched']} full texts downloaded out of {total} articles without text, "
+                       f"{res['failed']} with no readable open access"
+                       + (f", {_errors} in error" if _errors else "")
+                       + (f", {_skipped} looked for recently and not asked again" if _skipped else "")
+                       + (f"; {_retried['total']} relevant articles in error asked again, "
+                          f"{_retried['fetched']} texts found" if _retried.get("total") else ""),
+                       f"{res['fetched']} textes intégraux téléchargés sur {total} articles sans texte, "
+                       f"{res['failed']} sans accès ouvert lisible"
+                       + (f", {_errors} en erreur" if _errors else "")
+                       + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else "")
+                       + (f" ; {_retried['total']} articles pertinents en erreur redemandés, "
+                          f"{_retried['fetched']} textes trouvés" if _retried.get("total") else "")),
     }
 
 
@@ -574,16 +655,14 @@ def _scope_counts_sql() -> str:
     # Un PICO lu dans le résumé, que la passe relira dans le texte intégral arrivé depuis,
     # est donc à faire, et pas encore fait.
     todo_pico = pico_todo_sql("ld")
-    _weak_pico = "(ld.pico_json->>'pico_confidence')::float < 0.5"
-    done_pico = f"ld.pico_json IS NOT NULL AND NOT ({_weak_pico}) AND NOT {todo_pico}"
+    done_pico = f"{pico_done_sql('ld')} AND NOT {todo_pico}"
     done_meta = "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb"
     todo_meta = metadata_todo_sql("ld")
     # « Fait » pour le texte intégral veut dire qu'on DÉTIENT le texte : un morceau de
     # texte intégral en base, la même question que pose scenario_counts_sql. Le drapeau
     # `has_fulltext` répondait « un lien d'accès ouvert existe », si bien que ce panneau
     # et l'onglet Corpus annonçaient deux nombres différents pour la même chose.
-    _ft_chunk = ("EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = ld.id"
-                 " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
+    _ft_chunk = has_fulltext_chunk_sql("ld")
     done_ft = _ft_chunk
     # Le lot télécharge aussi sans DOI (PMID, PMCID, identifiant OpenAlex) : tout article
     # sans texte est à faire, sauf celui que le lot écarte parce que son texte a été cherché
@@ -604,6 +683,28 @@ def _scope_counts_sql() -> str:
             f"FROM literature_document ld\n"
             f"JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid\n"
             f"WHERE ld.project_context = 'literev'")
+
+
+def library_fulltext_held_sql() -> str:
+    """Combien d'articles de la BIBLIOTHÈQUE ont leur texte intégral en base : la règle
+    de `has_fulltext_chunk_sql`, lue sur la colonne que la base tient juste. Le statut
+    global posait un prédicat corrélé deux fois dans des `COUNT(*) FILTER` : deux sondes de
+    `document_chunk` par ligne, sur le million de lignes de la bibliothèque, à chaque
+    ouverture du panneau Corpus ; puis une semi-jointure sur les morceaux. La colonne se
+    compte en un balayage, parallélisable. Ce qui reste à faire est ce que le lot prend
+    (`library_fulltext_todo_sql`)."""
+    return (f"SELECT COUNT(*) FROM literature_document ld\n"
+            f"WHERE ld.project_context = 'literev' AND {has_fulltext_chunk_sql('ld')}")
+
+
+def library_fulltext_todo_sql() -> str:
+    """Combien d'articles de la BIBLIOTHÈQUE un lot « texte intégral » prendrait : le
+    prédicat du lot lui-même (`pipeline.fulltext_todo_sql` : sans texte détenu, et pas
+    cherché cette semaine), posé dans le WHERE, où PostgreSQL fait de son NOT EXISTS une
+    anti-jointure au lieu d'une sonde de `document_chunk` par ligne."""
+    from .pipeline import fulltext_todo_sql  # lazy: pipeline imports this module's neighbours
+    return (f"SELECT COUNT(*) FROM literature_document ld\n"
+            f"WHERE ld.project_context = 'literev' AND {fulltext_todo_sql()}")
 
 
 @app.get("/enrichment/status")
@@ -642,22 +743,24 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                 "by_scope": by_scope,
             }
         else:
-            # Le « à faire » du texte intégral est ce que le lot de la bibliothèque prend.
-            from .pipeline import fulltext_todo_sql  # lazy: pipeline imports this module's neighbours
             row = conn.execute(text(f"""
                 SELECT
                     COUNT(*) as total,
-                    COUNT(*) FILTER (WHERE ld.pico_json IS NOT NULL
-                        AND NOT ((ld.pico_json->>'pico_confidence')::float < 0.5)
-                        AND NOT {pico_todo_sql('ld')}) as with_pico,
+                    COUNT(*) FILTER (WHERE {pico_done_sql('ld')} AND NOT {pico_todo_sql('ld')}) as with_pico,
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
                     COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
-                    COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,
-                    COUNT(CASE WHEN ld.has_fulltext = true THEN 1 END) as with_fulltext,
-                    COUNT(*) FILTER (WHERE {fulltext_todo_sql()}) as todo_fulltext
+                    COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev'
             """)).mappings().fetchone()
+            # Le texte détenu, compté une fois sur toute la bibliothèque, et non sondé
+            # deux fois par ligne (cf. `library_fulltext_held_sql`). Le « à faire » est ce
+            # que le lot de la bibliothèque prend (`library_fulltext_todo_sql`) : le total
+            # moins le texte détenu comptait aussi les articles cherchés cette semaine, que
+            # le lot écarte.
+            held = int(conn.execute(text(library_fulltext_held_sql())).scalar() or 0)
+            todo = int(conn.execute(text(library_fulltext_todo_sql())).scalar() or 0)
+            row = {**row, "with_fulltext": held, "todo_fulltext": todo}
 
     total = row["total"] or 1
     return {
@@ -691,6 +794,7 @@ _FINDINGS_WORKERS = 4
 _FINDINGS_MAX_ATTEMPTS = 3
 _findings_lock = threading.Lock()
 _findings_jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("findings", _findings_jobs, lock=_findings_lock)
 
 _FINDINGS_ATTEMPTS_SQL = ("CASE WHEN jsonb_typeof(d.pico_json->'findings_attempts') = 'number' "
                           "THEN (d.pico_json->>'findings_attempts')::int ELSE 0 END")
@@ -756,7 +860,7 @@ def _findings_client():
     """Le client LLM de la passe, en un seul endroit que les tests remplacent. Mesuré sous le
     nom de la passe, non sous celui de ce helper (audit A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=90.0, purpose="findings")
+    return _OAI(timeout=90.0, purpose="findings", background=True)
 
 
 def _count_finding_attempt(article_id: int) -> None:
@@ -806,7 +910,8 @@ def _fill_findings(scenario_id: str, max_articles: int = 0, lang_directive: str 
                     body = fulltext_excerpt(pico_fulltext_chunks(conn, aid))
                 label, source = "Full text, methods and results (excerpt)", "fulltext"
             if not body:
-                raise PicoUnreadable("ni résumé ni texte intégral à lire")
+                raise PicoUnreadable("neither an abstract nor a full text to read",
+                                     "ni résumé ni texte intégral à lire")
             key_finding, direction = extract_finding(
                 client, row.get("title"), body, body_label=label,
                 lang_directive=lang_directive, label=f"finding {aid}")
@@ -939,6 +1044,7 @@ def get_scenario_findings_status(scenario_id: str) -> dict[str, Any]:
 ENRICHMENT_KINDS = ("pico", "metadata", "fulltext")
 _enrich_jobs_lock = threading.Lock()
 _enrich_jobs: dict[tuple[str, str], dict[str, Any]] = {}
+register_job_registry("enrichment", _enrich_jobs, lock=_enrich_jobs_lock)
 
 
 def _batch_worker(kind: str) -> Callable[..., dict]:
@@ -964,11 +1070,12 @@ def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optiona
     `retry_recent` (texte intégral seulement) : redemander aussi les articles cherchés il
     y a moins de FULLTEXT_RECHECK_AFTER_S."""
     if kind not in ENRICHMENT_KINDS:
-        raise HTTPException(status_code=400, detail=f"Lot inconnu : {kind!r}")
+        raise HTTPException(status_code=400, detail=say(f"Unknown batch: {kind!r}", f"Lot inconnu : {kind!r}"))
     scope_v = _scope(scope)
     lim = int(limit) if limit and int(limit) > 0 else None
     if kind != "fulltext" and not os.getenv("OPENAI_API_KEY"):
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     worker = _batch_worker(kind)
     # Passé au lot seulement quand on le demande : les autres lots ne le connaissent pas.
     opts: dict[str, Any] = {"retry_recent": True} if (kind == "fulltext" and retry_recent) else {}

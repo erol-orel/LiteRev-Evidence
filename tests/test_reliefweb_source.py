@@ -142,7 +142,7 @@ def test_country_and_date_and_changed_filters():
     tag = rw.build_reports_query(countries=["COD", "SDN"], date_from="2026-01-01",
                                  date_to="2026-06-30", changed_since="2026-06-01",
                                  languages=["en"], branch=rw.BRANCH_TAG)
-    strip = lambda cs: [c for c in cs if c.get("field") != "disaster_type.name"]  # noqa: E731
+    strip = lambda cs: [c for c in cs if c.get("field") != "disaster_type.name"]
     assert strip(tag["filter"]["conditions"]) == strip(conds)
 
 
@@ -203,11 +203,26 @@ def test_credibility_is_capped_far_below_a_peer_reviewed_study():
         assert rw.credibility(names) <= rw.MAX_CREDIBILITY < 0.5
 
 
-def test_credibility_takes_the_best_source_and_matches_substrings():
+def test_credibility_takes_the_best_source_and_matches_whole_words():
     assert rw.credibility(["WHO Regional Office for Africa"]) == 0.45
+    assert rw.credibility(["World Health Organization (WHO)"]) == 0.45
     assert rw.credibility(["Random Blog", "Africa CDC"]) == 0.42   # best of the two
+    assert rw.credibility(["Government of Kenya"]) == 0.32
     assert rw.parse_report(_item("1", "T", sources=("WHO",))).credibility == 0.45
     assert rw.parse_report(_item("2", "T", sources=("Tiny NGO",))).credibility == 0.20
+
+
+@pytest.mark.parametrize("name, inside", [
+    ("Whole Child International", "who"),      # was scored as the WHO, 0.45
+    ("Mocha Relief Fund", "ocha"),             # was scored as OCHA, 0.38
+    ("Sofaonline Aid", "fao"),                 # was scored as the FAO, 0.35
+    ("Bamsfield Trust", "msf"),                # was scored as MSF, 0.34
+])
+def test_a_tier_name_inside_another_word_is_not_that_organisation(name, inside):
+    """The tiers matched by substring (audit A7-43): the tier's name sits inside these
+    names, and the old rule gave each the tier's weight. A whole word only, now."""
+    assert inside in name.lower() and inside in rw.CREDIBILITY_TIERS
+    assert rw.credibility([name]) == rw.DEFAULT_CREDIBILITY
 
 
 # ── dedup: report volume is a publication cadence, not a signal ──────────────
@@ -334,8 +349,20 @@ def test_endpoint_requires_an_appname():
     assert rw.endpoint("disasters", "my-approved-name").endswith("appname=my-approved-name")
 
 
-def test_module_makes_no_network_call_on_import():
-    """Everything above ran without a socket; guard against a future import-time fetch."""
-    import importlib
-    mod = importlib.reload(rw)
+def test_module_makes_no_network_call_on_import(monkeypatch):
+    """Guard against a future import-time fetch: a fresh copy of the module is executed with
+    sockets refused. A copy, not `importlib.reload`: a reload replaces the module the rest of
+    the session holds."""
+    import importlib.util
+    import socket
+
+    def _no_socket(*a, **k):
+        raise AssertionError("reliefweb_source opened a socket at import")
+    monkeypatch.setattr(socket, "socket", _no_socket)
+    monkeypatch.setattr(socket, "create_connection", _no_socket)
+    import sys
+    spec = importlib.util.spec_from_file_location("reliefweb_source_import_probe", rw.__file__)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)    # a dataclass looks its module up
+    spec.loader.exec_module(mod)
     assert mod.BASE_URL.startswith("https://api.reliefweb.int/v2")

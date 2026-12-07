@@ -7,15 +7,24 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# The jobs read the repository and nothing more: no write token reaches a step.
+permissions:
+  contents: read
+
 jobs:
   ci:
     name: Build & checks
-    runs-on: ubuntu-latest
+    # An explicit image, not ubuntu-latest: the runner changes when this line does, not when
+    # GitHub moves the label.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     services:
-      # Plain Postgres for the integration tests (they use a minimal schema, no
-      # pgvector needed). The suite auto-skips DB tests if this is unreachable.
+      # PostgreSQL 14, the version production runs, with pgvector available as on the server:
+      # the suite builds its own database next to DB_URL's with the real schema, extension
+      # included (tests/conftest.py), and so does the smoke test's schema.sql. A test that
+      # still skips must give a reason tests/skip_reasons.txt holds (see below).
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg14
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -26,51 +35,76 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
 
       - name: Python syntax check (backend + scripts + tools)
         run: python -m compileall -q *.py api/*.py scripts/*.py tools/*.py
 
-      - name: Validate requirements.txt is resolvable
-        run: pip install --dry-run -r requirements.txt
+      # Before the long install: a finding fails the run in seconds. The rules are in ruff.toml,
+      # the version is the one constraints.txt pins (a new release brings new rules).
+      - name: Lint the backend (ruff)
+        run: |
+          pip install ruff -c constraints.txt
+          ruff check api tests scripts
 
+      # The versions are those of constraints.txt, frozen from the server's venv: a floor raised
+      # in requirements.txt past its pin fails here, until the pin moves with it.
+      - name: Validate the requirements resolve to the frozen versions
+        run: pip install --dry-run -r requirements.txt -c constraints.txt
+
+      # -rs prints the reason of every skip, --durations the 25 slowest tests, and the JUnit
+      # report feeds the skip check below.
       - name: Backend tests (pytest)
         env:
-          # main.py imports the heavy ML libs lazily, so most tests only need the
-          # import-critical subset. We ALSO install the CORE ML wheels (numpy/pandas/
-          # scikit-learn/scipy/optuna/joblib - fast, unlike prophet/umap/cmdstanpy) so
-          # tests/test_model_trainer.py actually runs (real training correctness).
-          # Integration tests use the Postgres service above; pure tests need no DB.
+          # The server the suite creates its throwaway database on (`postgres_t<hex>`, dropped
+          # at the end, tests/conftest.py); pure tests need no DB.
           DB_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
           WRITE_API_KEY: test-write-key
           OPENAI_API_KEY: ""
         run: |
-          # httpx : requis par starlette.testclient (fastapi.testclient.TestClient).
-          #   Sans lui, TOUT test passant par TestClient échoue au setup avec
-          #   « requires the httpx2 package » - invisible en local, où httpx est souvent
-          #   déjà installé.
-          # openpyxl : dépendance d'exécution (requirements.txt) de l'export Excel. Sans
-          #   elle, tests/test_model_export.py se SAUTE entièrement via importorskip et
-          #   la CI passait au vert sans jamais exécuter le code d'export.
-          # reportlab : dépendance d'exécution (requirements.txt) des exports PDF, celui du
-          #   dossier de preuves comme celui d'une réponse à une question. Sans elle, les
-          #   tests qui fabriquent un PDF échouent au lieu de vérifier le document.
-          # uvicorn + requests : servent l'API au smoke test navigateur (scripts/smoke_e2e.py)
-          #   plus bas - la construction d'un corpus importe requests même sans source en direct.
-          # pyflakes : tests/test_no_undefined_names.py. Trois noms jamais importés dans
-          #   api/pipeline.py faisaient échouer en silence les étapes PICO, métadonnées et
-          #   cross-encoder de chaque pipeline complet ; ni la compilation ni les tests ne
-          #   le voyaient, parce qu'un nom indéfini ne lève qu'au moment où la ligne tourne.
-          pip install pytest fastapi pydantic "sqlalchemy>=2.0" python-dotenv python-multipart "psycopg[binary]" \
-            httpx openpyxl reportlab uvicorn requests pyflakes \
-            numpy pandas scikit-learn scipy optuna joblib lightgbm xgboost statsmodels
-          pytest -q
+          # Everything production installs, at the versions it runs (constraints.txt), plus the
+          # test tools: requirements-dev.txt says why each one is there. The smoke test further
+          # down serves the API from this same environment.
+          pip install -r requirements-dev.txt -c constraints.txt
+          pytest -q -rs --durations=25 --junitxml=pytest-report.xml
 
-      - uses: actions/setup-node@v4
+      # A skipped test tests nothing: the run fails on a skip whose reason tests/skip_reasons.txt
+      # does not hold, each reason there with why it is acceptable. Also when a test failed, so
+      # that the log says both.
+      - name: Every skip has an agreed reason
+        if: ${{ !cancelled() && hashFiles('pytest-report.xml') != '' }}
+        run: python scripts/check_skips.py pytest-report.xml tests/skip_reasons.txt
+
+      - name: Upload the pytest report
+        if: ${{ !cancelled() && hashFiles('pytest-report.xml') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-report
+          path: pytest-report.xml
+          if-no-files-found: ignore
+
+      # The known vulnerabilities of the versions production runs. Report only for now: the
+      # step never fails the job (`|| true`) until the findings it prints today are dealt with;
+      # then the `|| true` goes and a new advisory fails the run. pip-audit has no `-c`: it audits
+      # constraints.txt itself, every version pinned (--no-deps, --disable-pip: nothing resolved,
+      # nothing installed), which is requirements.txt resolved the way the server resolves it.
+      # In a venv of its own, so that nothing it installs reaches the tests or the smoke test.
+      - name: Vulnerability report (pip-audit, report only)
+        run: |
+          python -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install -q pip-audit -c constraints.txt
+          "$RUNNER_TEMP/audit/bin/pip-audit" --disable-pip --no-deps -r constraints.txt --progress-spinner off || true
+
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -82,6 +116,29 @@ jobs:
           npm ci
           npm run build
 
+      # eslint.config.js holds the rules, and why each one turned off is off.
+      - name: Frontend lint (eslint)
+        working-directory: frontend
+        run: npm run lint
+
+      # The deploy installs this very build (WP-34): stamped with the commit it was built from,
+      # kept for the deploy job, and taken by deploy.sh only when the commit matches.
+      - name: Keep the built frontend for the deploy
+        # the same condition as the deploy job, which downloads it
+        if: github.event_name != 'pull_request'
+        run: printf '%s\n' "$GITHUB_SHA" > frontend/dist/.literev-build-sha
+
+      - name: Upload the built frontend
+        # the same condition as the deploy job, which downloads it
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Frontend unit tests (vitest)
         working-directory: frontend
         run: npm test
@@ -91,14 +148,24 @@ jobs:
       # avec un scénario synthétique (scripts/smoke_e2e.py). Sans clé OpenAI ni source
       # en direct : déterministe. Le navigateur est mis en cache entre les exécutions.
       - name: Cache the Playwright browser
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
 
+      # The browser's system packages come from the Ubuntu mirror. On 11 November 2026 the
+      # runners could not resolve it ("Temporary failure resolving 'azure.archive.ubuntu.com'",
+      # apt exit 100) and two runs stopped here, their tests passed. The runner image already
+      # holds the browser's libraries; what the mirror adds is fonts the smoke test does not
+      # read. So when the mirror cannot be reached, the browser is installed alone, with a
+      # warning, and the smoke test still decides.
       - name: Install the Playwright browser
         working-directory: frontend
-        run: npx playwright install --with-deps chromium
+        run: |
+          if ! timeout 480 npx playwright install --with-deps chromium; then
+            echo "::warning::The browser's system packages could not be installed (Ubuntu mirror unreachable): installing the browser alone"
+            npx playwright install chromium
+          fi
 
       - name: Browser smoke test (Playwright)
         env:
@@ -108,7 +175,7 @@ jobs:
 
       - name: Upload the Playwright report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: |
@@ -121,12 +188,32 @@ jobs:
     name: Deploy to production
     if: github.event_name != 'pull_request'
     needs: ci
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: production
+    # deploy.sh waits up to ten minutes for a slow start, then up to five for the version
+    # before; the build and the rest fit in the remainder.
+    timeout-minutes: 45
     concurrency:
       group: production-deploy
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v7
+
+      # One SSH setup for the steps below (scripts/ssh_to_server.sh): the deploy key, the
+      # server's host key pinned from DEPLOY_HOST_KEY when it is set, and a `Host literev` entry
+      # with the keepalives. ServerAliveInterval: deploy.sh builds the frontend on the server,
+      # minutes without one line of output; without a probe, a NAT or firewall in between cut
+      # the idle link and ssh died on "client_loop: send disconnect: Broken pipe" (code 255),
+      # seen on the deploy of bfaf4fc, killed at 4 min 50 in the middle of the build. 30 s x 20 =
+      # 10 min of silence tolerated. ConnectTimeout covers the connection only, not its length.
+      - name: Prepare SSH to the server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY || vars.DEPLOY_HOST_KEY }}
+        run: bash scripts/ssh_to_server.sh
+
       # Keys kept as secrets of THIS environment ("production") reach the server here, on
       # every deploy, before deploy.sh restarts the API. The Semantic Scholar key sat in
       # this environment while the manual server command (environment "production-admin")
@@ -136,9 +223,6 @@ jobs:
       # does not hold leaves the server's line as it is.
       - name: Install the API keys kept in this environment
         env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           # The key under each of its usual names, secret or variable: the deploy of #353 found
           # no secret called SEMANTIC_SCHOLAR_API_KEY here although the key was saved in this
           # environment, under a name nobody could see from outside (the API that lists names
@@ -161,6 +245,24 @@ jobs:
           O1_OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           O2_OPENALEX_KEY: ${{ secrets.OPENALEX_KEY }}
           O3_OPENALEX_API_KEY_VAR: ${{ vars.OPENALEX_API_KEY }}
+          # CORE's key (the search source and the full-text step): it lived only in
+          # /opt/literev-api/secrets.env, a file of stale copies the API reads last, where a
+          # cleanup would have switched CORE off without a word. Moved to the canonical file
+          # once (below); set here, a new or restored key reaches the server with the deploy.
+          R1_CORE_API_KEY: ${{ secrets.CORE_API_KEY }}
+          R2_CORE_KEY: ${{ secrets.CORE_KEY }}
+          R3_CORE_API_KEY_VAR: ${{ vars.CORE_API_KEY }}
+          # Who is told by email when CORE has been down for hours, and when it is back
+          # (api/sources.py, `watch_core`): an address, kept as a variable.
+          W1_SOURCES_WATCH_EMAIL_VAR: ${{ vars.SOURCES_WATCH_EMAIL }}
+          # The password of the mailbox LiteRev sends from (digests, forecast levels, CORE's
+          # outages): a secret only, never a variable. It lived only in
+          # /opt/literev-api/secrets.env, edited by hand over SSH; set here, a changed password
+          # reaches the server with the next deploy, and nobody sees it on the way. Microsoft 365
+          # refused the old one from 28 November 2026 ("535 5.7.139 ... credentials were
+          # incorrect") and no email left the server.
+          M1_SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          M2_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           # The owner's admin key (the live monitor of the OpenAI spend and the limits, opened
           # with #admin): a secret only, never a variable, which anyone with access reads in
           # clear. Unset, the admin routes answer 404.
@@ -179,9 +281,6 @@ jobs:
           # replace the key in service.
           P1_LITEREV_OPENAI_API_KEY: ${{ secrets.LITEREV_OPENAI_API_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
           # The first usual name that is set, for each key; its NAME is printed, never a value.
           pick() {
             local target=$1; shift
@@ -197,14 +296,17 @@ jobs:
           pick ADMIN_API_KEY A1_ADMIN_API_KEY A2_ADMIN_KEY
           pick ANTHROPIC_API_KEY N1_ANTHROPIC_API_KEY N2_CLAUDE_API_KEY
           pick OPENAI_API_KEY P1_LITEREV_OPENAI_API_KEY
+          pick CORE_API_KEY R1_CORE_API_KEY R2_CORE_KEY R3_CORE_API_KEY_VAR
+          pick SOURCES_WATCH_EMAIL W1_SOURCES_WATCH_EMAIL_VAR
+          pick SMTP_PASS M1_SMTP_PASS M2_SMTP_PASSWORD
           {
-            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS; do
               if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}"; fi
             done
             cat <<'REMOTE'
           set -e
           f=/etc/literev-api.env
-          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS; do
             if [ -z "${!name:-}" ]; then echo "$name: no secret in this environment, server line left as it is"; continue; fi
             tmp=$(mktemp)
             grep -v "^${name}=" "$f" > "$tmp" || true
@@ -212,6 +314,20 @@ jobs:
             cat "$tmp" > "$f"
             rm -f "$tmp"
             echo "$name: written to $f"
+          done
+          # CORE's key lived only in secrets.env, read last by the API and described as stale
+          # copies: copied once to the canonical file, value unchanged, when that file has none.
+          if ! grep -q "^CORE_API_KEY=" "$f" && grep -q "^CORE_API_KEY=" /opt/literev-api/secrets.env 2>/dev/null; then
+            grep -m1 "^CORE_API_KEY=" /opt/literev-api/secrets.env >> "$f"
+            echo "CORE_API_KEY: copied from /opt/literev-api/secrets.env to $f"
+          fi
+          # The mail settings too, the same way: the canonical file is read first, so a password
+          # the environment wrote above wins, and the others come over once, values unchanged.
+          for name in SMTP_HOST SMTP_USER SMTP_PASS SMTP_PORT SMTP_SECURITY; do
+            if ! grep -q "^${name}=" "$f" && grep -q "^${name}=" /opt/literev-api/secrets.env 2>/dev/null; then
+              grep -m1 "^${name}=" /opt/literev-api/secrets.env >> "$f"
+              echo "$name: copied from /opt/literev-api/secrets.env to $f"
+            fi
           done
           # Two settings lived only in the repository's .env, where the env audit called
           # them "scattered": in force, from a file nobody looks in. They move to the
@@ -224,57 +340,39 @@ jobs:
             fi
           done
           REMOTE
-          } | ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              bash
+          } | ssh literev bash
 
-      - name: Deploy via SSH (runs deploy.sh on the server)
+      # The frontend CI built and tested for this commit goes to the server as it is: no npm
+      # there (WP-34). deploy.sh takes it only when its stamp is the commit it installs, and
+      # builds on the server otherwise (and on the manual `deploy` command, which passes none).
+      - name: Download the frontend built by CI
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: frontend-dist
+
+      - name: Copy the built frontend to the server
         env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # ServerAliveInterval : deploy.sh construit le frontend SUR LE SERVEUR (npm ci +
-          # tsc + vite), soit plusieurs minutes SANS UNE SEULE LIGNE de sortie. Sans
-          # sonde applicative, un équipement intermédiaire (NAT/pare-feu) coupe la
-          # connexion inactive et ssh meurt sur « client_loop: send disconnect: Broken
-          # pipe » (code 255) - constaté sur le déploiement de bfaf4fc, tué à 4 min 50 en
-          # plein [5/7] Build frontend. Le déploiement s'arrête alors AVANT la bascule du
-          # frontend et AVANT le redémarrage de l'API : rien de cassé, mais rien de
-          # déployé non plus, et l'échec ressemble à une erreur de build.
-          # 30 s x 20 = 10 min de silence tolérées, en gardant le lien actif.
-          # ConnectTimeout ne couvre QUE l'établissement de la connexion, pas sa durée.
-          ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -o ServerAliveInterval=30 \
-              -o ServerAliveCountMax=20 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              'cd /opt/literev-api && git reset --hard HEAD && bash deploy.sh'
+          test -f frontend-dist/index.html
+          test "$(tr -d '[:space:]' < frontend-dist/.literev-build-sha)" = "$DEPLOY_SHA"
+          tar -C frontend-dist -czf - . | ssh literev 'set -e; d=/opt/literev-frontend-ci; rm -rf "$d.tmp"; mkdir -p "$d.tmp"; tar -C "$d.tmp" -xzf -; rm -rf "$d"; mv "$d.tmp" "$d"; echo "frontend built by CI: $(cat "$d/.literev-build-sha")"'
+
+      # The commit this run tested, never the head of main of the minute: a merge that landed
+      # since is deployed by its own run, after this one (the concurrency group).
+      - name: Deploy via SSH (runs deploy.sh on the server)
+        id: deploy
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          printf '%s' "$DEPLOY_SHA" | grep -Eqx '[0-9a-f]{40}'
+          ssh literev "cd /opt/literev-api && git reset --hard HEAD && DEPLOY_SHA=$DEPLOY_SHA PREBUILT_FRONTEND=/opt/literev-frontend-ci bash deploy.sh"
 
       - name: Smoke test (health + corpus stats)
-        env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        id: smoke
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # Mêmes sondes que l'étape de déploiement : ce smoke test est court, mais il
-          # suit un redémarrage d'API et ne doit pas échouer sur un lien coupé.
-          ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -o ServerAliveInterval=30 \
-              -o ServerAliveCountMax=20 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              bash << 'EOF'
+          ssh literev bash << 'EOF'
             set -e
             # Le corps n'est PAS affiché : ce journal est public (dépôt public). Le verdict
             # de check_health.py ci-dessous nomme ce qui manque, et rien d'autre.
@@ -289,6 +387,16 @@ jobs:
             python3 /opt/literev-api/scripts/check_health.py /tmp/literev_health.json
             # DB + app OK : GET qui interroge la base. Remplace l'ancien POST /search
             # (endpoint retiré). -f fait échouer le smoke test sur tout statut != 2xx.
-            curl -fsS http://localhost:8000/corpus/fulltext-stats >/dev/null
+            # Toute route demande une clé depuis le 31 octobre 2026 (api/core.py,
+            # `access_refusal`) : la clé maîtresse du fichier canonique, jamais affichée.
+            K=$(sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'")
+            curl -fsS -H "X-API-Key: $K" http://localhost:8000/corpus/fulltext-stats >/dev/null
             echo "Smoke test passed"
           EOF
+
+      # deploy.sh said it succeeded, and the smoke test did not: the version before comes back,
+      # code, dependencies and frontend, and the API restarts on it (deploy.sh --rollback). The
+      # run stays red, and its log says which version answers.
+      - name: Roll back when the smoke test fails
+        if: failure() && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'
+        run: ssh literev 'cd /opt/literev-api && bash deploy.sh --rollback'

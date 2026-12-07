@@ -108,7 +108,7 @@ def test_kappa_is_not_percent_agreement():
     a = [True] * 2 + [False] * 98
     b = [True] * 1 + [False] * 1 + [False] * 98        # they agree on one of the two
     assert gs._kappa(a, b) == pytest.approx(0.656, abs=0.01)
-    assert sum(1 for x, y in zip(a, b) if x == y) / 100 == 0.99
+    assert sum(1 for x, y in zip(a, b, strict=True) if x == y) / 100 == 0.99
 
 
 def test_kappa_is_undefined_rather_than_perfect_when_nobody_ever_said_yes():
@@ -162,7 +162,10 @@ def test_the_extractor_recorded_is_the_one_the_bulk_role_is_sent_under_its_provi
     monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
     cfg = gs._extraction_config()
     assert (cfg["provider"], cfg["model"], cfg["reasoning_effort"], cfg["thinking"]) == (
-        "anthropic", "claude-haiku-5-5", "medium", "off"), "never the panel's effort"
+        "anthropic", "claude-haiku-5-5", "high", "off"), "the panel's effort, the thinking still off"
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    cfg = gs._extraction_config()
+    assert (cfg["reasoning_effort"], cfg["thinking"]) == ("medium", "off"), "at none, the role's own"
     # The same as the request the adapter builds for the extraction.
     req, _, _ = cp.build_request({"model": cfg["model"], "messages": [{"role": "user", "content": "x"}]})
     assert req["output_config"]["effort"] == cfg["reasoning_effort"]

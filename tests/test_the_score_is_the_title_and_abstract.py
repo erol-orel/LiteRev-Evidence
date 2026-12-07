@@ -16,9 +16,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api.documents import _truncate_to_tokens  # noqa: E402
+from api import relevance as R
+from api.documents import _truncate_to_tokens
 
 SID = "usr-tascore-0001"
 DIM = 1536
@@ -74,14 +73,6 @@ def _fake_openai(query_vec, doc_vec, sink):
     return _Client
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 # ── The fast path, over a real pgvector column ───────────────────────────────
 def _vector_ready(conn) -> bool:
     """pgvector INSTALLED and a vector `document_chunk.embedding` (a deployment's schema).
@@ -101,17 +92,12 @@ IDS = (97101, 97102, 97103)
 
 
 @pytest.fixture()
-def vector_corpus(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def vector_corpus(db_conn, monkeypatch, engine):
     if not _vector_ready(db_conn):
         pytest.skip("pgvector is not installed with a vector document_chunk.embedding here")
     monkeypatch.setattr(R, "_schedule_autoscore", lambda sid, delay: None)
-    vec = lambda v: "[" + ",".join(str(x) for x in v) + "]"  # noqa: E731
+    vec = lambda v: "[" + ",".join(str(x) for x in v) + "]"
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))

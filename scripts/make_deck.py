@@ -724,7 +724,7 @@ def _stacked(slide, x, y, w, segments, h=Inches(0.42), colours=None):
                           RGBColor(0x6E, 0x9E, 0xE8), RGBColor(0xB4, 0x8A, 0xD4),
                           BRAND_DIM]
     cx = x
-    for i, (label, n) in enumerate(segments):
+    for i, (_label, n) in enumerate(segments):
         seg_w = int(w * n / total) if i < len(segments) - 1 else (x + w - cx)
         if seg_w <= 0:
             continue
@@ -738,7 +738,7 @@ def _stacked(slide, x, y, w, segments, h=Inches(0.42), colours=None):
         cx += seg_w
     # La légende sous la barre, sur une ligne.
     lx = x
-    for i, (label, n) in enumerate(segments):
+    for i, (label, _n) in enumerate(segments):
         chip = _box(slide, lx, y + h + Inches(0.14), Inches(0.12), Inches(0.12),
                     fill=palette[i % len(palette)], radius=False)
         chip.line.fill.background()

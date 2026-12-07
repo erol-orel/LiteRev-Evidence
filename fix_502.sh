@@ -52,9 +52,9 @@ sleep 4
 systemctl status literev-api --no-pager -l | tail -20
 
 echo ""
-echo "6. Test de l'endpoint /gesica/scenarios :"
+echo "6. Test de l'endpoint /health :"
 sleep 2
-result=$(curl -s --max-time 15 http://localhost:8000/gesica/scenarios 2>&1)
+result=$(curl -s --max-time 15 http://localhost:8000/health 2>&1)
 if echo "$result" | python3 -m json.tool > /dev/null 2>&1; then
     echo "  ✓ Endpoint répond avec du JSON valide !"
     echo "$result" | python3 -m json.tool | head -30

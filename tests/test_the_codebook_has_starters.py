@@ -17,8 +17,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.codebook import (  # noqa: E402
+from api.codebook import (
     DEFAULT_NODES,
     DEFAULT_TEMPLATE,
     TEMPLATES,
@@ -28,6 +27,7 @@ from api.codebook import (  # noqa: E402
     template_list,
     validate_nodes,
 )
+from conftest import app_client as _client, WRITE_HEADERS as HDR
 
 
 # ── Pure: the starters themselves ───────────────────────────────────────────
@@ -113,25 +113,14 @@ def test_the_read_default_is_untouched_so_running_reviews_do_not_move():
 
 
 # ── Over the database ───────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 SID = "usr-starter-test"
 
 
 @pytest.fixture()
-def scenario(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def scenario(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
@@ -140,14 +129,6 @@ def scenario(db_conn):
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-
-
-HDR = {"X-API-Key": "test-write-key"}
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_starters_are_listed_for_the_picker():
@@ -183,10 +164,8 @@ def test_an_unknown_starter_is_a_404_not_a_wiped_codebook(scenario):
     assert client.get(f"/user-scenarios/{SID}/codebook").json()["n_nodes"] == before
 
 
-def test_a_scenario_created_now_starts_from_the_generic_starter(db_conn):
+def test_a_scenario_created_now_starts_from_the_generic_starter(db_conn, engine):
     """The ask: the same starting page for everyone, whatever the review is about."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     client = _client()
     r = client.post("/user-scenarios", headers=HDR,
                     json={"name": "Brand new", "query": "dengue vaccine", "mode": "boolean",

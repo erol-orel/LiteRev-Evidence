@@ -2,13 +2,12 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RecommendedActions } from "./RecommendedActions";
 import { LanguageProvider } from "../i18n/LanguageProvider";
-import type { GesicaScenario } from "../lib/api";
 
 // Switching the interface language regenerated the recommended actions of every
 // expanded card, the ones out of the screen included: one paid generation per card
 // (audit A9-09). Only the card in view reads; the others read when they scroll in.
 
-const SCENARIO = { id: "usr-abc", recommendedActions: [] } as unknown as GesicaScenario;
+const SCENARIO_ID = "usr-abc";
 
 /** A controllable IntersectionObserver: the test decides when the card is in view. */
 class FakeObserver {
@@ -33,7 +32,7 @@ function show() {
   localStorage.setItem("literev-lang", "en");
   return render(
     <LanguageProvider>
-      <RecommendedActions scenario={SCENARIO} isUser />
+      <RecommendedActions scenarioId={SCENARIO_ID} />
     </LanguageProvider>,
   );
 }

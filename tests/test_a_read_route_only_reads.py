@@ -10,8 +10,10 @@ never evaluated its dependency; or a read did a write "for convenience".
   given, so the first read with a mistyped code took the second reviewer's seat for good
   (A3-22, A11-04).
 - The GESICA clustering alias lost the key check of a forced recompute (A7-08, A11-03),
-  the knowledge-graph alias lost the cache and the bounds of its twin (A7-09, A11-09), and
-  the root alias passed a `Query` object as `lang` (A7-11).
+  and the knowledge-graph alias lost the cache and the bounds of its twin (A7-09, A11-09).
+  (The root alias, which passed a `Query` object as `lang` (A7-11), is gone: WP-16; every
+  GESICA alias went with the built-in scenarios on 7 November 2026, and the guards and bounds
+  are pinned below on the routes that remain.)
 - GET .../search-strategy regenerated and stored the strategy on every read (A2-18, A8-09).
 - GET .../concept-graph?refresh=true recomputed the map and overwrote the cache (A11-26).
 - /model/run and /model/monitor served what is computed from the uploaded data without
@@ -19,8 +21,6 @@ never evaluated its dependency; or a read did a write "for convenience".
 - The corpus page started a scoring pass beside a running populate (A3-06, A4-24).
 - PATCH /scenarios/{id}/settings created a settings row for any id, and treated the
   dormant rerank threshold as a move of the corpus (A3-26).
-
-The alias route table itself is pinned by test_an_alias_carries_the_guards_of_its_twin.py.
 """
 import time
 
@@ -29,39 +29,22 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
-import api.relevance as R  # noqa: E402
-import api.variables as V  # noqa: E402
-from api.double_blind import _ensure_reviewer_registry  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+import api.relevance as R
+import api.variables as V
+from api.double_blind import _ensure_reviewer_registry
+from conftest import patch_app, app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-read-only-test"
-KEY = {"X-API-Key": "test-write-key"}
 WRONG = {"X-API-Key": "not-the-key"}
 BOOLEAN = '"avian influenza"[tiab] AND poultry[tiab]'
 TABLES = (("scenario_reviewer", "scenario_id"), ("scenario_settings", "scenario_id"),
           ("user_scenarios", "id"))
 
 
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         _ensure_reviewer_registry()
         for t, col in TABLES:
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
@@ -78,7 +61,9 @@ def scenario(db_conn):
 # ── Variables: a GET says where the generation stands, it never starts it ─────
 
 def test_reading_the_variables_starts_no_generation(scenario, monkeypatch):
-    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0: [{"id": 1}])
+    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0, **k: [{"id": 1}])
+    # The route asks "is there one?" with its own EXISTS now (WP-18, A6-24).
+    patch_app(monkeypatch, "_has_above_threshold_articles", lambda sid, thr=None: True)
     patch_app(monkeypatch, "scenario_can", lambda sid, cap, conn=None: True)
 
     def _never(*a, **k):
@@ -119,39 +104,40 @@ def test_the_queue_and_the_history_register_nobody(scenario):
         assert main._reviewer_index_lookup(conn, SID, "R-9001") == 1
 
 
-# ── GESICA aliases: the guards and the bounds of the twin ────────────────────
+# ── The clustering and the similarity graph: the guards and the bounds ───────
 
-def test_a_forced_recompute_through_the_clustering_alias_needs_the_key(scenario, monkeypatch):
-    patch_app(monkeypatch, "get_user_scenario_clustering",
-              lambda sid, force_refresh=False, lang=None: {"status": "cache", "forced": force_refresh})
+def test_a_forced_recompute_of_the_clustering_needs_the_key(scenario, monkeypatch):
+    from api import clustering as CL
+    monkeypatch.setattr(CL, "_load_viz_cache", lambda sid, col, ttl=None: {"status": "cache"})
+    monkeypatch.setattr(CL, "_run_clustering_background", lambda sid, lang=None: None)
     c = _client()
-    assert c.get(f"/gesica/scenarios/{SID}/clustering?force_refresh=true").status_code == 401
-    assert c.get(f"/gesica/scenarios/{SID}/clustering?force_refresh=true", headers=WRONG).status_code == 401
+    assert c.get(f"/user-scenarios/{SID}/clustering?force_refresh=true").status_code == 401
+    assert c.get(f"/user-scenarios/{SID}/clustering?force_refresh=true", headers=WRONG).status_code == 401
     # The plain read is not what the key guards, and the key opens the recompute.
-    assert c.get(f"/gesica/scenarios/{SID}/clustering").json()["forced"] is False
-    assert c.get(f"/gesica/scenarios/{SID}/clustering?force_refresh=true", headers=KEY).json()["forced"] is True
+    try:
+        assert c.get(f"/user-scenarios/{SID}/clustering").json()["status"] == "cache"
+        r = c.get(f"/user-scenarios/{SID}/clustering?force_refresh=true", headers=KEY)
+        assert r.status_code == 200 and r.json()["status"] == "running", r.text[:200]
+    finally:
+        CL._clustering_jobs.pop(SID, None)
 
 
-def test_the_knowledge_graph_alias_is_bounded_and_served_from_the_cache(scenario, monkeypatch):
+def test_the_knowledge_graph_is_bounded_and_served_from_the_cache(scenario, monkeypatch):
     c = _client()
     for bad in ("max_nodes=20000", "max_nodes=5", "min_similarity=2"):
-        assert c.get(f"/gesica/scenarios/{SID}/knowledge-graph?{bad}").status_code == 422, bad
+        assert c.get(f"/user-scenarios/{SID}/knowledge-graph?{bad}").status_code == 422, bad
+    # A cache of the current version, with the neighbours every k is served from: an older
+    # one is recomputed on purpose (api/knowledge_graph.py, `_kg_cache_usable`).
+    cached = {"version": main.KG_VERSION, "_knn": {}, "nodes": [], "edges": [], "served": "cache"}
     patch_app(monkeypatch, "_load_viz_cache",
-              lambda sid, col, ttl=None: {"nodes": [], "edges": [], "served": "cache"} if col == "kg" else None)
+              lambda sid, col, ttl=None: dict(cached) if col == "kg" else None)
 
     def _never(*a, **k):
-        raise AssertionError("the alias recomputed a cached graph")
+        raise AssertionError("the route recomputed a cached graph")
     patch_app(monkeypatch, "_compute_user_kg", _never)
-    r = c.get(f"/gesica/scenarios/{SID}/knowledge-graph")
+    r = c.get(f"/user-scenarios/{SID}/knowledge-graph")
     assert r.status_code == 200, r.text[:200]
     assert r.json()["served"] == "cache"
-
-
-def test_the_root_alias_passes_the_language_it_was_given(monkeypatch):
-    patch_app(monkeypatch, "get_scenario_detail", lambda sid, lang=None: {"id": sid, "lang": lang})
-    c = _client()
-    assert c.get(f"/gesica/scenarios/{SID}?lang=en").json()["lang"] == "en"
-    assert c.get(f"/gesica/scenarios/{SID}").json()["lang"] is None   # None, not a Query object
 
 
 # ── Model: the three routes that read the uploaded data ask the same key ─────
@@ -191,16 +177,16 @@ def test_a_visitor_reading_the_strategy_does_not_regenerate_it(scenario, monkeyp
 
 # ── Concept map: a refresh overwrites the cache, so it asks the key ──────────
 
-def test_refreshing_the_concept_map_needs_the_key_on_both_routes(monkeypatch):
+def test_refreshing_the_concept_map_needs_the_key(monkeypatch):
     patch_app(monkeypatch, "get_user_scenario_concept_graph_payload",
               lambda sid, refresh=False: {"kind": "concepts", "refresh": refresh})
     # The concept-graph path sits on the 30-per-minute "expensive" limit, shared by every
-    # test of the run (one client address): these eight calls must not spend the budget
+    # test of the run (one client address): these four calls must not spend the budget
     # of the next file, nor inherit an exhausted one.
     main.expensive_limiter.history.clear()
     try:
         c = _client()
-        for path in (f"/user-scenarios/{SID}/concept-graph", f"/gesica/scenarios/{SID}/concept-graph"):
+        for path in (f"/user-scenarios/{SID}/concept-graph",):
             assert c.get(f"{path}?refresh=true").status_code == 401, path
             assert c.get(f"{path}?refresh=true", headers=WRONG).status_code == 401, path
             assert c.get(path).json()["refresh"] is False

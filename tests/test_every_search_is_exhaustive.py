@@ -18,20 +18,17 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from conftest import patch_app, app_client as _client, WRITE_HEADERS as HDR
+from frontend_sources import search_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SID = "usr-depthscreen01"
-HDR = {"X-API-Key": "test-write-key"}
-
-
 @pytest.fixture()
 def scenario(db_conn):
     try:
-        main._ensure_user_scenarios_table()
         with main.engine.begin() as c:
             c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
             c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, article_count) "
@@ -41,11 +38,6 @@ def scenario(db_conn):
     yield SID
     with main.engine.begin() as c:
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_populate_endpoint_launches_an_exhaustive_search_whatever_it_is_sent(scenario, monkeypatch):
@@ -99,11 +91,14 @@ def test_no_mode_is_left_to_choose_or_to_read():
 
 
 def test_the_screen_offers_one_search_and_says_what_it_takes():
-    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+    app = search_page_source()
     for gone in ("exhaustiveSearch", 'name="search-depth"', "search.depthExhaustive", "search.depthStandard",
                  "standard_per_source", "exhaustive_per_source"):
         assert gone not in app, gone
     assert "populateUserScenario(sid, { includeLive, excludePreprints })" in app
+    # The databases are searched unless the user unticks them: a new search that read only the
+    # library, silently, was the default until 5 November 2026.
+    assert "const [includeLive, setIncludeLive] = useState(true);" in app
     assert "startUserScenarioPipeline(scenarioId)" in app
     # The caps and the time budget come from the server (`/search/limits`), not from a
     # 2,000 and a 20,000 written in the texts.

@@ -7,6 +7,8 @@
 // feature renders, for anyone. The server answers 404 where it has no admin key (the feature
 // does not exist there) and 401 for a key it refuses.
 
+import { currentLang } from "../i18n/LanguageProvider";
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
 export const ADMIN_KEY_STORAGE = "literev_admin_key";
@@ -81,7 +83,8 @@ export function isRateLimited(err: unknown): boolean {
 }
 
 async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers: Record<string, string> = { "X-Admin-Key": getAdminKey() };
+  // The interface's language too: the server's refusals come back in it (api/messages.py).
+  const headers: Record<string, string> = { "X-Admin-Key": getAdminKey(), "X-LiteRev-Lang": currentLang() };
   if (init.body) headers["Content-Type"] = "application/json";
   const resp = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
   if (resp.status === 401) throw new AdminKeyRefused();
@@ -256,8 +259,68 @@ export interface WorkerState {
   pico_in_flight?: number | null;
 }
 
+/** One run of a daily job, as the server records it (`scheduled_job_run`). */
+export interface ScheduledRunRow {
+  id: number;
+  job: string;
+  scenario_id: string;
+  triggered_by: string;
+  state: string;
+  started_at: string | null;
+  finished_at: string | null;
+  new_papers: number | null;
+  error: string | null;
+}
+
+/** The jobs the API runs once a day by itself (api/scheduled_jobs.py). */
+export interface ScheduledOverview {
+  enabled: boolean;
+  timezone: string;
+  day: string;
+  jobs: Array<{
+    job: string;
+    at: string | null;
+    enabled: boolean;
+    /** Today's runs, counted by state. */
+    today: Record<string, number>;
+    new_papers_today: number;
+    last_run: ScheduledRunRow | null;
+    next_run_at: string | null;
+  }>;
+  failures: ScheduledRunRow[];
+  error?: string;
+}
+
+/** "3 done · 1 failed", from the counts of today's runs by state. */
+export function scheduledSummary(today: Record<string, number> | null | undefined,
+                                 stateLabel: (state: string) => string): string {
+  return Object.entries(today ?? {})
+    .filter(([, n]) => n > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([state, n]) => `${n} ${stateLabel(state)}`)
+    .join(" · ");
+}
+
+/** An external source the background worker watches (CORE, and the AI providers' credit): its
+ *  state, since when, its own words. */
+export interface WatchedSource {
+  source: string;
+  state: "up" | "limited" | "down" | "no_key" | "no_credit";
+  since: string | null;
+  checked_at: string | null;
+  last_ok_at: string | null;
+  last_http: number | null;
+  last_said: string | null;
+  last_ms: number | null;
+  alerted_at: string | null;
+}
+
 export interface MonitorPayload {
   generated_at: string;
+  /** Absent from a server before 30 November 2026. */
+  sources?: WatchedSource[];
+  /** Absent from a server before delivery 1. */
+  scheduled?: ScheduledOverview;
   spend: MonitorSpend;
   pauses: MonitorPauses;
   processes: {
@@ -338,6 +401,57 @@ export const putAdminLimits = (changes: Record<string, SettingValue>) =>
   adminFetch<LimitsPayload>("/admin/limits", { method: "PUT", body: JSON.stringify(changes) });
 export const resetAdminLimit = (name: string) =>
   adminFetch<LimitsPayload>(`/admin/limits/${encodeURIComponent(name)}`, { method: "DELETE" });
+
+/** A user and its key's first characters: never the key, never its hash (api/admin.py). */
+export interface ApiUser {
+  id: string;
+  name: string;
+  email: string | null;
+  key_prefix: string;
+  /** A key that can only read (the public demo tour's): every other request is refused 403. */
+  read_only?: boolean;
+  /** The parts of the interface this key tries before everyone (lib/preview.ts). */
+  previews?: string[];
+  created_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  scenarios: number;
+  /** A key made by accepting an invitation to a review (api/members.py): it works inside the
+   *  reviews it was invited to. */
+  guest?: boolean;
+  /** Who invited it, for a key made by an invitation. */
+  invited_by_name?: string | null;
+  /** The reviews it was invited to. */
+  member_of?: number;
+}
+
+export interface ScenarioOwnerRow {
+  id: string;
+  name: string;
+  /** null: the master key alone sees it. */
+  owner_user_id: string | null;
+  created_at: string | null;
+}
+
+export const fetchApiUsers = () => adminFetch<{ users: ApiUser[]; known_previews?: string[] }>("/admin/users");
+/** Switches the previews of a user's key: the list given replaces the one it had. */
+export const setApiUserPreviews = (id: string, previews: string[]) =>
+  adminFetch<{ user: ApiUser }>(`/admin/users/${encodeURIComponent(id)}/previews`, {
+    method: "PUT", body: JSON.stringify({ previews }),
+  });
+/** The key comes back in this answer only: the server keeps its hash. */
+export const createApiUser = (name: string, email: string, readOnly = false) =>
+  adminFetch<{ user: ApiUser; key: string }>("/admin/users", {
+    method: "POST", body: JSON.stringify({ name, email, read_only: readOnly }),
+  });
+export const revokeApiUser = (id: string) =>
+  adminFetch<{ user: ApiUser }>(`/admin/users/${encodeURIComponent(id)}/revoke`, { method: "POST" });
+export const fetchScenarioOwners = () => adminFetch<{ scenarios: ScenarioOwnerRow[] }>("/admin/scenario-owners");
+export const setScenarioOwner = (scenarioId: string, userId: string | null) =>
+  adminFetch<{ scenario_id: string; owner_user_id: string | null }>(
+    `/admin/scenario-owners/${encodeURIComponent(scenarioId)}`,
+    { method: "PUT", body: JSON.stringify({ user_id: userId }) },
+  );
 
 /** The per-setting errors of a refused change (422 `detail.errors`), or null. */
 export function limitErrors(err: unknown): Record<string, string> | null {
@@ -640,11 +754,12 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     return withSentence(withPrices, relaunches);
   }
   if (s.name === "LLM_REASONING_EFFORT" && ctx?.provider?.current === "anthropic") {
-    // Claude answers the chat roles at each role's own effort: the change waits for OpenAI.
+    // Claude answers the chat roles, and since 30 October 2026 the panel's effort is theirs too
+    // (claude_provider._effort): say what it does to them, and that their thinking is billed.
     const generic = t("admin.limits.confirmGeneric")
       .replace("{name}", label).replace("{old}", oldText).replace("{new}", newText)
       .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
-    return `${generic} ${t("admin.limits.confirmEffortOpenAiOnly")}`;
+    return `${generic} ${t("admin.limits.confirmEffortClaude")}`;
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next

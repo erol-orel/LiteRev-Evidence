@@ -1,0 +1,300 @@
+// The review page as the poster's seven steps (delivery 2, 11 November 2026), shown to the keys
+// that try the preview `review_steps` (lib/preview.ts) instead of the nine tabs; every other key
+// keeps the tabs. The steps are the navigation: a left rail, in the order a review is done,
+// with three tools reachable at every step. Each step opens the screens the tabs had, and says
+// where it stands (lib/stepStates.ts): done, out of date, n of N, or to do, with the one next
+// step marked. Records are only read in step 2; their decisions are taken in step 3
+// (lib/screeningMode.ts).
+//
+//   1 Question and search  the strategy and what each database receives  (was: Strategy)
+//   2 Records              the ranked list and its threshold              (Corpus & Review, Corpus)
+//   3 Screening            title and abstract decisions, double-blind and full text, the PRISMA flow
+//                                                                         (Corpus & Review)
+//   4 Extraction           codebook and observations, PICO table, register, automatic extraction
+//                                                                         (PICO & Evidence, LLM Enrichment)
+//   5 Synthesis            the evidence, the meta-analyses, the brief     (PICO & Evidence)
+//   6 Parameters           the epidemiological parameters, pooled         (PICO & Evidence)
+//   7 Living updates       what is new, the schedule, the alerts          (Alerts)
+//   tools                  Ask the corpus, Map the field, Situation reports, and Forecast for a
+//                          predictive scenario (Variables & Model), until it has its own workspace.
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Circle, ClipboardList, HelpCircle, ListChecks, ListTree, RefreshCw, Shield, Table2, Users, Zap } from "lucide-react";
+import { ErrorBoundary } from "../../ErrorBoundary";
+import { ExtractionSection } from "../../ExtractionSection";
+import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
+import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
+import {
+  fetchScenarioOutputs, getLivingReviewStatus, type LivingReviewStatus, type ScenarioDetail, type ScenarioOutput,
+} from "../../../lib/api";
+import { DATE_TIME, formatDate } from "../../../lib/formatDate";
+import { useScenarioCounts } from "../../../lib/scenarioCounts";
+import { ScreeningModeContext, type ScreeningModeValue } from "../../../lib/screeningMode";
+import { nextPlace, placeStates, type PlaceState } from "../../../lib/stepStates";
+import { LoadingSpinner, SubTabs } from "../shared";
+import { AlertsSection } from "../AlertsSection";
+import { EnrichmentSection } from "../EnrichmentSection";
+import { QueriesSection } from "../QueriesSection";
+import { RagSection } from "../RagSection";
+import { SituationReportsSection } from "../SituationReportsSection";
+import { CorpusSection } from "../review/CorpusSection";
+import { ReviewTab } from "../review/ReviewTab";
+import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
+import { EvidencesSection } from "../evidence/EvidencesSection";
+import { PicoSection } from "../evidence/PicoSection";
+import { VizTab } from "../viz/VizTab";
+import { STEPS, toolsFor, type PlaceKey } from "./places";
+
+const VariablesModelTab = lazy(() =>
+  import("../model/VariablesModelTab").then((m) => ({ default: m.VariablesModelTab })));
+
+// The places that cost seconds of server time to read stay mounted once opened, hidden while
+// another one is shown, as the heavy tabs do (WP-26): the corpus list and the maps.
+const KEPT_ALIVE: ReadonlySet<PlaceKey> = new Set<PlaceKey>(["records", "map"]);
+
+// Step 3 decides: the same list as step 2, with the decision of each record, the import of
+// decisions made elsewhere and the bulk exclusions; then double-blind screening and the full
+// text; then the PRISMA flow that counts it all.
+const DECIDING: ScreeningModeValue = { mode: "screening" };
+
+function ScreeningStep({ scenarioId }: { scenarioId: string }) {
+  const { t } = useI18n();
+  const page = useScenarioCounts();
+  const [sub, setSub] = useState<"decide" | "screening" | "prisma">("decide");
+  return (
+    <div className="space-y-4">
+      <SubTabs label={t("scenarioDetail.steps.screening")} current={sub} onSelect={setSub} items={[
+        { key: "decide", label: t("scenarioDetail.steps.titleAbstract"), icon: <ListChecks size={12} /> },
+        { key: "screening", label: t("scenarioDetail.steps.doubleBlind"), icon: <Users size={12} /> },
+        { key: "prisma", label: t("scenarioDetail.steps.prismaFlow"), icon: <Shield size={12} /> },
+      ]} />
+      {sub === "decide" ? (
+        <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
+          <ScreeningModeContext.Provider value={DECIDING}>
+            <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
+          </ScreeningModeContext.Provider>
+        </ErrorBoundary>
+      ) : (
+        <ReviewTab scenarioId={scenarioId} only={sub} />
+      )}
+    </div>
+  );
+}
+
+function ExtractionStep({ scenarioId }: { scenarioId: string }) {
+  const { t } = useI18n();
+  const [sub, setSub] = useState<"extraction" | "pico" | "register" | "automatic">("extraction");
+  return (
+    <div className="space-y-4">
+      <SubTabs label={t("scenarioDetail.steps.extraction")} current={sub} onSelect={setSub} items={[
+        { key: "extraction", label: t("scenarioDetail.evidenceTab.subExtraction"), icon: <ClipboardList size={12} /> },
+        { key: "pico", label: t("scenarioDetail.evidenceTab.subPicoTable"), icon: <Table2 size={12} /> },
+        { key: "register", label: t("scenarioDetail.evidenceTab.subRegister"), icon: <ListTree size={12} /> },
+        // The paid extraction runs inside the step that needs it, not in a tab of its own.
+        { key: "automatic", label: t("scenarioDetail.steps.automaticExtraction"), icon: <Zap size={12} /> },
+      ]} />
+      <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
+        {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} />}
+        {sub === "pico" && <PicoSection scenarioId={scenarioId} />}
+        {sub === "register" && <VariablesOfInterestPanel key={scenarioId} scenarioId={scenarioId} />}
+        {sub === "automatic" && <EnrichmentSection scenarioId={scenarioId} />}
+      </ErrorBoundary>
+    </div>
+  );
+}
+
+function PlaceContent({ place, scenarioId, detail, openModel, reading }: {
+  place: PlaceKey; scenarioId: string; detail: ScenarioDetail; openModel: boolean;
+  /** Step 2's mode: the list without its decisions, and a way to step 3. */
+  reading: ScreeningModeValue;
+}) {
+  switch (place) {
+    case "search": return <QueriesSection detail={detail} scenarioId={scenarioId} />;
+    case "records": return (
+      <ScreeningModeContext.Provider value={reading}>
+        <ReviewTab scenarioId={scenarioId} only="corpus" />
+      </ScreeningModeContext.Provider>
+    );
+    case "screening": return <ScreeningStep scenarioId={scenarioId} />;
+    case "extraction": return <ExtractionStep scenarioId={scenarioId} />;
+    case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
+    case "parameters": return <EpidemicParametersPanel scenarioId={scenarioId} />;
+    case "updates": return <AlertsSection scenarioId={scenarioId} />;
+    case "ask": return <RagSection scenarioId={scenarioId} detail={detail} />;
+    case "map": return <VizTab scenarioId={scenarioId} />;
+    case "reports": return <SituationReportsSection scenarioId={scenarioId} />;
+    case "forecast": return (
+      <Suspense fallback={<LoadingSpinner />}>
+        <VariablesModelTab detail={detail} scenarioId={scenarioId} initialSub={openModel ? "monitor" : undefined} />
+      </Suspense>
+    );
+  }
+}
+
+/** Where a step stands, beside its name in the rail: a mark, its words for a screen reader and
+ *  as a tooltip, and for a step under way the share done. */
+function StateMark({ st }: { st: PlaceState }) {
+  const { t, lang } = useI18n();
+  const said = st.words
+    ? Object.entries(st.words.vars ?? {}).reduce(
+        (text, [k, v]) => text.replace(`{${k}}`, k === "when" ? formatDate(v, lang, DATE_TIME) : v),
+        t(`scenarioDetail.steps.state.${st.words.key}`)).replace(/\s*:\s*$/, "")
+    : null;
+  const words = said ?? (st.state === "partial"
+    ? t("scenarioDetail.steps.state.partial")
+        .replace("{n}", (st.n ?? 0).toLocaleString()).replace("{of}", (st.of ?? 0).toLocaleString())
+    : t(`scenarioDetail.steps.state.${st.state}`));
+  const pct = st.state === "partial" && st.of ? Math.floor((100 * (st.n ?? 0)) / st.of) : null;
+  const tone = st.state === "done" ? "text-emerald-300"
+    : st.state === "stale" || st.state === "partial" ? "text-amber-300" : "text-muted";
+  return (
+    <span className={`inline-flex items-center gap-0.5 text-[10px] font-normal ${tone}`} title={words}
+      data-state={st.state}>
+      <span aria-hidden className="inline-flex items-center gap-0.5">
+        {st.state === "done" && <Check size={12} />}
+        {st.state === "stale" && <RefreshCw size={11} />}
+        {st.state === "partial" && <>{pct}%</>}
+        {st.state === "todo" && <Circle size={10} />}
+        {st.state === "unknown" && <HelpCircle size={11} />}
+      </span>
+      <span className="sr-only">{words}</span>
+    </span>
+  );
+}
+
+/** The rail and the place open in it. The page holds which place is open (`place`), so that a
+ *  request from elsewhere (the concept map's "filter the corpus", the readiness strip) opens
+ *  the right one; `generation` changes when the page reloads everything, which mounts the
+ *  places again. */
+export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, openModel = false }: {
+  scenarioId: string;
+  detail: ScenarioDetail;
+  place: PlaceKey;
+  onPlace: (place: PlaceKey) => void;
+  generation: string;
+  openModel?: boolean;
+}) {
+  const { t } = useI18n();
+  const tools = toolsFor(detail.capabilities ?? null);
+  const offered = new Set<PlaceKey>([...STEPS.map((s) => s.key), ...tools.map((x) => x.key)]);
+  // A place this scenario no longer offers (made a review while on Forecast): back to the records.
+  useEffect(() => {
+    if (!offered.has(place)) onPlace("records");
+  });
+
+  const [kept, setKept] = useState<{ for: string; keys: ReadonlySet<PlaceKey> }>(
+    () => ({ for: "", keys: new Set<PlaceKey>() }));
+  useEffect(() => {
+    if (!KEPT_ALIVE.has(place)) return;
+    setKept((prev) => {
+      const keys = prev.for === generation ? prev.keys : new Set<PlaceKey>();
+      if (prev.for === generation && keys.has(place)) return prev;
+      return { for: generation, keys: new Set(keys).add(place) };
+    });
+  }, [place, generation]);
+  const keptNow = kept.for === generation ? kept.keys : new Set<PlaceKey>();
+
+  // Step 2 reads the records; its note sends to step 3, where they are decided.
+  const reading = useMemo<ScreeningModeValue>(
+    () => ({ mode: "records", goToScreening: () => onPlace("screening") }), [onPlace]);
+
+  // Where each step stands: the scenario's outputs (two SQL queries, no model call), read when
+  // the scenario or its generation changes and again on a change of place at most every 20 s,
+  // and the counts the page polls already.
+  const { counts } = useScenarioCounts();
+  const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[] } | null>(null);
+  const [watch, setWatch] = useState<{ for: string; status: LivingReviewStatus } | null>(null);
+  const read = useRef<{ for: string; at: number }>({ for: "", at: 0 });
+  useEffect(() => {
+    const key = `${scenarioId}:${generation}`;
+    if (read.current.for === key && Date.now() - read.current.at < 20_000) return;
+    read.current = { for: key, at: Date.now() };
+    fetchScenarioOutputs(scenarioId, currentLang())
+      .then((d) => { if (read.current.for === key) setOutputs({ for: scenarioId, list: d.outputs ?? [] }); })
+      .catch(() => {});
+    getLivingReviewStatus(scenarioId)
+      .then((st) => { if (read.current.for === key) setWatch({ for: scenarioId, status: st }); })
+      .catch(() => {});
+  }, [scenarioId, generation, place]);
+  const states = useMemo(
+    () => placeStates(outputs?.for === scenarioId ? outputs.list : null, counts?.counts,
+                      watch?.for === scenarioId ? watch.status : null),
+    [outputs, scenarioId, counts, watch]);
+  const next = nextPlace(states);
+
+  const railButton = (key: PlaceKey, icon: React.ReactNode, label: string, hint: string | null, n: number | null) => {
+    const active = key === place;
+    return (
+      <button type="button" onClick={() => onPlace(key)} aria-current={active ? "step" : undefined}
+        title={hint ?? undefined} data-place={key}
+        className={`flex w-full min-w-max items-start gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition md:min-w-0 ${
+          active ? "bg-pill text-onpill font-semibold" : "text-white/70 hover:bg-white/8 hover:text-white"
+        }`}>
+        {n !== null ? (
+          <span aria-hidden className={`mt-px flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[10px] ${
+            active ? "border-current" : "border-white/25 text-white/60"}`}>{n}</span>
+        ) : (
+          <span aria-hidden className="mt-px shrink-0">{icon}</span>
+        )}
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5">
+            <span>{label}</span>
+            {key === next && (
+              <span className="rounded-full border border-gold-500/40 px-1.5 text-[9px] font-normal uppercase tracking-wide text-gold-300"
+                data-testid="next-step">
+                {t("scenarioDetail.steps.next")}
+              </span>
+            )}
+            {states[key] && <span className="ml-auto pl-1"><StateMark st={states[key]} /></span>}
+          </span>
+          {hint && <span className={`hidden text-[10px] font-normal leading-4 md:block ${
+            active ? "opacity-80" : "text-muted"}`}>{hint}</span>}
+        </span>
+      </button>
+    );
+  };
+
+  const places: PlaceKey[] = [...STEPS.map((s) => s.key), ...tools.map((x) => x.key)];
+  return (
+    <div className="flex flex-col gap-4 md:flex-row md:items-start" data-testid="review-steps">
+      <nav aria-label={t("scenarioDetail.steps.railLabel")}
+        className="md:sticky md:top-4 md:w-60 md:shrink-0">
+        <ol className="flex gap-1 overflow-x-auto pb-1 md:flex-col md:overflow-visible md:pb-0">
+          {STEPS.map((s, i) => (
+            <li key={s.key}>
+              {railButton(s.key, s.icon, t(`scenarioDetail.steps.${s.key}`), t(`scenarioDetail.steps.${s.key}Hint`), i + 1)}
+            </li>
+          ))}
+        </ol>
+        <p className="mb-1 mt-3 px-2.5 text-[10px] uppercase tracking-wide text-muted">
+          {t("scenarioDetail.steps.toolsLabel")}
+        </p>
+        <ul className="flex gap-1 overflow-x-auto pb-1 md:flex-col md:overflow-visible md:pb-0">
+          {tools.map((x) => (
+            <li key={x.key}>
+              {railButton(x.key, x.icon, t(`scenarioDetail.steps.${x.key}`),
+                x.key === "forecast" ? t("scenarioDetail.steps.forecastHint") : null, null)}
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <div className="min-w-0 flex-1 space-y-4">
+        <React.Fragment key={generation}>
+          {places.map((key) => {
+            const open = key === place;
+            if (!open && !keptNow.has(key)) return null;
+            return (
+              <div key={key} hidden={!open} className={open ? "contents" : undefined} data-section={key}>
+                <HoldLanguage hold={!open}>
+                  <ErrorBoundary resetKey={`${generation}:${open}`} label="scenarioDetail.page.errorBoundaryLabel">
+                    <PlaceContent place={key} scenarioId={scenarioId} detail={detail} openModel={openModel}
+                      reading={reading} />
+                  </ErrorBoundary>
+                </HoldLanguage>
+              </div>
+            );
+          })}
+        </React.Fragment>
+      </div>
+    </div>
+  );
+}

@@ -2,9 +2,10 @@ import React from "react";
 import { AlertTriangle, Loader2, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  applyScenarioSubset, downloadScenarioSubset, fetchScenarioSubsetState, hasApiKey,
+  errorText, applyScenarioSubset, downloadScenarioSubset, fetchScenarioSubsetState,
   previewScenarioSubset, undoScenarioSubset,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type { SubsetCondition, SubsetPlan, SubsetState } from "../lib/api";
 import { ExportButton } from "./ExportButton";
 
@@ -36,7 +37,8 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
   const [busy, setBusy] = React.useState(false);
   const [note, setNote] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
-  const keyed = hasApiKey();
+  // Narrowing the corpus writes on this scenario: never offered to a read-only key.
+  const keyed = useCanWrite();
 
   // Les conditions COMPLÈTES : une variable sans valeur ni borne ne se prévisualise pas.
   const ready = React.useMemo(
@@ -71,7 +73,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
       loadState();
       onApplied();
     } catch (e) {
-      setNote((e as Error).message);
+      setNote(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -86,7 +88,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
       loadState();
       onApplied();
     } catch (e) {
-      setNote((e as Error).message);
+      setNote(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -107,7 +109,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
                 <span className="font-mono text-[10px] text-white/50">{c.variable}</span>
                 {c.values?.length ? c.values.join(", ") : `${c.min ?? ""}..${c.max ?? ""}`}
                 <button onClick={() => onRemove(c.variable)} aria-label={T("remove")}
-                  className="text-white/40 hover:text-rose-300"><X size={10} /></button>
+                  className="text-muted hover:text-rose-300"><X size={10} /></button>
               </span>
             ))}
           </div>
@@ -115,7 +117,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
             {conditions.length > 1 && (
               <span className="inline-flex items-center gap-1">
                 {(["all", "any"] as const).map((m) => (
-                  <button key={m} onClick={() => onCombine(m)}
+                  <button key={m} onClick={() => onCombine(m)} aria-pressed={combine === m}
                     className={`rounded px-1.5 py-px ${combine === m
                       ? "bg-pill text-onpill font-semibold" : "text-white/50 hover:text-white"}`}>
                     {T(m)}
@@ -126,7 +128,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input type="checkbox" checked={dropUnjudged}
                 onChange={(e) => setDropUnjudged(e.target.checked)}
-                className="h-3 w-3 accent-[rgb(var(--brand-500))]" />
+                className="h-3 w-3 accent-brand-500" />
               {T("dropUnjudged")}
             </label>
           </div>
@@ -162,7 +164,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
         {plan && plan.exclude > 0 && (
           <button onClick={apply} disabled={busy || !keyed}
             title={keyed ? undefined : T("needsKey")}
-            className="rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-semibold text-onsolid disabled:opacity-40">
+            className="rounded-lg bg-brand-500 px-2.5 py-1 text-[11px] font-semibold text-onsolid disabled:opacity-40">
             {busy ? <Loader2 size={11} className="inline animate-spin mr-1" /> : null}
             {T("apply").replace("{n}", plan.exclude.toLocaleString())}
           </button>
@@ -177,16 +179,16 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
 
       {inForce && (
         <div className="space-y-0.5 border-t border-white/5 pt-1.5">
-          <p className="text-[10px] text-white/45">{T("inForce").replace("{n}", String(inForce.excluded_by_scope))}</p>
+          <p className="text-[10px] text-muted">{T("inForce").replace("{n}", String(inForce.excluded_by_scope))}</p>
           {inForce.steps.slice(0, 4).map((s) => (
-            <p key={s.reason} className="truncate font-mono text-[9.5px] text-white/35" title={s.reason}>
+            <p key={s.reason} className="truncate font-mono text-[9.5px] text-faint" title={s.reason}>
               {s.articles} &middot; {s.reason}
             </p>
           ))}
         </div>
       )}
 
-      <p className="text-[10px] leading-4 text-white/40">{T("caveat")}</p>
+      <p className="text-[10px] leading-4 text-muted">{T("caveat")}</p>
       {note && <p className="text-[10.5px] text-gold-300/90">{note}</p>}
     </div>
   );

@@ -18,7 +18,7 @@ export function QueryProposal({ entered, proposed, reason, onAccept, onKeep }: {
   const span = changedSpan(entered, proposed);
   const box = "mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-white/10 bg-forest-950/60 p-2 font-mono text-[11px] leading-relaxed";
   return (
-    <section role="region" aria-label={T("title")}
+    <section aria-label={T("title")}
       className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-100">
       <p className="flex items-center gap-1.5 font-semibold text-amber-200">
         <AlertTriangle size={13} className="shrink-0" />

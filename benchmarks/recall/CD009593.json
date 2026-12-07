@@ -1,0 +1,532 @@
+{
+ "id": "CD009593",
+ "title": "Xpert® MTB/RIF assay for pulmonary tuberculosis and rifampicin resistance in adults",
+ "kind": "DTA",
+ "objective": "Primary objectives Since Xpert MTB/RIF can detect both TB and rifampicin resistance, we had two review questions with the following primary objectives: Xpert MTB/RIF for TB detection To determine summary estimates of the diagnostic accuracy of Xpert MTB/RIF for the diagnosis of pulmonary TB in adults Xpert MTB/RIF for rifampicin resistance detection To determine summary estimates of the diagnostic accuracy of Xpert MTB/RIF for detection of rifampicin resistance in adults Secondary objectives Our secondary objective was to investigate heterogeneity in Xpert MTB/RIF sensitivity and specificity in relation to covariates. For TB detection, the covariates of interest were smear status; HIV status; condition of the specimens (fresh versus frozen); preparation of the specimens (unprocessed versus processed); country income status; proportion of TB cases in the study; and type of setting for running Xpert MTB/RIF (clinical or laboratory). For rifampicin resistance detection, the covariates of interest were Xpert MTB/RIF assay version and proportion of rifampicin resistant samples in the study (prevalence of rifampicin resistance in the study population).",
+ "eligibility": "We included primary studies that assessed the diagnostic accuracy of Xpert MTB/RIF for both pulmonary TB and rifampicin resistance, or pulmonary TB alone. Diagnostic accuracy studies are typically cross-sectional in design. However, we also searched for randomized controlled trials (RCTs) and cohort studies. We only included studies that reported data comparing Xpert MTB/RIF to an acceptable reference standard from which we could extract true positive (TP), true negative (TN), false positive (FP), and false negative (FN) values. Xpert MTB/RIF could be assessed alone or together with other tests. We excluded studies with a case-control design because these types of studies are prone to bias, in particular, studies enrolling patients with severe disease and healthy participants without disease. We also excluded studies reported only in abstracts.",
+ "reference_query": "(tuberculosis or TB).tw\nlimit 1 to yr=\"2007 -Current\"\nMycobacterium tuberculosis/\nlimit 2 to yr=\"2007 -Current\"\nTuberculosis, Multidrug-Resistant/ or Tuberculosis/ or Tuberculosis, Pulmonary/\nlimit 3 to yr=\"2007 -Current\"\n1 or 2 or 3\n(Xpert or GeneXpert or cepheid or( near* patient)). tw.\nlimit 4 to yr=\"2007 -Current\"\n4 and 5",
+ "reference_query_syntax": "ovid",
+ "search_window": {
+  "start": "2007-01-01",
+  "end": null,
+  "field": "yr"
+ },
+ "candidates": 14907,
+ "included": [
+  {
+   "pmid": "21653771",
+   "doi": "10.1128/jcm.00138-11",
+   "title": "Suitability of Xpert MTB/RIF and genotype MTBDRplus for patient selection for a tuberculosis clinical trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "22972826",
+   "doi": "10.1128/jcm.01958-12",
+   "title": "The diagnostic performance of the GenoType MTBDRplus version 2 line probe assay is equivalent to that of the Xpert MTB/RIF assay.",
+   "year": 2012
+  },
+  {
+   "pmid": "22970271",
+   "doi": "10.1371/journal.pone.0044626",
+   "title": "A diagnostic accuracy study of Xpert®MTB/RIF in HIV-positive patients with high clinical suspicion of pulmonary tuberculosis in Lima, Peru.",
+   "year": 2012
+  },
+  {
+   "pmid": "22863872",
+   "doi": "10.5588/ijtld.12.0156",
+   "title": "Rapid molecular detection of pulmonary tuberculosis in HIV-infected patients in Santiago, Chile.",
+   "year": 2012
+  },
+  {
+   "pmid": "22819240",
+   "doi": "10.1016/j.diagmicrobio.2012.06.013",
+   "title": "An evaluation of the Xpert MTB/RIF assay and detection of false-positive rifampicin resistance in Mycobacterium tuberculosis.",
+   "year": 2012
+  },
+  {
+   "pmid": "21943862",
+   "doi": "10.5588/ijtld.11.0394",
+   "title": "GeneXpert® MTB/RIF for rapid detection of Mycobacterium tuberculosis in pulmonary and extra-pulmonary samples.",
+   "year": 2011
+  },
+  {
+   "pmid": "21865419",
+   "doi": "10.1128/jcm.00211-11",
+   "title": "Comparison of two nucleic acid amplification assays, the Xpert MTB/RIF assay and the amplified Mycobacterium Tuberculosis Direct assay, for detection of Mycobacterium tuberculosis in respiratory and nonrespiratory specimens.",
+   "year": 2011
+  },
+  {
+   "pmid": "21849695",
+   "doi": "10.1128/jcm.05212-11",
+   "title": "Performance of Xpert MTB/RIF RUO assay and IS6110 real-time PCR for Mycobacterium tuberculosis detection in clinical samples.",
+   "year": 2011
+  },
+  {
+   "pmid": "21818180",
+   "doi": "10.1371/journal.pmed.1001067",
+   "title": "Screening for HIV-associated tuberculosis and rifampicin resistance before antiretroviral therapy using the Xpert MTB/RIF assay: a prospective study.",
+   "year": 2011
+  },
+  {
+   "pmid": "21814495",
+   "doi": "10.1371/journal.pmed.1001061",
+   "title": "Comparison of Xpert MTB/RIF with other nucleic acid technologies for diagnosing pulmonary tuberculosis in a high HIV prevalence setting: a prospective study.",
+   "year": 2011
+  },
+  {
+   "pmid": "21682978",
+   "doi": "10.5588/ijtld.10.0574",
+   "title": "Xpert MTB/RIF®, a novel automated polymerase chain reaction-based tool for the diagnosis of tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21677069",
+   "doi": "10.1128/jcm.00718-11",
+   "title": "Cepheid GeneXpert MTB/RIF assay for Mycobacterium tuberculosis detection and rifampin resistance identification in patients with substantial clinical indications of tuberculosis and smear-negative microscopy results.",
+   "year": 2011
+  },
+  {
+   "pmid": "21507477",
+   "doi": "10.1016/s0140-6736(11)60438-8",
+   "title": "Feasibility, diagnostic accuracy, and effectiveness of decentralised use of the Xpert MTB/RIF test for diagnosis of tuberculosis and multidrug resistance: a multicentre implementation study.",
+   "year": 2011
+  },
+  {
+   "pmid": "21493734",
+   "doi": "10.1164/rccm.201101-0056oc",
+   "title": "Evaluation of the Xpert MTB/RIF assay for the diagnosis of pulmonary tuberculosis in a high HIV prevalence setting.",
+   "year": 2011
+  },
+  {
+   "pmid": "21396219",
+   "doi": "10.5588/ijtld.10.0497",
+   "title": "Rapid and efficient detection of Mycobacterium tuberculosis in respiratory and non-respiratory samples.",
+   "year": 2011
+  },
+  {
+   "pmid": "21341158",
+   "doi": null,
+   "title": "[Evaluation of Xpert MTB/RIF results for the detection of Mycobacterium tuberculosis in clinical samples].",
+   "year": 2011
+  },
+  {
+   "pmid": "21289151",
+   "doi": "10.1128/jcm.02214-10",
+   "title": "Evaluation of the Cepheid Xpert MTB/RIF assay for direct detection of Mycobacterium tuberculosis complex in respiratory specimens.",
+   "year": 2011
+  },
+  {
+   "pmid": "21191053",
+   "doi": "10.1128/jcm.01831-10",
+   "title": "Rapid detection of Mycobacterium tuberculosis complex and rifampin resistance in smear-negative clinical samples by use of an integrated real-time PCR method.",
+   "year": 2011
+  },
+  {
+   "pmid": "20825313",
+   "doi": "10.1056/nejmoa0907847",
+   "title": "Rapid molecular detection of tuberculosis and rifampin resistance.",
+   "year": 2010
+  },
+  {
+   "pmid": "19864480",
+   "doi": "10.1128/jcm.01463-09",
+   "title": "Rapid detection of Mycobacterium tuberculosis and rifampin resistance by use of on-demand, near-patient technology.",
+   "year": 2010
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "23343418",
+   "doi": "10.1186/1471-2334-13-31",
+   "title": "Evaluation of Xpert MTB/RIF and MODS assay for the diagnosis of pediatric tuberculosis.",
+   "year": 2013
+  },
+  {
+   "pmid": "22531759",
+   "doi": "10.1097/qai.0b013e318258c6af",
+   "title": "High diagnostic yield of tuberculosis from screening urine samples from HIV-infected patients with advanced immunodeficiency using the Xpert MTB/RIF assay.",
+   "year": 2012
+  },
+  {
+   "pmid": "21653771",
+   "doi": "10.1128/jcm.00138-11",
+   "title": "Suitability of Xpert MTB/RIF and genotype MTBDRplus for patient selection for a tuberculosis clinical trial.",
+   "year": 2011
+  },
+  {
+   "pmid": "23188101",
+   "doi": "10.1097/inf.0b013e318266c21c",
+   "title": "Rapid diagnosis of pediatric intrathoracic tuberculosis from stool samples using the Xpert MTB/RIF Assay: a pilot study.",
+   "year": 2012
+  },
+  {
+   "pmid": "23139799",
+   "doi": "10.1371/journal.pone.0048599",
+   "title": "Impact of Xpert MTB/RIF testing on tuberculosis management and outcomes in hospitalized patients in Uganda.",
+   "year": 2012
+  },
+  {
+   "pmid": "23044453",
+   "doi": "10.5588/ijtld.12.0404",
+   "title": "Xpert® MTB/RIF diagnosed disseminated smear-negative MDR-TB in a sub-district hospital in India.",
+   "year": 2012
+  },
+  {
+   "pmid": "23034211",
+   "doi": "10.7196/samj.5851",
+   "title": "Implementation of Xpert MTB/RIF for routine point-of-care diagnosis of tuberculosis at the primary care level.",
+   "year": 2012
+  },
+  {
+   "pmid": "22981162",
+   "doi": "10.5588/ijtld.11.0602",
+   "title": "The Xpert® MTB/RIF assay evaluation in South Korea, a country with an intermediate tuberculosis burden.",
+   "year": 2012
+  },
+  {
+   "pmid": "22972826",
+   "doi": "10.1128/jcm.01958-12",
+   "title": "The diagnostic performance of the GenoType MTBDRplus version 2 line probe assay is equivalent to that of the Xpert MTB/RIF assay.",
+   "year": 2012
+  },
+  {
+   "pmid": "22970271",
+   "doi": "10.1371/journal.pone.0044626",
+   "title": "A diagnostic accuracy study of Xpert®MTB/RIF in HIV-positive patients with high clinical suspicion of pulmonary tuberculosis in Lima, Peru.",
+   "year": 2012
+  },
+  {
+   "pmid": "22964006",
+   "doi": "10.5588/ijtld.12.0127",
+   "title": "Performance of the Xpert® MTB/RIF assay in an active case-finding strategy: a pilot study from Tanzania.",
+   "year": 2012
+  },
+  {
+   "pmid": "22905254",
+   "doi": "10.1371/journal.pone.0043307",
+   "title": "Performance characteristics of the Cepheid Xpert MTB/RIF test in a tuberculosis prevalence survey.",
+   "year": 2012
+  },
+  {
+   "pmid": "22863872",
+   "doi": "10.5588/ijtld.12.0156",
+   "title": "Rapid molecular detection of pulmonary tuberculosis in HIV-infected patients in Santiago, Chile.",
+   "year": 2012
+  },
+  {
+   "pmid": "22855746",
+   "doi": "10.4269/ajtmh.2012.12-0107",
+   "title": "Rapid implementation of new TB diagnostic tests: is it too soon for a global roll-out of Xpert MTB/RIF?",
+   "year": 2012
+  },
+  {
+   "pmid": "22819240",
+   "doi": "10.1016/j.diagmicrobio.2012.06.013",
+   "title": "An evaluation of the Xpert MTB/RIF assay and detection of false-positive rifampicin resistance in Mycobacterium tuberculosis.",
+   "year": 2012
+  },
+  {
+   "pmid": "22815718",
+   "doi": "10.1371/journal.pone.0039966",
+   "title": "The diagnostic accuracy of urine-based Xpert MTB/RIF in HIV-infected hospitalized patients who are smear-negative or sputum scarce.",
+   "year": 2012
+  },
+  {
+   "pmid": "22806590",
+   "doi": "10.1093/cid/cis631",
+   "title": "Evaluation of the Xpert MTB/RIF assay at a tertiary care referral hospital in a setting where tuberculosis and HIV infection are highly endemic.",
+   "year": 2012
+  },
+  {
+   "pmid": "22752518",
+   "doi": "10.1093/cid/cis598",
+   "title": "Rapid molecular diagnosis of pulmonary tuberculosis in children using nasopharyngeal specimens.",
+   "year": 2012
+  },
+  {
+   "pmid": "22668906",
+   "doi": "10.7196/samj.5361",
+   "title": "Delay in commencing treatment for MDR TB at a specialised TB treatment centre in KwaZulu-Natal.",
+   "year": 2012
+  },
+  {
+   "pmid": "22629395",
+   "doi": "10.1371/journal.pone.0037436",
+   "title": "Correlation of mycobacterium tuberculosis specific and non-specific quantitative Th1 T-cell responses with bacillary load in a high burden setting.",
+   "year": 2012
+  },
+  {
+   "pmid": "22568711",
+   "doi": "10.2217/fmb.12.34",
+   "title": "Antigen detection as a point-of-care test for TB: the case of lipoarabinomannan.",
+   "year": 2012
+  },
+  {
+   "pmid": "22555166",
+   "doi": "10.1097/qad.0b013e3283553685",
+   "title": "Clinical significance of lipoarabinomannan detection in urine using a low-cost point-of-care diagnostic assay for HIV-associated tuberculosis.",
+   "year": 2012
+  },
+  {
+   "pmid": "22553234",
+   "doi": "10.1128/jcm.01012-12",
+   "title": "Can a simple flotation method lower the limit of detection of Mycobacterium tuberculosis in extrapulmonary samples analyzed by the GeneXpert MTB/RIF assay?",
+   "year": 2012
+  },
+  {
+   "pmid": "22474220",
+   "doi": "10.1093/cid/cis190",
+   "title": "Increased and expedited case detection by Xpert MTB/RIF assay in childhood tuberculosis: a prospective cohort study.",
+   "year": 2012
+  },
+  {
+   "pmid": "22318975",
+   "doi": "10.1093/cid/cir1039",
+   "title": "Characteristics and early outcomes of patients with Xpert MTB/RIF-negative pulmonary tuberculosis diagnosed during screening before antiretroviral therapy.",
+   "year": 2012
+  },
+  {
+   "pmid": "22241741",
+   "doi": "10.1183/09031936.00176311",
+   "title": "Clinical validation of Xpert MTB/RIF for the diagnosis of extrapulmonary tuberculosis.",
+   "year": 2012
+  },
+  {
+   "pmid": "22162564",
+   "doi": "10.1128/jcm.06467-11",
+   "title": "Effectiveness of an integrated real-time PCR method for detection of the Mycobacterium tuberculosis complex in smear-negative extrapulmonary samples in an area of low tuberculosis prevalence.",
+   "year": 2012
+  },
+  {
+   "pmid": "22139854",
+   "doi": "10.1093/cid/cir824",
+   "title": "The use of an automated quantitative polymerase chain reaction (Xpert MTB/RIF) to predict the sputum smear status of tuberculosis patients.",
+   "year": 2012
+  },
+  {
+   "pmid": "22137551",
+   "doi": "10.5588/ijtld.11.0178",
+   "title": "Clinical failures associated with rpoB mutations in phenotypically occult multidrug-resistant Mycobacterium tuberculosis.",
+   "year": 2012
+  },
+  {
+   "pmid": "22075479",
+   "doi": "10.1183/09031936.00145511",
+   "title": "Do adjunct tuberculosis tests, when combined with Xpert MTB/RIF, improve accuracy and the cost of diagnosis in a resource-poor setting?",
+   "year": 2012
+  },
+  {
+   "pmid": "21958145",
+   "doi": "10.2217/fmb.11.84",
+   "title": "Xpert® MTB/RIF assay: development, evaluation and implementation of a new rapid molecular diagnostic for tuberculosis and rifampicin resistance.",
+   "year": 2011
+  },
+  {
+   "pmid": "21943862",
+   "doi": "10.5588/ijtld.11.0394",
+   "title": "GeneXpert® MTB/RIF for rapid detection of Mycobacterium tuberculosis in pulmonary and extra-pulmonary samples.",
+   "year": 2011
+  },
+  {
+   "pmid": "21913741",
+   "doi": "10.1007/bf03256410",
+   "title": "Detecting drug-resistant tuberculosis: the importance of rapid testing.",
+   "year": 2011
+  },
+  {
+   "pmid": "21865419",
+   "doi": "10.1128/jcm.00211-11",
+   "title": "Comparison of two nucleic acid amplification assays, the Xpert MTB/RIF assay and the amplified Mycobacterium Tuberculosis Direct assay, for detection of Mycobacterium tuberculosis in respiratory and nonrespiratory specimens.",
+   "year": 2011
+  },
+  {
+   "pmid": "21849695",
+   "doi": "10.1128/jcm.05212-11",
+   "title": "Performance of Xpert MTB/RIF RUO assay and IS6110 real-time PCR for Mycobacterium tuberculosis detection in clinical samples.",
+   "year": 2011
+  },
+  {
+   "pmid": "21836139",
+   "doi": "10.1164/rccm.201103-0536oc",
+   "title": "A multisite assessment of the quantitative capabilities of the Xpert MTB/RIF assay.",
+   "year": 2011
+  },
+  {
+   "pmid": "21821179",
+   "doi": "10.1016/s0140-6736(11)61244-0",
+   "title": "Xpert MTB/RIF test for tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21821177",
+   "doi": "10.1016/s0140-6736(11)61243-9",
+   "title": "Xpert MTB/RIF test for tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21821176",
+   "doi": "10.1016/s0140-6736(11)61242-7",
+   "title": "Xpert MTB/RIF test for tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21818180",
+   "doi": "10.1371/journal.pmed.1001067",
+   "title": "Screening for HIV-associated tuberculosis and rifampicin resistance before antiretroviral therapy using the Xpert MTB/RIF assay: a prospective study.",
+   "year": 2011
+  },
+  {
+   "pmid": "21814497",
+   "doi": "10.1371/journal.pmed.1001064",
+   "title": "GeneXpert--a game-changer for tuberculosis control?",
+   "year": 2011
+  },
+  {
+   "pmid": "21814496",
+   "doi": "10.1371/journal.pmed.1001063",
+   "title": "Is scale-up worth it? Challenges in economic analysis of diagnostic tests for tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21814495",
+   "doi": "10.1371/journal.pmed.1001061",
+   "title": "Comparison of Xpert MTB/RIF with other nucleic acid technologies for diagnosing pulmonary tuberculosis in a high HIV prevalence setting: a prospective study.",
+   "year": 2011
+  },
+  {
+   "pmid": "21682978",
+   "doi": "10.5588/ijtld.10.0574",
+   "title": "Xpert MTB/RIF®, a novel automated polymerase chain reaction-based tool for the diagnosis of tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21677069",
+   "doi": "10.1128/jcm.00718-11",
+   "title": "Cepheid GeneXpert MTB/RIF assay for Mycobacterium tuberculosis detection and rifampin resistance identification in patients with substantial clinical indications of tuberculosis and smear-negative microscopy results.",
+   "year": 2011
+  },
+  {
+   "pmid": "21653775",
+   "doi": "10.1128/jcm.00491-11",
+   "title": "Comparison of two molecular methods for rapid diagnosis of extrapulmonary tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21593262",
+   "doi": "10.1128/jcm.02319-10",
+   "title": "Xpert MTB/RIF: a new pillar in diagnosis of extrapulmonary tuberculosis?",
+   "year": 2011
+  },
+  {
+   "pmid": "21507477",
+   "doi": "10.1016/s0140-6736(11)60438-8",
+   "title": "Feasibility, diagnostic accuracy, and effectiveness of decentralised use of the Xpert MTB/RIF test for diagnosis of tuberculosis and multidrug resistance: a multicentre implementation study.",
+   "year": 2011
+  },
+  {
+   "pmid": "21504402",
+   "doi": "10.1586/eri.11.23",
+   "title": "Tuberculosis assays: past, present and future.",
+   "year": 2011
+  },
+  {
+   "pmid": "21493734",
+   "doi": "10.1164/rccm.201101-0056oc",
+   "title": "Evaluation of the Xpert MTB/RIF assay for the diagnosis of pulmonary tuberculosis in a high HIV prevalence setting.",
+   "year": 2011
+  },
+  {
+   "pmid": "21419061",
+   "doi": null,
+   "title": "[Treatment and diagnostics of tuberculosis: moving slowly forward].",
+   "year": 2011
+  },
+  {
+   "pmid": "21411592",
+   "doi": "10.1128/jcm.02157-10",
+   "title": "Comparison of the Xpert MTB/RIF test with an IS6110-TaqMan real-time PCR assay for direct detection of Mycobacterium tuberculosis in respiratory and nonrespiratory specimens.",
+   "year": 2011
+  },
+  {
+   "pmid": "21396219",
+   "doi": "10.5588/ijtld.10.0497",
+   "title": "Rapid and efficient detection of Mycobacterium tuberculosis in respiratory and non-respiratory samples.",
+   "year": 2011
+  },
+  {
+   "pmid": "21341158",
+   "doi": null,
+   "title": "[Evaluation of Xpert MTB/RIF results for the detection of Mycobacterium tuberculosis in clinical samples].",
+   "year": 2011
+  },
+  {
+   "pmid": "21289151",
+   "doi": "10.1128/jcm.02214-10",
+   "title": "Evaluation of the Cepheid Xpert MTB/RIF assay for direct detection of Mycobacterium tuberculosis complex in respiratory specimens.",
+   "year": 2011
+  },
+  {
+   "pmid": "21270230",
+   "doi": "10.1128/jcm.02268-10",
+   "title": "Rapid molecular detection of extrapulmonary tuberculosis by the automated GeneXpert MTB/RIF system.",
+   "year": 2011
+  },
+  {
+   "pmid": "21226593",
+   "doi": "10.1056/nejmc1011919",
+   "title": "Rapid molecular detection of tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "21191053",
+   "doi": "10.1128/jcm.01831-10",
+   "title": "Rapid detection of Mycobacterium tuberculosis complex and rifampin resistance in smear-negative clinical samples by use of an integrated real-time PCR method.",
+   "year": 2011
+  },
+  {
+   "pmid": "21188551",
+   "doi": "10.1007/s12098-010-0354-0",
+   "title": "The urgent need for new diagnostics for symptomatic tuberculosis in children.",
+   "year": 2011
+  },
+  {
+   "pmid": "20964612",
+   "doi": "10.1586/erm.10.67",
+   "title": "Xpert(®) MTB/RIF for point-of-care diagnosis of TB in high-HIV burden, resource-limited countries: hype or hope?",
+   "year": 2010
+  },
+  {
+   "pmid": "20825313",
+   "doi": "10.1056/nejmoa0907847",
+   "title": "Rapid molecular detection of tuberculosis and rifampin resistance.",
+   "year": 2010
+  },
+  {
+   "pmid": "20720033",
+   "doi": "10.1128/jcm.01053-10",
+   "title": "Containment of bioaerosol infection risk by the Xpert MTB/RIF assay and its applicability to point-of-care settings.",
+   "year": 2010
+  },
+  {
+   "pmid": "19864480",
+   "doi": "10.1128/jcm.01463-09",
+   "title": "Rapid detection of Mycobacterium tuberculosis and rifampin resistance by use of on-demand, near-patient technology.",
+   "year": 2010
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, training set, DTA",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Training/DTA/topics/CD009593",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.abs.2019.qrels",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.content.2019.qrels",
+   "2019-TAR/Task1/Training/DTA/protocols/CD009593"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}

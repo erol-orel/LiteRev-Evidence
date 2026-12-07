@@ -20,54 +20,19 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key, say
+from .exports import article_ref
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404
 
 # ── Table ────────────────────────────────────────────────────────────────────
-
-_DDL = """
-CREATE TABLE IF NOT EXISTS scenario_question (
-    id            BIGSERIAL PRIMARY KEY,
-    scenario_id   VARCHAR(100) NOT NULL,
-    question      TEXT NOT NULL,
-    answer        TEXT NOT NULL DEFAULT '',
-    lang          VARCHAR(8),
-    -- La PORTÉE : de quoi la réponse parle. Sans elle, deux réponses au même
-    -- libellé ne sont pas comparables, parce qu'elles peuvent porter sur deux
-    -- sous-ensembles différents du même scénario.
-    threshold     DOUBLE PRECISION,
-    scope_json    JSONB,
-    -- Les SOURCES réellement citées, et les compteurs affichés sous la réponse.
-    sources_json  JSONB,
-    papers_used   INTEGER,
-    papers_quoted INTEGER,
-    digest_complete BOOLEAN DEFAULT FALSE,
-    -- Les propositions tirées de la réponse, et leur sort.
-    proposals_json JSONB,
-    owner_email   VARCHAR(255),
-    created_at    TIMESTAMP DEFAULT NOW()
-)
-"""
-_DDL_INDEX = ("CREATE INDEX IF NOT EXISTS scenario_question_scenario_idx "
-              "ON scenario_question (scenario_id, created_at DESC)")
-
-
-def _ensure_question_table(conn) -> None:
-    conn.execute(text(_DDL))
-    conn.execute(text(_DDL_INDEX))
-
-
-try:
-    with engine.begin() as _c:
-        _ensure_question_table(_c)
-    logger.info("Table scenario_question vérifiée/créée.")
-except Exception as _e:                                           # noqa: BLE001
-    logger.warning(f"scenario_question DDL: {_e}")
+# `scenario_question` naît au démarrage (schema_boot.QUESTION_DDL). Ses quatre routes
+# rejouaient son CREATE TABLE et son CREATE INDEX à CHAQUE requête, lecture comprise
+# (audit A7-32) : aucune n'écrit plus de DDL.
 
 
 # ── La portée d'une question, en une phrase ──────────────────────────────────
@@ -299,7 +264,6 @@ def save_scenario_question(scenario_id: str, payload: QuestionIn,
     proposals = diff_against_current(
         extract_parameter_claims(payload.answer), _current_parameters(scenario_id))
     with engine.begin() as conn:
-        _ensure_question_table(conn)
         row = conn.execute(text("""
             INSERT INTO scenario_question
                 (scenario_id, question, answer, lang, threshold, scope_json,
@@ -331,7 +295,6 @@ def list_scenario_questions(scenario_id: str, limit: int = 50,
     limit = max(1, min(int(limit), 500))
     offset = max(0, int(offset))
     with engine.connect() as conn:
-        _ensure_question_table(conn)
         total = conn.execute(text(
             "SELECT COUNT(*) FROM scenario_question WHERE scenario_id = :sid"),
             {"sid": scenario_id}).scalar() or 0
@@ -357,12 +320,11 @@ def list_scenario_questions(scenario_id: str, limit: int = 50,
 @app.get("/user-scenarios/{scenario_id}/questions/{question_id}")
 def get_scenario_question(scenario_id: str, question_id: int) -> dict[str, Any]:
     with engine.connect() as conn:
-        _ensure_question_table(conn)
         row = conn.execute(text(
             "SELECT * FROM scenario_question WHERE id = :qid AND scenario_id = :sid"),
             {"qid": question_id, "sid": scenario_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Question non trouvée")
+        raise HTTPException(status_code=404, detail=say("Question not found", "Question non trouvée"))
     return _row_to_question(row)
 
 
@@ -370,12 +332,11 @@ def get_scenario_question(scenario_id: str, question_id: int) -> dict[str, Any]:
 def delete_scenario_question(scenario_id: str, question_id: int,
                              _: None = Depends(require_api_key)) -> dict[str, Any]:
     with engine.begin() as conn:
-        _ensure_question_table(conn)
         n = conn.execute(text(
             "DELETE FROM scenario_question WHERE id = :qid AND scenario_id = :sid"),
             {"qid": question_id, "sid": scenario_id}).rowcount
     if not n:
-        raise HTTPException(status_code=404, detail="Question non trouvée")
+        raise HTTPException(status_code=404, detail=say("Question not found", "Question non trouvée"))
     return {"deleted": True, "id": question_id}
 
 
@@ -417,55 +378,81 @@ class ProposalDecision(BaseModel):
 
 @app.post("/user-scenarios/{scenario_id}/questions/{question_id}/proposals")
 def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecision,
+                    request: Request = None,
                     _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Accepte ou rejette UNE proposition tirée d'une réponse.
 
     Accepter écrit la valeur dans les paramètres du scénario, en notant d'où elle
-    vient : la provenance est ce qui distingue un paramètre d'un nombre."""
+    vient : la provenance est ce qui distingue un paramètre d'un nombre. La décision garde
+    qui l'a prise (`decided_by`, et `adopted_by` sur la valeur adoptée : WP-39)."""
     question = get_scenario_question(scenario_id, question_id)
     proposals = question.get("proposals") or []
     target = next((p for p in proposals if p.get("key") == payload.key), None)
     if target is None:
-        raise HTTPException(status_code=404, detail=f"Proposition '{payload.key}' non trouvée")
+        raise HTTPException(status_code=404, detail=say(f"Proposal '{payload.key}' not found",
+                                                        f"Proposition '{payload.key}' non trouvée"))
     target["decision"] = payload.decision
     target["decided_at"] = datetime.now(timezone.utc).isoformat()
+    target["decided_by"] = actor_of(request)
 
     if payload.decision == "accepted":
         # On écrit DANS le model_spec, à l'endroit que la projection SEIR lit. La
         # provenance accompagne la valeur : c'est ce qui distingue un paramètre d'un
         # nombre, et ce qui permet de défaire la décision en la relisant.
-        blob = _settings_variables(scenario_id)
-        spec = blob.get("model_spec")
-        if not isinstance(spec, dict):
-            raise HTTPException(
-                status_code=409,
-                detail="Ce scénario n'a pas encore de spécification de modèle : "
-                       "générez les variables avant d'adopter un paramètre.")
-        epi = spec.setdefault("epidemic_parameters", {"applicable": True, "disease": None,
-                                                      "params": {}})
-        if not isinstance(epi.get("params"), dict):
-            epi["params"] = {}
-        epi["applicable"] = True
-        epi["params"][payload.key] = {
+        #
+        # Lu et réécrit dans UNE transaction, la ligne verrouillée (`FOR UPDATE`) : le
+        # spec était lu, puis réécrit en entier un peu plus tard, si bien qu'une édition
+        # du spec ou une extraction validée entre les deux était effacée sans un mot
+        # (audit A7-33). La projection SEIR en cache est périmée par la même écriture.
+        value = {
             "value": target.get("value"), "low": target.get("low"),
-            "high": target.get("high"), "unit": target.get("unit") or None,
+            "high": target.get("high"),
+            # Les noms que le SEIR lit : sans eux, l'intervalle adopté était ignoré.
+            "ci_low": target.get("low"), "ci_high": target.get("high"),
+            "unit": target.get("unit") or None,
             "source": "assistant_answer", "question_id": question_id,
             "quote": target.get("quote"),
             "adopted_at": target["decided_at"],
+            "adopted_by": target["decided_by"],
         }
-        blob["model_spec"] = spec
         try:
             with engine.begin() as conn:
+                row = conn.execute(text(
+                    "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid FOR UPDATE"
+                ), {"sid": scenario_id}).mappings().first()
+                blob = row["variables_json"] if row else None
+                if isinstance(blob, str):
+                    blob = json.loads(blob)
+                blob = blob if isinstance(blob, dict) else {}
+                spec = blob.get("model_spec")
+                if not isinstance(spec, dict):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=say("This scenario has no model specification yet: generate "
+                                   "the variables before adopting a parameter.",
+                                   "Ce scénario n'a pas encore de spécification de modèle : "
+                                   "générez les variables avant d'adopter un paramètre."))
+                epi = spec.setdefault("epidemic_parameters", {"applicable": True, "disease": None,
+                                                              "params": {}})
+                if not isinstance(epi.get("params"), dict):
+                    epi["params"] = {}
+                epi["applicable"] = True
+                epi["params"][payload.key] = value
+                blob["model_spec"] = spec
                 conn.execute(text("""
-                    INSERT INTO scenario_settings (scenario_id, variables_json)
-                    VALUES (:sid, CAST(:blob AS jsonb))
-                    ON CONFLICT (scenario_id) DO UPDATE
-                        SET variables_json = CAST(:blob AS jsonb)
+                    UPDATE scenario_settings
+                    SET variables_json = CAST(:blob AS jsonb),
+                        seir_projection_json = NULL, seir_projection_generated_at = NULL,
+                        updated_at = NOW()
+                    WHERE scenario_id = :sid
                 """), {"sid": scenario_id, "blob": json.dumps(blob)})
+        except HTTPException:
+            raise
         except Exception as e:                                    # noqa: BLE001
             logger.warning(f"decide_proposal store {scenario_id}: {e}")
             raise HTTPException(status_code=500,
-                                detail="Paramètre non enregistré") from e
+                                detail=say("The parameter was not saved",
+                                           "Paramètre non enregistré")) from e
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -515,6 +502,8 @@ def question_markdown(q: dict[str, Any], scenario_name: str = "") -> str:
             entry = ". ".join(b for b in bits if b)
             if src.get("doi"):
                 entry += f". https://doi.org/{src['doi']}"
+            if src.get("document_id") is not None:
+                entry += f" [{article_ref(src['document_id'])}]"     # the ID the app and the exports show
             out.append(f"{i}. {entry}")
     proposals = [p for p in (q.get("proposals") or []) if p.get("decision") != "rejected"]
     if proposals:
@@ -678,7 +667,8 @@ def export_scenario_question(scenario_id: str, question_id: int,
     fmt = (format or "pdf").lower().strip()
     if fmt not in _EXPORT_TYPES:
         raise HTTPException(status_code=422,
-                            detail=f"format doit être l'un de {', '.join(_EXPORT_TYPES)}")
+                            detail=say(f"format must be one of {', '.join(_EXPORT_TYPES)}",
+                                       f"format doit être l'un de {', '.join(_EXPORT_TYPES)}"))
     question = get_scenario_question(scenario_id, question_id)
     row = _get_user_scenario_or_404(scenario_id)
     md = question_markdown(question, scenario_name=row.get("name") or "")

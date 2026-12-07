@@ -14,7 +14,8 @@ Watch it in [English](docs/demo/literev-demo-en.mp4) or in [French](docs/demo/li
 about five minutes, filmed read-only on the live site on a real scenario, avian influenza
 in people exposed at work. It is recorded by code from the real interface, so the Demo
 video workflow makes it again whenever the interface changes:
-[docs/demo-video.md](docs/demo-video.md) says how, and why filming never changes the site.
+[docs/demo-video.md](docs/demo-video.md) says how, and why filming never changes the site
+(since every route needs a key, filming the live site waits for a read-only key).
 
 ## Documentation
 
@@ -22,6 +23,6 @@ video workflow makes it again whenever the interface changes:
 - [Operations runbook](docs/ops-runbook.md), [infrastructure](docs/INFRASTRUCTURE.md),
   [admin API](docs/ADMIN_API.md).
 - [Data sources](docs/DATA_SOURCES.md) and their [limits](docs/SOURCE_LIMITS.md).
-- [GESICA user guide](docs/GESICA_User_Guide.md) and [scientific base](docs/GESICA_Scientific_Base.md) (in French).
+- [GESICA user guide](docs/GESICA_User_Guide.md) (historical) and [scientific base](docs/GESICA_Scientific_Base.md) (historical), in French: the built-in scenarios they describe were removed from the code on 7 November 2026.
 - [Frontend](frontend/README.md): develop, build and test the interface.
 - [CLAUDE.md](CLAUDE.md): the house rules of the repository.

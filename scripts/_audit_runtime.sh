@@ -8,8 +8,15 @@ systemctl show literev-api -p ExecStart -p Restart -p RestartSec -p User \
     | grep -ivE 'OPENAI|API_KEY|PASS|SECRET|TOKEN|DB_URL'
 echo "== UVICORN WORKERS (cmdline) =="
 ps -eo pid,cmd | grep -E 'uvicorn|gunicorn' | grep -v grep
-echo "== SECRETS.ENV KEYS (names only) =="
-if [ -f /opt/literev-api/secrets.env ]; then awk -F= '/^[A-Za-z]/{print "  "$1}' /opt/literev-api/secrets.env; ls -l /opt/literev-api/secrets.env; else echo "  (missing)"; fi
+# The canonical file is /etc/literev-api.env, the one the unit passes to the service
+# (docs/ops-runbook.md, "Keys"). This section listed /opt/literev-api/secrets.env, a file
+# the service never reads (audit A10-30). Names only, never a value.
+echo "== /etc/literev-api.env KEYS (names only) =="
+if [ -f /etc/literev-api.env ]; then awk -F= '/^[A-Za-z]/{print "  "$1}' /etc/literev-api.env; ls -l /etc/literev-api.env; else echo "  (missing)"; fi
+echo "  other files the loader reads after it (scripts/env_audit.py --live says which setting comes from which):"
+for f in /opt/literev-api/.env /etc/literev/env /etc/literev/secrets /opt/literev-api/secrets.env; do
+  if [ -f "$f" ]; then echo "  present: $f"; fi
+done
 echo "== TIMERS / CRON =="
 systemctl list-timers --all --no-pager 2>&1 | grep -iE 'literev|review|ingest|embed' || echo "  no matching systemd timers"
 echo "  --- /etc/cron* ---"
@@ -31,6 +38,10 @@ while IFS= read -r line; do
   pkg=$(echo "$line" | sed -E 's/[><=!~ ].*//' | tr 'A-Z' 'a-z')
   grep -iq "^${pkg}==" /tmp/_frozen.txt || echo "  MISSING/!=req: $line"
 done < requirements.txt
+echo "== PIP vs constraints.txt (installed at another version than its pin, or not pinned) =="
+cd /opt/literev-api && .venv/bin/pip freeze --all 2>/dev/null | grep -v -E '^(pip|setuptools)==' | tr 'A-Z' 'a-z' | sort > /tmp/_frozen_all.txt
+grep -E '^[A-Za-z0-9]' constraints.txt | tr 'A-Z' 'a-z' | sort > /tmp/_pinned.txt
+comm -23 /tmp/_frozen_all.txt /tmp/_pinned.txt | sed 's/^/  DRIFT: /' | head -40
 echo "== DISK / MEM =="
 df -h / /opt 2>/dev/null | sed -n '1,6p'; free -m | sed -n '1,3p'
 echo "== RECENT ERRORS in journal (last 1500 lines, filtered) =="

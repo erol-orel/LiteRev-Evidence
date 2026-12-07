@@ -6,16 +6,20 @@ tools and tests.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import threading
+import time as _time
 from typing import Any
 
-from fastapi import Depends, Query
-from sqlalchemy import text, bindparam
+import requests as _requests
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang,
-                   _openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
-                   require_api_key)
+from sqlalchemy import text
+
+from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET,
+                   _openai_pause_reason, _pause_after_llm_error, engine, logger, redact_keys,
+                   register_job_registry, log_rss)
 from .documents import (
     _llm_lang_directive,
     _normalize_doi,
@@ -23,17 +27,25 @@ from .documents import (
     _truncate_to_tokens,
     sanitize_db_text,
 )
-from .scenario_store import (ENRICH_WAIT_REASON, _get_scenario_threshold, _get_user_scenario_or_404,
-                             enrich_gate, has_abstract_sql, mark_corpus_moved, pipeline_enrich_gate,
-                             pipeline_enrich_scope, scenario_scope_sql, scenario_threshold_info)
+from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_ORDER, ScenarioDeleted,
+                             _get_scenario_threshold, _get_user_scenario_or_404,
+                             clean_after_deleted_scenario, databases_only, date_left_undated,
+                             date_own_move,
+                             enrich_gate, fulltext_settled_sql, gate_rows_written, has_abstract_sql,
+                             has_fulltext_chunk_sql, not_duplicate_sql, pending_embedding_sql,
+                             carried_steps, first_provider_cut,
+                             pending_steps, provider_resume_mark, pipeline_enrich_gate, pipeline_enrich_scope,
+                             scenario_deleted, scenario_row_exists, scenario_scope_sql,
+                             scenario_threshold_info)
 from .search import (
+    core_source_parts,
+    core_source_query,
     DOAJ_MAX_QUERY_CHARS,
+    EPMC_BISECT_DEPTH,
     EXHAUSTIVE_MAX_PER_SOURCE,
     LIVE_MAX_PER_SOURCE,
     OPENAIRE_MAX_OPERATORS,
     OPENALEX_BISECT_DEPTH,
-    OPENALEX_MAX_OPERATORS,
-    OPENALEX_SPLIT_MAX_PARTS,
     RANKED_PASS_MAX,
     SOURCE_OUTCOMES_COUNTED,
     S2_MAX_QUERY_ENCODED,
@@ -42,9 +54,11 @@ from .search import (
     _boolean_corpus_ids,
     _bisect_boolean,
     _boolean_to_arxiv,
+    _boolean_to_epmc,
     _boolean_to_s2,
     _count_operators,
     _clean_boolean,
+    _combined_query_text,
     _dedup_scenario_links,
     _facet_ops,
     _facets_intersect,
@@ -61,29 +75,39 @@ from .search import (
     _parse_boolean_ast,
     _plain_keywords,
     _prisma_identification_figures,
-    _search_local_doc_ids,
     _set_scenario_corpus,
     _shorten_boolean,
     _source_label,
     _split_boolean,
     _store_prisma_identification,
     _strategy_to_store,
+    source_counters,
     source_record_keys,
-    _strip_field_tags,
+    _boolean_as_read,
+    _portable_boolean,
     _tokenize_boolean,
-    _widen_boolean_for_or_facets,
+    _fold_facets_for_federation,
+    epmc_wrap,
+    europepmc_source_parts,
     europepmc_source_query,
     openalex_source_query,
+    pubmed_fallback_query,
     pubmed_source_query,
+    pubmed_variant_problem,
     pubmed_source_term,
 )
 from .sources import (
-    EPMC_SEARCH_URL,
     NCBI_ESEARCH_CEILING,
-    epmc_send,
-    _NCBI_LAST,
-    _NCBI_LOCK,
-    _NCBI_MIN_INTERVAL,
+    RefusedPage,
+    fetch_crossref,
+    fetch_europepmc,
+    fetch_openalex,
+    openalex_page,
+    pubmed_efetch,
+    pubmed_esearch,
+    pubmed_page,
+    pubmed_zero_reason,
+    stored_authors,
     _ingest_doc_direct,
     _ncbi_get,
     openalex_params,
@@ -99,7 +123,6 @@ from .sources import (
     _parse_openaire_graph,
     _parse_semantic_scholar,
 )
-from .gesica import _gesica_title, _get_db_gesica_scenario_or_404
 from .clustering import (
     _build_clusters_payload,
     _cluster_core,
@@ -134,6 +157,21 @@ def _extraction_wait_budget_s() -> float:
 
 
 
+def _enrich_coverage(scenario_id: str, done_sql: str) -> tuple[int, int]:
+    """(articles du périmètre des étapes d'enrichissement, ceux qui portent le fait). Le
+    pourcentage d'une étape se calcule sur CE périmètre, celui qu'elle couvre : il l'était
+    sur tout le corpus, et une étape PICO finie sur les 1 075 articles pertinents de
+    HPAI_last affichait 6 % des 17 510 (audit A1-21)."""
+    with engine.connect() as _c:
+        row = _c.execute(text(f"""
+            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE {done_sql}) AS done
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE {_enrich_gate()}
+        """), {"sid": scenario_id}).mappings().first() or {}
+    return int(row.get("total") or 0), int(row.get("done") or 0)
+
+
 def _enrich_gate() -> str:
     """Le périmètre des étapes d'enrichissement du pipeline, en SQL.
 
@@ -160,6 +198,9 @@ def _auto_pipeline_after_search() -> bool:
 #: lit déjà « done » et aucun autre registre ne les tient ; le moniteur d'administration les
 #: lit ici (GET /admin/monitor).
 _POST_SEARCH_JOBS: dict[str, dict] = {}
+# Removed by its owner when the work ends: registered so that every registry is
+# accounted for, never pruned while it holds a record.
+register_job_registry("post_search", _POST_SEARCH_JOBS, running=lambda job: True)
 
 
 # ── Une page qui échoue se réessaie, un nombre BORNÉ de fois ─────────────────────
@@ -196,6 +237,40 @@ def retry_after_wait(value, default: float = 10.0, cap: float | None = None) -> 
     return max(0.0, min(_s, _cap))
 
 
+def retry_after_seconds(headers, now: Any = None) -> float | None:
+    """How long a refusing service asks to wait, in seconds, from its response headers:
+    `Retry-After` as seconds or as an HTTP date, or CORE's `X-RateLimit-Retry-After`, an
+    instant ("2026-11-30T12:49:42+0000", on its 429s and on its 500s alike). None when none of
+    them says, or says it unreadably. A moment already passed is 0. CORE's header was never
+    read: each of its refusals was waited out by a guess. Pure."""
+    from datetime import datetime, timezone
+    from email.utils import parsedate_to_datetime
+    h = {str(k).lower(): v for k, v in (headers or {}).items()} if hasattr(headers, "items") else {}
+    t = now or datetime.now(timezone.utc)
+    raw = str(h.get("retry-after") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(raw)
+                return max(0.0, (when - t).total_seconds())
+            except (TypeError, ValueError, IndexError):
+                pass
+    raw = str(h.get("x-ratelimit-retry-after") or "").strip()
+    if raw:
+        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+            try:
+                return max(0.0, (datetime.strptime(raw, fmt) - t).total_seconds())
+            except ValueError:
+                continue
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return None
+
+
 #: Les liens source-union s'écrivent par LOTS, en une instruction : jusqu'à LINK_FLUSH_EVERY
 #: liens, ou dès que LINK_FLUSH_INTERVAL_S s'est écoulé depuis le dernier lot, et à la fin
 #: de chaque source. Chaque notice booléenne-native ouvrait sa propre transaction sous le
@@ -221,50 +296,6 @@ def step_write_due(state: dict, step: str, status: str, now: float,
         state["key"], state["at"] = _key, float(now)
         return True
     return False
-
-
-def _pubmed_year(article_elem) -> int | None:
-    """L'année d'une notice PubMed (efetch XML) : PubDate/Year, sinon les quatre premiers
-    chiffres de PubDate/MedlineDate (« 1998 Spring », « 1998-1999 », « Winter 2017 »),
-    sinon ArticleDate/Year. Le MedlineDate n'était pas lu : ces notices entraient sans
-    année, et toute recherche bornée en années les perdait. PUR/testable."""
-    year_text = article_elem.findtext(".//PubDate/Year") or ""
-    if not year_text[:4].isdigit():
-        _m = re.search(r"(\d{4})", article_elem.findtext(".//PubDate/MedlineDate") or "")
-        year_text = _m.group(1) if _m else ""
-    if not year_text[:4].isdigit():
-        year_text = article_elem.findtext(".//ArticleDate/Year") or ""
-    return int(year_text[:4]) if year_text[:4].isdigit() else None
-
-
-def _pubmed_authors(article_elem) -> str | None:
-    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom » séparés par « ; ».
-    La liste était coupée aux six premiers, sans « et al. », si bien que les exports (RIS,
-    BibTeX) et les citations perdaient les autres. L'affichage abrégé (six puis « et al. »)
-    est celui du rapport (report.format_reference), pas celui du stockage. PUR/testable."""
-    names = []
-    for author in article_elem.findall(".//AuthorList/Author"):
-        last = author.findtext("LastName") or ""
-        first = author.findtext("ForeName") or ""
-        if last:
-            names.append(f"{last} {first}".strip())
-    return "; ".join(names) if names else None
-
-
-def _crossref_year(item: dict) -> int | None:
-    """L'année de publication d'une notice Crossref : `issued` (la date de publication
-    que Crossref retient), puis `published-print`, `published-online`, `published`, et
-    `created` en dernier. `created` seul était lu : c'est la date du DÉPÔT du DOI, si
-    bien qu'un article de 1995 déposé en 2009 entrait daté de 2009 et que les filtres
-    d'années le plaçaient mal. PUR/testable."""
-    for key in ("issued", "published-print", "published-online", "published", "created"):
-        parts = ((item or {}).get(key) or {}).get("date-parts") or []
-        if parts and parts[0] and parts[0][0]:
-            try:
-                return int(parts[0][0])
-            except (TypeError, ValueError):
-                continue
-    return None
 
 
 # ── Les appels NCBI de l'étape « texte intégral » ────────────────────────────────
@@ -365,18 +396,21 @@ def _unpaywall_email() -> str:
     return os.getenv("UNPAYWALL_EMAIL", "literev@gesica.ch")
 
 
-def _ft_get(url, params=None, timeout=20, headers=None):
-    """Un appel GET de l'étape texte intégral : trois tentatives ; un 429 attend ce que
-    `Retry-After` demande, borné à FETCH_RETRY_AFTER_CAP_S (`retry_after_wait`) ; None
-    quand rien n'a répondu."""
+def _ft_get(url, params=None, timeout=20, headers=None, *, attempts: int = 3, wait_on_429: bool = True):
+    """Un appel GET de l'étape texte intégral : `attempts` tentatives (trois) ; un 429 attend
+    ce que `Retry-After` demande, borné à FETCH_RETRY_AFTER_CAP_S (`retry_after_wait`), ou
+    est rendu aussitôt (`wait_on_429` faux : CORE, `_core_get`) ; None quand rien n'a
+    répondu."""
     import time as _time
     import requests as _requests
-    for _att in range(3):
+    for _att in range(max(1, int(attempts))):
         try:
             _r = _requests.get(url, params=params, timeout=timeout,
                                headers={"User-Agent": "LiteRev-Evidence/1.0", **(headers or {})})
             if _r.status_code == 429:
-                _time.sleep(retry_after_wait((getattr(_r, "headers", None) or {}).get("Retry-After")))
+                if not wait_on_429:
+                    return _r
+                _time.sleep(retry_after_wait(retry_after_seconds(getattr(_r, "headers", None))))
                 continue
             return _r
         except Exception as _fe:
@@ -402,8 +436,9 @@ def _ft_failure(service: str, r) -> str:
     return f"{service}:no_answer" if r is None else f"{service}:http_{getattr(r, 'status_code', 0)}"
 
 
-#: Les raisons d'un service qui n'a pas répondu (`_ft_failure` d'un appel `_ft_unanswered`).
-_FT_UNANSWERED_RE = re.compile(r":(?:no_answer|http_(?:429|5\d\d))$")
+#: Les raisons d'un service qui n'a pas répondu (`_ft_failure` d'un appel `_ft_unanswered`,
+#: et CORE laissé de côté par son disjoncteur, `core_api:paused`).
+_FT_UNANSWERED_RE = re.compile(r":(?:no_answer|paused|http_(?:429|5\d\d))$")
 
 
 def fulltext_unanswered(reasons) -> list[str]:
@@ -689,8 +724,12 @@ def _insert_fulltext_chunks_ft(doc_id, chunks, source_label, emb_client=None):
                 VALUES (:did, :content, :idx, 'fulltext_section', 1.0, CAST(:meta AS jsonb))
             """), {"did": doc_id, "content": sanitize_db_text(_chunk_text),
                    "idx": _i, "meta": _meta})
+        # L'issue du texte intégral est DÉFINITIVE dès qu'un texte est rangé, dépose d'un
+        # relecteur comprise (`fulltext_settled_sql`) : l'extraction peut lire l'article.
         _c.execute(text(
-            "UPDATE literature_document SET has_fulltext = true, open_access = true WHERE id = :did"
+            "UPDATE literature_document SET has_fulltext = true, open_access = true,"
+            " fulltext_outcome = 'stored', fulltext_errors = 0, fulltext_refused_reason = NULL"
+            " WHERE id = :did"
         ), {"did": doc_id})
     # Embedder les nouveaux chunks immédiatement si client OpenAI disponible
     if emb_client and chunks:
@@ -742,6 +781,130 @@ _CORE_DOWNLOAD_RE = re.compile(r"^https?://core\.ac\.uk/download/", re.I)
 _CORE_API = "https://api.core.ac.uk/v3"
 
 
+# ── CORE's API does not hold the full-text step (30 November 2026) ─────────────────
+# With the search's key, CORE's API answered HTTP 500 to every request (a DOI search, a work by
+# its id), and 429 once its budget of 150 was spent; `_ft_get` waited out each 429 ten seconds
+# at a time, three times per paper, with a 30 s timeout behind each try. The backfill of the
+# full texts never looked for read about one paper a minute. CORE is now asked with a short
+# timeout, one retry, no wait on a 429, and a breaker shared by the download's workers: after
+# CORE_BREAKER_FAILS calls in a row without an answer, CORE is left out for
+# CORE_BREAKER_PAUSE_S, then asked again once. A paper CORE could not be asked about is still
+# `unanswered` (`core_api:paused`): it waits and is asked again, never read from its abstract
+# on CORE's silence (the read once rule).
+
+#: The records CORE's search pages through by `offset`, per query (its documentation: "limited
+#: to 10,000 items").
+CORE_OFFSET_MAX = 10_000
+#: The share of CORE's budget (`X-RateLimit-Limit` for its current window) the full-text step
+#: leaves to the searches: below it, CORE is left out of the full-text step until the moment
+#: CORE names (`X-RateLimit-Retry-After`). A registered key has 1,000 tokens a day, a DOI
+#: lookup costs one or two, and a backfill of 4,000 papers would spend the searches' day.
+CORE_FULLTEXT_RESERVE = float(os.getenv("CORE_FULLTEXT_RESERVE", "0") or 0) or 0.5
+#: The timeout of one call to CORE's API in the full-text step, in seconds.
+CORE_FULLTEXT_TIMEOUT_S = float(os.getenv("CORE_FULLTEXT_TIMEOUT_S", "0") or 0) or 10.0
+#: Calls in a row without an answer (none, a 429, a 5xx) after which CORE is left out.
+CORE_BREAKER_FAILS = int(os.getenv("CORE_BREAKER_FAILS", "0") or 0) or 3
+#: How long CORE is left out, in seconds; then it is asked again once.
+CORE_BREAKER_PAUSE_S = float(os.getenv("CORE_BREAKER_PAUSE_S", "0") or 0) or 900.0
+_core_breaker = {"fails": 0, "paused_until": 0.0}
+_core_breaker_lock = threading.Lock()
+
+
+def core_breaker_reset() -> None:
+    with _core_breaker_lock:
+        _core_breaker.update({"fails": 0, "paused_until": 0.0})
+
+
+def core_paused(now: float | None = None) -> bool:
+    """Is CORE left out of the full-text step at this instant?"""
+    import time as _t
+    with _core_breaker_lock:
+        return (_t.monotonic() if now is None else now) < float(_core_breaker["paused_until"])
+
+
+def _core_note(answered: bool, now: float | None = None) -> None:
+    """One call to CORE's API: an answer closes the breaker, a call without one counts, and
+    CORE_BREAKER_FAILS of them in a row leave CORE out for CORE_BREAKER_PAUSE_S. After the
+    pause the count stays reached: one more silence leaves it out again."""
+    import time as _t
+    t = _t.monotonic() if now is None else now
+    with _core_breaker_lock:
+        if answered:
+            _core_breaker.update({"fails": 0, "paused_until": 0.0})
+            return
+        _core_breaker["fails"] = int(_core_breaker["fails"]) + 1
+        if _core_breaker["fails"] >= CORE_BREAKER_FAILS and t >= float(_core_breaker["paused_until"]):
+            _core_breaker["paused_until"] = t + CORE_BREAKER_PAUSE_S
+            logger.warning(f"CORE's API did not answer {_core_breaker['fails']} calls in a row: the full-text step "
+                           f"leaves it out for {int(CORE_BREAKER_PAUSE_S // 60)} min")
+
+
+def core_error_text(resp) -> str:
+    """What CORE said of a refused call: its status and the `message` of its JSON body, the
+    key masked, at most 200 characters ("HTTP 500: Azure search failed with status code: 503.
+    ..."). Pure but for the body it reads."""
+    code = int(getattr(resp, "status_code", 0) or 0)
+    said = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            said = str(body.get("message") or body.get("error") or "")
+    except Exception:                                        # noqa: BLE001 - a body that is not JSON
+        said = str(getattr(resp, "text", "") or "")
+    said = " ".join(said.split())
+    return redact_keys(f"HTTP {code}" + (f": {said}" if said else ""))[:200]
+
+
+def core_silence_ignored(unanswered: list[str], row) -> bool:
+    """Whether a paper's outcome is settled although CORE did not answer for it: only while
+    CORE is left out (its breaker open, `core_paused`), only when CORE is the one service that
+    did not answer, and only for a paper with a DOI that is not one of CORE's own records (a
+    CORE record often has no DOI, and only CORE holds its text). CORE answered HTTP 500 to
+    everything for weeks in November 2026 ("Azure search failed with status code: 503": its
+    search backend out of capacity), and every paper not found elsewhere waited on it, asked
+    again six hours later, and only in reviews that had run an extraction. The price: a paper
+    whose only open copy is in CORE is read from its abstract."""
+    if not unanswered or not all(str(u).startswith("core_api:") for u in unanswered):
+        return False
+    get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
+    if not (get("doi") or "").strip() or str(get("external_id") or "").startswith("core:"):
+        return False
+    return core_paused()
+
+
+def _core_budget_note(resp, now: float | None = None) -> None:
+    """CORE's budget as its answer states it: below CORE_FULLTEXT_RESERVE of its window, the
+    full-text step leaves CORE out until the moment CORE names (or CORE_BREAKER_PAUSE_S), so
+    that the searches keep the rest. Headers it does not send change nothing."""
+    import time as _t
+    h = {str(k).lower(): v for k, v in (getattr(resp, "headers", None) or {}).items()}
+    try:
+        limit, remaining = int(h.get("x-ratelimit-limit")), int(h.get("x-ratelimit-remaining"))
+    except (TypeError, ValueError):
+        return
+    if limit <= 0 or remaining >= CORE_FULLTEXT_RESERVE * limit:
+        return
+    t = _t.monotonic() if now is None else now
+    wait = retry_after_seconds(h)
+    until = t + max(60.0, wait if wait is not None else CORE_BREAKER_PAUSE_S)
+    with _core_breaker_lock:
+        if until > float(_core_breaker["paused_until"]):
+            _core_breaker["paused_until"] = until
+            logger.info(f"CORE's budget at {remaining} of {limit}: the full-text step leaves the rest to the "
+                        f"searches for {int((until - t) // 60)} min")
+
+
+def _core_get(url, params=None, headers=None):
+    """One call to CORE's API for the full-text step (the breaker above): `_ft_get` with a short
+    timeout, one retry and no wait on a 429; its answer, or its silence, noted, and its budget
+    read (`_core_budget_note`)."""
+    r = _ft_get(url, params=params, timeout=CORE_FULLTEXT_TIMEOUT_S, headers=headers, attempts=2, wait_on_429=False)
+    _core_note(not _ft_unanswered(r))
+    if r is not None:
+        _core_budget_note(r)
+    return r
+
+
 def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
     """Le texte que CORE a déjà extrait de sa copie en dépôt (`fullText`), lu par son API avec
     la clé de la recherche : par son identifiant pour une notice venue de CORE, sinon par le DOI,
@@ -751,13 +914,14 @@ def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
         return None, "core_api:no_key"
     headers = {"Authorization": f"Bearer {key}"}
     cid = ext_id[5:] if ext_id.startswith("core:") else ""
-    if cid.isdigit():
-        r = _ft_get(f"{_CORE_API}/works/{cid}", headers=headers, timeout=30)
-    elif doi:
-        r = _ft_get(f"{_CORE_API}/search/works", params={"q": f'doi:"{doi}"', "limit": 3},
-                    headers=headers, timeout=30)
-    else:
+    if not cid.isdigit() and not doi:
         return None, "core_api:no_identifier"
+    if core_paused():
+        return None, "core_api:paused"
+    if cid.isdigit():
+        r = _core_get(f"{_CORE_API}/works/{cid}", headers=headers)
+    else:
+        r = _core_get(f"{_CORE_API}/search/works", params={"q": f'doi:"{doi}"', "limit": 3}, headers=headers)
     if r is None or r.status_code != 200:
         return None, _ft_failure("core_api", r)
     try:
@@ -775,11 +939,19 @@ def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
     return None, "core_api:no_text"
 
 
-def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
+def _fulltext_of(row, accept=None) -> tuple[str | None, str | None, list[str]]:
     """Le texte intégral en accès ouvert d'un article, sa provenance, et pourquoi chaque
     source a échoué : PMC (Europe PMC puis NCBI, en XML), Unpaywall, bioRxiv/medRxiv,
     Semantic Scholar, OpenAlex, puis la copie de CORE, son texte par son API ou son PDF (les
     PDF lus par pdftotext).
+
+    `accept(texte, source)` juge CHAQUE texte rapporté, source par source : il rend la raison
+    d'un refus (une page d'accueil, un mur de connexion, le résumé seul, un autre article :
+    api/fulltext_check.py) ou None. Un texte refusé est noté `<source>:refused:<raison>` et la
+    cascade passe à la source SUIVANTE : jugé seulement à la fin, le premier texte rapporté
+    arrêtait la cascade, et une page d'accueil d'Unpaywall faisait perdre la copie que
+    Semantic Scholar ou CORE tenait, pour toujours (l'issue `refused` est définitive). Sans
+    `accept`, tout texte est pris (les appelants qui jugent eux-mêmes).
 
     Un service qui n'a pas répondu (rien, un 429, un 5xx), ou l'hôte d'une copie en accès
     ouvert qu'une source désigne (`_link_text_ft`), est nommé par `_ft_failure`
@@ -795,6 +967,16 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     _fail: list[str] = []
     _email = _unpaywall_email()
 
+    def _keep(txt, src) -> bool:
+        """Ce texte de cette source est-il pris ? Un refus est noté, et la cascade continue."""
+        if accept is None:
+            return True
+        why = accept(txt, src)
+        if why:
+            _fail.append(f"{src}:refused:{why}")
+            return False
+        return True
+
     # Source 1 : PMC (les appels NCBI par le helper throttlé, cf. _ft_ncbi_get)
     _pmcid = _ft_resolve_pmcid(_ext_id, _pmid, _doi, _email, fails=_fail)
     if _pmcid:
@@ -802,7 +984,10 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
         if _r_pmc is not None and _r_pmc.status_code == 200 and _r_pmc.text.strip().startswith("<"):
             _fulltext = _parse_pmc_xml_ft(_r_pmc.text)
             if _fulltext and len(_fulltext) > 500:
-                _source_used = f"europepmc:{_pmcid}"
+                if _keep(_fulltext, f"europepmc:{_pmcid}"):
+                    _source_used = f"europepmc:{_pmcid}"
+                else:
+                    _fulltext = None
             else:
                 _fulltext = None
                 _fail.append(f"europepmc:{_pmcid}:xml_parse_empty")
@@ -813,7 +998,10 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
             if _r_ncbi is not None and _r_ncbi.status_code == 200 and _r_ncbi.text.strip().startswith("<"):
                 _fulltext = _parse_pmc_xml_ft(_r_ncbi.text)
                 if _fulltext and len(_fulltext) > 500:
-                    _source_used = f"pmc:{_pmcid}"
+                    if _keep(_fulltext, f"pmc:{_pmcid}"):
+                        _source_used = f"pmc:{_pmcid}"
+                    else:
+                        _fulltext = None
                 else:
                     _fulltext = None
                     _fail.append(f"pmc:{_pmcid}:xml_parse_empty")
@@ -838,10 +1026,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 if _pdf_url:
                     _note_oa_link(row["id"], _pdf_url)
                     _fulltext, _why = _link_text_ft(_pdf_url, "unpaywall")
-                    if _fulltext:
+                    if not _fulltext:
+                        _fail.append(_why)
+                    elif _keep(_fulltext, "unpaywall"):
                         _source_used = "unpaywall"
                     else:
-                        _fail.append(_why)
+                        _fulltext = None
                 else:
                     _fail.append(f"unpaywall:not_oa(is_oa={_uw_data.get('is_oa')})")
             except Exception as _uw_e:
@@ -862,10 +1052,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                     _coll = _r_bx.json().get("collection", [])
                     if _coll:
                         _fulltext, _why = _link_text_ft(f"https://www.{_srv}.org/content/{_doi}.full.pdf", _srv)
-                        if _fulltext:
+                        if _fulltext and _keep(_fulltext, _srv):
                             _source_used = _srv
                             break
-                        _fail.append(_why)
+                        if not _fulltext:
+                            _fail.append(_why)
+                        _fulltext = None
                     else:
                         _fail.append(f"{_srv}:not_found")
                 except Exception as _bx_e:
@@ -890,10 +1082,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                     _oa_pdf = _r_ss.json().get("openAccessPdf")
                     if _oa_pdf and _oa_pdf.get("url"):
                         _fulltext, _why = _link_text_ft(_oa_pdf["url"], "semanticscholar")
-                        if _fulltext:
+                        if not _fulltext:
+                            _fail.append(_why)
+                        elif _keep(_fulltext, "semanticscholar"):
                             _source_used = "semanticscholar"
                         else:
-                            _fail.append(_why)
+                            _fulltext = None
                     else:
                         _fail.append("semanticscholar:no_oa_pdf")
                 except Exception as _ss_e:
@@ -914,10 +1108,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 _oa_url = _oa_info.get("oa_url")
                 if _oa_url:
                     _fulltext, _why = _link_text_ft(_oa_url, "openalex")
-                    if _fulltext:
+                    if not _fulltext:
+                        _fail.append(_why)
+                    elif _keep(_fulltext, "openalex_oa"):
                         _source_used = "openalex_oa"
                     else:
-                        _fail.append(_why)
+                        _fulltext = None
                 else:
                     _fail.append(f"openalex:not_oa(is_oa={_oa_info.get('is_oa')})")
             except Exception as _oa_e:
@@ -933,16 +1129,19 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     if not _fulltext and (_ext_id.startswith("core:") or _doi):
         _core_text, _core_why = _core_fulltext(_ext_id, _doi)
         if _core_text:
-            _fulltext, _source_used = _core_text, "core"
+            if _keep(_core_text, "core"):
+                _fulltext, _source_used = _core_text, "core"
         elif _core_why != "core_api:no_key":
             _fail.append(_core_why)
     _own_url = str((row.get("url") if hasattr(row, "get") else None) or "")
     if not _fulltext and _CORE_DOWNLOAD_RE.match(_own_url):
         _fulltext, _why = _link_text_ft(_own_url, "core")
-        if _fulltext:
+        if not _fulltext:
+            _fail.append(_why)
+        elif _keep(_fulltext, "core"):
             _source_used = "core"
         else:
-            _fail.append(_why)
+            _fulltext = None
     return (_fulltext if _source_used else None), _source_used, _fail
 
 
@@ -963,7 +1162,10 @@ FULLTEXT_RECHECK_AFTER_S = int(os.getenv("FULLTEXT_RECHECK_AFTER_S", "0") or 0) 
 FULLTEXT_ERROR_RETRY_S = int(os.getenv("FULLTEXT_ERROR_RETRY_S", "0") or 0) or 6 * 3600
 #: Les raisons d'un échec qui veulent dire « aucun texte lisible en accès ouvert », par
 #: opposition à une erreur d'un service ou du serveur, qu'un prochain passage peut lever.
-FULLTEXT_NOT_FOUND_REASONS = ("not_found", "0_chunks")
+#: `refused` : un texte rapporté qui n'était pas l'article (une page d'accueil, un mur de
+#: connexion, le résumé seul, un autre article), refusé avant d'être rangé
+#: (api/fulltext_check.py) ; une issue définitive, comme l'absence de texte.
+FULLTEXT_NOT_FOUND_REASONS = ("not_found", "0_chunks", "refused")
 #: La raison d'un article sans texte dont un service n'a pas répondu (`fulltext_unanswered`).
 FULLTEXT_UNANSWERED = "unanswered"
 
@@ -983,19 +1185,68 @@ def fulltext_error_backdate_s() -> int:
     return max(0, int(FULLTEXT_RECHECK_AFTER_S) - int(FULLTEXT_ERROR_RETRY_S))
 
 
-def _stamp_fulltext_check(doc_id, error: bool = False) -> None:
-    """La date de cette tentative, texte trouvé ou non. Une erreur est datée aussi, mais
+def fulltext_error_spacing_s() -> int:
+    """La borne, sur `fulltext_checked_at` (reculée pour une erreur), en deçà de laquelle une
+    erreur précédente est trop récente pour qu'une nouvelle compte : sa vraie date est
+    `fulltext_checked_at + fulltext_error_backdate_s()`, et il lui faut FULLTEXT_ERROR_RETRY_S.
+    PUR."""
+    return int(fulltext_error_backdate_s()) + int(FULLTEXT_ERROR_RETRY_S)
+
+
+#: Les issues d'une tentative de texte intégral (`fulltext_outcome`) : un texte rangé, aucun
+#: texte lisible en accès ouvert, une erreur d'un service ou du serveur, une page refusée
+#: parce qu'elle n'était pas l'article (api/fulltext_check.py).
+FULLTEXT_OUTCOMES = ("stored", "not_found", "error", "refused")
+
+
+def _stamp_fulltext_check(doc_id, error: bool = False, outcome: str | None = None,
+                          refused_reason: str | None = None) -> None:
+    """La date de cette tentative, texte trouvé ou non, et son issue (`fulltext_outcome`,
+    FULLTEXT_OUTCOMES ; `error` par défaut pour une erreur). Une erreur est datée aussi, mais
     reculée de `fulltext_error_backdate_s()` : le délai de FULLTEXT_RECHECK_AFTER_S, que
     `fulltext_recently_checked_sql` mesure depuis cette date, s'achève alors au bout de
     FULLTEXT_ERROR_RETRY_S. Une seule colonne, un seul prédicat : le lot, son « à faire »
-    et le panneau de complétude la lisent sans savoir s'il s'agissait d'une erreur."""
+    et le panneau de complétude la lisent sans savoir s'il s'agissait d'une erreur.
+
+    L'issue, elle, dit si elle est DÉFINITIVE (`fulltext_settled_sql`) : les erreurs sont
+    comptées d'affilée (`fulltext_errors`, remis à zéro par toute autre issue), et
+    l'extraction attend, pour lire l'article une seule fois, qu'un texte soit rangé, qu'il
+    n'y en ait aucun, qu'une page ait été refusée, ou que FULLTEXT_SETTLE_ERRORS erreurs se
+    soient suivies.
+
+    Une erreur n'est COMPTÉE que si la précédente a au moins FULLTEXT_ERROR_RETRY_S
+    (`fulltext_error_spacing_s`) : redemandée aussitôt, elle se heurte à la même panne (le
+    budget OpenAlex épuisé jusqu'à minuit UTC, le 429 d'un service), et deux erreurs à
+    quelques secondes d'écart tranchaient l'article dans la même étape du pipeline. Il était
+    alors lu depuis son résumé, et son texte, trouvé le lendemain, ne se relisait plus que sur
+    un clic payant. La date de l'erreur précédente se lit sur `fulltext_checked_at`, reculée
+    de `fulltext_error_backdate_s()` comme toute erreur ; une erreur non comptée ne la
+    déplace pas : le délai court depuis la première erreur de la série, et la relance de fond
+    la reprend à son terme (`follow_up_fulltext_errors`), quels que soient les essais faits
+    entre-temps."""
     _back = fulltext_error_backdate_s() if error else 0
+    _out = outcome or ("error" if error else None)
+    if _out is not None and _out not in FULLTEXT_OUTCOMES:
+        _out = "error"
+    # La même panne, redemandée trop tôt : ni comptée, ni datée de nouveau.
+    _too_soon = ("CAST(:out AS TEXT) = 'error' AND fulltext_outcome = 'error'"
+                 " AND COALESCE(fulltext_errors, 0) > 0 AND fulltext_checked_at IS NOT NULL"
+                 " AND fulltext_checked_at > NOW() - make_interval(secs => CAST(:spacing AS double precision))")
     try:
         with engine.begin() as _c:
-            _c.execute(text("UPDATE literature_document "
-                            "SET fulltext_checked_at = NOW() - make_interval(secs => CAST(:back AS double precision))"
-                            " WHERE id = :did"),
-                       {"did": int(doc_id), "back": int(_back)})
+            _c.execute(text(
+                "UPDATE literature_document "
+                f"SET fulltext_checked_at = CASE WHEN {_too_soon} THEN fulltext_checked_at"
+                "   ELSE NOW() - make_interval(secs => CAST(:back AS double precision)) END,"
+                " fulltext_outcome = COALESCE(CAST(:out AS TEXT), fulltext_outcome),"
+                " fulltext_errors = CASE WHEN CAST(:out AS TEXT) IS NULL THEN fulltext_errors"
+                f"   WHEN {_too_soon} THEN fulltext_errors"
+                "   WHEN CAST(:out AS TEXT) = 'error' THEN COALESCE(fulltext_errors, 0) + 1 ELSE 0 END,"
+                " fulltext_refused_reason = CASE WHEN CAST(:out AS TEXT) IS NULL THEN fulltext_refused_reason"
+                "   WHEN CAST(:out AS TEXT) = 'refused' THEN CAST(:why AS TEXT) ELSE NULL END"
+                " WHERE id = :did"),
+                {"did": int(doc_id), "back": int(_back), "out": _out, "spacing": fulltext_error_spacing_s(),
+                 "why": (refused_reason or None) if _out == "refused" else None})
     except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
         logger.debug(f"fulltext_checked_at doc {doc_id}: {_e}")
 
@@ -1016,21 +1267,75 @@ def _recently_checked_ids(ids) -> set[int]:
         return set()
 
 
+def _refusal_of(row, fulltext: str, source: str) -> tuple[str | None, dict]:
+    """(raison, signaux) quand le texte rapporté n'est pas l'article (une page d'accueil, un
+    mur de connexion, le résumé seul, un autre article : api/fulltext_check.py), (None, …)
+    sinon. Le titre et le résumé sont ceux de la ligne, lus en base quand elle ne les porte
+    pas. Une vérification qui échoue ne refuse rien."""
+    from .fulltext_check import fulltext_verdict           # lazy: un module pur, chargé à la demande
+    try:
+        _get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
+        title, abstract = _get("title"), _get("abstract")
+        if title is None and abstract is None:
+            with engine.connect() as _c:
+                _r = _c.execute(text("SELECT title, abstract FROM literature_document WHERE id = :d"),
+                                {"d": int(row["id"])}).first()
+            title, abstract = (_r[0], _r[1]) if _r else (None, None)
+        ok, why, signals = fulltext_verdict(fulltext, title, abstract, source)
+        if ok and signals.get("unconfirmed"):
+            # Gardé : il se lit comme un article (sections, références, longueur), mais ni son
+            # titre ni son résumé n'y sont. La même étude dans une autre langue ou une autre
+            # version que la notice, le plus souvent ; un refus serait définitif.
+            logger.info(f"Fulltext doc {row['id']}: {source} kept unconfirmed, neither title nor "
+                        f"abstract found ({signals})")
+        return (None if ok else why), signals
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.debug(f"fulltext verdict doc {row['id']}: {_e}")
+        return None, {}
+
+
 def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
     """Un article : son texte téléchargé, découpé et rangé ; (succès, raison d'un échec :
-    `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert,
-    `unanswered` quand un service n'a pas répondu, le message de l'erreur sinon).
+    `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert, `refused`
+    quand le texte rapporté n'était pas l'article (`_refusal_of`, la raison écrite dans
+    `fulltext_refused_reason`), `unanswered` quand un service n'a pas répondu, le message de
+    l'erreur sinon). Chaque issue est écrite (`fulltext_outcome`) : l'extraction lit
+    l'article une fois, quand elle est définitive.
 
     Chaque tentative est datée (`fulltext_checked_at`), erreurs comprises. Une erreur est
     comptée comme telle et revient au bout de FULLTEXT_ERROR_RETRY_S, non d'une semaine :
     datée comme le reste, une panne d'un après-midi rangeait les articles en vol parmi les
     « sans accès ouvert » et les écartait une semaine (audit A5-26) ; non datée, elle était
-    redemandée à chaque passage, sans borne (audit A1-09)."""
+    redemandée à chaque passage, sans borne (audit A1-09).
+
+    Le texte de CHAQUE source est jugé à son arrivée (`_fulltext_of(row, accept=…)`) : un
+    refus fait passer à la source suivante. L'issue n'est `refused` que si aucune source n'a
+    rendu un texte pris et qu'au moins une a été refusée ; un service resté sans réponse
+    l'emporte alors (`error`, redemandé) : il tenait peut-être l'article."""
+    _refused = None
+    _refusals: list[str] = []
+    _taken: dict[str, Any] = {"text": None}
+
+    def _accept(txt, src):
+        why, signals = _refusal_of(row, txt, src)
+        if why:
+            # Pas l'article : rien n'est rangé, l'extraction ne paiera pas le prix d'un texte
+            # intégral pour une page d'accueil, et la source suivante est essayée.
+            _refusals.append(why)
+            logger.info(f"Fulltext doc {row['id']}: {src} refused, {why} ({signals})")
+        else:
+            _taken["text"] = txt
+        return why
     try:
-        _fulltext, _source_used, _fail = _fulltext_of(row)
+        _fulltext, _source_used, _fail = _fulltext_of(row, accept=_accept)
         if _fulltext and _source_used:
-            _chunks_ft = _chunk_text_ft(_fulltext)
-            if _chunks_ft:
+            # Jugé dans la cascade, ou ici quand `_fulltext_of` ne l'a pas fait (un appelant
+            # qui la remplace) : aucun texte n'est rangé sans verdict.
+            _refused = None if _fulltext is _taken["text"] else _accept(_fulltext, _source_used)
+            _chunks_ft = [] if _refused else _chunk_text_ft(_fulltext)
+            if _refused:
+                ok, why = False, "refused"
+            elif _chunks_ft:
                 _insert_fulltext_chunks_ft(row["id"], _chunks_ft, _source_used, emb_client)
                 ok, why = True, None
             else:
@@ -1038,24 +1343,38 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
                 ok, why = False, "0_chunks"
         else:
             _unanswered = fulltext_unanswered(_fail)
+            if core_silence_ignored(_unanswered, row):
+                # CORE is down (its breaker open): its silence does not hold a paper every
+                # other service answered for.
+                _fail.append("core_api:down_not_waited_for")
+                _unanswered = []
             _get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
-            logger.info(f"Fulltext {'unanswered' if _unanswered else 'unavailable'} doc {row['id']} "
-                        f"(ext_id={_get('external_id') or ''}, doi={_get('doi') or ''}): "
+            logger.info(f"Fulltext {'unanswered' if _unanswered else 'refused' if _refusals else 'unavailable'} "
+                        f"doc {row['id']} (ext_id={_get('external_id') or ''}, doi={_get('doi') or ''}): "
                         f"{' | '.join(_fail) or 'no_sources_tried'}")
-            ok, why = False, (FULLTEXT_UNANSWERED if _unanswered else "not_found")
+            if _unanswered:
+                ok, why = False, FULLTEXT_UNANSWERED
+            elif _refusals:
+                ok, why, _refused = False, "refused", _refusals[0]
+            else:
+                ok, why = False, "not_found"
     except Exception as _ft_e:
         logger.warning(f"Fulltext doc {row['id']}: {_ft_e}")
         ok, why = False, str(_ft_e) or "error"
-    _stamp_fulltext_check(row["id"], error=not (ok or why in FULLTEXT_NOT_FOUND_REASONS))
+    _error = not (ok or why in FULLTEXT_NOT_FOUND_REASONS)
+    _stamp_fulltext_check(row["id"], error=_error,
+                          outcome=("stored" if ok else "refused" if why == "refused"
+                                   else "error" if _error else "not_found"),
+                          refused_reason=_refused)
     return ok, why
 
 
 #: Un article SANS texte intégral, c'est un article sans chunk de texte intégral : la
-#: même question que l'extraction se pose (`has_fulltext_chunk`). Le drapeau `has_fulltext`
-#: ne la tranche pas : un lien trouvé l'a longtemps posé sans qu'aucun texte soit rangé, et
-#: un article ainsi marqué n'était plus jamais téléchargé.
-NO_FULLTEXT_CHUNK_SQL = ("NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = ld.id"
-                         " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
+#: même question que l'extraction se pose (`has_fulltext_chunk`, la colonne que la base
+#: tient juste par ses triggers sur `document_chunk`). Le drapeau `has_fulltext` ne la
+#: tranche pas : un lien trouvé l'a longtemps posé sans qu'aucun texte soit rangé, et un
+#: article ainsi marqué n'était plus jamais téléchargé.
+NO_FULLTEXT_CHUNK_SQL = f"NOT {has_fulltext_chunk_sql('ld')}"
 
 
 def fulltext_todo_sql(retry_recent: bool = False) -> str:
@@ -1071,6 +1390,11 @@ def fulltext_todo_sql(retry_recent: bool = False) -> str:
     return f"({NO_FULLTEXT_CHUNK_SQL} AND NOT ({fulltext_recently_checked_sql('ld')}))"
 
 
+#: Ce qu'une ligne du lot « texte intégral » porte : de quoi chercher le texte, et le titre
+#: et le résumé contre lesquels une page est reconnue pour l'article (api/fulltext_check.py).
+FULLTEXT_ROW_COLUMNS = "ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url, ld.title, ld.abstract"
+
+
 def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None,
                           retry_recent: bool = False) -> list[dict]:
     """Les articles d'un scénario dont aucun texte intégral n'est rangé, dans la portée
@@ -1079,7 +1403,7 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
     `retry_recent` (`fulltext_todo_sql`)."""
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
-            SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url
+            SELECT {FULLTEXT_ROW_COLUMNS}
             FROM literature_document ld
             JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
             WHERE ld.project_context = 'literev'
@@ -1090,11 +1414,350 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
         """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()]
 
 
-def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False) -> dict[str, int]:
+def rows_waiting_for_fulltext(scenario_id: str, ids: list[int] | None = None,
+                              errors_only: bool = False, due_only: bool = False) -> list[dict]:
+    """Les articles PERTINENTS d'un scénario dont l'extraction attend le texte : sans texte
+    intégral rangé, et dont l'issue du texte n'est pas encore définitive
+    (`fulltext_settled_sql`), qu'ils aient été cherchés récemment ou non. Tous, jamais un
+    échantillon ; `ids` les restreint à ces articles, `errors_only` à ceux dont la dernière
+    tentative a fini en erreur.
+
+    Le délai de FULLTEXT_ERROR_RETRY_S ne s'y applique PAS : une erreur non tranchée retenait
+    l'article six heures hors de tout lot, pendant que l'extraction l'attendait et que le
+    bouton promettait de le chercher. `settle_waiting_fulltexts` les reprend ici. Sauf
+    `due_only` (la relance de fond, `follow_up_fulltext_errors`) : ceux dont ce délai est
+    passé, les seuls dont une nouvelle erreur compte (`fulltext_error_spacing_s`)."""
+    extra = " AND ld.id = ANY(CAST(:ids AS bigint[]))" if ids is not None else ""
+    if errors_only:
+        extra += " AND ld.fulltext_outcome = 'error'"
+    if due_only:
+        extra += f" AND NOT ({fulltext_recently_checked_sql('ld')})"
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(text(f"""
+            SELECT {FULLTEXT_ROW_COLUMNS}
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE ld.project_context = 'literev'
+              AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
+              AND NOT ({fulltext_settled_sql('ld')}){extra}
+            ORDER BY ld.id
+        """), {"sid": scenario_id, "ids": [int(i) for i in (ids or [])]}).mappings().fetchall()]
+
+
+def settle_waiting_fulltexts(scenario_id: str, ids: list[int] | None = None, errors_only: bool = False,
+                             progress=None) -> dict[str, int]:
+    """Les articles pertinents dont l'issue du texte intégral n'est pas définitive
+    (`rows_waiting_for_fulltext`) sont cherchés MAINTENANT, fenêtre d'erreur comprise
+    (`retry_recent`), en FULLTEXT_SETTLE_ERRORS passages au plus. Du réseau seulement, aucun
+    appel payant. Un article jamais cherché reçoit son issue ; un texte rangé, aucun texte ou
+    une page refusée le tranchent ; une erreur passagère (un 503 d'un instant) a sa seconde
+    chance aussitôt, gratuitement.
+
+    Une erreur qui se RÉPÈTE aussitôt ne tranche rien : c'est la même panne (le budget
+    OpenAlex épuisé jusqu'à minuit UTC, un 429), et la compter tranchait l'article dans la
+    même étape : il était lu depuis son résumé, et son texte, trouvé le lendemain, ne se
+    relisait plus que sur un clic payant (la double lecture de la facture du 28 octobre,
+    revenue derrière un bouton). Une erreur ne compte que FULLTEXT_ERROR_RETRY_S après la
+    précédente (`_stamp_fulltext_check`) : l'article ATTEND, le panneau dit pourquoi, et la
+    relance de fond (`follow_up_fulltext_errors`) le redemande quand ce délai est passé,
+    puis lance la lecture : un scénario sans surveillance est complet sans un clic.
+
+    L'étape « texte intégral » du pipeline, le bouton d'extraction et le lot d'un scénario
+    finissent par ce passage. `errors_only` : seulement les erreurs (le lot, dont la borne
+    vaut pour les articles jamais cherchés). Rend les comptes cumulés, et `passes`."""
+    out = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
+    for k in range(max(1, int(FULLTEXT_SETTLE_ERRORS))):
+        rows = rows_waiting_for_fulltext(scenario_id, ids=ids, errors_only=errors_only or k > 0)
+        if not rows:
+            break
+        res = download_fulltext(rows, progress=progress, retry_recent=True)
+        out["passes"] += 1
+        out["total"] += len(rows) if k == 0 else 0
+        out["fetched"] += int(res.get("fetched") or 0)
+        out["failed"] += int(res.get("failed") or 0)
+        out["errors"] = int(res.get("errors") or 0)
+    return out
+
+
+#: Le pas de la relance de fond des erreurs (`follow_up_fulltext_errors`), lue par le worker
+#: d'enrichissement à chaque cycle de trente secondes : une requête sur la table, au plus une
+#: fois par ce délai.
+FULLTEXT_FOLLOW_UP_EVERY_S = int(os.getenv("FULLTEXT_FOLLOW_UP_EVERY_S", "0") or 0) or 900
+#: Les scénarios qu'une relance traite au plus, les suivants au passage d'après.
+FULLTEXT_FOLLOW_UP_MAX_SCENARIOS = 20
+_follow_up_last = [0.0]
+
+
+def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
+    """Relancer, quand leur délai est passé, les articles PERTINENTS qui attendent leur texte
+    intégral sur une erreur, puis lire ce que la relance a tranché. Appelée par le worker
+    d'enrichissement, au plus une fois par FULLTEXT_FOLLOW_UP_EVERY_S (`force` : les tests).
+
+    Une erreur ne compte qu'espacée de FULLTEXT_ERROR_RETRY_S de la précédente
+    (`_stamp_fulltext_check`) : après une panne, l'article attend, et personne ne revenait le
+    chercher (la prochaine relance du pipeline, peut-être jamais). Ici, pour les scénarios
+    dont une extraction a déjà tourné (`extraction_started_at`, que l'étape d'extraction du
+    pipeline date aussi quand tous ses articles attendaient : on n'en commence pas une
+    qu'aucune personne ni aucun pipeline n'a demandée), les articles dont le délai est passé
+    sont redemandés (réseau seulement) : un texte rangé, aucun, une page refusée ou une
+    seconde erreur espacée les tranchent tous. Puis, quand l'extraction a de quoi lire, elle
+    est lancée (ou mise à la suite de celle qui tourne) : chacun est lu UNE fois, depuis son
+    texte ou depuis son résumé. Jamais bloquant ; rend les comptes.
+
+    Cette extraction ne lit QUE les articles que la relance vient de trancher (`only_ids`) :
+    personne ne l'a demandée, elle ne paie donc rien d'autre. Lancée sans restriction, elle
+    lisait tout ce que le scénario avait en attente (une nouvelle version de l'extraction,
+    une limite de texte relevée : tout le corpus relu), toutes les quinze minutes, dans chaque
+    scénario dont un article avait une erreur échue, sans un clic."""
+    import time as _t
+    out = {"scenarios": 0, "fetched": 0, "settled": 0, "extractions": 0}
+    if not force and _t.time() - _follow_up_last[0] < FULLTEXT_FOLLOW_UP_EVERY_S:
+        return out
+    _follow_up_last[0] = _t.time()
+    try:
+        with engine.connect() as conn:
+            sids = [str(x) for x in conn.execute(text(f"""
+                SELECT DISTINCT asn.scenario_id
+                FROM literature_document ld
+                JOIN article_scenarios asn ON asn.document_id = ld.id
+                JOIN scenario_settings ss ON ss.scenario_id = asn.scenario_id
+                WHERE ss.extraction_started_at IS NOT NULL
+                  AND ld.fulltext_outcome = 'error'
+                  AND ld.project_context = 'literev'
+                  AND NOT ({fulltext_settled_sql('ld')})
+                  AND NOT ({fulltext_recently_checked_sql('ld')})
+                LIMIT :lim
+            """), {"lim": FULLTEXT_FOLLOW_UP_MAX_SCENARIOS}).scalars().all()]
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"follow_up_fulltext_errors: {_e}")
+        return out
+    for sid in sids:
+        try:
+            rows = rows_waiting_for_fulltext(sid, errors_only=True, due_only=True)
+            if not rows:
+                continue
+            out["scenarios"] += 1
+            res = download_fulltext(rows)
+            out["fetched"] += int(res.get("fetched") or 0)
+            from .extraction import _relevant_rows, _needs_extraction, start_extraction  # lazy: loaded after this module
+            ids = {int(r["id"]) for r in rows}
+            readable = [r for r in _relevant_rows(sid) if int(r["id"]) in ids and _needs_extraction(r)]
+            out["settled"] += len(readable)
+            if readable:
+                try:
+                    name = (_get_user_scenario_or_404(sid) or {}).get("name")
+                except Exception:                            # noqa: BLE001
+                    name = None
+                got = start_extraction(sid, name, 0, only_ids=[int(r["id"]) for r in readable])
+                out["extractions"] += int(got.get("status") in ("started", "running"))
+                logger.info(f"follow_up_fulltext_errors {sid}: {len(rows)} redemandés, {len(readable)} à lire, "
+                            f"extraction {got.get('status')}")
+        except Exception as _e:                              # noqa: BLE001 - un scénario n'arrête pas les autres
+            logger.warning(f"follow_up_fulltext_errors {sid}: {_e}")
+    return out
+
+
+# ── The full texts never looked for ──────────────────────────────────────────
+# The full-text step runs inside a full pipeline, on the relevant subset of that moment. A paper
+# that becomes relevant afterwards (a threshold chosen later, scores recomputed, a search that
+# links papers already in the database, an inclusion by hand) was never looked for: on
+# 30 November 2026, 4,482 relevant papers of 26 reviews whose pipeline runs, 4,459 of them
+# already in the database when that pipeline last ran. Every extraction waited for them (the read
+# once rule), or read them from their abstract only. The background worker now looks for them,
+# with no model call (a text found is embedded, as every full text is), in the reviews whose
+# pipeline's steps may run
+# (`pipeline_enrich_gate`); a review that waits for its threshold is left to it, and joins once
+# the threshold is chosen.
+
+#: Papers looked for per pass, the pause between the starts of two passes (a pass that runs
+#: longer is followed by the next as soon as it ends), and the downloads of a pass at once.
+#: 500 and 10 since 30 November 2026: 100 papers a pass with the step's 5 workers took about an
+#: hour each while CORE held every paper, and 4,183 papers were left.
+FULLTEXT_BACKFILL_PER_PASS = int(os.getenv("FULLTEXT_BACKFILL_PER_PASS", "0") or 0) or 500
+FULLTEXT_BACKFILL_EVERY_S = int(os.getenv("FULLTEXT_BACKFILL_EVERY_S", "0") or 0) or 900
+FULLTEXT_BACKFILL_WORKERS = int(os.getenv("FULLTEXT_BACKFILL_WORKERS", "0") or 0) or 10
+_backfill_state = {"last": 0.0, "running": False}
+_backfill_lock = threading.Lock()
+
+
+def fulltext_backfill_shares(waiting: dict[str, int], budget: int) -> dict[str, int]:
+    """How many never-looked-for papers each review gets in one pass: the budget shared evenly,
+    what a review does not need going to the others, never more than it has. Pure."""
+    out = {sid: 0 for sid in waiting}
+    left = max(0, int(budget))
+    open_ = sorted(sid for sid, n in waiting.items() if n > 0)
+    while left > 0 and open_:
+        share = max(1, left // len(open_))
+        nxt = []
+        for sid in open_:
+            take = min(share, waiting[sid] - out[sid], left)
+            out[sid] += take
+            left -= take
+            if out[sid] < waiting[sid]:
+                nxt.append(sid)
+            if left <= 0:
+                break
+        open_ = nxt
+    return {sid: n for sid, n in out.items() if n > 0}
+
+
+def _never_looked_rows(scenario_id: str, limit: int | None = None) -> list[dict]:
+    """The relevant papers of a review whose full text no step has looked for yet, oldest id
+    first."""
+    lim = " LIMIT :lim" if limit is not None else ""
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(text(f"""
+            SELECT {FULLTEXT_ROW_COLUMNS}
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE ld.project_context = 'literev'
+              AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
+              AND NOT ({fulltext_settled_sql('ld')})
+              AND ld.fulltext_checked_at IS NULL
+            ORDER BY ld.id{lim}
+        """), {"sid": scenario_id, "lim": int(limit or 0)}).mappings().fetchall()]
+
+
+def _count_never_looked(scenario_id: str) -> int:
+    with engine.connect() as conn:
+        return int(conn.execute(text(f"""
+            SELECT COUNT(*) FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE ld.project_context = 'literev'
+              AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
+              AND NOT ({fulltext_settled_sql('ld')})
+              AND ld.fulltext_checked_at IS NULL
+        """), {"sid": scenario_id}).scalar() or 0)
+
+
+def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> dict[str, int]:
+    """One pass of the background worker: the full text of up to FULLTEXT_BACKFILL_PER_PASS
+    relevant papers never looked for, shared among the reviews whose pipeline's steps may run and
+    whose pipeline is not running (its own step looks for them), FULLTEXT_BACKFILL_WORKERS at
+    once, in a thread of its own so the worker's cycle goes on. At most once every
+    FULLTEXT_BACKFILL_EVERY_S (`force`: the tests; `wait`: the pass runs in the caller). No model
+    call: a text found is embedded, as every full text is. Never raises. Returns what the pass
+    asked for, or `started` when it runs in its thread."""
+    import time as _t
+    out = {"reviews": 0, "asked": 0, "fetched": 0, "started": 0}
+    with _backfill_lock:
+        if _backfill_state["running"]:
+            return out
+        if not force and _t.time() - _backfill_state["last"] < FULLTEXT_BACKFILL_EVERY_S:
+            return out
+        _backfill_state["last"] = _t.time()
+        _backfill_state["running"] = True
+
+    def _pass() -> dict[str, int]:
+        res = {"reviews": 0, "asked": 0, "fetched": 0}
+        try:
+            scope = pipeline_enrich_scope()
+            with engine.connect() as conn:
+                sids = [str(x) for x in conn.execute(text("SELECT id FROM user_scenarios ORDER BY id")).scalars()]
+            waiting: dict[str, int] = {}
+            for sid in sids:
+                with _pipeline_jobs_lock:
+                    if _pipeline_job_active(_user_scenario_pipeline_jobs.get(sid)):
+                        continue
+                try:
+                    gate = pipeline_enrich_gate(sid, scope)
+                    if gate.get("waits") or gate.get("unranked"):
+                        continue
+                    n = _count_never_looked(sid)
+                except Exception as e:                       # noqa: BLE001 - one review never stops the pass
+                    logger.warning(f"fulltext backfill {sid}: {e}")
+                    continue
+                if n:
+                    waiting[sid] = n
+            # Every review's share in one download, so that the workers stay busy across them; a
+            # paper relevant to two reviews is looked for once.
+            batch: dict[int, dict] = {}
+            for sid, take in fulltext_backfill_shares(waiting, FULLTEXT_BACKFILL_PER_PASS).items():
+                try:
+                    rows = _never_looked_rows(sid, take)
+                except Exception as e:                       # noqa: BLE001
+                    logger.warning(f"fulltext backfill {sid}: {e}")
+                    continue
+                if rows:
+                    res["reviews"] += 1
+                    for r in rows:
+                        batch.setdefault(int(r["id"]), r)
+            if batch:
+                got = download_fulltext(list(batch.values()), workers=FULLTEXT_BACKFILL_WORKERS)
+                res["asked"] = len(batch)
+                res["fetched"] = int(got.get("fetched") or 0)
+            if res["asked"]:
+                logger.info(f"fulltext backfill: {res['asked']} papers of {res['reviews']} reviews looked for, "
+                            f"{res['fetched']} texts stored; {sum(waiting.values()) - res['asked']} left")
+        except Exception as e:                               # noqa: BLE001 - never blocking
+            logger.warning(f"fulltext backfill: {e}")
+        finally:
+            with _backfill_lock:
+                _backfill_state["running"] = False
+        return res
+
+    if wait:
+        return {**out, **_pass()}
+    threading.Thread(target=_pass, daemon=True, name="fulltext-backfill").start()
+    return {**out, "started": 1}
+
+
+#: La migration qui donne une issue aux tentatives datées avant que l'issue soit écrite.
+FULLTEXT_LEGACY_OUTCOME_MIGRATION = "fulltext_legacy_outcome_v1"
+
+
+def classify_legacy_fulltext_outcomes(conn) -> str:
+    """UNE fois par base (`schema_boot.run_once`, au démarrage) : une issue pour les
+    tentatives que WP-10 a datées avant que cette PR écrive l'issue (`fulltext_checked_at`
+    sans `fulltext_outcome`, et aucun texte rangé). `fulltext_settled_sql` les tenait toutes
+    pour définitives, y compris les ERREURS, qu'une panne avait laissées : elles auraient été
+    lues depuis leur résumé dès le déploiement.
+
+    Une erreur de WP-10 est datée en arrière de `fulltext_error_backdate_s()` (six jours et
+    dix-huit heures) ; une tentative sans erreur, à son heure. Une tentative datée de plus de
+    la moitié de ce recul avant ce démarrage est donc une erreur (`error`, une erreur
+    comptée : la suivante, espacée, la tranche), les autres `not_found`. Le sens sûr : une
+    erreur n'est jamais prise pour `not_found` ; une tentative sans erreur plus ancienne que
+    ce seuil (WP-10 déployé plus de trois jours avant) serait prise pour une erreur, et
+    redemandée gratuitement. Rend le compte."""
+    back = int(fulltext_error_backdate_s())
+    has_table = conn.execute(text("SELECT to_regclass('literature_document') IS NOT NULL")).scalar()
+    if not has_table or back <= 0:
+        return "nothing to classify" if has_table else "no table"
+    # The catalogue read of this one-off migration lives with the cleanup of the stored texts
+    # (api/fulltext_check.py): no module whose DDL moved to schema_boot probes the catalogue
+    # (WP-17).
+    from .fulltext_check import _columns  # lazy: keeps the import list short
+    cols = _columns(conn, "literature_document")
+    if not {"fulltext_checked_at", "fulltext_outcome", "fulltext_errors", "has_fulltext_chunk"} <= cols:
+        return "columns missing"
+    got = conn.execute(text("""
+        WITH c AS (
+            UPDATE literature_document ld
+            SET fulltext_outcome = CASE WHEN ld.fulltext_checked_at < NOW() - make_interval(secs => :half)
+                                        THEN 'error' ELSE 'not_found' END,
+                fulltext_errors = CASE WHEN ld.fulltext_checked_at < NOW() - make_interval(secs => :half)
+                                       THEN 1 ELSE 0 END
+            WHERE ld.fulltext_outcome IS NULL AND ld.fulltext_checked_at IS NOT NULL
+              AND ld.has_fulltext_chunk IS NOT TRUE
+            RETURNING ld.fulltext_outcome)
+        SELECT COUNT(*) FILTER (WHERE fulltext_outcome = 'error') AS errors,
+               COUNT(*) FILTER (WHERE fulltext_outcome = 'not_found') AS not_found
+        FROM c
+    """), {"half": back / 2.0}).mappings().first()
+    detail = f"errors={int(got['errors'] or 0)} not_found={int(got['not_found'] or 0)}"
+    logger.info(f"{FULLTEXT_LEGACY_OUTCOME_MIGRATION}: {detail}")
+    return detail
+
+
+def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False,
+                      workers: int | None = None) -> dict[str, int]:
     """Télécharge le texte intégral en accès ouvert de ces articles, en parallèle, et le
     range en chunks (embeddés si une clé OpenAI est réglée). `progress(done, total,
-    failed)` est appelé au fil de l'eau. Un article qui gagne ainsi un texte est relu par
-    la prochaine extraction (`extraction._needs_extraction`).
+    failed)` est appelé au fil de l'eau. Chaque tentative écrit son issue
+    (`fulltext_outcome`) : l'extraction lit un article UNE fois, quand cette issue est
+    définitive (`fulltext_settled_sql`) ; un article déjà lu depuis son résumé ne l'est
+    plus de lui-même quand son texte arrive (une relecture se demande et dit son prix).
 
     Rend `total` (les lignes reçues), `fetched`, `failed` (aucun texte lisible en accès
     ouvert), `errors` (un service n'a pas répondu, ou le serveur a failli : la ligne est
@@ -1121,7 +1784,7 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
     lock = threading.Lock()
     if not todo:
         return {**_empty, "total": total, "skipped_recent": skipped}
-    with ThreadPoolExecutor(max_workers=FULLTEXT_WORKERS) as executor:
+    with ThreadPoolExecutor(max_workers=max(1, int(workers or FULLTEXT_WORKERS))) as executor:
         futures = [executor.submit(_fetch_and_store_fulltext, row, emb_client) for row in todo]
         for future in as_completed(futures):
             try:
@@ -1158,37 +1821,10 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
 SOURCE_CACHE_TTL_S = int(os.getenv("SOURCE_CACHE_TTL_S", str(12 * 3600)) or 0)
 
 
-def _ensure_source_query_cache() -> None:
-    try:
-        with engine.begin() as _c:
-            _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS source_query_cache (
-                    fetcher     VARCHAR(40) NOT NULL,
-                    query_hash  VARCHAR(40) NOT NULL,
-                    query       TEXT,
-                    links       JSONB NOT NULL,
-                    n_records   INTEGER NOT NULL DEFAULT 0,
-                    fetched_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (fetcher, query_hash)
-                )
-            """))
-            # Le total que la source avait annoncé, rejoué avec ses liens : sans lui, une
-            # recherche servie depuis le cache ne savait plus qu'une source avait été
-            # plafonnée, et la carte PRISMA de HPAI_last n'en nommait aucune alors que
-            # quatre l'étaient (Europe PMC 1 996 sur 13 810).
-            _c.execute(text("ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS totals JSONB"))
-            # Ce que la carte doit encore dire d'une réponse rejouée : les tranches d'années
-            # de PubMed au-delà de 10 000 notices. Sans elles, la même recherche relancée
-            # depuis le cache affichait plus de 10 000 notices PubMed sans dire comment.
-            _c.execute(text("ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS meta JSONB"))
-    except Exception as _e:                                  # noqa: BLE001 - never blocks boot
-        logger.warning(f"_ensure_source_query_cache: {_e}")
-
-
-try:
-    _ensure_source_query_cache()
-except Exception as _e:                                      # noqa: BLE001
-    logger.warning(f"_ensure_source_query_cache: {_e}")
+# Les deux tables de ce cache et de la reprise (`source_query_cache`,
+# `source_fetch_cursor`) naissent au démarrage, dans api/schema_boot.py
+# (`_ensure_source_query_cache`, `_ensure_source_fetch_cursor`), comme toute table
+# qu'une requête lit (WP-17, audit A1-25).
 
 
 # ── Où une source COUPÉE par le budget s'était arrêtée de lire ───────────────────────
@@ -1201,31 +1837,6 @@ except Exception as _e:                                      # noqa: BLE001
 # convergeait pas, et « exhaustif » ne pouvait pas se terminer au-delà d'une certaine
 # taille. La position de lecture est donc gardée, par scénario, par source et par requête,
 # et la reprise continue là où la précédente s'est arrêtée.
-def _ensure_source_fetch_cursor() -> None:
-    try:
-        with engine.begin() as _c:
-            _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS source_fetch_cursor (
-                    scenario_id VARCHAR(64) NOT NULL,
-                    fetcher     VARCHAR(40) NOT NULL,
-                    query_hash  VARCHAR(40) NOT NULL,
-                    position    TEXT,
-                    fetched     BIGINT NOT NULL DEFAULT 0,
-                    rounds      INTEGER NOT NULL DEFAULT 0,
-                    updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (scenario_id, fetcher, query_hash)
-                )
-            """))
-    except Exception as _e:                                  # noqa: BLE001 - never blocks boot
-        logger.warning(f"_ensure_source_fetch_cursor: {_e}")
-
-
-try:
-    _ensure_source_fetch_cursor()
-except Exception as _e:                                      # noqa: BLE001
-    logger.warning(f"_ensure_source_fetch_cursor: {_e}")
-
-
 def cursor_action(outcome: str, has_position: bool, resumed: bool) -> str | None:
     """Que faire de la position de lecture d'une source, selon son issue.
 
@@ -1302,6 +1913,54 @@ def _save_fetch_cursor(scenario_id: str, fetcher: str, query_hash: str,
         logger.warning(f"_save_fetch_cursor {fetcher}: {_e}")
 
 
+def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, native: set,
+                           fresh: bool) -> tuple[set, set, set]:
+    """(every record the databases returned for this scenario's search, those of them
+    returned by a source that applied the real boolean, those the databases had returned
+    to the same query before this run), over every round of the SAME query: a search cut
+    by its budget resumes where it stopped (`source_fetch_cursor`), and what it read before
+    the cut belongs to it as much as what it reads after.
+
+    This run's records are written first (`search_returned_docs`), then the whole set is
+    read back. `fresh` (a search asked to read everything again, `force_live`) forgets the
+    earlier rounds; a changed query forgets the rows of the old one. The third set is read
+    before either: when a source fails this run, the review keeps what a database returned
+    to this query before, and only that (never the library's own matches). On any database
+    error, this run's own sets: never fewer records than the run itself saw."""
+    returned = {int(x) for x in (returned or ())}
+    native = {int(x) for x in (native or ())}
+    try:
+        with engine.begin() as _c:
+            earlier = {int(x) for x in _c.execute(text(
+                "SELECT document_id FROM search_returned_docs "
+                "WHERE scenario_id = :s AND query_hash = :h"),
+                {"s": scenario_id, "h": query_hash}).scalars().all()}
+            if fresh:
+                _c.execute(text("DELETE FROM search_returned_docs WHERE scenario_id = :s"),
+                           {"s": scenario_id})
+            else:
+                _c.execute(text("DELETE FROM search_returned_docs "
+                                "WHERE scenario_id = :s AND query_hash <> :h"),
+                           {"s": scenario_id, "h": query_hash})
+            if returned:
+                _ids = sorted(returned)
+                _c.execute(text("""
+                    INSERT INTO search_returned_docs (scenario_id, query_hash, document_id, native)
+                    SELECT :s, :h, d, d = ANY(CAST(:nat AS bigint[]))
+                    FROM unnest(CAST(:ids AS bigint[])) AS d
+                    ON CONFLICT (scenario_id, query_hash, document_id)
+                    DO UPDATE SET native = search_returned_docs.native OR EXCLUDED.native
+                """), {"s": scenario_id, "h": query_hash, "ids": _ids, "nat": sorted(native)})
+            rows = _c.execute(text("SELECT document_id, native FROM search_returned_docs "
+                                   "WHERE scenario_id = :s AND query_hash = :h"),
+                              {"s": scenario_id, "h": query_hash}).all()
+        return ({int(r[0]) for r in rows} | returned, {int(r[0]) for r in rows if r[1]} | native,
+                earlier)
+    except Exception as _e:                                  # noqa: BLE001 - this run's own sets
+        logger.warning(f"_returned_by_databases {scenario_id}: {_e}")
+        return returned, native, set()
+
+
 def _clear_fetch_cursor(scenario_id: str, fetcher: str | None = None,
                         query_hash: str | None = None) -> None:
     """Oublier la position : la source a fini de lire, ou la requête a changé."""
@@ -1321,7 +1980,8 @@ def _clear_fetch_cursor(scenario_id: str, fetcher: str | None = None,
 
 
 def _source_query_hash(query: str, filters: dict | None, max_results: int,
-                       mode: str = "standard", boolean: str | None = None) -> str:
+                       mode: str = "standard", boolean: str | None = None,
+                       pubmed_as_written: bool = False) -> str:
     """Clé de cache : même requête, mêmes filtres, même plafond par source, même mode, et
     même BOOLÉEN fédéré.
 
@@ -1345,6 +2005,18 @@ def _source_query_hash(query: str, filters: dict | None, max_results: int,
         _p["x"] = str(mode)
     if boolean and boolean.strip() != (query or "").strip():
         _p["b"] = boolean.strip()
+    # A reviewer's strategy reaches PubMed as written since 5 November 2026; before, it was
+    # OR-ed with its untagged copy (`pubmed_source_query`). The key says which, so a new
+    # search never replays a PubMed answer to the widened query.
+    if pubmed_as_written:
+        _p["pw"] = 1
+    # How the strategy is READ: since 6 November 2026, AND, OR and NOT of one level left to
+    # right, as PubMed reads them (`_parse_boolean_ast`). Before, AND came first, and every
+    # query sent to the other databases could lose a condition (the ISS HANTA strategy lost
+    # its hantavirus block). The key changes with the reading, so no search replays an
+    # answer to a query built from the old reading, nor keeps its records as returned
+    # (`search_returned_docs`).
+    _p["rd"] = 2
     payload = json.dumps(_p, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:40]
 
@@ -1430,8 +2102,1402 @@ def _save_source_cache(fetcher: str, query_hash: str, query: str, links: list,
                    "t": json.dumps(dict(totals or {})), "m": json.dumps(dict(meta or {}))})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"_save_source_cache {fetcher}: {_e}")
-from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _pipelines_awaiting_extraction,
+from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _pipelines_awaiting_extraction,  # noqa: E402
                         _scenario_counts, _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
+
+# ── La fédération : un objet pour son état partagé, une fonction par source (WP-38) ─────
+# Les onze fetchers étaient des fermetures de `_run_user_scenario_populate`, sur une
+# soixantaine de cellules mutables (audit A1-29) : aucun ne se lisait ni ne se testait sans
+# lancer une recherche entière. L'état qu'ils partagent (le budget et son échéance, les
+# compteurs et les issues par source, les positions de lecture et la reprise, les liens au
+# corpus et son gel) est maintenant un `FederationRun`, et chaque fetcher une fonction du
+# module qui le reçoit : `run.run_fetcher(_fetch_doaj)` lit DOAJ, reprise comprise, sans
+# rien d'autre de la recherche (tests/test_a_fetcher_runs_without_a_federation.py).
+
+#: Un 429 se réessaie un nombre BORNÉ de fois. Trois fetchers bouclaient sans limite
+#: (`if 429: sleep(2); continue`) : Semantic Scholar répond 429 à la moindre rafale sans clé
+#: d'API, la boucle tenait donc son fil jusqu'au budget (180 s par défaut), frappait l'API une
+#: quarantaine de fois de plus - ce qui durcit la limite - et en sortait avec zéro article
+#: SANS marquer d'erreur. Toute recherche neuve y perdait trois minutes, et le panneau PRISMA
+#: lisait « Semantic Scholar : aucun résultat ». Cinq tentatives par page, 2 s puis 4, 6, 8 s
+#: (20 s au plus), et non trois pour 6 s : mesuré depuis le serveur de production, le quota
+#: anonyme de Semantic Scholar répond 200 puis 429 deux secondes plus tard. Sur HPAI_last, la
+#: première recherche a perdu la seconde page (977 notices puis erreur) et la seconde l'a
+#: obtenue (1 961) : la même requête, à six minutes de patience près. Une clé d'API reste le
+#: vrai remède ; chaque fil de source attend seul, les onze autres ne l'attendent pas.
+RATE_LIMIT_ATTEMPTS = 5
+RATE_LIMIT_MAX_SLEEP_S = 12.0
+
+#: Les PMID inconnus de la bibliothèque partent à efetch par lots de cette taille (l'URL
+#: d'eutils et l'adresse envoyée avec chaque appel : `pubmed_efetch`, api/sources.py).
+PUBMED_EFETCH_BATCH = 200
+
+
+#: La valeur d'une requête que la préparation n'a pas atteinte (cf. `SourceQueries`).
+UNPLANNED = object()
+
+#: La forme de la requête de CORE, gardée avec sa réponse en cache. 2 : la partie positive
+#: de la stratégie en groupes plats, phrases entre guillemets, un groupe imbriqué en requête
+#: à part (6 novembre 2026, `core_source_parts`). Une réponse en cache d'une autre forme
+#: n'est pas rejouée.
+CORE_QUERY_FORM = 2
+
+#: La forme de la requête d'OpenAlex, gardée avec sa réponse en cache. 2 : la stratégie
+#: raccourcie (plan `reduced`) lue sur le titre et le résumé, plus en texte intégral
+#: (7 novembre 2026). Une réponse en cache d'une autre forme n'est pas rejouée.
+OPENALEX_QUERY_FORM = 2
+
+
+class SourceQueries:
+    """Ce que chaque source reçoit, tel que la recherche l'a préparé : le booléen de PubMed,
+    celui d'Europe PMC, la forme d'OpenAlex, les morceaux d'un booléen découpé, les notices
+    natives ou non, source par source. Un attribut que la préparation n'a pas atteint (elle
+    a levé avant) est ABSENT : le fetcher qui le lit échoue alors en erreur de sa source,
+    comme quand c'était un nom resté non lié dans la fonction de la recherche."""
+
+    def __init__(self, **queries: Any) -> None:
+        for name, value in queries.items():
+            if value is not UNPLANNED:
+                setattr(self, name, value)
+
+
+
+class FederationRun:
+    """L'état partagé d'UNE fédération, que les fils des fetchers lisent et écrivent.
+
+    - le budget : `deadline`, l'échéance au-delà de laquelle chaque source cesse de paginer
+      (`budget_exhausted`), et `incomplete`, vrai dès qu'une source a été coupée ;
+    - par source, sous `lock` : le total que chaque API annonce (`source_totals`, et par
+      fetcher `fetcher_totals`), les échecs et leur raison (`fetcher_errors`), les sources
+      non interrogées (`fetcher_skipped`), coupées (`fetcher_cut`), la position de lecture
+      (`fetch_pos`) et celle d'où chacune repart (`resume_state`) ;
+    - le corpus, sous `corpus_lock` : les liens en attente d'écriture, les enregistrements
+      par source et les documents distincts (PRISMA), les documents booléens-natifs, les
+      liens de chaque fetcher pour le cache des sources, et `frozen`, le drapeau d'arrêt :
+      posé à l'assemblage final, il fait ignorer tout ce qu'une source lente rapporte encore.
+
+    Chaque fetcher est lancé par `run_fetcher`, qui nomme le fil (`fetcher`) : les aides
+    lisent ce nom au lieu que chaque boucle se nomme. `queries` : ce que chaque source reçoit
+    (`SourceQueries`)."""
+
+    def __init__(self, scenario_id: str, *, max_results: int, cap_strategy: int, cap_ranked: int,
+                 no_preprints: bool = False, pipeline_callback=None,
+                 queries: SourceQueries | None = None) -> None:
+        self.scenario_id = scenario_id
+        self.max_results = max_results
+        self.cap_strategy = cap_strategy
+        self.cap_ranked = cap_ranked
+        self.no_preprints = no_preprints
+        # Sous un pipeline complet, la recherche n'a pas de job à elle : le pipeline reçoit ses
+        # signes de vie par ce rappel.
+        self.pipeline_callback = pipeline_callback
+        self.queries = queries if queries is not None else SourceQueries()
+        # Garde-temps partagé entre les boucles de pagination des sources lentes : quand le
+        # budget fédération est dépassé, elles s'arrêtent d'elles-mêmes au lieu de continuer
+        # à paginer en arrière-plan. Réglé juste avant le lancement de la fédération.
+        self.deadline = float("inf")
+        self.lock = threading.Lock()
+        self.tls = threading.local()
+        # ③ Santé de la fédération, pour décider si un corpus PEUT rétrécir / se vider :
+        # `source_errors`, le nombre de sources ayant échoué, et `incomplete`, vrai si le
+        # budget a coupé une source. Un résultat, vide ou plus petit, n'est fiable que si la
+        # fédération a réussi (aucune source en erreur ET pas de coupure).
+        self.source_errors = 0
+        self.incomplete = False
+        # Sources en ÉCHEC, et la raison de chacune : l'issue `error` était servie nue, donc la
+        # carte PRISMA disait « échec » sans dire de quoi.
+        self.fetcher_errors: dict[str, str] = {}
+        # Sources écartées SANS appel réseau, et pourquoi. Une source sans clé d'API n'a pas
+        # répondu « rien » : elle n'a pas été interrogée.
+        self.fetcher_skipped: dict[str, str] = {}
+        # Sources ARRÊTÉES EN COURS de pagination par le budget : leur compteur est un
+        # plancher, pas un total, et leur « 0 article » ne dit rien de la littérature.
+        self.fetcher_cut: set[str] = set()
+        # Où chaque source en est de sa lecture, {fetcher: (position, notices lues en tout)},
+        # et d'où elle repart, lu en base au début de la fédération.
+        self.fetch_pos: dict[str, tuple] = {}
+        self.resume_state: dict[str, dict] = {}
+        # Fetchers dont la réponse ne doit pas être mise en cache même complète : OpenAlex
+        # quand son filtre titre+résumé a été refusé, pour que la relance le retente.
+        self.no_cache: set[str] = set()
+        # Le TOTAL VRAI que chaque API annonce pour la requête, et les mêmes rangés par
+        # fetcher, mémorisés avec ses liens dans le cache des sources.
+        self.source_totals: dict[str, int] = {}
+        self.fetcher_totals: dict[str, dict[str, int]] = {}
+        # Ce que la carte PRISMA doit dire de ce run, source par source : interrogée sur titre
+        # et résumé seulement, ou avec le booléen découpé ; et les tranches d'années de PubMed.
+        self.title_abstract_sources: set[str] = set()
+        self.split_queries: dict[str, list[str]] = {}
+        self.year_slices: dict[str, list[str]] = {}
+        self.year_slices_capped: dict[str, dict[str, int]] = {}
+        # Les sources lues avec une autre forme de la stratégie parce que la leur trouvait
+        # moins que la stratégie générale seule (PubMed, quand le modèle a écrit sa
+        # variante), et ce qui a été envoyé : la carte le dit à côté du compte.
+        self.query_fallbacks: dict[str, dict] = {}
+        # Le corpus. GEL : dès que l'assemblage final commence (`frozen`), un enregistrement
+        # qui arrive encore d'une source lente est ingéré dans la base mais n'est NI compté NI
+        # lié à CETTE recherche. Le verrou couvre le test ET l'insertion : aucun lien ne peut se
+        # glisser entre le gel et l'assemblage.
+        self.corpus_lock = threading.Lock()
+        self.frozen = False
+        # Les liens source-union en attente d'écriture (cf. LINK_FLUSH_EVERY), et la date du
+        # dernier lot écrit, sous `corpus_lock`.
+        self.pending_links: list[int] = []
+        self.links_flushed_at = _time.time()
+        # Le témoin d'une date du mouvement du corpus qui n'a pas pu s'écrire
+        # (`date_own_move`, `date_left_undated`) : une liste, que ces fonctions modifient.
+        self.move_undated: list[bool] = [False]
+        self.bool_native_ids: set = set()        # SOURCE-UNION - voir `link`
+        # Comptabilité PRISMA « identification » : enregistrements ramenés PAR SOURCE (un
+        # article renvoyé par trois sources = trois enregistrements) et documents DISTINCTS.
+        self.ident_records: dict[str, int] = {}
+        self.ident_docs: set = set()
+        # What the DATABASES returned in this run, new rows and rows already in the library
+        # alike, replays from the source cache included; never the library's own matches
+        # (`db_cache`, which never pass through `link`). A literature review is made of
+        # these (`databases_only`).
+        self.returned_ids: set = set()
+        # Par fetcher, les liens qu'il produit (document, source, booléen-natif), rejoués à la
+        # prochaine relance de la même requête depuis le cache des sources.
+        self.run_links: dict[str, list] = {}
+        self.ingested_total = 0
+        self.errors_total = 0
+
+    # ── Le fil d'une source ──────────────────────────────────────────────────────────
+    @property
+    def fetcher(self) -> str | None:
+        """Le fetcher que ce fil exécute (cf. `run_fetcher`), None hors d'un fetcher."""
+        return getattr(self.tls, "fetcher", None)
+
+    def run_fetcher(self, fn):
+        """Lance `fn(self)` dans ce fil, sous son nom, puis écrit les derniers liens de cette
+        source, en un lot."""
+        self.tls.fetcher = fn.__name__
+        try:
+            return fn(self)
+        finally:
+            self.tls.fetcher = None
+            self.flush_links()
+
+    def pubmed_term(self, lo: int | None, hi: int | None) -> str:
+        """La requête PubMed d'une tranche d'années (None, None : toutes les années du
+        scénario), l'exclusion des préprints en dernier sur CHAQUE tranche. Écrite par
+        `pubmed_source_term`, que le panneau en direct lit aussi."""
+        return pubmed_source_term(self.queries.pubmed_base, lo, hi, self.no_preprints)
+
+    # ── Ce que chaque source dit d'elle-même ────────────────────────────────────────
+    def note_total(self, source: str, total) -> None:
+        try:
+            _t = int(total)
+        except (TypeError, ValueError):
+            return
+        if _t >= 0:
+            with self.lock:
+                self.source_totals[source] = max(_t, self.source_totals.get(source, 0))
+                _f = self.fetcher
+                if _f:
+                    _ft = self.fetcher_totals.setdefault(_f, {})
+                    _ft[source] = max(_t, _ft.get(source, 0))
+
+    def mark_source_error(self, reason: object = None) -> None:
+        """Cette source a ÉCHOUÉ, et pourquoi.
+
+        L'issue `error` était servie nue : la carte PRISMA affichait « openalex : échec »
+        sans rien de plus, et diagnostiquer demandait de retrouver la ligne de journal du
+        serveur. La raison est désormais enregistrée avec l'issue et servie avec elle."""
+        self.source_errors += 1
+        _f = self.fetcher
+        if _f:
+            with self.lock:
+                self.fetcher_errors[_f] = (redact_keys(reason)[:200] if reason is not None
+                                           else self.fetcher_errors.get(_f) or "")
+
+    def mark_source_skipped(self, reason: str) -> None:
+        """Cette source n'a pas été interrogée. À dire, pas à compter comme vide."""
+        _f = self.fetcher
+        if _f:
+            with self.lock:
+                self.fetcher_skipped[_f] = reason
+
+    def budget_exhausted(self) -> bool:
+        """Le budget de fédération est-il écoulé ? Si oui, la source est MARQUÉE coupée.
+
+        Les treize boucles de pagination testaient le budget et sortaient en silence.
+        Deux conséquences : l'issue annoncée de la source devenait `ok`/`empty` comme si
+        elle avait fini de répondre, et `incomplete` restait faux tant que `as_completed`
+        ne débordait pas lui-même, donc le corpus était autorisé à se VIDER sur une
+        fédération pourtant partielle. Une fédération incomplète ne retire plus aucun lien
+        d'avant la recherche, vide ou non (cf. l'assemblage final).
+
+        Un scénario supprimé pendant la recherche épuise le budget : chaque source cesse de
+        paginer à sa page suivante au lieu de lire jusqu'à 45 minutes pour personne (audit
+        A4-19).
+        """
+        if _time.time() < self.deadline and not scenario_deleted(self.scenario_id):
+            return False
+        self.incomplete = True          # fetch partiel : le corpus ne peut pas se VIDER
+        _f = self.fetcher
+        if _f:
+            with self.lock:
+                self.fetcher_cut.add(_f)
+        return True
+
+    # ── La position de lecture, pour que la reprise continue au lieu de recommencer ──
+    # Chaque boucle de pagination dit où elle en est ; une source coupée garde sa position
+    # (voir `_save_fetch_cursor`), une source qui va au bout l'efface. Les boucles lisent
+    # le nom du fil comme `budget_exhausted`, donc elles n'ont pas à se nommer.
+    def note_pos(self, position: Any, fetched: int) -> None:
+        _f = self.fetcher
+        if not _f:
+            return
+        with self.lock:
+            self.fetch_pos[_f] = (position, int(fetched or 0))
+
+    def resume(self, default: Any = None) -> Any:
+        """La position d'où repartir, ou `default` pour une première lecture."""
+        _f = self.fetcher
+        got = (self.resume_state.get(_f) or {}).get("position") if _f else None
+        return default if got in (None, "") else got
+
+    def resume_fetched(self) -> int:
+        """Ce que cette source a DÉJÀ rapporté lors des tours précédents, pour que le
+        plafond par source compte la lecture entière et non le seul tour en cours."""
+        _f = self.fetcher
+        return int((self.resume_state.get(_f) or {}).get("fetched") or 0) if _f else 0
+
+    def part_resume(self) -> dict:
+        """La position retenue pour une source qui lit le booléen morceau par morceau."""
+        try:
+            return json.loads(self.resume("") or "") or {}
+        except Exception:                                    # noqa: BLE001 - position illisible
+            return {}
+
+    # ── Les requêtes, réessayées dans le budget ──────────────────────────────────────
+    def wait_out_rate_limit(self, resp, attempt: int, source: str, keyed: bool = False) -> None:
+        """Attendre un 429 une fois de plus, ou LEVER quand il n'y a plus lieu d'attendre.
+
+        `attempt` compte les 429 déjà reçus pour cette page. Lève au-delà de
+        `RATE_LIMIT_ATTEMPTS`, et lève aussi quand le budget ne laisse plus le temps
+        d'une attente : dans les deux cas la source finit en `error`, nommée dans la
+        ligne de couverture, au lieu de passer pour vide. `keyed` : l'appel porte la clé
+        du serveur, et les attentes sont celles de `KEYED_429_WAITS_S`.
+        """
+        _waits = KEYED_429_WAITS_S if keyed else ()
+        if attempt + 1 >= (len(_waits) + 1 if keyed else RATE_LIMIT_ATTEMPTS):
+            raise RuntimeError(f"{source} : 429 après {len(_waits) + 1 if keyed else RATE_LIMIT_ATTEMPTS} "
+                               "tentatives " + ("malgré la clé d'API (limite de débit de la source)" if keyed
+                                                else "(limite de débit ; une clé d'API la relèverait)"))
+        _after = retry_after_seconds(getattr(resp, "headers", None)) or 0.0
+        _delay = (max(_after, _waits[attempt]) if keyed
+                  else min(max(_after, 2.0 * (attempt + 1)), RATE_LIMIT_MAX_SLEEP_S))
+        _delay = min(_delay, max(0.0, self.deadline - _time.time()))
+        if _delay <= 0:
+            raise RuntimeError(f"{source} : 429 et budget de fédération épuisé")
+        _time.sleep(_delay)
+
+    def with_retries(self, send, source: str, retry_429: bool = True, min_wait: float = 0.0,
+                     attempts: int | None = None):
+        """Une requête de page, réessayée sur délai dépassé, erreur de connexion, 5xx (et
+        429 si `retry_429`), FETCH_RETRY_ATTEMPTS fois au plus (cf. sa note en tête du
+        module). Rend la dernière réponse, que l'appelant juge comme avant (son
+        `raise_for_status` nomme le statut), ou lève la dernière erreur réseau. N'attend
+        jamais au-delà du budget de fédération : quand l'attente n'y tient plus, la
+        tentative suivante n'a pas lieu. `min_wait` : l'espacement qu'une API exige
+        (arXiv, 3 s). Semantic Scholar et CORE gardent leur propre attente des 429
+        (`wait_out_rate_limit`) : `retry_429=False`."""
+        resp, last_exc = None, None
+        _attempts = max(1, int(attempts or FETCH_RETRY_ATTEMPTS))
+        for attempt in range(_attempts):
+            resp = None
+            try:
+                resp = send()
+            except _requests.RequestException as _re_exc:
+                last_exc = _re_exc
+            if resp is not None:
+                _code = int(getattr(resp, "status_code", 200) or 200)
+                if not (_code >= 500 or (retry_429 and _code == 429)):
+                    return resp
+            if attempt + 1 >= _attempts:
+                break
+            _backoff = FETCH_RETRY_BACKOFF_S
+            _wait = max(float(min_wait), float(_backoff[min(attempt, len(_backoff) - 1)]))
+            # Le refus que porte l'erreur, quand il y en a un : `_ncbi_get` lève son dernier
+            # 429 ou 5xx avec sa réponse, dont le Retry-After compte comme celui d'une
+            # réponse rendue.
+            _said = resp if resp is not None else getattr(last_exc, "response", None)
+            if _said is not None:
+                _after = retry_after_seconds(getattr(_said, "headers", None)) or 0.0
+                _wait = max(_wait, min(_after, FETCH_RETRY_AFTER_CAP_S))
+            # Le temps qui reste au budget, comme `wait_out_rate_limit` le mesure : une
+            # attente qui le dépasserait n'a pas lieu, et la source finit sur la dernière
+            # réponse (son statut nommé sur la carte), pas sur une attente coupée.
+            _left = max(0.0, self.deadline - _time.time())
+            if _wait > _left:
+                break
+            logger.info(f"Populate {self.scenario_id} [{source}]: tentative {attempt + 2} dans {_wait:.0f} s "
+                        f"({'HTTP ' + str(resp.status_code) if resp is not None else last_exc})")
+            _time.sleep(_wait)
+        if resp is not None:
+            return resp
+        raise last_exc if last_exc is not None else RuntimeError(f"{source} : aucune réponse")
+
+    # ── Le corpus : ce que les sources y lient, jusqu'au gel ─────────────────────────
+    def flush_links_unlocked(self) -> None:
+        """Écrit les liens en attente, en UNE instruction. Appelé sous `corpus_lock`.
+        Sans score, un lien n'entre dans la porte que sous un seuil nul : il date alors son
+        mouvement (`gate_rows_written`)."""
+        if not self.pending_links:
+            return
+        _ids = sorted(set(self.pending_links))
+        self.pending_links.clear()
+        self.links_flushed_at = _time.time()
+        try:
+            with engine.begin() as _lc:
+                _in = gate_rows_written(
+                    _lc,
+                    "INSERT INTO article_scenarios (document_id, scenario_id, similarity_score) "
+                    "SELECT d.id, :sid, NULL FROM literature_document d "
+                    "WHERE d.id = ANY(CAST(:ids AS bigint[]))"
+                    + (f" AND NOT {preprint_sql('d')}" if self.no_preprints else "")
+                    + " ON CONFLICT (document_id, scenario_id) DO NOTHING",
+                    {"ids": _ids, "sid": self.scenario_id})
+                date_own_move(_lc, self.scenario_id, _in != 0, self.move_undated)
+        except Exception as _le:                             # noqa: BLE001 - best-effort
+            logger.debug(f"Populate {self.scenario_id}: {len(_ids)} liens source-union non écrits ({_le})")
+
+    def flush_links(self) -> None:
+        with self.corpus_lock:
+            if not self.frozen:
+                self.flush_links_unlocked()
+
+    def link(self, doc_id, boolean_native=False, source=None):
+        with self.corpus_lock:
+            if self.frozen or scenario_deleted(self.scenario_id):
+                return None            # arrivé après l'assemblage, ou scénario supprimé
+            return self.link_unlocked(doc_id, boolean_native, source)
+
+    def link_unlocked(self, doc_id, boolean_native=False, source=None):
+        # Comptabilité PRISMA : un enregistrement par source qui a renvoyé l'article,
+        # que la ligne soit nouvelle ou déjà connue : c'est justement le recoupement
+        # entre sources (et avec la base locale) qui fait le doublon.
+        if doc_id is not None and source:
+            with self.lock:
+                self.ident_records[source] = self.ident_records.get(source, 0) + 1
+                self.ident_docs.add(doc_id)
+                self.returned_ids.add(int(doc_id))
+                _f = self.fetcher
+                if _f:
+                    self.run_links.setdefault(_f, []).append((int(doc_id), source, bool(boolean_native)))
+        # NE LIE PLUS pendant la fédération : ingérer un article live ne l'ajoute PAS
+        # d'office au corpus. L'appartenance est recalculée après ingestion via la
+        # correspondance booléenne - sinon le corpus gonflait avec des résultats live
+        # (mots-clés) ne correspondant pas à la requête.
+        # EXCEPTION - SOURCE-UNION : les sources BOOLÉENNES-NATIVES (PubMed, Europe PMC,
+        # préprints EPMC) ont appliqué la VRAIE requête booléenne (MeSH / texte intégral).
+        # On mémorise leurs docs pour les INCLURE directement dans le corpus, sans les
+        # re-filtrer localement (le re-filtrage titre+résumé perdait leurs correspondances
+        # MeSH sans phrase littérale dans le résumé - d'où « 109 PubMed → 6 »). Les
+        # sources par MOTS-CLÉS, elles, restent re-filtrées (leur tri est lâche).
+        if boolean_native and doc_id is not None:
+            self.bool_native_ids.add(doc_id)
+            # Lien INCRÉMENTAL : un doc booléen-natif appartient au corpus par source-union
+            # (confirmé tel quel à l'assemblage final). On le lie DÈS l'ingestion pour que
+            # le compteur du corpus grandisse EN DIRECT pendant la recherche (172 → … →
+            # total), au lieu de sauter d'un coup à la fin. Score NULL ici → renseigné au
+            # scoring. best-effort : l'assemblage final refait l'union de toute façon.
+            # Sans préprints, un préprint n'est pas lié : le compteur en direct ne doit pas
+            # monter de notices que l'assemblage retirera.
+            # Par LOTS et en une instruction (cf. LINK_FLUSH_EVERY, `flush_links_unlocked`) :
+            # une transaction par notice sous le verrou du corpus tenait les autres fils
+            # (audit A1-12).
+            self.pending_links.append(int(doc_id))
+            if (len(self.pending_links) >= LINK_FLUSH_EVERY
+                    or _time.time() - self.links_flushed_at >= LINK_FLUSH_INTERVAL_S):
+                self.flush_links_unlocked()
+        return None
+
+    def inc(self, source_name, count=1, err=0) -> None:
+        with self.lock:
+            self.ingested_total += count
+            self.errors_total += err
+            # Après le gel, une page tardive d'une source coupée insère encore ses lignes
+            # en base, mais elle ne fait plus partie de cette recherche : le corpus et les
+            # chiffres PRISMA l'ignorent déjà (cf. `frozen`). Le job servi à l'interface
+            # l'ignorait pas : `ingested` et `sources` continuaient de monter après la
+            # publication, jusqu'à afficher une ventilation par source plus grande que le
+            # total qu'elle détaille (relecture adversariale, reproduit).
+            if self.pipeline_callback is None and not self.frozen:
+                job = _user_scenario_populate_jobs[self.scenario_id]
+                job["heartbeat"] = _time.time()     # signe de vie : lu par le garde « already_running »
+                job["ingested"] = self.ingested_total
+                # Remonter les erreurs dans l'état du job : sans cela, errors=0
+                # masquait toute perte de données par source (échec silencieux).
+                job["errors"] = self.errors_total
+                job.setdefault("errors_by_source", {})
+                if err:
+                    job["errors_by_source"][source_name] = \
+                        job["errors_by_source"].get(source_name, 0) + err
+                job["sources"][source_name] = job["sources"].get(source_name, 0) + count
+
+    def ingest_parsed(self, source, docs, boolean_native=False) -> int:
+        """Ingère une liste de docs parsés (helper commun aux sources REST).
+        Renvoie le nombre ingéré. Chaque doc : {title, abstract, year, url,
+        external_id, doi, source_type}. Les docs <30 caractères sont ignorés.
+        boolean_native=True : la source a appliqué un VRAI booléen → source-union."""
+        c = 0
+        for _d in docs:
+            if len(f"{_d.get('title','')}\n\n{_d.get('abstract') or ''}".strip()) < 30:
+                continue
+            try:
+                _doc_id, _new = _ingest_doc_direct(
+                    source=source, title=_d["title"], abstract=_d.get("abstract"),
+                    year=_d.get("year"), url=_d.get("url"), external_id=_d["external_id"],
+                    doi=_d.get("doi"), source_type=_d.get("source_type", "article"),
+                    language=_d.get("language"),
+                )
+                self.link(_doc_id, boolean_native=boolean_native, source=source)
+                if _new:
+                    c += 1
+                    self.inc(source)
+            except Exception:
+                self.inc(source, 0, 1)
+        return c
+
+
+# ── Les onze fetchers, un par source ──────────────────────────────────────────────────
+# Chacun prend la fédération (`run`) et rend (source, articles nouveaux). Lancés en
+# parallèle par la recherche (`run.run_fetcher`) ; europepmc sert deux facettes, la sienne
+# et les préprints. Sans préprints, la facette préprints et arXiv ne partent pas.
+
+def _fetch_pubmed(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    try:
+        # Throttle partagé eutils (verrou global + clé API + retry 429) : sinon
+        # PubMed se faisait évincer par PROSPERO/Cochrane (mêmes serveurs eutils,
+        # 3 req/s sans clé) → esearch 429 → total_found=0 → 0 article ingéré.
+        # Identifiants D'ABORD : esearch renvoie la liste des PMID (du plus récent au
+        # plus ancien, jusqu'au plafond par source). Les PMID déjà en base sont liés
+        # sans rien télécharger ; seuls les inconnus passent par efetch. Avant, chaque
+        # relance retéléchargeait les notices complètes de tout le résultat pour
+        # n'insérer aucune ligne (ON CONFLICT) : la quasi-totalité du trafic PubMed.
+        def _esearch(term: str, retstart: int, retmax: int) -> dict:
+            """Une page d'identifiants (ou le seul compte, retmax=0), ou une exception.
+            L'esearch du panneau en direct (`pubmed_esearch`, api/sources.py) : trié par
+            pertinence, par le helper throttlé `_ncbi_get`, avec les nouveaux essais."""
+            return pubmed_esearch(term, retstart, retmax, send=run.with_retries, ncbi_get=_ncbi_get)
+
+        # eutils ne rend pas plus de 10 000 identifiants par recherche : la requête
+        # entière d'abord, qui donne son vrai total et, sous 10 000, toute sa réponse.
+        _ceiling = int(NCBI_ESEARCH_CEILING)
+        _first_n = max(0, min(run.cap_strategy, _ceiling))
+        search_result = _esearch(q.pubmed_q, 0, _first_n)
+        total_found = int(search_result.get("count", 0))
+        # La variante PubMed que le MODÈLE a écrite (une question traduite) est réunie à la
+        # stratégie générale dans UNE chaîne (`pubmed_source_query`) : un seul guillemet
+        # qu'elle laisse ouvert décale tous les suivants, et PubMed répond « Unmatched double
+        # quote ignored. No items found. » à la réunion entière, mesuré le 5 novembre 2026
+        # (0 notice, contre 7 835 pour la stratégie générale seule). Une réunion ne peut
+        # qu'AJOUTER à la stratégie générale : quand celle-ci, seule et rendue depuis son
+        # arbre (`pubmed_fallback_query`), trouve davantage, la variante a cassé la requête,
+        # et c'est la stratégie générale qui est lue. La carte dit les deux
+        # (`query_fallbacks`). Une variante écrite par le relecteur, elle, est sa requête.
+        _fb = getattr(q, "pubmed_fallback", None)
+        if _fb:
+            _fb_count = int(_esearch(_fb["term"], 0, 0).get("count", 0))
+            if _fb_count > total_found + max(5, total_found // 10):
+                _said = "; ".join(x for x in (_fb.get("problem"), pubmed_zero_reason(search_result)) if x)
+                _fb_result = _esearch(_fb["term"], 0, _first_n)
+                _fb_found = int(_fb_result.get("count", 0))
+                with run.lock:
+                    run.query_fallbacks["pubmed"] = {
+                        "why": "no_results" if total_found == 0 else "narrower_than_general",
+                        "detail": _said, "first": q.pubmed_q, "first_found": total_found,
+                        "sent": _fb["term"], "found": _fb_found}
+                logger.warning(f"PubMed populate {run.scenario_id}: la variante du modèle trouve {total_found}"
+                               + (f" ({_said})" if _said else "")
+                               + f", la stratégie générale seule {_fb_found} : c'est elle qui est lue")
+                search_result, total_found = _fb_result, _fb_found
+                q.pubmed_q, q.pubmed_base = _fb["term"], _fb["base"]
+        run.note_total("pubmed", total_found)
+        if run.pipeline_callback:
+            run.pipeline_callback("pubmed_found", total_found)
+        _pmids = [str(p).strip() for p in (search_result.get("idlist") or []) if str(p).strip()]
+        _pmids = _pmids[:_first_n]
+        # Au-delà, quand le plafond par source en demande davantage : la MÊME requête par
+        # tranches d'années de publication, coupées en deux jusqu'à tenir sous 10 000
+        # chacune (décision du propriétaire du produit). Une requête qui en annonçait
+        # 23 000 n'en rapportait que 10 000. Le total de la carte reste celui de la
+        # requête entière, lu ci-dessus, et non la somme des tranches, qui compterait
+        # deux fois les notices à cheval sur deux années.
+        if total_found > _ceiling and run.cap_strategy > _ceiling:
+            _split = pubmed_esearch_by_years(
+                _esearch, run.pubmed_term, total=total_found, cap=run.cap_strategy,
+                year_min=q.pubmed_years[0], year_max=q.pubmed_years[1],
+                ceiling=_ceiling, stop=run.budget_exhausted)
+            if _split["error"]:
+                run.mark_source_error(f"PubMed, découpage par années : {_split['error']}")
+            if _split["slices"]:
+                with run.lock:
+                    run.year_slices["pubmed"] = [s["years"] for s in _split["slices"]]
+                    _over = {s["years"]: int(s["count"]) for s in _split["slices"] if s["capped"]}
+                    if _over:
+                        run.year_slices_capped["pubmed"] = _over
+            # Les tranches d'abord, puis ce que la requête entière a déjà rendu : un
+            # découpage qui n'a pas pu aller au bout garde au moins ces 10 000-là.
+            _merged: list[str] = []
+            _seen_pm: set[str] = set()
+            for _pm in list(_split["ids"]) + _pmids:
+                if _pm not in _seen_pm:
+                    _seen_pm.add(_pm)
+                    _merged.append(_pm)
+            _pmids = _merged[:max(0, int(run.cap_strategy))]
+            logger.info(f"PubMed populate {run.scenario_id}: {total_found} résultats annoncés, "
+                        f"requête découpée en {len(_split['slices'])} tranche(s) d'années "
+                        f"({', '.join(s['years'] for s in _split['slices'])}) ; "
+                        f"{len(_split['ids'])} PMID distincts"
+                        + ("" if _split["complete"] else " (découpage incomplet)"))
+        _pmid_set = set(_pmids)
+        _known: dict[str, int] = {}
+        for _ki in range(0, len(_pmids), 1000):
+            _chunk = _pmids[_ki:_ki + 1000]
+            try:
+                with engine.connect() as _kc:
+                    # Deux recherches indexées réunies par UNION, et non un OR sur
+                    # deux colonnes : Postgres ne peut pas combiner deux index pour
+                    # un OR portant sur des colonnes différentes, il balayait donc
+                    # toute la table literature_document (des centaines de milliers
+                    # de lignes) une fois par lot de 1 000 PMID, par recherche.
+                    # `pmid::text` écartait de surcroît l'index : on compare la
+                    # colonne telle quelle à un tableau de texte.
+                    # Une notice NON marquée doublon d'abord, puis la plus ancienne : un
+                    # doublon fusionné garde son PMID, et `setdefault` plus bas liait au
+                    # scénario la première ligne venue, cachée ensuite par les lectures.
+                    _krows = _kc.execute(text("""
+                        SELECT id, pmid, external_id FROM (
+                            SELECT id, pmid::text AS pmid, external_id, is_duplicate
+                            FROM literature_document WHERE pmid = ANY(:p)
+                            UNION
+                            SELECT id, pmid::text AS pmid, external_id, is_duplicate
+                            FROM literature_document WHERE external_id = ANY(:e)
+                        ) _k ORDER BY is_duplicate IS TRUE, id
+                    """), {"p": _chunk,
+                           "e": [f"pmid:{p}" for p in _chunk]}).mappings().all()
+            except Exception:                            # base sans colonne external_id
+                with engine.connect() as _kc:
+                    _krows = _kc.execute(text(
+                        "SELECT id, pmid::text AS pmid, NULL AS external_id FROM literature_document "
+                        "WHERE pmid::text = ANY(:p)"
+                    ), {"p": _chunk}).mappings().all()
+            for _kr in _krows:
+                _pm = str(_kr["pmid"] or "").strip()
+                if not _pm and _kr["external_id"]:
+                    _pm = str(_kr["external_id"]).strip()[5:]
+                if _pm in _pmid_set:
+                    _known.setdefault(_pm, int(_kr["id"]))
+        for _pm in _pmids:
+            _did = _known.get(_pm)
+            if _did is not None:
+                run.link(_did, boolean_native=True, source="pubmed")   # déjà en base
+        _unknown = [p for p in _pmids if p not in _known]
+        logger.info(f"PubMed populate {run.scenario_id}: {total_found} résultats, {len(_pmids)} PMID retenus, "
+                    f"{len(_known)} déjà en base, {len(_unknown)} à télécharger")
+        n_batches = math.ceil(len(_unknown) / PUBMED_EFETCH_BATCH) if _unknown else 0
+        for batch_idx in range(n_batches):
+            # Budget fédération dépassé → on ARRÊTE la pagination PubMed (comme
+            # toutes les autres sources). Sans ce garde, PubMed continuait à
+            # ingérer APRÈS la reconstruction finale du corpus (liens
+            # boolean_native écrits trop tard) → membres non scorés + divergence
+            # de article_count.
+            if run.budget_exhausted():
+                break
+            _batch_ids = _unknown[batch_idx * PUBMED_EFETCH_BATCH:(batch_idx + 1) * PUBMED_EFETCH_BATCH]
+            if not _batch_ids:
+                break
+            try:
+                # L'efetch du panneau en direct (`pubmed_efetch`, api/sources.py) : un
+                # POST, son départ espacé des autres appels eutils. Un lot qui échoue se
+                # RÉESSAIE avant d'être sauté.
+                r2 = pubmed_efetch(_batch_ids, send=run.with_retries)
+            except Exception as _e_fetch:
+                # Un lot perdu = jusqu'à PUBMED_EFETCH_BATCH notices absentes du corpus et des
+                # chiffres PRISMA. On continue (corpus partiel plutôt que rien) mais on
+                # MARQUE la source en erreur : sans cela, le fetcher passait pour
+                # complet et sa liste amputée était mémorisée dans le cache des
+                # sources, donc rejouée telle quelle pendant douze heures.
+                logger.warning(f"PubMed efetch batch {batch_idx}: {_e_fetch}")
+                run.mark_source_error(_e_fetch)
+                _time.sleep(1)
+                continue
+            # La lecture du panneau en direct (`parse_pubmed`) : external_id « pmid:<id> »,
+            # la convention des autres sources (« s2: », « nct: », …) ; brut (« <id> »),
+            # le même article sans DOI entrait deux fois selon le chemin d'ingestion.
+            for rec in pubmed_page(r2.content).records:
+                if len(f"{rec['title']}\n\n{rec['abstract'] or ''}".strip()) < 30:
+                    continue
+                try:
+                    doc_id, _new = _ingest_doc_direct(
+                        source="pubmed", title=rec["title"], abstract=rec["abstract"],
+                        year=rec["year"], url=rec["url"], external_id=rec["external_id"], doi=rec["doi"],
+                        # tous les auteurs, pas les six premiers
+                        authors=stored_authors(rec["authors"]), journal=rec["journal"],
+                        language=rec.get("language"),
+                    )
+                    run.link(doc_id, boolean_native=True, source="pubmed")   # source-union
+                    if _new:
+                        count += 1
+                        run.inc("pubmed")
+                except Exception as e:
+                    logger.warning(f"PubMed PMID {rec['external_id'].removeprefix('pmid:')}: {e}")
+                    run.inc("pubmed", 0, 1)
+    except Exception as _e:
+        logger.warning(f"PubMed populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("pubmed", count)
+
+def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    # Deux passages : TOUTES les correspondances sur titre et résumé (filtre
+    # title_and_abstract.search, qui accepte le booléen ; pagination par curseur, celle
+    # par numéro de page s'arrêtant à 10 000), PUIS la recherche par défaut (titre,
+    # résumé ET texte intégral), par pertinence, jusqu'au plafond classé : sans elle,
+    # 30 articles pertinents de HPAI_last, trouvés par le texte intégral, sortaient du
+    # corpus. Une notice rendue par les deux passages n'est comptée qu'une fois.
+    # Un plan de passages (passage, requête, notices natives, plafond). Le booléen
+    # découpé (trop long pour l'URL) donne un passage par morceau : leur union est le
+    # booléen, et le passage en texte intégral se partage le plafond classé entre les
+    # morceaux.
+    _oa_split = list(q.openalex_parts)
+    # Ce que valent ses notices : le booléen entier ou ses morceaux y répondent tels quels
+    # (natifs) ; la forme réduite, plus large que la stratégie, passe par le même filtre
+    # titre et résumé, et ses notices sont ré-appariées localement (`native` du plan).
+    _ox_plan_native = bool((getattr(q, "oa_plan", None) or {}).get("native", True))
+    if "openalex" in run.title_abstract_sources and _oa_split:
+        _top_each = max(1, math.ceil(run.cap_ranked / len(_oa_split)))
+        _passes = ([("scoped", p, _ox_plan_native, run.cap_strategy) for p in _oa_split]
+                   + [("fulltext_top", p, _ox_plan_native, _top_each) for p in _oa_split])
+    elif "openalex" in run.title_abstract_sources:
+        _passes = [("scoped", q.oa_plan["sent"][0], _ox_plan_native, run.cap_strategy),
+                   ("fulltext_top", q.oa_plan["sent"][0], _ox_plan_native, run.cap_ranked)]
+    else:
+        # Les mots-clés (pas de booléen) : ce que `openalex_source_query` a écrit, par la
+        # recherche par défaut.
+        _passes = [("fulltext_all", q.oa_plan["sent"][0], q.oa_plan["native"], run.cap_strategy)]
+    _seen: set = set()
+    # Reprise : OpenAlex lit passage par passage (un par morceau du booléen découpé),
+    # et sa liste de passages se réécrit en cours de route (un morceau refusé est coupé
+    # en deux). Un NUMÉRO de passage ne serait donc pas stable d'un tour à l'autre : la
+    # position retenue nomme le passage par son type ET sa requête, et le tour suivant
+    # saute les passages déjà lus jusqu'à retrouver celui-là. Si la liste a changé au
+    # point de ne plus le contenir, on repart du début (`openalex_resume_within`) :
+    # une position orpheline faisait sauter TOUS les passages, et la source finissait
+    # vide, mise en cache vide pour douze heures (audit A1-02).
+    _oa_skip = None
+    try:
+        _oa_skip = openalex_resume_within(json.loads(run.resume("") or "") or None, _passes)
+    except Exception:                                    # noqa: BLE001 - position illisible
+        _oa_skip = None
+    # Ce que les tours précédents ont rapporté ne compte que si la lecture continue :
+    # repartie du début, la source recompte depuis zéro.
+    _oa_total = [run.resume_fetched() if _oa_skip else 0]
+    # Un morceau qu'OpenAlex refuse (4xx à sa première page) est coupé en deux et relancé,
+    # jusqu'à OPENALEX_BISECT_DEPTH fois : un seul morceau refusé faisait échouer toute la
+    # source (le 400 levait), et les morceaux suivants n'étaient jamais demandés.
+    _oa_depth: dict[str, int] = {}
+    _oa_bisected = [False]
+    try:
+        while _passes:
+            _pass, _ox_q, _ox_native, _oa_limit = _passes.pop(0)
+            _oa_page, _oa_fetched = 1, 0
+            _oa_cursor = "*"
+            if _oa_skip is not None:
+                if _oa_skip.get("kind") != _pass or _oa_skip.get("q") != _ox_q:
+                    continue                 # passage déjà lu lors d'un tour précédent
+                _oa_cursor = _oa_skip.get("cursor") or "*"
+                _oa_page = int(_oa_skip.get("page") or 1)
+                _oa_fetched = int(_oa_skip.get("fetched_pass") or 0)
+                _oa_skip = None
+            while _oa_fetched < _oa_limit:
+                if run.budget_exhausted():
+                    break  # budget fédération dépassé - on arrête de paginer
+                _oa_batch = min(200, _oa_limit - _oa_fetched)
+
+                def _oa_send(request, label, _first=(_oa_fetched == 0)):
+                    """La page, réessayée comme toutes ; un refus (4xx) à la PREMIÈRE page
+                    d'un passage est rendu à cette boucle avant d'être lu, pour qu'elle
+                    coupe la requête en deux ou retombe sur la recherche par défaut."""
+                    _r = run.with_retries(request, label)
+                    if _first and 400 <= _r.status_code < 500:
+                        raise RefusedPage(_r)
+                    return _r
+                try:
+                    # La requête et la lecture de la réponse sont celles du panneau en
+                    # direct (`fetch_openalex`, api/sources.py) : le passage en texte
+                    # intégral trie par pertinence et page par numéro, les deux autres
+                    # suivent le curseur d'OpenAlex.
+                    _oa_got = fetch_openalex(
+                        _ox_q, _oa_page if _pass == "fulltext_top" else _oa_cursor, _oa_batch,
+                        mode={"fulltext_top": "relevance", "scoped": "title_and_abstract"}.get(_pass, "search"),
+                        send=_oa_send)
+                except RefusedPage as _refused:
+                    oa_resp = _refused.response
+                    if (oa_resp.status_code != 429
+                            and _oa_depth.get(_ox_q, 0) < OPENALEX_BISECT_DEPTH):
+                        _halves = _bisect_boolean(_ox_q)
+                        if len(_halves) == 2:
+                            for _h in _halves:
+                                _oa_depth[_h] = _oa_depth.get(_ox_q, 0) + 1
+                            _share = max(1, math.ceil(_oa_limit / 2)) if _pass == "fulltext_top" else _oa_limit
+                            _passes[:0] = [(_pass, _h, _ox_native, _share) for _h in _halves]
+                            with run.lock:
+                                _sq = run.split_queries.setdefault("openalex", [])
+                                if _ox_q in _sq:
+                                    _sq[_sq.index(_ox_q):_sq.index(_ox_q) + 1] = _halves
+                                else:
+                                    _sq.extend(h for h in _halves if h not in _sq)
+                                run.no_cache.add("_fetch_openalex")
+                            _oa_bisected[0] = True
+                            logger.warning(f"OpenAlex populate {run.scenario_id}: requête refusée ({oa_resp.status_code}, "
+                                           f"{_count_operators(_ox_q)} opérateurs) ; coupée en deux et relancée")
+                            break
+                    if _pass == "scoped":
+                        # Le filtre titre+résumé refusé : toute la recherche par défaut, et
+                        # la carte ne dit plus « titre et résumé ». Pas de mise en cache :
+                        # une relance doit retenter le filtre.
+                        logger.warning(f"OpenAlex populate {run.scenario_id}: filtre title_and_abstract.search "
+                                       f"refusé ({oa_resp.status_code}) ; recherche par défaut")
+                        with run.lock:
+                            run.title_abstract_sources.discard("openalex")
+                            run.no_cache.add("_fetch_openalex")
+                        _passes = [("fulltext_all", q, n, run.cap_strategy)
+                                   for (k, q, n, _l) in [(_pass, _ox_q, _ox_native, _oa_limit)] + _passes
+                                   if k == "scoped"]
+                        break
+                    oa_resp.raise_for_status()
+                    _oa_got = openalex_page(oa_resp.json())
+                # Le total de la recherche faite : celui du passage qui prend tout ; le
+                # passage en texte intégral n'en est qu'un ajout. Celui d'un booléen
+                # découpé n'est pas la somme des morceaux (ils se recoupent) : il n'est
+                # pas annoncé, comme pour DOAJ.
+                if _pass != "fulltext_top" and not _oa_split and not _oa_bisected[0]:
+                    run.note_total("openalex", _oa_got.total)
+                if not _oa_got.raw_count:
+                    break
+                # Une notice rendue par les deux passages n'est ingérée qu'une fois.
+                _oa_docs = []
+                for _d in _oa_got.records:
+                    if _d["external_id"] not in _seen:
+                        _seen.add(_d["external_id"])
+                        _oa_docs.append(_d)
+                count += run.ingest_parsed("openalex", _oa_docs, boolean_native=_ox_native)  # source-union si booléen
+                _oa_fetched += _oa_got.raw_count
+                _oa_total[0] += _oa_got.raw_count
+                if _pass == "fulltext_top":
+                    if _oa_got.raw_count < _oa_batch or _oa_fetched >= _oa_limit:
+                        break
+                    _oa_page += 1
+                else:
+                    _oa_cursor = _oa_got.next_cursor
+                    if not _oa_cursor or _oa_fetched >= _oa_limit:
+                        break
+                run.note_pos(json.dumps({"kind": _pass, "q": _ox_q, "cursor": _oa_cursor,
+                                      "page": _oa_page, "fetched_pass": _oa_fetched}),
+                          _oa_total[0])
+                _time.sleep(0.3)
+    except Exception as _e:
+        # Caviardée : l'erreur de requests cite l'URL, qui porte la clé d'OpenAlex.
+        logger.warning(f"OpenAlex populate {run.scenario_id}: {redact_keys(_e)}")
+        run.mark_source_error(_e)
+    return ("openalex", count)
+
+def _fetch_crossref(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    try:
+        # Reprise : le décalage est la position, et il vaut pour la même requête.
+        _cr_offset = int(run.resume(0) or 0)
+        _cr_fetched = run.resume_fetched()
+        _cr_limit = run.cap_ranked
+        _cr_rows = min(1000, _cr_limit)   # max Crossref : 10× moins d'allers-retours
+        while _cr_fetched < _cr_limit:
+            if run.budget_exhausted():
+                break  # budget fédération dépassé - on arrête de paginer
+            # La requête et la lecture de la réponse sont celles du panneau en direct
+            # (`fetch_crossref`, api/sources.py) : mots-clés, par PERTINENCE (le défaut ;
+            # les dates de Crossref ne sont pas fiables, un tri par date remonte des
+            # notices datées « 2121 »).
+            _cr_got = fetch_crossref(q.plain_q, _cr_offset, _cr_rows, send=run.with_retries)
+            run.note_total("crossref", _cr_got.total)
+            if not _cr_got.raw_count:
+                break
+            count += run.ingest_parsed("crossref", _cr_got.records)
+            _cr_fetched += _cr_got.raw_count
+            if _cr_got.raw_count < _cr_rows or _cr_fetched >= _cr_limit:
+                break
+            _cr_offset += _cr_rows
+            run.note_pos(_cr_offset, _cr_fetched)
+            _time.sleep(0.3)
+    except Exception as _e:
+        logger.warning(f"Crossref populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("crossref", count)
+
+#: Combien d'échecs d'affilée d'Europe PMC (une requête qu'il n'a pas finie, après ses
+#: nouveaux essais et ses coupes) disent une panne plutôt qu'une requête trop lourde : la
+#: source s'arrête alors, en échec et nommée, au lieu de couper encore pendant tout le budget.
+EPMC_FAILURES_IN_A_ROW = 3
+
+
+def _read_europepmc(run: FederationRun, source: str, queries: list[str], page_size: int, *,
+                    ingest, note, preprints: bool = False, send=None) -> int:
+    """Europe PMC, ou sa facette préprints, lue requête par requête, page par page.
+
+    `queries` : la requête entière, ou les morceaux du booléen dont l'union est le booléen
+    (`europepmc_source_parts`) ; chacune part entourée de la restriction de sa facette
+    (`epmc_wrap`). Une notice rendue par deux morceaux n'est ingérée qu'une fois.
+    `ingest(docs)` ingère une page (et rend les notices nouvelles), `note(page)` relève le
+    total qu'Europe PMC annonce, celui d'une requête entière seulement : les fetchers les
+    écrivent sous LEUR nom de source.
+
+    Une requête qu'Europe PMC ne finit pas (5xx ou délai dépassé dès sa première page, après
+    les nouveaux essais de `send`) est coupée en deux et relancée, EPMC_BISECT_DEPTH fois au
+    plus (`_bisect_boolean`, son propre rendu) : leur moteur abandonne une requête lourde
+    au bout de dix secondes, et la même requête en deux passe. Une requête qui échoue
+    encore est NOMMÉE : les autres sont lues quand même, puis la source finit en échec avec
+    sa raison, jamais en « 0 ». EPMC_FAILURES_IN_A_ROW échecs d'affilée arrêtent la source.
+
+    Rend le nombre de notices nouvelles, ou lève à la fin si une requête n'a pas été lue."""
+    split = len(queries) > 1
+    # Reprise : la position nomme la requête (`resume_within`, audit A1-02). Une position
+    # d'avant les morceaux est le curseur seul, d'une requête entière.
+    skip = resume_within(run.part_resume(), queries)
+    _legacy = run.resume("")
+    if not skip and not split and _legacy and not str(_legacy).startswith("{"):
+        skip = {"q": queries[0], "pos": _legacy, "fetched_part": run.resume_fetched()}
+    total = run.resume_fetched() if skip else 0
+    todo = [(qq, 0) for qq in queries]
+    seen: set = set()
+    count, failed, in_a_row, bisected = 0, [], 0, False
+    while todo:
+        qq, depth = todo.pop(0)
+        cursor, fetched = "*", 0
+        if skip:
+            if skip.get("q") != qq:
+                continue                       # requête déjà lue lors d'un tour précédent
+            cursor, fetched = skip.get("pos") or "*", int(skip.get("fetched_part") or 0)
+            skip = {}
+        while total < run.cap_strategy:
+            if run.budget_exhausted():
+                todo.clear()                  # coupée : ce qui a échoué reste dit
+                break
+            try:
+                got = fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints),
+                                      cursor, page_size, preprints=preprints, send=send)
+            except _requests.RequestException as _e:
+                _code = int(getattr(getattr(_e, "response", None), "status_code", 0) or 0)
+                _unfinished = _code >= 500 or isinstance(_e, (_requests.Timeout, _requests.ConnectionError))
+                in_a_row += 1
+                halves = (_bisect_boolean(qq, render=_boolean_to_epmc)
+                          if cursor == "*" and _unfinished and depth < EPMC_BISECT_DEPTH
+                          and in_a_row < EPMC_FAILURES_IN_A_ROW else [])
+                if len(halves) == 2:
+                    todo[:0] = [(h, depth + 1) for h in halves]
+                    bisected = True
+                    with run.lock:
+                        _sq = run.split_queries.setdefault(source, list(queries) if split else [])
+                        if qq in _sq:
+                            _sq[_sq.index(qq):_sq.index(qq) + 1] = halves
+                        else:
+                            _sq.extend(h for h in halves if h not in _sq)
+                    logger.warning(f"{source} populate {run.scenario_id}: requête de {len(qq)} caractères "
+                                   f"non finie ({redact_keys(_e)[:80]}) ; coupée en deux et relancée")
+                else:
+                    failed.append(f"{redact_keys(_e)[:120]} ({len(qq)} caractères)")
+                    if in_a_row >= EPMC_FAILURES_IN_A_ROW:
+                        todo.clear()          # une panne, pas une requête trop lourde
+                break
+            in_a_row = 0
+            # Le total d'une requête entière ; celui de morceaux qui se recoupent n'est pas
+            # leur somme, et n'est pas annoncé (comme pour OpenAlex et DOAJ).
+            if not split and not bisected:
+                note(got)
+            if not got.raw_count:
+                break
+            docs = [d for d in got.records if d["external_id"] not in seen]
+            seen.update(d["external_id"] for d in docs)
+            count += ingest(docs)
+            fetched += got.raw_count
+            total += got.raw_count
+            nxt = got.next_cursor
+            if not nxt or nxt == cursor or got.raw_count < page_size or total >= run.cap_strategy:
+                break
+            cursor = nxt
+            run.note_pos(json.dumps({"q": qq, "pos": cursor, "fetched_part": fetched}), total)
+            _time.sleep(0.3)
+    if failed:
+        raise RuntimeError(f"Europe PMC n'a pas fini {len(failed)} requête(s) : {'; '.join(failed)[:160]}")
+    return count
+
+
+def _fetch_europepmc(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    try:
+        # La requête et la lecture de la réponse sont celles du panneau en direct
+        # (`fetch_europepmc`, api/sources.py). Pas de tri par date : la PERTINENCE (défaut
+        # d'Europe PMC), au plafond on garde les plus pertinents. Une stratégie longue part
+        # en morceaux (`q.epmc_parts`) : leur moteur répond 503 à une requête qu'il ne finit
+        # pas en dix secondes, dans une URL comme dans un corps (cf. EPMC_MAX_QUERY_CHARS).
+        count = _read_europepmc(
+            run, "europepmc", list(q.epmc_parts or [q.epmc_base]), 1000,   # 1000 : son maximum
+            ingest=lambda docs: run.ingest_parsed("europepmc", docs, boolean_native=True),   # source-union
+            note=lambda page: run.note_total("europepmc", page.total), send=run.with_retries)
+    except Exception as _e:
+        logger.warning(f"EuropePMC populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("europepmc", count)
+
+def _fetch_preprints(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    # Préprints (bioRxiv, medRxiv, Research Square, …) via Europe PMC (SRC:PPR) :
+    # recherche par mots-clés RÉELLE. L'API bioRxiv ne fait que dates et DOI : le
+    # fetcher natif qui scannait ses 45 derniers jours et filtrait côté client ne
+    # trouvait rien, et a quitté la fédération ; Europe PMC indexe les deux serveurs.
+    count = 0
+    try:
+        # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases qui le
+        # permettent : au plafond, on garde les préprints les plus pertinents. Les mêmes
+        # requêtes qu'Europe PMC, chacune restreinte à `SRC:PPR` (`epmc_wrap`). Le plafond
+        # compte la lecture ENTIÈRE, tours précédents compris (audit A2-26).
+        count = _read_europepmc(
+            run, "preprints", list(q.epmc_parts or [q.epmc_base]), 100,
+            ingest=lambda docs: run.ingest_parsed("preprint", docs, boolean_native=True),    # source-union
+            # Le total annoncé : au plafond, la carte dit « n / total » et « plafonnée ».
+            note=lambda page: run.note_total("preprints", page.total),
+            preprints=True, send=run.with_retries)
+    except Exception as _e:
+        logger.warning(f"Préprints (Europe PMC) populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("preprints", count)
+
+def _fetch_semantic_scholar(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    # Les en-têtes (la clé) se demandent à chaque tentative : avec une clé, chaque requête
+    # attend son tour, une par seconde pour tout le serveur (`s2_headers_paced`).
+    _fields = "title,abstract,year,externalIds,url"
+    # Vrai booléen → endpoint BULK (opérateurs AND/OR + jusqu'à 10M via token) +
+    # source-union. Sinon → endpoint classique (relevance, offset≤1000) + mots-clés.
+    # L'endpoint bulk rend les notices dans l'ordre des identifiants, PAS par pertinence
+    # (calculé avec les autres requêtes, plus haut, pour que la carte le dise).
+    _s2_bool = q.s2_bool_q
+    # Un seul booléen, ou les morceaux dont l'union est le booléen entier. Liste vide :
+    # pas de booléen pour cette source, et c'est l'endpoint classique qui répond, dans
+    # le `else` plus bas. `for ... else` ne dirait PAS cela : son else s'exécute quand
+    # la boucle finit sans break, donc après un passage réussi.
+    _s2_queries = list(q.s2_parts) or ([_s2_bool] if _s2_bool else [])
+    try:
+        # Une position qui ne nomme plus aucune requête de ce tour est oubliée
+        # (`resume_within`, audit A1-02) : la source repart du début au lieu de tout
+        # sauter et de finir vide.
+        _skip = resume_within(run.part_resume(), _s2_queries)
+        _total = [run.resume_fetched() if _skip else 0]
+        for _s2_bool in _s2_queries:
+            _tok, _fetched, _429 = None, 0, 0
+            if _skip:
+                if _skip.get("q") != _s2_bool:
+                    continue
+                _tok, _fetched = _skip.get("pos"), int(_skip.get("fetched_part") or 0)
+                _skip = {}
+            while _fetched < run.cap_strategy:
+                if run.budget_exhausted():
+                    break
+                _p = {"query": _s2_bool, "fields": _fields}
+                if _tok:
+                    _p["token"] = _tok
+                _r = run.with_retries(lambda _p=_p: _requests.get(
+                    "https://api.semanticscholar.org/graph/v1/paper/search/bulk",
+                    params=_p, headers=s2_headers_paced(), timeout=25), "Semantic Scholar", retry_429=False)
+                if _r.status_code == 429:
+                    run.wait_out_rate_limit(_r, _429, "Semantic Scholar", keyed=bool(s2_key()))
+                    _429 += 1
+                    continue
+                _429 = 0                      # cette page est passée
+                _r.raise_for_status()
+                _payload = _r.json()
+                run.note_total("semantic_scholar", _payload.get("total"))
+                _n = len(_payload.get("data") or [])
+                count += run.ingest_parsed("semantic_scholar", _parse_semantic_scholar(_payload),
+                                        boolean_native=q.s2_native)
+                _fetched += _n
+                _tok = _payload.get("token")
+                if not _tok or _n == 0:
+                    break
+                _total[0] += _n
+                run.note_pos(json.dumps({"q": _s2_bool, "pos": _tok, "fetched_part": _fetched}),
+                          _total[0])
+                _time.sleep(0.3)
+        if not _s2_queries:
+            _off, _cap, _429 = 0, min(run.max_results, 1000), 0   # search classique : offset+limit ≤ 1000
+            while _off < _cap:
+                if run.budget_exhausted():
+                    break
+                _bulk = min(100, _cap - _off)
+                _r = run.with_retries(lambda _off=_off, _bulk=_bulk: _requests.get(
+                    "https://api.semanticscholar.org/graph/v1/paper/search",
+                    params={"query": q.plain_q, "offset": _off, "limit": _bulk, "fields": _fields},
+                    headers=s2_headers_paced(), timeout=20,
+                ), "Semantic Scholar", retry_429=False)
+                if _r.status_code == 429:
+                    run.wait_out_rate_limit(_r, _429, "Semantic Scholar", keyed=bool(s2_key()))
+                    _429 += 1
+                    continue
+                _429 = 0                      # cette page est passée
+                _r.raise_for_status()
+                _payload = _r.json()
+                run.note_total("semantic_scholar", _payload.get("total"))
+                _got = len(_payload.get("data") or [])
+                count += run.ingest_parsed("semantic_scholar", _parse_semantic_scholar(_payload))
+                if _got < _bulk:
+                    break
+                _off += _bulk
+                _time.sleep(0.3)
+    except Exception as _e:
+        logger.warning(f"Semantic Scholar populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("semantic_scholar", count)
+
+def _fetch_doaj(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    try:
+        import urllib.parse as _ulib
+        # Une requête, ou le booléen découpé : une notice rendue
+        # par deux morceaux n'est comptée qu'une fois, sinon elle gonflerait le compte de
+        # DOAJ et les doublons du PRISMA d'une notice que la base n'a rendue qu'une fois.
+        _seen: set = set()
+        _doaj_queries = list(q.doaj_parts or [q.doaj_q])
+        _skip = resume_within(run.part_resume(), _doaj_queries)      # cf. audit A1-02
+        _total = [run.resume_fetched() if _skip else 0]
+        for _dq in _doaj_queries:
+            _page, _fetched = 1, 0
+            if _skip:
+                if _skip.get("q") != _dq:
+                    continue              # morceau déjà lu lors d'un tour précédent
+                _page, _fetched = int(_skip.get("pos") or 1), int(_skip.get("fetched_part") or 0)
+                _skip = {}
+            while _fetched < run.cap_strategy:
+                if run.budget_exhausted():
+                    break
+                _r = run.with_retries(lambda _dq=_dq, _page=_page: _requests.get(
+                    f"https://doaj.org/api/search/articles/{_ulib.quote(_dq, safe='')}",
+                    params={"pageSize": 100, "page": _page}, timeout=20,
+                ), "DOAJ")
+                # DOAJ sert la première page d'un booléen long et répond 502 à toutes les
+                # suivantes, quelle que soit la taille de page (reproduit depuis le serveur
+                # de production sur HPAI_last ; une requête courte pagine normalement). La
+                # raison servie à la carte dit la page et ce qui a été gardé, au lieu d'une
+                # URL de 1 300 caractères coupée avant le numéro de page.
+                if _r.status_code >= 500 and _page > 1:
+                    raise RuntimeError(
+                        f"DOAJ : {_r.status_code} à la page {_page} ({_fetched} notices de la "
+                        f"première page gardées, {FETCH_RETRY_ATTEMPTS} tentatives) ; l'API ne "
+                        f"pagine pas plus loin sur une requête de cette longueur")
+                _r.raise_for_status()
+                _payload = _r.json()
+                _n = len(_payload.get("results") or [])
+                if _n == 0:
+                    break
+                # Le total d'UNE requête ; celui d'un booléen découpé n'est pas la somme
+                # des morceaux (ils se recoupent), il n'est donc pas annoncé.
+                if not q.doaj_parts:
+                    run.note_total("doaj", _payload.get("total"))
+                _docs = [d for d in _parse_doaj(_payload) if d.get("external_id") not in _seen]
+                _seen.update(d.get("external_id") for d in _docs)
+                count += run.ingest_parsed("doaj", _docs, boolean_native=q.doaj_native)
+                _fetched += _n
+                if _n < 100:
+                    break
+                _page += 1
+                _total[0] += _n
+                run.note_pos(json.dumps({"q": _dq, "pos": _page, "fetched_part": _fetched}),
+                          _total[0])
+                _time.sleep(0.3)
+    except Exception as _e:
+        logger.warning(f"DOAJ populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("doaj", count)
+
+def _fetch_clinicaltrials(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    try:
+        # Une requête, ou le booléen découpé (trop long pour l'URL) : une étude rendue
+        # par deux morceaux n'est comptée qu'une fois.
+        _ct_seen: set = set()
+        _ct_native = q.send_bool or bool(q.ct_parts)
+        _ct_queries = list(q.ct_parts or [q.bool_query])
+        # Reprise PAR MORCEAU, comme DOAJ : le jeton de page d'un morceau ne vaut rien
+        # pour les autres, et il était appliqué à chacun, si bien qu'un booléen découpé
+        # reprenait chaque morceau au milieu du premier (audit A2-25, A1-13). Une
+        # position qui ne nomme plus aucun morceau est oubliée (audit A1-02).
+        _skip = resume_within(run.part_resume(), _ct_queries)
+        _total = [run.resume_fetched() if _skip else 0]
+        for _ctq in _ct_queries:
+            _ct_token, _ct_fetched = None, 0
+            if _skip:
+                if _skip.get("q") != _ctq:
+                    continue              # morceau déjà lu lors d'un tour précédent
+                _ct_token = _skip.get("pos") or None
+                _ct_fetched = int(_skip.get("fetched_part") or 0)
+                _skip = {}
+            while _ct_fetched < run.cap_strategy:
+                if run.budget_exhausted():
+                    break
+                # `countTotal` : le total annoncé, pour que « clinicaltrials 2 000 » au
+                # plafond ne se lise pas comme ce que le registre contient.
+                _params = {"query.term": _ctq, "pageSize": 100, "format": "json",
+                           "countTotal": "true"}
+                if _ct_token:
+                    _params["pageToken"] = _ct_token
+                _r = run.with_retries(lambda _params=_params: _requests.get("https://clinicaltrials.gov/api/v2/studies",
+                                                         params=_params, timeout=20), "ClinicalTrials.gov")
+                _r.raise_for_status()
+                _payload = _r.json()
+                if not q.ct_parts:
+                    run.note_total("clinicaltrials", _payload.get("totalCount"))
+                _n = len(_payload.get("studies") or [])
+                if _n == 0:
+                    break
+                _docs = [d for d in _parse_clinicaltrials(_payload) if d.get("external_id") not in _ct_seen]
+                _ct_seen.update(d.get("external_id") for d in _docs)
+                count += run.ingest_parsed("clinicaltrials", _docs, boolean_native=_ct_native)
+                _ct_fetched += _n
+                _ct_token = _payload.get("nextPageToken")
+                if not _ct_token:
+                    break
+                _total[0] += _n
+                run.note_pos(json.dumps({"q": _ctq, "pos": _ct_token, "fetched_part": _ct_fetched}),
+                          _total[0])
+                _time.sleep(0.3)
+    except Exception as _e:
+        logger.warning(f"ClinicalTrials.gov populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("clinicaltrials", count)
+
+def _fetch_core(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    # CORE exige une clé API (gratuite). Sans clé → source ignorée proprement
+    # (comme NCBI_API_KEY : optionnelle, le déploiement reste vert).
+    _core_key = os.getenv("CORE_API_KEY")
+    if not _core_key:
+        logger.info(f"CORE populate {run.scenario_id}: CORE_API_KEY absent - source ignorée.")
+        run.mark_source_skipped("no_api_key")
+        return ("core", 0)
+    count = 0
+    try:
+        # Une requête, ou la stratégie en morceaux quand un bloc tient un groupe imbriqué
+        # (`core_source_parts`) : une notice rendue par deux morceaux n'est comptée qu'une
+        # fois. Reprise PAR MORCEAU, comme arXiv.
+        _core_seen: set = set()
+        _core_queries = list(q.core_parts or [q.core_q])
+        # La position nomme la requête : un décalage écrit pour une autre requête (celle
+        # d'avant, exclusions comprises) ne vaut rien pour celle-ci, la source repart du début.
+        _skip = resume_within(run.part_resume(), _core_queries)
+        _total = [run.resume_fetched() if _skip else 0]
+        for _i, _cq in enumerate(_core_queries):
+            _core_offset, _429 = 0, 0
+            if _skip:
+                if _skip.get("q") != _cq:
+                    continue                  # morceau déjà lu lors d'un tour précédent
+                _core_offset = int(_skip.get("pos") or 0)
+                _skip = {}
+            # Le plafond par source vaut pour TOUS les morceaux ensemble, partagé entre ceux
+            # qui restent : CORE cherche aussi le texte intégral, et un morceau en annonce
+            # des centaines de milliers (« workplace » ET « influenza », 478 986, mesuré le
+            # 6 novembre 2026). Ce qu'un petit morceau ne prend pas revient aux suivants.
+            _left = run.cap_strategy - _total[0]
+            # CORE pages by `offset` up to CORE_OFFSET_MAX records a query, no further (its
+            # documentation; `scroll` costs more of its budget): the 10,001st asked for made the
+            # whole source an `error` after 10,000 records read. The total CORE announced
+            # (`note_total`) says what was left.
+            _part_end = min(_core_offset + max(0, -(-_left // (len(_core_queries) - _i))), CORE_OFFSET_MAX)
+            while _core_offset < min(run.cap_strategy, _part_end):
+                if run.budget_exhausted():
+                    break
+                _bulk = min(100, min(run.cap_strategy, _part_end) - _core_offset)
+                # Dans le corps JSON d'un POST, qu'aucune limite d'URL ne concerne.
+                # CORE known to be down (the full-text step's breaker, `core_paused`): one try,
+                # not a minute of retries that hold the whole search behind the slowest source.
+                _r = run.with_retries(lambda _cq=_cq, _bulk=_bulk, _core_offset=_core_offset: _requests.post(
+                    "https://api.core.ac.uk/v3/search/works",
+                    headers={"Authorization": f"Bearer {_core_key}"},
+                    json={"q": _cq, "limit": _bulk, "offset": _core_offset},
+                    timeout=25,
+                ), "CORE", retry_429=False, attempts=1 if core_paused() else None)
+                _core_note(not _ft_unanswered(_r))
+                if _r.status_code == 429:
+                    # The call carries the server's key: a 429 is CORE's limit for that key,
+                    # waited out as CORE says (`X-RateLimit-Retry-After`).
+                    run.wait_out_rate_limit(_r, _429, "CORE", keyed=True)
+                    _429 += 1
+                    continue
+                _429 = 0                      # cette page est passée
+                if _r.status_code >= 400:
+                    # CORE's own words, not a bare status: "Azure search failed with status
+                    # code: 503" is CORE's backend out of capacity, a 400 says what it refused.
+                    raise RuntimeError(f"CORE answered {core_error_text(_r)}")
+                _payload = _r.json()
+                if not q.core_parts:
+                    run.note_total("core", _payload.get("totalHits"))
+                _n = len(_payload.get("results") or [])
+                if _n == 0:
+                    break
+                _docs = [d for d in _parse_core(_payload) if d.get("external_id") not in _core_seen]
+                _core_seen.update(d.get("external_id") for d in _docs)
+                count += run.ingest_parsed("core", _docs, boolean_native=q.core_native)
+                _core_offset += _bulk
+                _total[0] += _n
+                run.note_pos(json.dumps({"q": _cq, "pos": _core_offset}), _total[0])
+                if _n < _bulk:
+                    break
+                _time.sleep(0.3)
+    except Exception as _e:
+        logger.warning(f"CORE populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("core", count)
+
+def _fetch_arxiv(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    try:
+        # Une requête, ou le booléen découpé : une notice rendue par deux morceaux n'est
+        # comptée qu'une fois.
+        _ax_seen: set = set()
+        _arxiv_queries = list(q.arxiv_parts or [q.arxiv_q])
+        _skip = resume_within(run.part_resume(), _arxiv_queries)     # cf. audit A1-02
+        _total = [run.resume_fetched() if _skip else 0]
+        for _axq in _arxiv_queries:
+            _ax_start = 0
+            if _skip:
+                if _skip.get("q") != _axq:
+                    continue
+                _ax_start = int(_skip.get("pos") or 0)
+                _skip = {}
+            while _ax_start < run.cap_strategy:
+                if run.budget_exhausted():
+                    break
+                _bulk = min(100, run.cap_strategy - _ax_start)
+                _r = run.with_retries(lambda _axq=_axq, _ax_start=_ax_start, _bulk=_bulk: _requests.get(
+                    "http://export.arxiv.org/api/query",
+                    params={"search_query": _axq, "start": _ax_start, "max_results": _bulk},
+                    timeout=25,
+                ), "arXiv", min_wait=3.0)   # arXiv demande ≥3 s entre requêtes, retries compris
+                _r.raise_for_status()
+                if not q.arxiv_parts:
+                    run.note_total("arxiv", _parse_arxiv_total(_r.text))
+                _page_docs = _parse_arxiv(_r.text)
+                if not _page_docs:
+                    break
+                _docs = [d for d in _page_docs if d.get("external_id") not in _ax_seen]
+                _ax_seen.update(d.get("external_id") for d in _docs)
+                count += run.ingest_parsed("arxiv", _docs, boolean_native=q.arxiv_native)
+                if len(_page_docs) < _bulk:
+                    break
+                _ax_start += _bulk
+                _total[0] += len(_page_docs)
+                run.note_pos(json.dumps({"q": _axq, "pos": _ax_start}), _total[0])
+                _time.sleep(3)      # arXiv demande ≥3 s entre requêtes
+            if q.arxiv_parts:
+                _time.sleep(3)
+    except Exception as _e:
+        logger.warning(f"arXiv populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("arxiv", count)
+
+def _fetch_openaire(run: FederationRun) -> tuple[str, int]:
+    q = run.queries
+    count = 0
+    # Migration vers l'API Graph v2 : l'ancien /search/publications a été RETIRÉ le
+    # 2026-05-31. `search=` accepte AND/OR/NOT + parenthèses + guillemets, mais QUATRE
+    # opérateurs au plus (mesuré en production). Pagination par CURSEUR.
+    # Sa propre réduction, bornée à OPENAIRE_MAX_OPERATORS opérateurs (calculée avec les
+    # autres requêtes, plus haut) ; jamais « native » : ses notices sont ré-appariées
+    # en local contre le booléen entier.
+    _oa_q, _oa_native = q.openaire_q, False
+    # Le booléen ENTIER en morceaux de quatre opérateurs au plus
+    # (`q.openaire_parts`, quand il en faut SPLIT_MAX_PARTS au plus). Leur union est le
+    # booléen : ces notices-là sont natives ; la réduction, elle, ne l'est jamais.
+    if q.openaire_parts:
+        _oa_native = True
+    try:
+        _oa_seen: set = set()
+        _openaire_queries = list(q.openaire_parts or [_oa_q])
+        _skip = resume_within(run.part_resume(), _openaire_queries)  # cf. audit A1-02
+        _total = [run.resume_fetched() if _skip else 0]
+        for _oaq in _openaire_queries:
+            _cursor, _fetched = "*", 0
+            if _skip:
+                if _skip.get("q") != _oaq:
+                    continue
+                _cursor = _skip.get("pos") or "*"
+                _fetched = int(_skip.get("fetched_part") or 0)
+                _skip = {}
+            while _fetched < run.cap_strategy:
+                if run.budget_exhausted():
+                    break
+                _r = run.with_retries(lambda _oaq=_oaq, _cursor=_cursor: _requests.get(
+                    "https://api.openaire.eu/graph/v2/researchProducts",
+                    params={"search": _oaq, "pageSize": 50, "cursor": _cursor},
+                    headers={"Accept": "application/json"}, timeout=25,
+                ), "OpenAIRE")
+                _r.raise_for_status()
+                _payload = _r.json()
+                # Le total qu'OpenAIRE annonce pour sa requête : un « 0 » de la carte se lit
+                # alors contre lui. Pas celui de morceaux, qui se recoupent.
+                if not q.openaire_parts:
+                    run.note_total("openaire", (_payload.get("header") or {}).get("numFound"))
+                _page_docs = _parse_openaire_graph(_payload)
+                _docs = [d for d in _page_docs if d.get("external_id") not in _oa_seen]
+                _oa_seen.update(d.get("external_id") for d in _docs)
+                count += run.ingest_parsed("openaire", _docs, boolean_native=_oa_native)
+                _fetched += len(_page_docs)
+                _next = (_payload.get("header") or {}).get("nextCursor")
+                if not _page_docs or not _next or _next == _cursor:
+                    break
+                _cursor = _next
+                _total[0] += len(_page_docs)
+                run.note_pos(json.dumps({"q": _oaq, "pos": _cursor, "fetched_part": _fetched}),
+                          _total[0])
+                _time.sleep(0.5)
+    except Exception as _e:
+        logger.warning(f"OpenAIRE (Graph API v2) populate {run.scenario_id}: {_e}")
+        run.mark_source_error(_e)
+    return ("openaire", count)
+
+
+#: Les fetchers de la fédération, dans l'ordre où la recherche les lance.
+FETCHERS = (
+    _fetch_pubmed, _fetch_openalex, _fetch_crossref,
+    _fetch_europepmc, _fetch_preprints,
+    _fetch_semantic_scholar, _fetch_doaj, _fetch_clinicaltrials, _fetch_core,
+    _fetch_arxiv, _fetch_openaire,
+)
+
+
+def _pubmed_written_by_model(strategy: object) -> bool:
+    """Is the PubMed variant of this strategy the MODEL's (a natural-language question it
+    translated), and not the reviewer's strategy? A pasted strategy is `general` and
+    `pubmed` at once, character for character (`_finish_strategy`); a stored strategy from
+    before `input_kind` is told by that alone. PURE."""
+    if not isinstance(strategy, dict):
+        return False
+    if str(strategy.get("input_kind") or "").strip().lower() == "boolean":
+        return False
+    pubmed = str(strategy.get("pubmed") or "").strip()
+    return bool(pubmed) and pubmed != str(strategy.get("general") or "").strip()
+
 
 def _run_user_scenario_populate(
     scenario_id: str,
@@ -1472,12 +3538,8 @@ def _run_user_scenario_populate(
     SPLIT_MAX_PARTS requêtes.
     `auto_pipeline=False` : ne pas enchaîner le pipeline complet après la recherche.
     """
-    from .relevance import _backfill_title_abstract_chunks, _run_cross_encoder_rerank, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
-    import time as _time
-    import xml.etree.ElementTree as ET
-    import requests as _requests
-    import math
-    import threading
+    from .relevance import _backfill_title_abstract_chunks, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
+    from .relevance import empty_scoring_reason  # lazy, like the line above
     # NB : sur Python <3.11, as_completed() lève concurrent.futures.TimeoutError,
     # qui n'EST PAS le TimeoutError natif. On l'importe explicitement pour pouvoir
     # l'attraper (cf. bloc fédération plus bas).
@@ -1494,24 +3556,24 @@ def _run_user_scenario_populate(
     # leur plafond propre, quel que soit `max_results` : cf. RANKED_PASS_MAX.
     _cap_ranked = max(1, min(int(max_results), RANKED_PASS_MAX))
     _fed_budget = max(POPULATE_FEDERATION_BUDGET, EXHAUSTIVE_FEDERATION_BUDGET)
-    # Ce que la carte PRISMA doit dire de ce run, source par source : interrogée sur titre
-    # et résumé seulement, gardée dans un ordre qui n'est pas la pertinence, ou interrogée
-    # avec le booléen découpé.
-    _title_abstract_sources: set[str] = set()
-    _unranked_sources: set[str] = set()
-    _split_queries: dict[str, list[str]] = {}
     # Recherche SANS préprints (filtre `exclude_preprints` du scénario) : les serveurs de
     # préprints ne sont pas interrogés, PubMed et Europe PMC les excluent dans la requête,
     # et ceux que rendent les autres bases sont retirés du corpus avant le screening.
     _no_preprints = excludes_preprints(filters)
     _preprints_at_source: list[str] = []
-
-    # Garde-temps partagé entre les boucles de pagination des sources lentes
-    # (OpenAlex/Crossref/EuropePMC). Quand le budget fédération est dépassé, elles
-    # s'arrêtent d'elles-mêmes au lieu de continuer à paginer jusqu'à 2000 résultats
-    # en arrière-plan (résultats qui seraient de toute façon écartés par le filtre
-    # booléen final). Réglé juste avant le lancement de la fédération.
-    _fed_deadline = [float("inf")]
+    # L'état que la fédération partage avec les fils de ses sources (`FederationRun`) : le
+    # budget, les compteurs et les issues par source, les positions de lecture, les liens au
+    # corpus et leur gel. L'assemblage qui la suit lit ses compteurs sous les noms qu'ils
+    # avaient quand ils étaient des cellules de cette fonction.
+    fed = FederationRun(scenario_id, max_results=max_results, cap_strategy=_cap_strategy,
+                        cap_ranked=_cap_ranked, no_preprints=_no_preprints,
+                        pipeline_callback=_pipeline_callback)
+    # Ce que la carte PRISMA doit dire de ce run, source par source : interrogée sur titre
+    # et résumé seulement, gardée dans un ordre qui n'est pas la pertinence, ou interrogée
+    # avec le booléen découpé.
+    _title_abstract_sources = fed.title_abstract_sources
+    _unranked_sources: set[str] = set()
+    _split_queries = fed.split_queries
 
     if _pipeline_callback is None:
         # L'horodatage que le lanceur a posé survit à cette réinitialisation : la garde
@@ -1528,11 +3590,7 @@ def _run_user_scenario_populate(
             "phase": "local", "rerank_status": "idle",
             "search_mode": _search_mode,
             "exclude_preprints": _no_preprints,
-            "sources": {
-                "db_cache": 0, "pubmed": 0, "openalex": 0, "crossref": 0,
-                "europepmc": 0, "preprint": 0, "semantic_scholar": 0, "doaj": 0,
-                "clinicaltrials": 0, "core": 0, "arxiv": 0, "openaire": 0,
-            }
+            "sources": source_counters(),
         }
 
     def _set_phase(_phase: str, **extra):
@@ -1543,348 +3601,63 @@ def _run_user_scenario_populate(
                 job["phase"] = _phase
                 job.update(extra)
 
-    ENTREZ_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-    EMAIL = os.getenv("PUBMED_EMAIL", "literev@example.com")
-    BATCH_SIZE = 200
+    _counter_lock = fed.lock
+    _bool_native_ids = fed.bool_native_ids
+    _ident_records = fed.ident_records
+    _ident_docs = fed.ident_docs
+    _corpus_lock = fed.corpus_lock
+    _run_links = fed.run_links
+    _fetcher_errors = fed.fetcher_errors
+    _fetcher_skipped = fed.fetcher_skipped
+    _fetcher_cut = fed.fetcher_cut
+    _fetch_pos = fed.fetch_pos
+    _resume_state = fed.resume_state
+    _no_cache = fed.no_cache
+    _source_totals = fed.source_totals
+    _fetcher_totals = fed.fetcher_totals
+    _year_slices = fed.year_slices
+    _year_slices_capped = fed.year_slices_capped
+    # UNE RECHERCHE QUI DÉPLACE LE SOUS-ENSEMBLE PERTINENT LE DATE, comme les autres chemins
+    # qui le déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de tous :
+    # mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à 112 182
+    # liens sans que `corpus_moved_at` bouge. Chacune de ses écritures de liens (ceux de la
+    # base locale et des sources booléennes-natives posés en route, le gel, la dédup) date
+    # SON mouvement dans sa transaction (`date_own_move`), lu sur ses propres lignes : un
+    # article qui entre dans la porte ou en sort. Un lien posé sans score reste dehors sous
+    # un seuil non nul et ne date rien ; comparer l'ensemble BRUT des liens rendait
+    # « périmés » tous les résultats payés à chaque recherche (audit A3-18), et ceux qui
+    # entrent par leur score, le passage de scoring les date. Elle comparait ensuite le
+    # sous-ensemble à une empreinte relevée à son départ, si bien que son gel, des minutes
+    # plus tard, datait aussi ce qu'une inclusion à la main ou un score avait déplacé, et
+    # déjà daté, pendant la fédération : les actions payées entre les deux lisaient
+    # « périmées » (revue de WP-13). Ce témoin passe à [True] quand une de ses dates n'a pas
+    # pu s'écrire, et le filet (`date_left_undated`) la rattrape.
+    _move_undated = fed.move_undated
 
-    # Compteurs partagés thread-safe
-    _counter_lock = threading.Lock()
-    _ingested_total = [0]
-    _errors_total = [0]
-    _bool_native_ids: set = set()   # SOURCE-UNION - voir _link_to_scenario
-    # Comptabilité PRISMA « identification » : enregistrements ramenés PAR SOURCE (un
-    # article renvoyé par trois sources = trois enregistrements) et documents DISTINCTS
-    # derrière eux. Leur différence est le nombre de doublons - que la dédup à
-    # l'ingestion (index uniques) absorbait jusqu'ici sans laisser de trace.
-    _ident_records: dict[str, int] = {}
-    _ident_docs: set = set()
-    # ③ Santé de la fédération, pour décider si un corpus PEUT rétrécir / se vider.
-    #  • _source_errors  : nb de sources ayant échoué (except top-level d'un fetcher) ;
-    #  • _fed_incomplete : True si le budget fédération a été dépassé (sources coupées).
-    # Un résultat, vide ou plus petit, n'est fiable que si la fédération a réussi (aucune
-    # source en erreur ET pas de coupure). Sinon les liens d'avant la recherche restent
-    # (cf. l'assemblage final), pour ne pas les effacer sur une panne passagère d'une source.
-    _source_errors = [0]
-    _fed_incomplete = [False]
-    # GEL du corpus : dès que l'assemblage final commence, un enregistrement qui arrive
-    # encore d'une source lente (pages au-delà du budget fédération, l'executor n'attend
-    # pas) est ingéré dans la base mais n'est NI compté NI lié à CETTE recherche. Avant,
-    # les pages tardives des sources booléennes-natives continuaient d'insérer des liens
-    # après le nettoyage du corpus et le calcul des chiffres PRISMA : 3 602 articles au
-    # corpus pour 2 491 « passés au screening », des documents tardifs exempts de la
-    # règle « sans résumé » et de la dédup. Le verrou couvre le test ET l'insertion :
-    # aucun lien ne peut se glisser entre le gel et l'assemblage.
-    _corpus_lock = threading.Lock()
-    _corpus_frozen = [False]
-    # Cache des sources : chaque fetcher tourne dans son thread ; on retient, par fetcher,
-    # les liens qu'il produit (document, source, booléen-natif) pour les rejouer à la
-    # prochaine relance de la même requête, et les fetchers tombés en erreur.
-    _tls = threading.local()
-    _run_links: dict[str, list] = {}
-    # Sources en ÉCHEC, et la raison de chacune : l'issue `error` était servie nue, donc
-    # la carte PRISMA disait « échec » sans dire de quoi.
-    _fetcher_errors: dict[str, str] = {}
-    # Sources écartées SANS appel réseau, et pourquoi. Une source sans clé d'API n'a pas
-    # répondu « rien » : elle n'a pas été interrogée. Les deux se lisaient pareil dans la
-    # ligne de couverture, et le cache des sources mémorisait même la non-interrogation
-    # comme une réponse vide valable douze heures.
-    _fetcher_skipped: dict[str, str] = {}
-    # Sources ARRÊTÉES EN COURS de pagination par le budget. Elles ont répondu, mais pas
-    # jusqu'au bout : leur compteur est un plancher, pas un total, et surtout un
-    # « 0 article » de leur part ne dit RIEN sur la littérature. Sans ce marquage, une
-    # source coupée revenait avec 0 et sans erreur, donc d'issue `empty` : « rien dans la
-    # littérature » pour une source qu'on avait cessé de lire.
-    _fetcher_cut: set[str] = set()
-    # Où chaque source en est de sa lecture, {fetcher: (position, notices lues en tout)},
-    # et d'où elle repart, lu en base au début de la fédération. Une source coupée garde
-    # sa position ; une source qui va au bout l'efface.
-    _fetch_pos: dict[str, tuple] = {}
-    _resume_state: dict[str, dict] = {}
-    # Fetchers dont la réponse ne doit pas être mise en cache même complète : OpenAlex
-    # quand son filtre titre+résumé a été refusé, pour que la relance le retente.
-    _no_cache: set[str] = set()
-    # Le TOTAL VRAI que chaque API annonce pour la requête (le compteur du site), quand
-    # elle en annonce un. Au plafond par source, une ligne « pubmed 2 000 » se lisait comme
-    # un total ; c'est un plancher, et le vrai nombre est ici. Cinq sources l'atteignaient
-    # sur le scénario de contrôle de production sans que rien ne le dise.
-    _source_totals: dict[str, int] = {}
-    # Les mêmes totaux, rangés par fetcher, pour être mémorisés avec ses liens dans le cache
-    # des sources et rejoués avec eux.
-    _fetcher_totals: dict[str, dict[str, int]] = {}
+    def _scenario_gone() -> bool:
+        """Le scénario a-t-il été supprimé pendant cette recherche ? Le drapeau de ce
+        processus d'abord, puis la base, qu'une autre instance de l'API a pu modifier."""
+        return scenario_deleted(scenario_id) or not scenario_row_exists(scenario_id)
 
-    def _note_total(source: str, total) -> None:
-        try:
-            _t = int(total)
-        except (TypeError, ValueError):
-            return
-        if _t >= 0:
-            with _counter_lock:
-                _source_totals[source] = max(_t, _source_totals.get(source, 0))
-                _f = getattr(_tls, "fetcher", None)
-                if _f:
-                    _ft = _fetcher_totals.setdefault(_f, {})
-                    _ft[source] = max(_t, _ft.get(source, 0))
-
-    def _mark_source_error(reason: object = None):
-        """Cette source a ÉCHOUÉ, et pourquoi.
-
-        L'issue `error` était servie nue : la carte PRISMA affichait « openalex : échec »
-        sans rien de plus, et diagnostiquer demandait de retrouver la ligne de journal du
-        serveur. La raison est désormais enregistrée avec l'issue et servie avec elle."""
-        _source_errors[0] += 1
-        _f = getattr(_tls, "fetcher", None)
-        if _f:
-            with _counter_lock:
-                _fetcher_errors[_f] = (redact_keys(reason)[:200] if reason is not None
-                                       else _fetcher_errors.get(_f) or "")
-
-    def _mark_source_skipped(reason: str):
-        """Cette source n'a pas été interrogée. À dire, pas à compter comme vide."""
-        _f = getattr(_tls, "fetcher", None)
-        if _f:
-            with _counter_lock:
-                _fetcher_skipped[_f] = reason
-
-    def _budget_exhausted() -> bool:
-        """Le budget de fédération est-il écoulé ? Si oui, la source est MARQUÉE coupée.
-
-        Les treize boucles de pagination testaient le budget et sortaient en silence.
-        Deux conséquences : l'issue annoncée de la source devenait `ok`/`empty` comme si
-        elle avait fini de répondre, et `_fed_incomplete` restait faux tant que
-        `as_completed` ne débordait pas lui-même, donc le corpus était autorisé à se
-        VIDER sur une fédération pourtant partielle. Une fédération incomplète ne retire
-        plus aucun lien d'avant la recherche, vide ou non (cf. l'assemblage final).
-        """
-        if _time.time() < _fed_deadline[0]:
-            return False
-        _fed_incomplete[0] = True       # fetch partiel : le corpus ne peut pas se VIDER
-        _f = getattr(_tls, "fetcher", None)
-        if _f:
-            with _counter_lock:
-                _fetcher_cut.add(_f)
-        return True
-
-    # ── La position de lecture, pour que la reprise continue au lieu de recommencer ──
-    # Chaque boucle de pagination dit où elle en est ; une source coupée garde sa position
-    # (voir `_save_fetch_cursor`), une source qui va au bout l'efface. Les boucles lisent
-    # `_tls.fetcher` comme `_budget_exhausted`, donc elles n'ont pas à se nommer.
-    def _note_pos(position: Any, fetched: int) -> None:
-        _f = getattr(_tls, "fetcher", None)
-        if not _f:
-            return
-        with _counter_lock:
-            _fetch_pos[_f] = (position, int(fetched or 0))
-
-    def _resume(default: Any = None) -> Any:
-        """La position d'où repartir, ou `default` pour une première lecture."""
-        _f = getattr(_tls, "fetcher", None)
-        got = (_resume_state.get(_f) or {}).get("position") if _f else None
-        return default if got in (None, "") else got
-
-    def _resume_fetched() -> int:
-        """Ce que cette source a DÉJÀ rapporté lors des tours précédents, pour que le
-        plafond par source compte la lecture entière et non le seul tour en cours."""
-        _f = getattr(_tls, "fetcher", None)
-        return int((_resume_state.get(_f) or {}).get("fetched") or 0) if _f else 0
-
-    # Un 429 se réessaie un nombre BORNÉ de fois. Trois fetchers bouclaient sans limite
-    # (`if 429: sleep(2); continue`) : Semantic Scholar répond 429 à la moindre rafale
-    # sans clé d'API, la boucle tenait donc son fil jusqu'au budget (180 s par défaut),
-    # frappait l'API une quarantaine de fois de plus - ce qui durcit la limite - et en
-    # sortait avec zéro article SANS marquer d'erreur. Toute recherche neuve y perdait
-    # trois minutes, et le panneau PRISMA lisait « Semantic Scholar : aucun résultat ».
-    # Cinq tentatives par page, 2 s puis 4, 6, 8 s (20 s au plus), et non trois pour 6 s :
-    # mesuré depuis le serveur de production, le quota anonyme de Semantic Scholar répond
-    # 200 puis 429 deux secondes plus tard. Sur HPAI_last, la première recherche a perdu
-    # la seconde page (977 notices puis erreur) et la seconde l'a obtenue (1 961) : la
-    # même requête, à six minutes de patience près. Une clé d'API reste le vrai remède ;
-    # chaque fil de source attend seul, les onze autres ne l'attendent pas.
-    _RATE_LIMIT_ATTEMPTS = 5
-    _RATE_LIMIT_MAX_SLEEP_S = 12.0
-
-    def _wait_out_rate_limit(resp, attempt: int, source: str, keyed: bool = False) -> None:
-        """Attendre un 429 une fois de plus, ou LEVER quand il n'y a plus lieu d'attendre.
-
-        `attempt` compte les 429 déjà reçus pour cette page. Lève au-delà de
-        `_RATE_LIMIT_ATTEMPTS`, et lève aussi quand le budget ne laisse plus le temps
-        d'une attente : dans les deux cas la source finit en `error`, nommée dans la
-        ligne de couverture, au lieu de passer pour vide. `keyed` : l'appel porte la clé
-        du serveur, et les attentes sont celles de `KEYED_429_WAITS_S`.
-        """
-        _waits = KEYED_429_WAITS_S if keyed else ()
-        if attempt + 1 >= (len(_waits) + 1 if keyed else _RATE_LIMIT_ATTEMPTS):
-            raise RuntimeError(f"{source} : 429 après {len(_waits) + 1 if keyed else _RATE_LIMIT_ATTEMPTS} "
-                               "tentatives " + ("malgré la clé d'API (limite de débit de la source)" if keyed
-                                                else "(limite de débit ; une clé d'API la relèverait)"))
-        try:
-            _after = float((getattr(resp, "headers", None) or {}).get("Retry-After") or 0)
-        except (TypeError, ValueError):
-            _after = 0.0
-        _delay = (max(_after, _waits[attempt]) if keyed
-                  else min(max(_after, 2.0 * (attempt + 1)), _RATE_LIMIT_MAX_SLEEP_S))
-        _delay = min(_delay, max(0.0, _fed_deadline[0] - _time.time()))
-        if _delay <= 0:
-            raise RuntimeError(f"{source} : 429 et budget de fédération épuisé")
-        _time.sleep(_delay)
-
-    def _with_retries(send, source: str, retry_429: bool = True, min_wait: float = 0.0):
-        """Une requête de page, réessayée sur délai dépassé, erreur de connexion, 5xx (et
-        429 si `retry_429`), FETCH_RETRY_ATTEMPTS fois au plus (cf. sa note en tête du
-        module). Rend la dernière réponse, que l'appelant juge comme avant (son
-        `raise_for_status` nomme le statut), ou lève la dernière erreur réseau. N'attend
-        jamais au-delà du budget de fédération : quand l'attente n'y tient plus, la
-        tentative suivante n'a pas lieu. `min_wait` : l'espacement qu'une API exige
-        (arXiv, 3 s). Semantic Scholar et CORE gardent leur propre attente des 429
-        (`_wait_out_rate_limit`) : `retry_429=False`."""
-        resp, last_exc = None, None
-        for attempt in range(max(1, int(FETCH_RETRY_ATTEMPTS))):
-            resp = None
-            try:
-                resp = send()
-            except _requests.RequestException as _re_exc:
-                last_exc = _re_exc
-            if resp is not None:
-                _code = int(getattr(resp, "status_code", 200) or 200)
-                if not (_code >= 500 or (retry_429 and _code == 429)):
-                    return resp
-            if attempt + 1 >= max(1, int(FETCH_RETRY_ATTEMPTS)):
-                break
-            _backoff = FETCH_RETRY_BACKOFF_S
-            _wait = max(float(min_wait), float(_backoff[min(attempt, len(_backoff) - 1)]))
-            # Le refus que porte l'erreur, quand il y en a un : `_ncbi_get` lève son dernier
-            # 429 ou 5xx avec sa réponse, dont le Retry-After compte comme celui d'une
-            # réponse rendue.
-            _said = resp if resp is not None else getattr(last_exc, "response", None)
-            if _said is not None:
-                try:
-                    _after = float((getattr(_said, "headers", None) or {}).get("Retry-After") or 0)
-                except (TypeError, ValueError):
-                    _after = 0.0
-                _wait = max(_wait, min(_after, FETCH_RETRY_AFTER_CAP_S))
-            # Le temps qui reste au budget, comme `_wait_out_rate_limit` le mesure : une
-            # attente qui le dépasserait n'a pas lieu, et la source finit sur la dernière
-            # réponse (son statut nommé sur la carte), pas sur une attente coupée.
-            _left = max(0.0, _fed_deadline[0] - _time.time())
-            if _wait > _left:
-                break
-            logger.info(f"Populate {scenario_id} [{source}]: tentative {attempt + 2} dans {_wait:.0f} s "
-                        f"({'HTTP ' + str(resp.status_code) if resp is not None else last_exc})")
-            _time.sleep(_wait)
-        if resp is not None:
-            return resp
-        raise last_exc if last_exc is not None else RuntimeError(f"{source} : aucune réponse")
-
-    def _part_resume() -> dict:
-        """La position retenue pour une source qui lit le booléen morceau par morceau."""
-        try:
-            return json.loads(_resume("") or "") or {}
-        except Exception:                                    # noqa: BLE001 - position illisible
-            return {}
-
-    def _run_fetcher(fn):
-        _tls.fetcher = fn.__name__
-        try:
-            return fn()
-        finally:
-            _tls.fetcher = None
-            _flush_links()                 # les derniers liens de cette source, en un lot
-
-    # Les liens source-union en attente d'écriture (cf. LINK_FLUSH_EVERY), et la date du
-    # dernier lot écrit. Lus et écrits sous `_corpus_lock`, comme le gel qui les suit.
-    _pending_links: list[int] = []
-    _links_flushed_at = [_time.time()]
-
-    def _flush_links_unlocked() -> None:
-        """Écrit les liens en attente, en UNE instruction. Appelé sous `_corpus_lock`."""
-        if not _pending_links:
-            return
-        _ids = sorted(set(_pending_links))
-        _pending_links.clear()
-        _links_flushed_at[0] = _time.time()
-        try:
-            with engine.begin() as _lc:
-                _lc.execute(text(
-                    "INSERT INTO article_scenarios (document_id, scenario_id, similarity_score) "
-                    "SELECT d.id, :s, NULL FROM literature_document d "
-                    "WHERE d.id = ANY(CAST(:ids AS bigint[]))"
-                    + (f" AND NOT {preprint_sql('d')}" if _no_preprints else "")
-                    + " ON CONFLICT (document_id, scenario_id) DO NOTHING"),
-                    {"ids": _ids, "s": scenario_id})
-        except Exception as _le:                             # noqa: BLE001 - best-effort
-            logger.debug(f"Populate {scenario_id}: {len(_ids)} liens source-union non écrits ({_le})")
-
-    def _flush_links() -> None:
-        with _corpus_lock:
-            if not _corpus_frozen[0]:
-                _flush_links_unlocked()
-
-    def _link_to_scenario(doc_id, boolean_native=False, source=None):
-        with _corpus_lock:
-            if _corpus_frozen[0]:
-                return None            # arrivé après l'assemblage : pas dans cette recherche
-            return _link_to_scenario_unlocked(doc_id, boolean_native, source)
-
-    def _link_to_scenario_unlocked(doc_id, boolean_native=False, source=None):
-        # Comptabilité PRISMA : un enregistrement par source qui a renvoyé l'article,
-        # que la ligne soit nouvelle ou déjà connue : c'est justement le recoupement
-        # entre sources (et avec la base locale) qui fait le doublon.
-        if doc_id is not None and source:
-            with _counter_lock:
-                _ident_records[source] = _ident_records.get(source, 0) + 1
-                _ident_docs.add(doc_id)
-                _f = getattr(_tls, "fetcher", None)
-                if _f:
-                    _run_links.setdefault(_f, []).append((int(doc_id), source, bool(boolean_native)))
-        # NE LIE PLUS pendant la fédération : ingérer un article live ne l'ajoute PAS
-        # d'office au corpus. L'appartenance est recalculée après ingestion via la
-        # correspondance booléenne - sinon le corpus gonflait avec des résultats live
-        # (mots-clés) ne correspondant pas à la requête.
-        # EXCEPTION - SOURCE-UNION : les sources BOOLÉENNES-NATIVES (PubMed, Europe PMC,
-        # préprints EPMC) ont appliqué la VRAIE requête booléenne (MeSH / texte intégral).
-        # On mémorise leurs docs pour les INCLURE directement dans le corpus, sans les
-        # re-filtrer localement (le re-filtrage titre+résumé perdait leurs correspondances
-        # MeSH sans phrase littérale dans le résumé - d'où « 109 PubMed → 6 »). Les
-        # sources par MOTS-CLÉS, elles, restent re-filtrées (leur tri est lâche).
-        if boolean_native and doc_id is not None:
-            _bool_native_ids.add(doc_id)
-            # Lien INCRÉMENTAL : un doc booléen-natif appartient au corpus par source-union
-            # (confirmé tel quel à l'assemblage final). On le lie DÈS l'ingestion pour que
-            # le compteur du corpus grandisse EN DIRECT pendant la recherche (172 → … →
-            # total), au lieu de sauter d'un coup à la fin. Score NULL ici → renseigné au
-            # scoring. best-effort : l'assemblage final refait l'union de toute façon.
-            # Sans préprints, un préprint n'est pas lié : le compteur en direct ne doit pas
-            # monter de notices que l'assemblage retirera.
-            # Par LOTS et en une instruction (cf. LINK_FLUSH_EVERY, `_flush_links_unlocked`) :
-            # une transaction par notice sous le verrou du corpus tenait les autres fils
-            # (audit A1-12).
-            _pending_links.append(int(doc_id))
-            if (len(_pending_links) >= LINK_FLUSH_EVERY
-                    or _time.time() - _links_flushed_at[0] >= LINK_FLUSH_INTERVAL_S):
-                _flush_links_unlocked()
-        return None
-
-    def _inc(source_name, count=1, err=0):
-        with _counter_lock:
-            _ingested_total[0] += count
-            _errors_total[0] += err
-            # Après le gel, une page tardive d'une source coupée insère encore ses lignes
-            # en base, mais elle ne fait plus partie de cette recherche : le corpus et les
-            # chiffres PRISMA l'ignorent déjà (cf. _corpus_frozen). Le job servi à
-            # l'interface l'ignorait pas : `ingested` et `sources` continuaient de monter
-            # après la publication, jusqu'à afficher une ventilation par source plus
-            # grande que le total qu'elle détaille (relecture adversariale, reproduit).
-            if _pipeline_callback is None and not _corpus_frozen[0]:
-                job = _user_scenario_populate_jobs[scenario_id]
-                job["heartbeat"] = _time.time()     # signe de vie : lu par le garde « already_running »
-                job["ingested"] = _ingested_total[0]
-                # Remonter les erreurs dans l'état du job : sans cela, errors=0
-                # masquait toute perte de données par source (échec silencieux).
-                job["errors"] = _errors_total[0]
-                job.setdefault("errors_by_source", {})
-                if err:
-                    job["errors_by_source"][source_name] = \
-                        job["errors_by_source"].get(source_name, 0) + err
-                job["sources"][source_name] = job["sources"].get(source_name, 0) + count
+    def _stop_for_deleted_scenario(where: str) -> int:
+        """La recherche d'un scénario supprimé s'arrête : plus aucun lien, même d'une page
+        tardive d'une source lente, ce qu'elle a écrit entre-temps est effacé, et son job
+        le dit (audit A4-19)."""
+        with fed.corpus_lock:
+            # Ce qui attendait d'être lié ne l'est pas : il n'y a plus de scénario.
+            fed.pending_links.clear()
+            fed.frozen = True
+        _removed = clean_after_deleted_scenario(scenario_id)
+        if _pipeline_callback is None:
+            _user_scenario_populate_jobs[scenario_id] = {
+                **(_user_scenario_populate_jobs.get(scenario_id) or {}),
+                "cancelled": True,
+                "message": "Scénario supprimé pendant la recherche : arrêtée.",
+                "status": "cancelled", "phase": "cancelled",
+            }
+        logger.info(f"Populate {scenario_id}: scénario supprimé ({where}), recherche arrêtée ; "
+                    f"lignes effacées : {sum(_removed.values()) if _removed else 0}")
+        return 0
 
     # Le corpus tel qu'il est AVANT cette recherche, relevé avant qu'elle ne lie quoi que
     # ce soit. Une fédération qui n'aboutit pas (une source en échec, ou coupée par le
@@ -1933,6 +3706,12 @@ def _run_user_scenario_populate(
                       "native": False}
     _ct_parts: list[str] = []
     _arxiv_parts: list[str] = []
+    # CORE : sa requête en une fois, ou en morceaux quand un bloc tient un groupe imbriqué,
+    # que son moteur lirait seul (`core_source_parts`).
+    _core_parts: list[str] = []
+    # Europe PMC et sa facette préprints : la requête entière, ou le booléen en morceaux
+    # quand leur moteur ne la finirait pas (`europepmc_source_parts`).
+    _epmc_parts: list[str] = []
     _openaire_parts: list[str] = []             # chaque morceau ≤ OPENAIRE_MAX_OPERATORS opérateurs
     _s2_bool_q: list = [None]                   # la forme bulk de Semantic Scholar, ou None
     _s2_parts: list[str] = []                   # son booléen découpé, union = le booléen
@@ -1950,15 +3729,28 @@ def _run_user_scenario_populate(
     # par tranche à partir d'elles. Liés ici, hors du try, parce que `_fetch_pubmed` les lit.
     _pubmed_base = query
     _pubmed_years = pubmed_year_bounds(filters)
-    # Les tranches d'années de PubMed, quand il a fallu découper : dites sur la carte PRISMA.
-    _year_slices: dict[str, list[str]] = {}
-    _year_slices_capped: dict[str, dict[str, int]] = {}
-
-    def _pubmed_term(lo: int | None, hi: int | None) -> str:
-        """La requête PubMed d'une tranche d'années (None, None : toutes les années du
-        scénario), l'exclusion des préprints en dernier sur CHAQUE tranche. Écrite par
-        `pubmed_source_term`, que le panneau en direct lit aussi."""
-        return pubmed_source_term(_pubmed_base, lo, hi, _no_preprints)
+    # Ce que la préparation qui suit assigne dans son try, et que les fetchers lisent : sans
+    # valeur (`UNPLANNED`) tant qu'elle ne l'a pas atteint, et alors absent de ce que
+    # chaque source reçoit (`SourceQueries`).
+    _pubmed_q = _epmc_base = _send_bool = _bool_query = UNPLANNED
+    # PubMed : la variante que le modèle a écrite (une question traduite), et la requête
+    # qui la remplace si elle trouve moins que la stratégie générale seule
+    # (`pubmed_fallback_query`).
+    _pubmed_by_model: list = [False]
+    _pubmed_fallback: dict | None = None
+    # A literature review keeps only what the databases returned for this search, never
+    # the library's own matches (`databases_only`, api/scenario_store.py).
+    try:
+        with engine.connect() as _kc:
+            _kind = _kc.execute(text("SELECT kind FROM user_scenarios WHERE id = :sid"),
+                                {"sid": scenario_id}).scalar()
+    except Exception as _ke:                                  # noqa: BLE001 - the filters decide
+        logger.warning(f"Populate {scenario_id}: kind unreadable ({_ke})")
+        _kind = None
+    _db_only = databases_only(filters, _kind, include_live)
+    if _db_only:
+        logger.info(f"Populate {scenario_id}: databases only, the library adds nothing of its own")
+    _core_q = _core_native = _arxiv_q = _arxiv_native = _doaj_q = _doaj_native = UNPLANNED
 
     try:
         # Le corpus = résultat de la REQUÊTE BOOLÉENNE (générée par LLM). On
@@ -1967,8 +3759,9 @@ def _run_user_scenario_populate(
         _pubmed_q = query
         # Recherche multi-sous-requêtes : l'appartenance au corpus est l'union /
         # l'intersection des ensembles locaux de chaque sous-requête. La fédération
-        # live reste pilotée par la stratégie booléenne de la requête synthétisée
-        # (elle ne fait qu'ENRICHIR la base ; l'appartenance est recalculée après).
+        # live part de la stratégie booléenne de la facette principale, pliée ensuite avec
+        # chaque autre facette (ci-dessous) ; elle ne fait qu'ENRICHIR la base,
+        # l'appartenance est recalculée après.
         _sub_queries: list[dict] = []
         _combinator = "union"
         try:
@@ -1983,6 +3776,7 @@ def _run_user_scenario_populate(
             if isinstance(_strat, dict) and not _strategy_is_degraded(_strat, query):
                 _boolean = _strat["general"]
                 _pubmed_q = _strat.get("pubmed") or _strat["general"]
+                _pubmed_by_model[0] = _pubmed_written_by_model(_strat)
             else:
                 # Absent ou dégradé (cache empoisonné pendant une panne quota) → régénérer.
                 # Une stratégie saisie reste la requête saisie : une correction proposée
@@ -1990,6 +3784,7 @@ def _run_user_scenario_populate(
                 _gen = _generate_search_strategy(query)
                 _boolean = _gen.get("general") or query
                 _pubmed_q = _gen.get("pubmed") or _boolean
+                _pubmed_by_model[0] = _pubmed_written_by_model(_gen)
                 if not _strategy_is_degraded(_gen, query):
                     with engine.begin() as _sc2:
                         _sc2.execute(text("UPDATE user_scenarios SET search_strategy = CAST(:s AS jsonb) WHERE id = :id"),
@@ -2007,21 +3802,30 @@ def _run_user_scenario_populate(
             # est la requête au caractère près, et une question posée en langage naturel
             # EST déjà la question. La régénérer depuis sa traduction booléenne ferait un
             # aller-retour qui ne peut que perdre ce que le relecteur a écrit.
-            ensure_scoring_question(scenario_id, query)
+            # Multi-facettes : TOUTES les facettes avec leurs opérateurs, l'expression que
+            # l'écran montre. `query` n'est que la première : la revue MPOX de l'ISS (quatre
+            # facettes jointes par ET) a reçu une question sur la perception du risque et
+            # les comportements sexuels, sans MPOX ni transmission, et chaque article a été
+            # classé contre elle.
+            ensure_scoring_question(scenario_id, _combined_query_text(query, _sub_queries, _combinator))
         except Exception as _qe:                             # noqa: BLE001 - jamais bloquant
             logger.warning(f"Populate {scenario_id} question de scoring: {_qe}")
-        # Facettes UNIES (OU) d'une recherche multi-facettes : fédérées AUSSI, en
-        # élargissant les requêtes live (« principal OR facette »). Les facettes ET
-        # restent re-matchées localement (sous-ensemble du principal). Le plan et le
-        # panneau en direct élargissent de même, sans le modèle (`_federated_queries`).
+        # Les autres facettes d'une recherche multi-facettes, pliées dans les requêtes live
+        # avec leur opérateur, dans l'ordre du fold (`_fold_facets_for_federation`) : une
+        # facette OU élargit (« principal OR facette »), une facette ET restreint
+        # (« principal AND facette »), et les bases reçoivent la recherche entière au lieu
+        # de la première facette seule, tronquée à leur plafond. Les notices restent
+        # ré-appariées localement dès qu'une facette est ET (`_facets_intersect`). Le plan
+        # et le panneau en direct plient de même, sans le modèle (`_federated_queries`).
         if _sub_queries:
             try:
-                _boolean, _pubmed_q, _n_or = _widen_boolean_for_or_facets(_boolean, _pubmed_q, _sub_queries, _combinator,
-                                                                          skipped=_facets_skipped)
-                if _n_or:
-                    logger.info(f"Populate {scenario_id}: fédération élargie à {_n_or} facette(s) OU - {_boolean[:160]!r}")
+                _boolean, _pubmed_q, _n_facets = _fold_facets_for_federation(
+                    _boolean, _pubmed_q, _sub_queries, _combinator, skipped=_facets_skipped)
+                if _n_facets:
+                    logger.info(f"Populate {scenario_id}: fédération pliée avec {_n_facets} facette(s) - "
+                                f"{_boolean[:160]!r}")
             except Exception as _we:                      # noqa: BLE001
-                logger.warning(f"Populate {scenario_id} facettes OU: {_we}")
+                logger.warning(f"Populate {scenario_id} facettes: {_we}")
         # Variante par type de source (comme le font déjà les _live_fetch_*) :
         #  - _pubmed_q : booléen MeSH → sources proxyfiées PubMed (eutils)
         #  - _boolean  : booléen général → API qui acceptent les opérateurs (EuropePMC)
@@ -2040,8 +3844,19 @@ def _run_user_scenario_populate(
         # comme du texte. 2 398 notices sans tags contre 3 avec, mesure faite sur la sonde
         # de production : les tags coutaient 99,9 % du rappel de cette source. Écrite par
         # `europepmc_source_query` (`epmc_query`), que le plan et le panneau lisent aussi.
-        _epmc_q = europepmc_source_query(_boolean)
-        _portable_bool = " ".join(_strip_field_tags(_boolean).split())
+        # Europe PMC répond 503 à une requête que son moteur ne finit pas en dix secondes,
+        # dans une URL comme dans un corps : au-delà d'EPMC_MAX_QUERY_CHARS, le booléen en
+        # morceaux dont l'union est le booléen, chacun restreint ou non aux préprints au
+        # moment de partir (`epmc_wrap`). Un seul morceau : la même requête, plus courte
+        # une fois rendue (doublons repliés, étoiles hors des phrases).
+        _epmc_base = europepmc_source_query(_boolean)
+        _epmc_parts[:] = europepmc_source_parts(_boolean)
+        if len(_epmc_parts) > 1:
+            _split_queries["europepmc"] = list(_epmc_parts)
+            if not _no_preprints:
+                _split_queries["preprints"] = list(_epmc_parts)
+        # Lu comme la recherche le lit (apostrophes, parenthèses orphelines), sans les tags.
+        _portable_bool = _portable_boolean(_boolean)
         _bool_is_real = bool(_portable_bool) and _looks_boolean(_portable_bool)
         # La forme PROPRE du booléen entier pour les API qui le reçoivent dans une URL
         # (OpenAlex, DOAJ, CORE, ClinicalTrials.gov) : rendue depuis l'arbre, guillemets
@@ -2068,9 +3883,18 @@ def _run_user_scenario_populate(
         _fallback_q = _short_bool or _plain_q
         _bool_query = _clean_bool if _send_bool else _fallback_q          # OpenAlex/DOAJ/CT
         # CORE reçoit sa requête dans le CORPS d'un POST JSON : aucune limite d'URL ne la
-        # concerne, elle prend le booléen entier quelle que soit sa longueur, dans les deux
-        # modes, et ses notices sont natives.
-        _core_q, _core_native = (_clean_bool, True) if _clean_bool else (_bool_query, _send_bool)
+        # concerne. Son moteur lit un groupe qui en contient un autre comme son DERNIER
+        # élément seul : il reçoit donc la stratégie en groupes plats, phrases entre
+        # guillemets (`core_source_query`), et un groupe imbriqué dans un bloc part en
+        # requête à part (`core_source_parts`), l'union des requêtes étant la stratégie.
+        # Sans ses exclusions : un bloc NOT lui faisait répondre 0. Ses notices sont donc
+        # ré-appariées contre la vraie stratégie, exclusions comprises (non natives), et la
+        # carte montre la forme envoyée.
+        _core_bool = core_source_query(_boolean) if _bool_is_real else ""
+        _core_q, _core_native = (_core_bool, False) if _core_bool else (_bool_query, False)
+        _core_parts[:] = core_source_parts(_boolean) if _bool_is_real else []
+        if _core_parts:
+            _split_queries["core"] = list(_core_parts)
         _arxiv_q, _arxiv_native = f"all:{_plain_q}", False                # arXiv : syntaxe dédiée
         if _bool_is_real:
             try:
@@ -2155,7 +3979,7 @@ def _run_user_scenario_populate(
         # Les sources qui ont reçu une forme RÉDUITE (ou des mots-clés), source par source.
         _kw_fallback = ([] if _oa_plan["native"] else ["openalex"]) \
             + ([] if _doaj_native else ["doaj"]) \
-            + ([] if _core_native else ["core"]) \
+            + ([] if (_core_native or _core_parts) else ["core"]) \
             + ([] if (_send_bool or _ct_parts) else ["clinicaltrials"]) \
             + ([] if _arxiv_native else ["arxiv"]) \
             + ([] if _openaire_parts else ["openaire"])
@@ -2226,6 +4050,8 @@ def _run_user_scenario_populate(
             _fallback_queries["doaj"] = _doaj_q
         if "openaire" in _kw_fallback:
             _fallback_queries["openaire"] = _openaire_q
+        if "core" in _kw_fallback and _core_q:
+            _fallback_queries["core"] = _core_q                         # phrases en mots
         logger.info(f"Populate {scenario_id}: requête réduite pour {', '.join(_kw_fallback) or 'aucune source'} "
                     f"(booléen propre de {len(_clean_bool)} caractères, {_url_encoded_len(_clean_bool)} encodés) ; "
                     f"soumis = « {_fallback_q} » ; OpenAIRE = « {_openaire_q} » ; "
@@ -2235,12 +4061,15 @@ def _run_user_scenario_populate(
         # pour le même booléen collé sur le site PubMed. On interroge donc PubMed sur
         # l'UNION « (MeSH) OR (booléen portable) » : on garde les correspondances MeSH
         # ET les correspondances de phrase (all-fields). Ne peut qu'AJOUTER des résultats.
-        # TOUJOURS, quelle que soit la longueur : `_ncbi_get` envoie en POST ce qui ne tient
-        # pas dans une URL. La borne de 1 900 caractères qui protégeait l'URL laissait à
-        # PubMed la seule requête MeSH dès qu'une stratégie était longue (35 contre 306).
-        # Écrite par `pubmed_source_query`, que le plan et le panneau en direct lisent
-        # aussi : le panneau unissait le booléen BRUT, tags compris (audit A2-04).
-        _pubmed_q = pubmed_source_query(_boolean, _pubmed_q)
+        # SEULEMENT quand le MODÈLE a écrit la variante PubMed : la stratégie d'un
+        # relecteur part telle quelle. L'union cherchait sa copie sans tags dans tous les
+        # champs, et faisait d'une stratégie validée une autre stratégie (14 296 notices
+        # telle qu'écrite, 55 492 avec l'union, mesuré le 5 novembre 2026).
+        # Quelle que soit la longueur : `_ncbi_get` envoie en POST ce qui ne tient pas
+        # dans une URL. Écrite par `pubmed_source_query`, que le plan et le panneau en
+        # direct lisent aussi : le panneau unissait le booléen BRUT, tags compris (audit
+        # A2-04).
+        _pubmed_q = pubmed_source_query(_boolean, _pubmed_q, widen=_pubmed_by_model[0])
         # Sans préprints : PubMed et Europe PMC les écartent dans la requête elle-même (le
         # type de publication « Preprint » de PubMed, la collection PPR d'Europe PMC), et le
         # total qu'elles annoncent est celui de la recherche réellement faite. Les autres
@@ -2252,9 +4081,15 @@ def _run_user_scenario_populate(
         # total de toutes les années. Le découpage par années reste dans ces bornes.
         # L'assemblage garde son propre filtre d'années, inchangé.
         _pubmed_base = _pubmed_q
-        _pubmed_q = _pubmed_term(*_pubmed_years)
+        _pubmed_q = pubmed_source_term(_pubmed_base, *_pubmed_years, _no_preprints)
+        if _pubmed_by_model[0]:
+            _pm_fb = pubmed_fallback_query(_boolean)
+            if _pm_fb and _pm_fb != _pubmed_base:
+                _pubmed_fallback = {"base": _pm_fb,
+                                    "term": pubmed_source_term(_pm_fb, *_pubmed_years, _no_preprints),
+                                    "problem": pubmed_variant_problem(_pubmed_base)}
         if _no_preprints:
-            _epmc_q = europepmc_source_query(_boolean, no_preprints=True)
+            # Europe PMC : « NOT SRC:PPR » sur chacune de ses requêtes (`epmc_wrap`).
             _preprints_at_source[:] = ["pubmed", "europepmc"]
         # Le MÊME helper que l'assemblage final (ligne ~1290) et que la recherche :
         # ce bloc appelait `_search_local_doc_ids(..., limit=100_000)` là où
@@ -2262,7 +4097,10 @@ def _run_user_scenario_populate(
         # (« quels documents locaux correspondent ») donnaient deux corpus différents
         # au même scénario selon l'étape, et le plus bas des deux était sous la taille
         # de la table.
-        _local_ids = (_multi_query_corpus_ids(_sub_queries, _combinator, filters)
+        # A literature review links nothing from the library here: what enters it is what
+        # the databases return, below (`databases_only`).
+        _local_ids = ([] if _db_only else
+                      _multi_query_corpus_ids(_sub_queries, _combinator, filters)
                       if _sub_queries else _boolean_corpus_ids(_boolean, filters))
         _local_capped[0] = bool(getattr(_local_ids, "capped", False))
 
@@ -2279,14 +4117,16 @@ def _run_user_scenario_populate(
                 # (_set_scenario_corpus).
                 # Insertion en masse (un seul aller-retour), tableau côté serveur : le
                 # corpus local doit être lié quasi instantanément, sans une requête ni
-                # un paramètre par document.
-                _lc2.execute(text("""
+                # un paramètre par document. Sans score, un lien n'entre dans la porte que
+                # sous un seuil nul : il date alors son mouvement, ici, et non au gel.
+                _in = gate_rows_written(_lc2, """
                     INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
                     SELECT unnest(CAST(:ids AS bigint[])), :sid, NULL
                     ON CONFLICT (document_id, scenario_id) DO NOTHING
-                """), {"ids": list(_local_ids), "sid": scenario_id})
+                """, {"ids": list(_local_ids), "sid": scenario_id})
+                date_own_move(_lc2, scenario_id, _in != 0, _move_undated)
                 local_linked = len(_local_ids)
-            _inc("db_cache", local_linked)
+            fed.inc("db_cache", local_linked)
             # La base locale est une source interrogée comme les autres : ses
             # correspondances sont des enregistrements identifiés (PRISMA).
             _ident_records["db_cache"] = local_linked
@@ -2303,976 +4143,20 @@ def _run_user_scenario_populate(
         logger.warning(f"Local DB link failed for {scenario_id}: {_e_local}")
 
     # ── Étape 1 : Interrogation parallèle des 11 sources externes ────────────
-    # (11 fetchers ; Europe PMC sert 2 facettes - europepmc + préprints. Cf. source_funcs
-    #  plus bas : sans préprints, la facette préprints et arXiv ne partent pas.)
-
-    def _fetch_pubmed():
-        count = 0
-        try:
-            # Throttle partagé eutils (verrou global + clé API + retry 429) : sinon
-            # PubMed se faisait évincer par PROSPERO/Cochrane (mêmes serveurs eutils,
-            # 3 req/s sans clé) → esearch 429 → total_found=0 → 0 article ingéré.
-            # Identifiants D'ABORD : esearch renvoie la liste des PMID (du plus récent au
-            # plus ancien, jusqu'au plafond par source). Les PMID déjà en base sont liés
-            # sans rien télécharger ; seuls les inconnus passent par efetch. Avant, chaque
-            # relance retéléchargeait les notices complètes de tout le résultat pour
-            # n'insérer aucune ligne (ON CONFLICT) : la quasi-totalité du trafic PubMed.
-            def _esearch(term: str, retstart: int, retmax: int) -> dict:
-                """Une page d'identifiants (ou le seul compte, retmax=0), ou une exception."""
-                _r = _with_retries(lambda: _ncbi_get(
-                    f"{ENTREZ_BASE}/esearch.fcgi",
-                    # `sort=relevance` (le « Best Match » de PubMed) : au plafond par source,
-                    # on garde les plus PERTINENTS, comme OpenAlex et Europe PMC. Trié par date
-                    # jusqu'ici, PubMed plafonné gardait les 2 000 plus récents et perdait la
-                    # littérature H5N1 de 2004 à 2012 ; même plafond, deux politiques. Décision
-                    # de méthode prise par le propriétaire du projet, pas un correctif.
-                    {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
-                     "sort": "relevance", "retmode": "json", "email": EMAIL},
-                    timeout=30,
-                ), "PubMed")
-                _r.raise_for_status()
-                return _r.json()["esearchresult"]
-
-            # eutils ne rend pas plus de 10 000 identifiants par recherche : la requête
-            # entière d'abord, qui donne son vrai total et, sous 10 000, toute sa réponse.
-            _ceiling = int(NCBI_ESEARCH_CEILING)
-            _first_n = max(0, min(_cap_strategy, _ceiling))
-            search_result = _esearch(_pubmed_q, 0, _first_n)
-            total_found = int(search_result.get("count", 0))
-            _note_total("pubmed", total_found)
-            if _pipeline_callback:
-                _pipeline_callback("pubmed_found", total_found)
-            _pmids = [str(p).strip() for p in (search_result.get("idlist") or []) if str(p).strip()]
-            _pmids = _pmids[:_first_n]
-            # Au-delà, quand le plafond par source en demande davantage : la MÊME requête par
-            # tranches d'années de publication, coupées en deux jusqu'à tenir sous 10 000
-            # chacune (décision du propriétaire du produit). Une requête qui en annonçait
-            # 23 000 n'en rapportait que 10 000. Le total de la carte reste celui de la
-            # requête entière, lu ci-dessus, et non la somme des tranches, qui compterait
-            # deux fois les notices à cheval sur deux années.
-            if total_found > _ceiling and _cap_strategy > _ceiling:
-                _split = pubmed_esearch_by_years(
-                    _esearch, _pubmed_term, total=total_found, cap=_cap_strategy,
-                    year_min=_pubmed_years[0], year_max=_pubmed_years[1],
-                    ceiling=_ceiling, stop=_budget_exhausted)
-                if _split["error"]:
-                    _mark_source_error(f"PubMed, découpage par années : {_split['error']}")
-                if _split["slices"]:
-                    with _counter_lock:
-                        _year_slices["pubmed"] = [s["years"] for s in _split["slices"]]
-                        _over = {s["years"]: int(s["count"]) for s in _split["slices"] if s["capped"]}
-                        if _over:
-                            _year_slices_capped["pubmed"] = _over
-                # Les tranches d'abord, puis ce que la requête entière a déjà rendu : un
-                # découpage qui n'a pas pu aller au bout garde au moins ces 10 000-là.
-                _merged: list[str] = []
-                _seen_pm: set[str] = set()
-                for _pm in list(_split["ids"]) + _pmids:
-                    if _pm not in _seen_pm:
-                        _seen_pm.add(_pm)
-                        _merged.append(_pm)
-                _pmids = _merged[:max(0, int(_cap_strategy))]
-                logger.info(f"PubMed populate {scenario_id}: {total_found} résultats annoncés, "
-                            f"requête découpée en {len(_split['slices'])} tranche(s) d'années "
-                            f"({', '.join(s['years'] for s in _split['slices'])}) ; "
-                            f"{len(_split['ids'])} PMID distincts"
-                            + ("" if _split["complete"] else " (découpage incomplet)"))
-            _pmid_set = set(_pmids)
-            _known: dict[str, int] = {}
-            for _ki in range(0, len(_pmids), 1000):
-                _chunk = _pmids[_ki:_ki + 1000]
-                try:
-                    with engine.connect() as _kc:
-                        # Deux recherches indexées réunies par UNION, et non un OR sur
-                        # deux colonnes : Postgres ne peut pas combiner deux index pour
-                        # un OR portant sur des colonnes différentes, il balayait donc
-                        # toute la table literature_document (des centaines de milliers
-                        # de lignes) une fois par lot de 1 000 PMID, par recherche.
-                        # `pmid::text` écartait de surcroît l'index : on compare la
-                        # colonne telle quelle à un tableau de texte.
-                        _krows = _kc.execute(text("""
-                            SELECT id, pmid::text AS pmid, external_id
-                            FROM literature_document WHERE pmid = ANY(:p)
-                            UNION
-                            SELECT id, pmid::text AS pmid, external_id
-                            FROM literature_document WHERE external_id = ANY(:e)
-                        """), {"p": _chunk,
-                               "e": [f"pmid:{p}" for p in _chunk]}).mappings().all()
-                except Exception:                            # base sans colonne external_id
-                    with engine.connect() as _kc:
-                        _krows = _kc.execute(text(
-                            "SELECT id, pmid::text AS pmid, NULL AS external_id FROM literature_document "
-                            "WHERE pmid::text = ANY(:p)"
-                        ), {"p": _chunk}).mappings().all()
-                for _kr in _krows:
-                    _pm = str(_kr["pmid"] or "").strip()
-                    if not _pm and _kr["external_id"]:
-                        _pm = str(_kr["external_id"]).strip()[5:]
-                    if _pm in _pmid_set:
-                        _known.setdefault(_pm, int(_kr["id"]))
-            for _pm in _pmids:
-                _did = _known.get(_pm)
-                if _did is not None:
-                    _link_to_scenario(_did, boolean_native=True, source="pubmed")   # déjà en base
-            _unknown = [p for p in _pmids if p not in _known]
-            logger.info(f"PubMed populate {scenario_id}: {total_found} résultats, {len(_pmids)} PMID retenus, "
-                        f"{len(_known)} déjà en base, {len(_unknown)} à télécharger")
-            n_batches = math.ceil(len(_unknown) / BATCH_SIZE) if _unknown else 0
-            for batch_idx in range(n_batches):
-                # Budget fédération dépassé → on ARRÊTE la pagination PubMed (comme
-                # toutes les autres sources). Sans ce garde, PubMed continuait à
-                # ingérer APRÈS la reconstruction finale du corpus (liens
-                # boolean_native écrits trop tard) → membres non scorés + divergence
-                # de article_count.
-                if _budget_exhausted():
-                    break
-                _batch_ids = _unknown[batch_idx * BATCH_SIZE:(batch_idx + 1) * BATCH_SIZE]
-                if not _batch_ids:
-                    break
-                try:
-                    _ef_data = {"db": "pubmed", "id": ",".join(_batch_ids),
-                                "rettype": "xml", "retmode": "xml", "email": EMAIL}
-                    _ef_key = os.getenv("NCBI_API_KEY")
-                    if _ef_key:
-                        _ef_data["api_key"] = _ef_key
-
-                    def _efetch_once():
-                        # Espacer le DÉMARRAGE de la requête vis-à-vis des autres appels
-                        # eutils (verrou partagé), sans tenir le verrou pendant le POST
-                        # (lent) afin de ne pas sérialiser PROSPERO/Cochrane.
-                        with _NCBI_LOCK:
-                            _ef_wait = (0.11 if _ef_key else _NCBI_MIN_INTERVAL) - (_time.time() - _NCBI_LAST[0])
-                            if _ef_wait > 0:
-                                _time.sleep(_ef_wait)
-                            _NCBI_LAST[0] = _time.time()
-                        return _requests.post(f"{ENTREZ_BASE}/efetch.fcgi", data=_ef_data, timeout=90)
-                    # Un lot qui échoue se RÉESSAIE avant d'être sauté.
-                    r2 = _with_retries(_efetch_once, "PubMed efetch")
-                    r2.raise_for_status()
-                except Exception as _e_fetch:
-                    # Un lot perdu = jusqu'à BATCH_SIZE notices absentes du corpus et des
-                    # chiffres PRISMA. On continue (corpus partiel plutôt que rien) mais on
-                    # MARQUE la source en erreur : sans cela, le fetcher passait pour
-                    # complet et sa liste amputée était mémorisée dans le cache des
-                    # sources, donc rejouée telle quelle pendant douze heures.
-                    logger.warning(f"PubMed efetch batch {batch_idx}: {_e_fetch}")
-                    _mark_source_error(_e_fetch)
-                    _time.sleep(1)
-                    continue
-                root = ET.fromstring(r2.content)
-                for article_elem in root.findall(".//PubmedArticle"):
-                    pmid = article_elem.findtext(".//PMID") or ""
-                    title_elem = article_elem.find(".//ArticleTitle")
-                    title = "".join(title_elem.itertext()).strip() if title_elem is not None else ""
-                    abstract_parts = []
-                    for node in article_elem.findall(".//Abstract/AbstractText"):
-                        txt = "".join(node.itertext()).strip()
-                        if txt:
-                            abstract_parts.append(txt)
-                    abstract = " ".join(abstract_parts).strip()
-                    year = _pubmed_year(article_elem)
-                    authors = _pubmed_authors(article_elem)       # tous, pas les six premiers
-                    journal = (article_elem.findtext(".//Journal/Title")
-                               or article_elem.findtext(".//ISOAbbreviation") or None)
-                    doi = None
-                    for id_elem in article_elem.findall(".//ArticleIdList/ArticleId"):
-                        if id_elem.get("IdType") == "doi":
-                            doi = id_elem.text
-                            break
-                    if not pmid or not title:
-                        continue
-                    content_text = f"{title}\n\n{abstract}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="pubmed", title=title, abstract=abstract or None,
-                            year=year, url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-                            # external_id « pmid:<id> » - MÊME format que la recherche
-                            # live (_live_fetch_pubmed) et que la convention des autres
-                            # sources (« s2: », « nct: », …). Auparavant brut (« <id> »),
-                            # d'où deux lignes pour le même article sans DOI selon le
-                            # chemin d'ingestion : le pré-SELECT par external_id ne les
-                            # rapprochait pas. Uniformisé, le doublon n'est plus créé.
-                            external_id=f"pmid:{pmid}", doi=doi, authors=authors, journal=journal,
-                        )
-                        _link_to_scenario(doc_id, boolean_native=True, source="pubmed")   # source-union
-                        if _new:
-                            count += 1
-                            _inc("pubmed")
-                    except Exception as e:
-                        logger.warning(f"PubMed PMID {pmid}: {e}")
-                        _inc("pubmed", 0, 1)
-        except Exception as _e:
-            logger.warning(f"PubMed populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("pubmed", count)
-
-    def _fetch_openalex():
-        count = 0
-        # Deux passages : TOUTES les correspondances sur titre et résumé (filtre
-        # title_and_abstract.search, qui accepte le booléen ; pagination par curseur, celle
-        # par numéro de page s'arrêtant à 10 000), PUIS la recherche par défaut (titre,
-        # résumé ET texte intégral), par pertinence, jusqu'au plafond classé : sans elle,
-        # 30 articles pertinents de HPAI_last, trouvés par le texte intégral, sortaient du
-        # corpus. Une notice rendue par les deux passages n'est comptée qu'une fois.
-        # Un plan de passages (passage, requête, notices natives, plafond). Le booléen
-        # découpé (trop long pour l'URL) donne un passage par morceau : leur union est le
-        # booléen, et le passage en texte intégral se partage le plafond classé entre les
-        # morceaux.
-        _oa_split = list(_openalex_parts)
-        if "openalex" in _title_abstract_sources and _oa_split:
-            _top_each = max(1, math.ceil(_cap_ranked / len(_oa_split)))
-            _passes = ([("scoped", p, True, _cap_strategy) for p in _oa_split]
-                       + [("fulltext_top", p, True, _top_each) for p in _oa_split])
-        elif "openalex" in _title_abstract_sources:
-            _passes = [("scoped", _oa_plan["sent"][0], True, _cap_strategy),
-                       ("fulltext_top", _oa_plan["sent"][0], True, _cap_ranked)]
-        else:
-            # La forme réduite, ou les mots-clés : ce que `openalex_source_query` a écrit.
-            _passes = [("fulltext_all", _oa_plan["sent"][0], _oa_plan["native"], _cap_strategy)]
-        _seen: set = set()
-        # Reprise : OpenAlex lit passage par passage (un par morceau du booléen découpé),
-        # et sa liste de passages se réécrit en cours de route (un morceau refusé est coupé
-        # en deux). Un NUMÉRO de passage ne serait donc pas stable d'un tour à l'autre : la
-        # position retenue nomme le passage par son type ET sa requête, et le tour suivant
-        # saute les passages déjà lus jusqu'à retrouver celui-là. Si la liste a changé au
-        # point de ne plus le contenir, on repart du début (`openalex_resume_within`) :
-        # une position orpheline faisait sauter TOUS les passages, et la source finissait
-        # vide, mise en cache vide pour douze heures (audit A1-02).
-        _oa_skip = None
-        try:
-            _oa_skip = openalex_resume_within(json.loads(_resume("") or "") or None, _passes)
-        except Exception:                                    # noqa: BLE001 - position illisible
-            _oa_skip = None
-        # Ce que les tours précédents ont rapporté ne compte que si la lecture continue :
-        # repartie du début, la source recompte depuis zéro.
-        _oa_total = [_resume_fetched() if _oa_skip else 0]
-        # Un morceau qu'OpenAlex refuse (4xx à sa première page) est coupé en deux et relancé,
-        # jusqu'à OPENALEX_BISECT_DEPTH fois : un seul morceau refusé faisait échouer toute la
-        # source (le 400 levait), et les morceaux suivants n'étaient jamais demandés.
-        _oa_depth: dict[str, int] = {}
-        _oa_bisected = [False]
-        try:
-            while _passes:
-                _pass, _ox_q, _ox_native, _oa_limit = _passes.pop(0)
-                _oa_page, _oa_fetched = 1, 0
-                _oa_cursor = "*"
-                if _oa_skip is not None:
-                    if _oa_skip.get("kind") != _pass or _oa_skip.get("q") != _ox_q:
-                        continue                 # passage déjà lu lors d'un tour précédent
-                    _oa_cursor = _oa_skip.get("cursor") or "*"
-                    _oa_page = int(_oa_skip.get("page") or 1)
-                    _oa_fetched = int(_oa_skip.get("fetched_pass") or 0)
-                    _oa_skip = None
-                while _oa_fetched < _oa_limit:
-                    if _budget_exhausted():
-                        break  # budget fédération dépassé - on arrête de paginer
-                    _oa_batch = min(200, _oa_limit - _oa_fetched)
-                    if _pass == "fulltext_top":
-                        # sort=relevance_score:desc → quand on plafonne à max_results, on
-                        # garde les 2000 LES PLUS PERTINENTS (BM25 OpenAlex) et non les plus
-                        # récents. `per-page`, avec un TRAIT D'UNION : c'est le nom du
-                        # paramètre chez OpenAlex ; `per_page` était refusé.
-                        _oa_params = openalex_params({"search": _ox_q, "per-page": _oa_batch, "page": _oa_page,
-                                                      "sort": "relevance_score:desc"})
-                    else:
-                        # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
-                        _oa_params = ({"filter": "title_and_abstract.search:" + _ox_q.replace(",", " ")}
-                                      if _pass == "scoped" else {"search": _ox_q})
-                        # `mailto`, et la clé OpenAlex quand le serveur en a une (`openalex_params`).
-                        _oa_params = openalex_params({**_oa_params, "per-page": _oa_batch,
-                                                      "cursor": _oa_cursor})
-                    oa_resp = _with_retries(lambda: _requests.get("https://api.openalex.org/works",
-                                                                  params=_oa_params, timeout=20), "OpenAlex")
-                    if (_oa_fetched == 0 and 400 <= oa_resp.status_code < 500 and oa_resp.status_code != 429
-                            and _oa_depth.get(_ox_q, 0) < OPENALEX_BISECT_DEPTH):
-                        _halves = _bisect_boolean(_ox_q)
-                        if len(_halves) == 2:
-                            for _h in _halves:
-                                _oa_depth[_h] = _oa_depth.get(_ox_q, 0) + 1
-                            _share = max(1, math.ceil(_oa_limit / 2)) if _pass == "fulltext_top" else _oa_limit
-                            _passes[:0] = [(_pass, _h, _ox_native, _share) for _h in _halves]
-                            with _counter_lock:
-                                _sq = _split_queries.setdefault("openalex", [])
-                                if _ox_q in _sq:
-                                    _sq[_sq.index(_ox_q):_sq.index(_ox_q) + 1] = _halves
-                                else:
-                                    _sq.extend(h for h in _halves if h not in _sq)
-                                _no_cache.add("_fetch_openalex")
-                            _oa_bisected[0] = True
-                            logger.warning(f"OpenAlex populate {scenario_id}: requête refusée ({oa_resp.status_code}, "
-                                           f"{_count_operators(_ox_q)} opérateurs) ; coupée en deux et relancée")
-                            break
-                    if _pass == "scoped" and _oa_fetched == 0 and 400 <= oa_resp.status_code < 500:
-                        # Le filtre titre+résumé refusé : toute la recherche par défaut, et
-                        # la carte ne dit plus « titre et résumé ». Pas de mise en cache :
-                        # une relance doit retenter le filtre.
-                        logger.warning(f"OpenAlex populate {scenario_id}: filtre title_and_abstract.search "
-                                       f"refusé ({oa_resp.status_code}) ; recherche par défaut")
-                        with _counter_lock:
-                            _title_abstract_sources.discard("openalex")
-                            _no_cache.add("_fetch_openalex")
-                        _passes = [("fulltext_all", q, n, _cap_strategy)
-                                   for (k, q, n, _l) in [(_pass, _ox_q, _ox_native, _oa_limit)] + _passes
-                                   if k == "scoped"]
-                        break
-                    oa_resp.raise_for_status()
-                    _oa_json = oa_resp.json()
-                    # Le total de la recherche faite : celui du passage qui prend tout ; le
-                    # passage en texte intégral n'en est qu'un ajout. Celui d'un booléen
-                    # découpé n'est pas la somme des morceaux (ils se recoupent) : il n'est
-                    # pas annoncé, comme pour DOAJ.
-                    if _pass != "fulltext_top" and not _oa_split and not _oa_bisected[0]:
-                        _note_total("openalex", (_oa_json.get("meta") or {}).get("count"))
-                    _oa_results = _oa_json.get("results", [])
-                    if not _oa_results:
-                        break
-                    for work in _oa_results:
-                        ext_id = work.get("id", "").split("/")[-1]
-                        title = work.get("title") or ""
-                        if not ext_id or not title or ext_id in _seen:
-                            continue
-                        _seen.add(ext_id)
-                        abstract = None
-                        inv = work.get("abstract_inverted_index")
-                        if inv:
-                            try:
-                                words = {}
-                                for w, positions in inv.items():
-                                    for pos in positions:
-                                        words[pos] = w
-                                abstract = " ".join([words[i] for i in sorted(words.keys())])
-                            except Exception:
-                                pass
-                        year = work.get("publication_year")
-                        doi = _normalize_doi(work.get("doi"))
-                        url = doi or f"https://openalex.org/{ext_id}"
-                        content_text = f"{title}\n\n{abstract or ''}".strip()
-                        if len(content_text) < 30:
-                            continue
-                        try:
-                            doc_id, _new = _ingest_doc_direct(
-                                source="openalex", title=title, abstract=abstract or None,
-                                year=year, url=url, external_id=ext_id, doi=doi,
-                            )
-                            _link_to_scenario(doc_id, boolean_native=_ox_native, source="openalex")   # source-union si booléen
-                            if _new:
-                                count += 1
-                                _inc("openalex")
-                        except Exception:
-                            _inc("openalex", 0, 1)
-                    _oa_fetched += len(_oa_results)
-                    _oa_total[0] += len(_oa_results)
-                    if _pass == "fulltext_top":
-                        if len(_oa_results) < _oa_batch or _oa_fetched >= _oa_limit:
-                            break
-                        _oa_page += 1
-                    else:
-                        _oa_cursor = (_oa_json.get("meta") or {}).get("next_cursor")
-                        if not _oa_cursor or _oa_fetched >= _oa_limit:
-                            break
-                    _note_pos(json.dumps({"kind": _pass, "q": _ox_q, "cursor": _oa_cursor,
-                                          "page": _oa_page, "fetched_pass": _oa_fetched}),
-                              _oa_total[0])
-                    _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"OpenAlex populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("openalex", count)
-
-    def _fetch_crossref():
-        count = 0
-        try:
-            # Reprise : le décalage est la position, et il vaut pour la même requête.
-            _cr_offset = int(_resume(0) or 0)
-            _cr_fetched = _resume_fetched()
-            _cr_limit = _cap_ranked
-            _cr_rows = min(1000, _cr_limit)   # max Crossref : 10× moins d'allers-retours
-            while _cr_fetched < _cr_limit:
-                if _budget_exhausted():
-                    break  # budget fédération dépassé - on arrête de paginer
-                cr_resp = _with_retries(lambda: _requests.get(
-                    "https://api.crossref.org/works",
-                    # NB : PAS de sort=published desc ici (contrairement aux autres
-                    # sources). Les dates Crossref sont peu fiables : un tri par date
-                    # remonte des enregistrements à dates erronées (ex. « 2121 ») en
-                    # tête. On garde donc le tri par pertinence (défaut), qui place les
-                    # articles les plus pertinents - pas les plus faussement récents.
-                    params={"query": _plain_q, "rows": _cr_rows, "offset": _cr_offset,
-                            "mailto": "literev@gesica.ch"},
-                    timeout=20,
-                ), "Crossref")
-                cr_resp.raise_for_status()
-                _cr_msg = cr_resp.json().get("message", {})
-                _note_total("crossref", _cr_msg.get("total-results"))
-                _cr_items = _cr_msg.get("items", [])
-                if not _cr_items:
-                    break
-                for item in _cr_items:
-                    doi = _normalize_doi(item.get("DOI"))
-                    titles = item.get("title", [])
-                    title = titles[0] if titles else ""
-                    if not doi or not title:
-                        continue
-                    abstract = item.get("abstract")
-                    if abstract and abstract.startswith("<"):
-                        try:
-                            import xml.etree.ElementTree as _ET
-                            abstract = "".join(_ET.fromstring(abstract).itertext()).strip()
-                        except Exception:
-                            pass
-                    year = _crossref_year(item)
-                    content_text = f"{title}\n\n{abstract or ''}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="crossref", title=title, abstract=abstract or None,
-                            year=year, url=f"https://doi.org/{doi}", external_id=doi, doi=doi,
-                        )
-                        _link_to_scenario(doc_id, source="crossref")
-                        if _new:
-                            count += 1
-                            _inc("crossref")
-                    except Exception:
-                        _inc("crossref", 0, 1)
-                _cr_fetched += len(_cr_items)
-                if len(_cr_items) < _cr_rows or _cr_fetched >= _cr_limit:
-                    break
-                _cr_offset += _cr_rows
-                _note_pos(_cr_offset, _cr_fetched)
-                _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"Crossref populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("crossref", count)
-
-    def _fetch_europepmc():
-        count = 0
-        try:
-            # Reprise : le curseur d'Europe PMC est opaque et stable pour une requête
-            # donnée, donc il repart exactement où le tour précédent s'est arrêté.
-            _ep_cursor_mark = _resume("*")
-            _ep_fetched = _resume_fetched()
-            _ep_limit = _cap_strategy
-            _ep_page_size = 1000   # max Europe PMC : moins d'allers-retours → fédération plus rapide
-            while _ep_fetched < _ep_limit:
-                if _budget_exhausted():
-                    break  # budget fédération dépassé - on arrête de paginer
-                ep_resp = _with_retries(lambda: epmc_send(
-                    _requests,
-                    # Pas de tri par date : on laisse le tri par PERTINENCE (défaut Europe PMC)
-                    # → au plafond de 2000, on garde les plus pertinents et non les plus récents.
-                    # Une stratégie longue part en POST : dans une URL, leur serveur répond 503
-                    # (cf. EPMC_POST_ABOVE_ENCODED), et aucun nouvel essai n'y changeait rien.
-                    {"query": _epmc_q, "format": "json", "pageSize": _ep_page_size,
-                     "resultType": "core",
-                     "cursorMark": _ep_cursor_mark},
-                    timeout=20,
-                ), "Europe PMC")
-                ep_resp.raise_for_status()
-                _ep_data = ep_resp.json()
-                _note_total("europepmc", _ep_data.get("hitCount"))
-                _ep_results = _ep_data.get("resultList", {}).get("result", [])
-                if not _ep_results:
-                    break
-                for res in _ep_results:
-                    pmid = res.get("pmid")
-                    pmcid = res.get("pmcid")
-                    doi = _normalize_doi(res.get("doi"))
-                    ext_id = pmcid or pmid or doi
-                    title = res.get("title") or ""
-                    if not ext_id or not title:
-                        continue
-                    abstract = res.get("abstractText")
-                    if abstract and abstract.startswith("<"):
-                        try:
-                            import xml.etree.ElementTree as _ET2
-                            abstract = "".join(_ET2.fromstring(f"<root>{abstract}</root>").itertext()).strip()
-                        except Exception:
-                            pass
-                    year = None
-                    yt = res.get("pubYear")
-                    if yt and str(yt).isdigit():
-                        year = int(yt)
-                    url = (f"https://europepmc.org/article/{pmcid or pmid}" if (pmcid or pmid)
-                           else (f"https://doi.org/{doi}" if doi else None))
-                    content_text = f"{title}\n\n{abstract or ''}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="europepmc", title=title, abstract=abstract or None,
-                            year=year, url=url, external_id=ext_id, doi=doi,
-                        )
-                        _link_to_scenario(doc_id, boolean_native=True, source="europepmc")   # source-union
-                        if _new:
-                            count += 1
-                            _inc("europepmc")
-                    except Exception:
-                        _inc("europepmc", 0, 1)
-                _ep_fetched += len(_ep_results)
-                _ep_next_cursor = _ep_data.get("nextCursorMark")
-                if not _ep_next_cursor or _ep_next_cursor == _ep_cursor_mark or len(_ep_results) < _ep_page_size or _ep_fetched >= _ep_limit:
-                    break
-                _ep_cursor_mark = _ep_next_cursor
-                _note_pos(_ep_cursor_mark, _ep_fetched)
-                _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"EuropePMC populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("europepmc", count)
-
-    def _fetch_preprints():
-        # Préprints (bioRxiv, medRxiv, Research Square, …) via Europe PMC (SRC:PPR) :
-        # recherche par mots-clés RÉELLE. L'API bioRxiv ne fait que dates et DOI : le
-        # fetcher natif qui scannait ses 45 derniers jours et filtrait côté client ne
-        # trouvait rien, et a quitté la fédération ; Europe PMC indexe les deux serveurs.
-        count = 0
-        try:
-            _pp_cursor = _resume("*")
-            # Le plafond compte la lecture ENTIÈRE, tours précédents compris, comme pour
-            # Europe PMC (audit A2-26) : reparti de zéro, il relisait jusqu'au plafond.
-            _pp_fetched = _resume_fetched()
-            _pp_query = f"({_epmc_q}) AND (SRC:PPR)"
-            while _pp_fetched < _cap_strategy:
-                if _budget_exhausted():
-                    break  # budget fédération dépassé
-                _pp_resp = _with_retries(lambda: epmc_send(
-                    _requests,
-                    # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases
-                    # qui le permettent : au plafond, on garde les préprints les plus
-                    # pertinents. Triés par date, on gardait les plus récents.
-                    {"query": _pp_query, "format": "json", "pageSize": 100,
-                     "resultType": "core", "cursorMark": _pp_cursor},
-                    timeout=20,
-                ), "Europe PMC preprints")
-                _pp_resp.raise_for_status()
-                _pp_data = _pp_resp.json()
-                # Le total annoncé : au plafond, la carte dit « n / total » et « plafonnée ».
-                _note_total("preprints", _pp_data.get("hitCount"))
-                _pp_results = _pp_data.get("resultList", {}).get("result", [])
-                if not _pp_results:
-                    break
-                for res in _pp_results:
-                    doi = _normalize_doi(res.get("doi"))
-                    ext_id = res.get("id") or doi
-                    title = res.get("title") or ""
-                    if not ext_id or not title:
-                        continue
-                    abstract = res.get("abstractText")
-                    if abstract and abstract.startswith("<"):
-                        try:
-                            import xml.etree.ElementTree as _ET3
-                            abstract = "".join(_ET3.fromstring(f"<root>{abstract}</root>").itertext()).strip()
-                        except Exception:
-                            pass
-                    year = None
-                    yt = res.get("pubYear")
-                    if yt and str(yt).isdigit():
-                        year = int(yt)
-                    url = (f"https://europepmc.org/article/{res.get('source','PPR')}/{res.get('id')}"
-                           if res.get("id") else (f"https://doi.org/{doi}" if doi else None))
-                    content_text = f"{title}\n\n{abstract or ''}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="preprint", title=title, abstract=abstract or None,
-                            year=year, url=url, external_id=ext_id, doi=doi,
-                            source_type="preprint",
-                        )
-                        _link_to_scenario(doc_id, boolean_native=True, source="preprint")   # source-union
-                        if _new:
-                            count += 1
-                            _inc("preprint")
-                    except Exception:
-                        _inc("preprint", 0, 1)
-                _pp_fetched += len(_pp_results)
-                _pp_next = _pp_data.get("nextCursorMark")
-                if not _pp_next or _pp_next == _pp_cursor or len(_pp_results) < 100:
-                    break
-                _pp_cursor = _pp_next
-                _note_pos(_pp_cursor, _pp_fetched)
-                _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"Préprints (Europe PMC) populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("preprints", count)
-
-    def _ingest_parsed(source, docs, boolean_native=False):
-        """Ingère une liste de docs parsés (helper commun aux nouvelles sources REST).
-        Renvoie le nombre ingéré. Chaque doc : {title, abstract, year, url,
-        external_id, doi, source_type}. Les docs <30 caractères sont ignorés.
-        boolean_native=True : la source a appliqué un VRAI booléen → source-union."""
-        c = 0
-        for _d in docs:
-            if len(f"{_d.get('title','')}\n\n{_d.get('abstract') or ''}".strip()) < 30:
-                continue
-            try:
-                _doc_id, _new = _ingest_doc_direct(
-                    source=source, title=_d["title"], abstract=_d.get("abstract"),
-                    year=_d.get("year"), url=_d.get("url"), external_id=_d["external_id"],
-                    doi=_d.get("doi"), source_type=_d.get("source_type", "article"),
-                )
-                _link_to_scenario(_doc_id, boolean_native=boolean_native, source=source)
-                if _new:
-                    c += 1
-                    _inc(source)
-            except Exception:
-                _inc(source, 0, 1)
-        return c
-
-    def _fetch_semantic_scholar():
-        count = 0
-        # Les en-têtes (la clé) se demandent à chaque tentative : avec une clé, chaque requête
-        # attend son tour, une par seconde pour tout le serveur (`s2_headers_paced`).
-        _fields = "title,abstract,year,externalIds,url"
-        # Vrai booléen → endpoint BULK (opérateurs AND/OR + jusqu'à 10M via token) +
-        # source-union. Sinon → endpoint classique (relevance, offset≤1000) + mots-clés.
-        # L'endpoint bulk rend les notices dans l'ordre des identifiants, PAS par pertinence
-        # (calculé avec les autres requêtes, plus haut, pour que la carte le dise).
-        _s2_bool = _s2_bool_q[0]
-        # Un seul booléen, ou les morceaux dont l'union est le booléen entier. Liste vide :
-        # pas de booléen pour cette source, et c'est l'endpoint classique qui répond, dans
-        # le `else` plus bas. `for ... else` ne dirait PAS cela : son else s'exécute quand
-        # la boucle finit sans break, donc après un passage réussi.
-        _s2_queries = list(_s2_parts) or ([_s2_bool] if _s2_bool else [])
-        try:
-            # Une position qui ne nomme plus aucune requête de ce tour est oubliée
-            # (`resume_within`, audit A1-02) : la source repart du début au lieu de tout
-            # sauter et de finir vide.
-            _skip = resume_within(_part_resume(), _s2_queries)
-            _total = [_resume_fetched() if _skip else 0]
-            for _s2_bool in _s2_queries:
-                _tok, _fetched, _429 = None, 0, 0
-                if _skip:
-                    if _skip.get("q") != _s2_bool:
-                        continue
-                    _tok, _fetched = _skip.get("pos"), int(_skip.get("fetched_part") or 0)
-                    _skip = {}
-                while _fetched < _cap_strategy:
-                    if _budget_exhausted():
-                        break
-                    _p = {"query": _s2_bool, "fields": _fields}
-                    if _tok:
-                        _p["token"] = _tok
-                    _r = _with_retries(lambda: _requests.get(
-                        "https://api.semanticscholar.org/graph/v1/paper/search/bulk",
-                        params=_p, headers=s2_headers_paced(), timeout=25), "Semantic Scholar", retry_429=False)
-                    if _r.status_code == 429:
-                        _wait_out_rate_limit(_r, _429, "Semantic Scholar", keyed=bool(s2_key()))
-                        _429 += 1
-                        continue
-                    _429 = 0                      # cette page est passée
-                    _r.raise_for_status()
-                    _payload = _r.json()
-                    _note_total("semantic_scholar", _payload.get("total"))
-                    _n = len(_payload.get("data") or [])
-                    count += _ingest_parsed("semantic_scholar", _parse_semantic_scholar(_payload),
-                                            boolean_native=_s2_native[0])
-                    _fetched += _n
-                    _tok = _payload.get("token")
-                    if not _tok or _n == 0:
-                        break
-                    _total[0] += _n
-                    _note_pos(json.dumps({"q": _s2_bool, "pos": _tok, "fetched_part": _fetched}),
-                              _total[0])
-                    _time.sleep(0.3)
-            if not _s2_queries:
-                _off, _cap, _429 = 0, min(max_results, 1000), 0   # search classique : offset+limit ≤ 1000
-                while _off < _cap:
-                    if _budget_exhausted():
-                        break
-                    _bulk = min(100, _cap - _off)
-                    _r = _with_retries(lambda: _requests.get(
-                        "https://api.semanticscholar.org/graph/v1/paper/search",
-                        params={"query": _plain_q, "offset": _off, "limit": _bulk, "fields": _fields},
-                        headers=s2_headers_paced(), timeout=20,
-                    ), "Semantic Scholar", retry_429=False)
-                    if _r.status_code == 429:
-                        _wait_out_rate_limit(_r, _429, "Semantic Scholar", keyed=bool(s2_key()))
-                        _429 += 1
-                        continue
-                    _429 = 0                      # cette page est passée
-                    _r.raise_for_status()
-                    _payload = _r.json()
-                    _note_total("semantic_scholar", _payload.get("total"))
-                    _got = len(_payload.get("data") or [])
-                    count += _ingest_parsed("semantic_scholar", _parse_semantic_scholar(_payload))
-                    if _got < _bulk:
-                        break
-                    _off += _bulk
-                    _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"Semantic Scholar populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("semantic_scholar", count)
-
-    def _fetch_doaj():
-        count = 0
-        try:
-            import urllib.parse as _ulib
-            # Une requête, ou le booléen découpé : une notice rendue
-            # par deux morceaux n'est comptée qu'une fois, sinon elle gonflerait le compte de
-            # DOAJ et les doublons du PRISMA d'une notice que la base n'a rendue qu'une fois.
-            _seen: set = set()
-            _doaj_queries = list(_doaj_parts or [_doaj_q])
-            _skip = resume_within(_part_resume(), _doaj_queries)      # cf. audit A1-02
-            _total = [_resume_fetched() if _skip else 0]
-            for _dq in _doaj_queries:
-                _page, _fetched = 1, 0
-                if _skip:
-                    if _skip.get("q") != _dq:
-                        continue              # morceau déjà lu lors d'un tour précédent
-                    _page, _fetched = int(_skip.get("pos") or 1), int(_skip.get("fetched_part") or 0)
-                    _skip = {}
-                while _fetched < _cap_strategy:
-                    if _budget_exhausted():
-                        break
-                    _r = _with_retries(lambda: _requests.get(
-                        f"https://doaj.org/api/search/articles/{_ulib.quote(_dq, safe='')}",
-                        params={"pageSize": 100, "page": _page}, timeout=20,
-                    ), "DOAJ")
-                    # DOAJ sert la première page d'un booléen long et répond 502 à toutes les
-                    # suivantes, quelle que soit la taille de page (reproduit depuis le serveur
-                    # de production sur HPAI_last ; une requête courte pagine normalement). La
-                    # raison servie à la carte dit la page et ce qui a été gardé, au lieu d'une
-                    # URL de 1 300 caractères coupée avant le numéro de page.
-                    if _r.status_code >= 500 and _page > 1:
-                        raise RuntimeError(
-                            f"DOAJ : {_r.status_code} à la page {_page} ({_fetched} notices de la "
-                            f"première page gardées, {FETCH_RETRY_ATTEMPTS} tentatives) ; l'API ne "
-                            f"pagine pas plus loin sur une requête de cette longueur")
-                    _r.raise_for_status()
-                    _payload = _r.json()
-                    _n = len(_payload.get("results") or [])
-                    if _n == 0:
-                        break
-                    # Le total d'UNE requête ; celui d'un booléen découpé n'est pas la somme
-                    # des morceaux (ils se recoupent), il n'est donc pas annoncé.
-                    if not _doaj_parts:
-                        _note_total("doaj", _payload.get("total"))
-                    _docs = [d for d in _parse_doaj(_payload) if d.get("external_id") not in _seen]
-                    _seen.update(d.get("external_id") for d in _docs)
-                    count += _ingest_parsed("doaj", _docs, boolean_native=_doaj_native)
-                    _fetched += _n
-                    if _n < 100:
-                        break
-                    _page += 1
-                    _total[0] += _n
-                    _note_pos(json.dumps({"q": _dq, "pos": _page, "fetched_part": _fetched}),
-                              _total[0])
-                    _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"DOAJ populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("doaj", count)
-
-    def _fetch_clinicaltrials():
-        count = 0
-        try:
-            # Une requête, ou le booléen découpé (trop long pour l'URL) : une étude rendue
-            # par deux morceaux n'est comptée qu'une fois.
-            _ct_seen: set = set()
-            _ct_native = _send_bool or bool(_ct_parts)
-            _ct_queries = list(_ct_parts or [_bool_query])
-            # Reprise PAR MORCEAU, comme DOAJ : le jeton de page d'un morceau ne vaut rien
-            # pour les autres, et il était appliqué à chacun, si bien qu'un booléen découpé
-            # reprenait chaque morceau au milieu du premier (audit A2-25, A1-13). Une
-            # position qui ne nomme plus aucun morceau est oubliée (audit A1-02).
-            _skip = resume_within(_part_resume(), _ct_queries)
-            _total = [_resume_fetched() if _skip else 0]
-            for _ctq in _ct_queries:
-                _ct_token, _ct_fetched = None, 0
-                if _skip:
-                    if _skip.get("q") != _ctq:
-                        continue              # morceau déjà lu lors d'un tour précédent
-                    _ct_token = _skip.get("pos") or None
-                    _ct_fetched = int(_skip.get("fetched_part") or 0)
-                    _skip = {}
-                while _ct_fetched < _cap_strategy:
-                    if _budget_exhausted():
-                        break
-                    # `countTotal` : le total annoncé, pour que « clinicaltrials 2 000 » au
-                    # plafond ne se lise pas comme ce que le registre contient.
-                    _params = {"query.term": _ctq, "pageSize": 100, "format": "json",
-                               "countTotal": "true"}
-                    if _ct_token:
-                        _params["pageToken"] = _ct_token
-                    _r = _with_retries(lambda: _requests.get("https://clinicaltrials.gov/api/v2/studies",
-                                                             params=_params, timeout=20), "ClinicalTrials.gov")
-                    _r.raise_for_status()
-                    _payload = _r.json()
-                    if not _ct_parts:
-                        _note_total("clinicaltrials", _payload.get("totalCount"))
-                    _n = len(_payload.get("studies") or [])
-                    if _n == 0:
-                        break
-                    _docs = [d for d in _parse_clinicaltrials(_payload) if d.get("external_id") not in _ct_seen]
-                    _ct_seen.update(d.get("external_id") for d in _docs)
-                    count += _ingest_parsed("clinicaltrials", _docs, boolean_native=_ct_native)
-                    _ct_fetched += _n
-                    _ct_token = _payload.get("nextPageToken")
-                    if not _ct_token:
-                        break
-                    _total[0] += _n
-                    _note_pos(json.dumps({"q": _ctq, "pos": _ct_token, "fetched_part": _ct_fetched}),
-                              _total[0])
-                    _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"ClinicalTrials.gov populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("clinicaltrials", count)
-
-    def _fetch_core():
-        # CORE exige une clé API (gratuite). Sans clé → source ignorée proprement
-        # (comme NCBI_API_KEY : optionnelle, le déploiement reste vert).
-        _core_key = os.getenv("CORE_API_KEY")
-        if not _core_key:
-            logger.info(f"CORE populate {scenario_id}: CORE_API_KEY absent - source ignorée.")
-            _mark_source_skipped("no_api_key")
-            return ("core", 0)
-        count = 0
-        try:
-            _core_offset, _core_fetched, _429 = int(_resume(0) or 0), _resume_fetched(), 0
-            while _core_fetched < _cap_strategy:
-                if _budget_exhausted():
-                    break
-                _bulk = min(100, _cap_strategy - _core_fetched)
-                # Le booléen ENTIER, quelle que soit sa longueur : il voyage dans le corps
-                # JSON d'un POST, qu'aucune limite d'URL ne concerne (cf. `_core_q`).
-                _r = _with_retries(lambda: _requests.post(
-                    "https://api.core.ac.uk/v3/search/works",
-                    headers={"Authorization": f"Bearer {_core_key}"},
-                    json={"q": _core_q, "limit": _bulk, "offset": _core_offset},
-                    timeout=25,
-                ), "CORE", retry_429=False)
-                if _r.status_code == 429:
-                    _wait_out_rate_limit(_r, _429, "CORE")
-                    _429 += 1
-                    continue
-                _429 = 0                          # cette page est passée
-                _r.raise_for_status()
-                _payload = _r.json()
-                _note_total("core", _payload.get("totalHits"))
-                _n = len(_payload.get("results") or [])
-                if _n == 0:
-                    break
-                count += _ingest_parsed("core", _parse_core(_payload), boolean_native=_core_native)
-                _core_fetched += _n
-                _core_offset += _bulk
-                _note_pos(_core_offset, _core_fetched)
-                if _n < _bulk:
-                    break
-                _time.sleep(0.3)
-        except Exception as _e:
-            logger.warning(f"CORE populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("core", count)
-
-    def _fetch_arxiv():
-        count = 0
-        try:
-            # Une requête, ou le booléen découpé : une notice rendue par deux morceaux n'est
-            # comptée qu'une fois.
-            _ax_seen: set = set()
-            _arxiv_queries = list(_arxiv_parts or [_arxiv_q])
-            _skip = resume_within(_part_resume(), _arxiv_queries)     # cf. audit A1-02
-            _total = [_resume_fetched() if _skip else 0]
-            for _axq in _arxiv_queries:
-                _ax_start = 0
-                if _skip:
-                    if _skip.get("q") != _axq:
-                        continue
-                    _ax_start = int(_skip.get("pos") or 0)
-                    _skip = {}
-                while _ax_start < _cap_strategy:
-                    if _budget_exhausted():
-                        break
-                    _bulk = min(100, _cap_strategy - _ax_start)
-                    _r = _with_retries(lambda: _requests.get(
-                        "http://export.arxiv.org/api/query",
-                        params={"search_query": _axq, "start": _ax_start, "max_results": _bulk},
-                        timeout=25,
-                    ), "arXiv", min_wait=3.0)   # arXiv demande ≥3 s entre requêtes, retries compris
-                    _r.raise_for_status()
-                    if not _arxiv_parts:
-                        _note_total("arxiv", _parse_arxiv_total(_r.text))
-                    _page_docs = _parse_arxiv(_r.text)
-                    if not _page_docs:
-                        break
-                    _docs = [d for d in _page_docs if d.get("external_id") not in _ax_seen]
-                    _ax_seen.update(d.get("external_id") for d in _docs)
-                    count += _ingest_parsed("arxiv", _docs, boolean_native=_arxiv_native)
-                    if len(_page_docs) < _bulk:
-                        break
-                    _ax_start += _bulk
-                    _total[0] += len(_page_docs)
-                    _note_pos(json.dumps({"q": _axq, "pos": _ax_start}), _total[0])
-                    _time.sleep(3)      # arXiv demande ≥3 s entre requêtes
-                if _arxiv_parts:
-                    _time.sleep(3)
-        except Exception as _e:
-            logger.warning(f"arXiv populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("arxiv", count)
-
-    def _fetch_openaire():
-        count = 0
-        # Migration vers l'API Graph v2 : l'ancien /search/publications a été RETIRÉ le
-        # 2026-05-31. `search=` accepte AND/OR/NOT + parenthèses + guillemets, mais QUATRE
-        # opérateurs au plus (mesuré en production). Pagination par CURSEUR.
-        # Sa propre réduction, bornée à OPENAIRE_MAX_OPERATORS opérateurs (calculée avec les
-        # autres requêtes, plus haut) ; jamais « native » : ses notices sont ré-appariées
-        # en local contre le booléen entier.
-        _oa_q, _oa_native = _openaire_q, False
-        # Le booléen ENTIER en morceaux de quatre opérateurs au plus
-        # (`_openaire_parts`, quand il en faut SPLIT_MAX_PARTS au plus). Leur union est le
-        # booléen : ces notices-là sont natives ; la réduction, elle, ne l'est jamais.
-        if _openaire_parts:
-            _oa_native = True
-        try:
-            _oa_seen: set = set()
-            _openaire_queries = list(_openaire_parts or [_oa_q])
-            _skip = resume_within(_part_resume(), _openaire_queries)  # cf. audit A1-02
-            _total = [_resume_fetched() if _skip else 0]
-            for _oaq in _openaire_queries:
-                _cursor, _fetched = "*", 0
-                if _skip:
-                    if _skip.get("q") != _oaq:
-                        continue
-                    _cursor = _skip.get("pos") or "*"
-                    _fetched = int(_skip.get("fetched_part") or 0)
-                    _skip = {}
-                while _fetched < _cap_strategy:
-                    if _budget_exhausted():
-                        break
-                    _r = _with_retries(lambda: _requests.get(
-                        "https://api.openaire.eu/graph/v2/researchProducts",
-                        params={"search": _oaq, "pageSize": 50, "cursor": _cursor},
-                        headers={"Accept": "application/json"}, timeout=25,
-                    ), "OpenAIRE")
-                    _r.raise_for_status()
-                    _payload = _r.json()
-                    _page_docs = _parse_openaire_graph(_payload)
-                    _docs = [d for d in _page_docs if d.get("external_id") not in _oa_seen]
-                    _oa_seen.update(d.get("external_id") for d in _docs)
-                    count += _ingest_parsed("openaire", _docs, boolean_native=_oa_native)
-                    _fetched += len(_page_docs)
-                    _next = (_payload.get("header") or {}).get("nextCursor")
-                    if not _page_docs or not _next or _next == _cursor:
-                        break
-                    _cursor = _next
-                    _total[0] += len(_page_docs)
-                    _note_pos(json.dumps({"q": _oaq, "pos": _cursor, "fetched_part": _fetched}),
-                              _total[0])
-                    _time.sleep(0.5)
-        except Exception as _e:
-            logger.warning(f"OpenAIRE (Graph API v2) populate {scenario_id}: {_e}")
-            _mark_source_error(_e)
-        return ("openaire", count)
+    # (11 fetchers, `FETCHERS` ; Europe PMC sert 2 facettes - europepmc + préprints. Sans
+    #  préprints, la facette préprints et arXiv ne partent pas.) Ce que chaque source reçoit,
+    # tel que la préparation ci-dessus l'a écrit :
+    fed.queries = SourceQueries(
+        pubmed_q=_pubmed_q, pubmed_base=_pubmed_base, pubmed_years=_pubmed_years,
+        pubmed_fallback=_pubmed_fallback,
+        oa_plan=_oa_plan, openalex_parts=_openalex_parts, plain_q=_plain_q,
+        epmc_base=_epmc_base, epmc_parts=_epmc_parts,
+        s2_bool_q=_s2_bool_q[0], s2_parts=_s2_parts, s2_native=_s2_native[0],
+        doaj_parts=_doaj_parts, doaj_q=_doaj_q, doaj_native=_doaj_native,
+        ct_parts=_ct_parts, bool_query=_bool_query, send_bool=_send_bool,
+        core_q=_core_q, core_native=_core_native, core_parts=_core_parts,
+        arxiv_parts=_arxiv_parts, arxiv_q=_arxiv_q, arxiv_native=_arxiv_native,
+        openaire_parts=_openaire_parts, openaire_q=_openaire_q)
 
     # Lancer toutes les sources en parallèle. bioRxiv et medRxiv n'y sont plus en direct :
     # leur API ne cherche pas par mots-clés (fenêtre de dates seulement), le fetcher
@@ -3280,12 +4164,7 @@ def _run_user_scenario_populate(
     # HPAI_last quand la facette préprints d'Europe PMC, qui indexe ces deux serveurs, en
     # rendait 457 (tous serveurs confondus). L'API bioRxiv reste employée pour le texte
     # intégral, par DOI.
-    source_funcs = [
-        _fetch_pubmed, _fetch_openalex, _fetch_crossref,
-        _fetch_europepmc, _fetch_preprints,
-        _fetch_semantic_scholar, _fetch_doaj, _fetch_clinicaltrials, _fetch_core,
-        _fetch_arxiv, _fetch_openaire,
-    ]
+    source_funcs = list(FETCHERS)
     # Sans préprints : les serveurs de préprints ne sont pas interrogés du tout. Ils ne
     # sont pas « lancés », donc ni comptés parmi les sources interrogées ni annoncés en
     # échec : la carte PRISMA les nomme sur la ligne de l'exclusion.
@@ -3308,17 +4187,32 @@ def _run_user_scenario_populate(
     _fetcher_outcome: dict[str, str] = {}
     # Le booléen fédéré entre dans la clé : c'est lui que les bases ont reçu, pas la
     # question saisie (cf. `_source_query_hash`). `_boolean` est ici celui d'après
-    # l'élargissement aux facettes OU, donc exactement ce qui part.
-    _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode, boolean=_boolean)
+    # le pli des facettes (OU et ET), donc exactement ce qui part. Lu comme la recherche
+    # le lit (`_boolean_as_read`) : une chaîne collée aux parenthèses ou apostrophes
+    # orphelines part désormais entière, et la clé change avec elle, sans quoi un nouveau
+    # passage rejouerait les réponses de l'ancienne lecture tronquée. Une chaîne bien
+    # formée garde sa clé, et son cache.
+    _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode,
+                                boolean=_boolean_as_read(_boolean),
+                                pubmed_as_written=not _pubmed_by_model[0])
     if include_live:
         _set_phase("federation")
         # Garde-temps : passé ce délai, les boucles de pagination des sources lentes
-        # s'arrêtent (cf. _fed_deadline) et on poursuit avec le corpus partiel.
-        _fed_deadline[0] = t_start + _fed_budget
+        # s'arrêtent (cf. `fed.deadline`) et on poursuit avec le corpus partiel.
+        fed.deadline = t_start + _fed_budget
         # Cache des sources : les fetchers dont la réponse à CETTE requête est encore
         # fraîche (SOURCE_CACHE_TTL_S) sont rejoués depuis la base, sans appel réseau,
         # avec les mêmes compteurs ; les autres partent normalement.
         _cached = {} if force_live else _load_source_cache(_qhash)
+        # Une réponse de CORE à la forme d'avant (exclusions envoyées, blocs de phrases
+        # entiers, à quoi il répondait 0) n'est pas rejouée : la clé du cache ne décrit pas
+        # ce que chaque source reçoit.
+        if (_cached.get("_fetch_core", {}).get("meta") or {}).get("core_form") != CORE_QUERY_FORM:
+            _cached.pop("_fetch_core", None)
+        # De même pour OpenAlex : une réponse lue en texte intégral sur la stratégie
+        # raccourcie (des dizaines de milliers de notices) n'est pas rejouée.
+        if (_cached.get("_fetch_openalex", {}).get("meta") or {}).get("oa_form") != OPENALEX_QUERY_FORM:
+            _cached.pop("_fetch_openalex", None)
         # D'où chaque source coupée doit repartir. `force_live` veut dire « relis tout
         # depuis le début », donc il oublie aussi les positions : sans cela, une relance
         # demandée pour repartir à neuf aurait sauté ce qui avait déjà été lu.
@@ -3333,12 +4227,12 @@ def _run_user_scenario_populate(
                                         for k, v in sorted(_resume_state.items())))
         for _fname, _entry in _cached.items():
             for _cd, _cs, _cn in _entry["links"]:
-                _link_to_scenario(_cd, boolean_native=_cn, source=_cs)
-            _flush_links()                   # les liens rejoués, en un lot par source
+                fed.link(_cd, boolean_native=_cn, source=_cs)
+            fed.flush_links()                # les liens rejoués, en un lot par source
             # Le total annoncé par la source rejoue avec ses liens : la carte peut encore
             # dire qu'elle a été plafonnée.
             for _src, _tot in (_entry.get("totals") or {}).items():
-                _note_total(_src, _tot)
+                fed.note_total(_src, _tot)
             # Et les tranches d'années de PubMed, quand il a fallu découper.
             _meta = _entry.get("meta") or {}
             with _counter_lock:
@@ -3349,6 +4243,9 @@ def _run_user_scenario_populate(
                     if isinstance(_ov, dict) and _ov:
                         _year_slices_capped[str(_src)] = {str(k): int(v) for k, v in _ov.items()
                                                           if isinstance(v, (int, float))}
+                for _src, _fbk in (_meta.get("query_fallbacks") or {}).items():
+                    if isinstance(_fbk, dict) and _fbk:
+                        fed.query_fallbacks[str(_src)] = dict(_fbk)
             if _pipeline_callback is None:
                 with _counter_lock:
                     _job = _user_scenario_populate_jobs.get(scenario_id)
@@ -3364,7 +4261,7 @@ def _run_user_scenario_populate(
         # On gère l'executor manuellement et on l'arrête SANS attendre.
         executor = ThreadPoolExecutor(max_workers=12)
         try:
-            futures = {executor.submit(_run_fetcher, fn): fn.__name__ for fn in _to_run}
+            futures = {executor.submit(fed.run_fetcher, fn): fn.__name__ for fn in _to_run}
             try:
                 # Budget global : ne pas attendre indéfiniment une source lente.
                 for future in as_completed(futures, timeout=_fed_budget):
@@ -3378,7 +4275,7 @@ def _run_user_scenario_populate(
                         # être rejouée à la prochaine relance. Mémoriser une source NON
                         # INTERROGÉE revenait à cacher douze heures une réponse vide
                         # qu'aucune source n'avait donnée.
-                        if (_time.time() < _fed_deadline[0] and _fname not in _fetcher_errors
+                        if (_time.time() < fed.deadline and _fname not in _fetcher_errors
                                 and _fname not in _fetcher_skipped):
                             _completed_ok.add(_fname)
                     except Exception as _fe:
@@ -3392,7 +4289,7 @@ def _run_user_scenario_populate(
             # « done » étaient SAUTÉS → corpus figé sur la base locale, statut
             # bloqué sur « running », résultats live perdus.
             except (TimeoutError, _FuturesTimeout):
-                _fed_incomplete[0] = True   # fetch partiel → corpus non autorisé à rétrécir
+                fed.incomplete = True       # fetch partiel → corpus non autorisé à rétrécir
                 _done = sum(1 for _f in futures if _f.done())
                 logger.warning(
                     f"Populate {scenario_id}: budget fédération {_fed_budget:.0f}s dépassé - "
@@ -3402,7 +4299,7 @@ def _run_user_scenario_populate(
         finally:
             # wait=False : ne PAS bloquer sur les sources lentes. cancel_futures=True
             # annule celles qui n'ont pas démarré ; celles en cours s'arrêteront au
-            # prochain tour de pagination grâce à _fed_deadline.
+            # prochain tour de pagination grâce à `fed.deadline`.
             executor.shutdown(wait=False, cancel_futures=True)
         for _fname in _completed_ok:
             if _fname in _no_cache:
@@ -3413,6 +4310,13 @@ def _run_user_scenario_populate(
                 _meta_now = ({"year_slices": {"pubmed": list(_year_slices["pubmed"])},
                               "year_slices_capped": {"pubmed": dict(_year_slices_capped.get("pubmed") or {})}}
                              if _fname == "_fetch_pubmed" and _year_slices.get("pubmed") else {})
+                # Rejouée, la réponse de PubMed redit qu'elle venait de la stratégie générale.
+                if _fname == "_fetch_pubmed" and fed.query_fallbacks.get("pubmed"):
+                    _meta_now["query_fallbacks"] = {"pubmed": dict(fed.query_fallbacks["pubmed"])}
+                if _fname == "_fetch_core":
+                    _meta_now["core_form"] = CORE_QUERY_FORM
+                if _fname == "_fetch_openalex":
+                    _meta_now["oa_form"] = OPENALEX_QUERY_FORM
             _save_source_cache(_fname, _qhash, query, _links_now, totals=_totals_now, meta=_meta_now)
         # ── L'issue de CHAQUE source, nommée ─────────────────────────────────
         # `_queried` ne distinguait pas « a répondu » de « a échoué » : un fetcher qui
@@ -3470,8 +4374,12 @@ def _run_user_scenario_populate(
     else:
         logger.info(f"Populate {scenario_id}: include_live=False - base locale uniquement")
 
-    ingested = _ingested_total[0]
-    errors = _errors_total[0]
+    ingested = fed.ingested_total
+    errors = fed.errors_total
+
+    # Supprimé pendant la fédération : rien à assembler pour personne (audit A4-19).
+    if _scenario_gone():
+        return _stop_for_deleted_scenario("après la fédération")
 
     # ── Corpus = correspondance BOOLÉENNE (ou multi-sous-requêtes) sur base enrichie ─
     # Après ingestion des articles live, on recalcule l'appartenance au corpus via
@@ -3485,10 +4393,10 @@ def _run_user_scenario_populate(
     _incomplete_sources: list[str] = []
     try:
         # Gel : à partir d'ici, ce qui arrive encore des sources ne fait plus partie de
-        # cette recherche (cf. _corpus_frozen). Le corpus et ses chiffres sont figés ensemble.
+        # cette recherche (cf. `fed.frozen`). Le corpus et ses chiffres sont figés ensemble.
         with _corpus_lock:
-            _flush_links_unlocked()          # les derniers liens source-union, avant le gel
-            _corpus_frozen[0] = True
+            fed.flush_links_unlocked()       # les derniers liens source-union, avant le gel
+            fed.frozen = True
             # Les enregistrements que les sources ont RENVOYÉS, recoupements compris : le
             # « identifiés » du PRISMA. Lu APRÈS le gel, et sous les deux verrous dans
             # l'ordre du reste du module (corpus puis compteurs) : lu avant, une source
@@ -3501,8 +4409,8 @@ def _run_user_scenario_populate(
                 total_found = sum(_ident_records.values())
                 # Le même instant pour les compteurs du job : lus plus tôt, ou relus après
                 # le scoring, ils ne décrivaient pas la même recherche que `total_found`.
-                ingested = _ingested_total[0]
-                errors = _errors_total[0]
+                ingested = fed.ingested_total
+                errors = fed.errors_total
                 _sources_snapshot = dict(
                     (_user_scenario_populate_jobs.get(scenario_id) or {}).get("sources") or {})
         # Appartenance = re-match booléen LOCAL (base locale ∪ live) pour les sources par
@@ -3512,6 +4420,19 @@ def _run_user_scenario_populate(
         else:
             _final_ids = _boolean_corpus_ids(_boolean, filters)
         _local_capped[0] = _local_capped[0] or bool(getattr(_final_ids, "capped", False))
+        # A literature review (`databases_only`): the library's matches count only for the
+        # records a database returned for this search. The match still filters what the
+        # keyword sources sent (their ranking is loose); it no longer adds what no database
+        # returned. Over every round of this query (`_returned_by_databases`).
+        _native_union = _bool_native_ids
+        _db_returned: set = set()
+        _db_earlier: set = set()
+        if _db_only:
+            _db_returned, _native_union, _db_earlier = _returned_by_databases(
+                scenario_id, _qhash, fed.returned_ids, _bool_native_ids, fresh=force_live)
+            _final_ids = [d for d in _final_ids if int(d) in _db_returned]
+            logger.info(f"Populate {scenario_id}: databases only, {len(_db_returned)} records "
+                        f"returned by the databases, {len(_final_ids)} of them matched")
         # … ∪ SOURCE-UNION : les docs des sources booléennes-natives (PubMed, Europe PMC,
         # préprints EPMC) qui ont appliqué la VRAIE requête booléenne sont inclus DIRECTEMENT,
         # sans re-filtrage local (qui supprimait leurs correspondances MeSH/texte-intégral -
@@ -3524,19 +4445,19 @@ def _run_user_scenario_populate(
         # tester que le combinateur global laissait passer ces docs et le « ET » entre
         # deux requêtes booléennes n'était pas appliqué au corpus.
         _union_native = not (_sub_queries and _facets_intersect(_sub_queries, _combinator))
-        _n_native = len(_bool_native_ids) if _union_native else 0
+        _n_native = len(_native_union) if _union_native else 0
         if _union_native:
-            _final_ids = list(set(_final_ids) | _bool_native_ids)
+            _final_ids = list(set(_final_ids) | _native_union)
         # Les critères propres de la recherche (bornes d'années, préprints exclus), que la
         # correspondance locale applique déjà et que l'union native n'a pas vus : l'ensemble
         # APPARIÉ, c'est-à-dire ce que cette recherche dit appartenir au corpus.
         _matched = _ids_within_criteria(_final_ids, filters)
         # ③ La fédération a-t-elle abouti ? Lu sur l'issue de chaque source, en plus des
         # deux compteurs : un fetcher qui lève hors de son propre `except` finit en `error`
-        # sans passer par `_mark_source_error`.
+        # sans passer par `fed.mark_source_error`.
         _incomplete_sources = sorted({_source_label(_n) for _n, _o in _fetcher_outcome.items()
                                       if _o in ("error", "cut_by_budget")})
-        _fetch_ok = (not _fed_incomplete[0]) and _source_errors[0] == 0 and not _incomplete_sources
+        _fetch_ok = (not fed.incomplete) and fed.source_errors == 0 and not _incomplete_sources
         # Ce qui peut être RETIRÉ du corpus :
         #  • fédération aboutie, ou base locale seule : tout lien que la recherche n'apparie
         #    pas, sauf ceux qu'un relecteur a jugés (_set_scenario_corpus) ;
@@ -3559,7 +4480,15 @@ def _run_user_scenario_populate(
                         "SELECT document_id FROM article_scenarios WHERE scenario_id = :sid"),
                         {"sid": scenario_id}).scalars().all()]
             _keep = _ids_within_criteria(_before, filters)
-        _n_corpus = _set_scenario_corpus(scenario_id, _matched, allow_empty=_allow_empty, keep=_keep)
+            # A literature review keeps, from before, only what a database returned to this
+            # query (this run or an earlier one): a failed source must not bring back the
+            # library's matches that an earlier version of the search had linked. A
+            # reviewer's decision and a record added by hand stay whatever happens
+            # (`_set_scenario_corpus`).
+            if _db_only:
+                _keep = [d for d in _keep if int(d) in _db_returned or int(d) in _db_earlier]
+        _n_corpus = _set_scenario_corpus(scenario_id, _matched, allow_empty=_allow_empty, keep=_keep,
+                                         undated=_move_undated)
         # « assemblé, AVANT nettoyage » : les lignes doublons sont retirées juste après -
         # le corpus retenu (article_count, « passés au screening » du PRISMA) est
         # journalisé plus bas avec les chiffres PRISMA. Étiqueté « final » auparavant, ce
@@ -3569,32 +4498,6 @@ def _run_user_scenario_populate(
                     f"{'multi ' + '/'.join(_facet_ops(_sub_queries, _combinator)) if _sub_queries else 'mono'})"
                     + (f" ; fédération incomplète ({', '.join(_incomplete_sources) or 'budget'}) : "
                        f"les {len(_keep)} liens d'avant la recherche restent" if _keep is not None else ""))
-        # UNE RECHERCHE QUI CHANGE LE CORPUS LE DATE, comme les huit autres chemins qui le
-        # déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de tous :
-        # mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à
-        # 112 182 liens sans que `corpus_moved_at` bouge (il portait encore la date du
-        # scoring de la veille). Un artefact reconstruit entre cette recherche et le
-        # prochain scoring se disait donc à jour en décrivant un corpus 25 000 articles
-        # plus petit : exactement ce que la datation existe pour empêcher. La comparaison
-        # porte sur l'ENSEMBLE des liens, pas sur leur nombre, parce qu'une recherche peut
-        # en échanger un contre un autre ; et un rejeu qui ne change rien ne date rien, de
-        # sorte qu'il n'efface pas les caches gratuits pour rien.
-        if _previous_links is not None:
-            try:
-                with engine.begin() as _mc:
-                    # L'appartenance TELLE QU'ELLE EST, relue après le gel : c'est
-                    # `_set_scenario_corpus` qui décide (il garde aussi les liens qu'un
-                    # relecteur a jugés), et une comparaison reconstruite ici dériverait
-                    # de ce qu'il fait. Une requête indexée sur une colonne de clé.
-                    _now_links = {int(x) for x in _mc.execute(text(
-                        "SELECT document_id FROM article_scenarios WHERE scenario_id = :sid"),
-                        {"sid": scenario_id}).scalars().all()}
-                    if _now_links != set(_previous_links):
-                        mark_corpus_moved(_mc, scenario_id)
-                        logger.info(f"Populate {scenario_id}: corpus daté comme déplacé "
-                                    f"({len(_previous_links)} → {len(_now_links)} liens)")
-            except Exception as _e_moved:                    # noqa: BLE001 - jamais bloquant
-                logger.warning(f"Populate {scenario_id}: corpus non daté ({_e_moved})")
     except Exception as _e_corpus:
         logger.warning(f"Rebuild corpus {scenario_id}: {_e_corpus}")
 
@@ -3618,19 +4521,19 @@ def _run_user_scenario_populate(
         # Fige le compte de façon déterministe (cf. _dedup_scenario_links). Une copie
         # sans résumé gardée au détriment d'une copie complète du même article reçoit le
         # résumé de l'autre : la dédup le recopie sur le survivant.
-        _n_dup_rows = _dedup_scenario_links(scenario_id)
+        _n_dup_rows = _dedup_scenario_links(scenario_id, undated=_move_undated)
 
         # ── Mettre à jour article_count (avant rerank) ──────────────────────
         # NB : on ne marque PAS encore populate_status='done' ici - le scoring
         # n'a pas tourné. Le marquer prématurément faisait paraître "prêt" un
         # scénario dont les similarity_score restaient NULL (compteurs divergents).
         with engine.begin() as conn:
-            conn.execute(text("""
+            conn.execute(text(f"""
                 UPDATE user_scenarios
                 SET article_count = (
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                 ),
                 updated_at = NOW()
                 WHERE id = :sid
@@ -3645,10 +4548,10 @@ def _run_user_scenario_populate(
         _pi_figures: dict | None = None
         try:
             with engine.connect() as _pc:
-                _corpus_now = _pc.execute(text("""
+                _corpus_now = _pc.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0
             with _counter_lock:
                 _recs_snapshot = dict(_ident_records)
@@ -3656,6 +4559,7 @@ def _run_user_scenario_populate(
                 _ids_snapshot = list(_ident_docs)
                 _year_slices_snapshot = {k: list(v) for k, v in _year_slices.items()}
                 _year_slices_capped_snapshot = {k: dict(v) for k, v in _year_slices_capped.items()}
+                _query_fallbacks_snapshot = {k: dict(v) for k, v in fed.query_fallbacks.items()}
             # Ventilation des documents identifiés mais ABSENTS du corpus : préprints quand
             # la recherche les exclut (écartés avant la dédup), ou non liés (source par
             # mots-clés hors requête booléenne, ou ligne fusionnée par la dédup, d'où la
@@ -3688,12 +4592,12 @@ def _run_user_scenario_populate(
                 _kept_no_abs = int(_kc2.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                       AND NOT {has_abstract_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0)
             _figures = _prisma_identification_figures(
                 _recs_snapshot, len(_ids_snapshot), _n_dup_rows or 0, int(_corpus_now),
-                method="populate", federation_incomplete=bool(_fed_incomplete[0]),
+                method="populate", federation_incomplete=bool(fed.incomplete),
                 kept_no_abstract=_kept_no_abs,
                 removed_not_matching=max(0, _not_linked - int(_n_dup_rows or 0)),
                 # L'issue de chaque source lancée, et le plafond qui a servi : sans eux,
@@ -3732,6 +4636,9 @@ def _run_user_scenario_populate(
                 # seule année encore au-delà (gardées à 10 000, leurs plus pertinentes).
                 year_slices=(_year_slices_snapshot if include_live else {}),
                 year_slices_capped=(_year_slices_capped_snapshot if include_live else {}),
+                # PubMed réinterrogée avec la stratégie générale quand la variante du modèle
+                # n'a rien trouvé : ce qu'elle a reçu d'abord, puis ensuite.
+                query_fallbacks=(_query_fallbacks_snapshot if include_live else {}),
                 # L'exclusion des préprints, et ses trois moyens : serveurs non interrogés,
                 # exclusion dans la requête, retrait avant le screening.
                 preprints_excluded=_no_preprints,
@@ -3772,6 +4679,14 @@ def _run_user_scenario_populate(
         except Exception as _e_pi:
             logger.warning(f"Populate {scenario_id}: chiffres PRISMA non stockés: {_e_pi}")
 
+        # ── Une recherche qui déplace le sous-ensemble pertinent le date ─────
+        # Ses écritures l'ont daté dans leur transaction ; ici le filet, avant le scoring,
+        # qui date lui-même ce qu'il fait entrer : la date qu'une d'elles n'a pas pu écrire
+        # (cf. `_move_undated`), et rien d'autre. Pas pour un scénario supprimé : la date
+        # recréerait sa ligne de réglages.
+        if _move_undated[0] and not _scenario_gone():
+            date_left_undated(scenario_id, _move_undated)
+
         # ── Scores sémantiques (cosinus) - SANS suppression ─────────────────
         # Soft filter : le seuil filtre l'affichage et l'aval, JAMAIS par
         # suppression. Réduire le seuil fait donc réapparaître des articles.
@@ -3792,10 +4707,13 @@ def _run_user_scenario_populate(
             # ne comble alors que les manques au lieu de rebalayer le corpus (audit A3-07).
             if not _cos_rep.get("partial") and not _cos_rep.get("error"):
                 from .relevance import note_full_score_pass
-                note_full_score_pass(scenario_id, query, "semantic")
+                note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos_rep.get("scored_query_sha"))
         except Exception as _e_rr:
             _scoring_failed = True
             logger.warning(f"scoring post-populate {scenario_id}: {_e_rr}")
+            # Ce qui a cassé le passage, pour la raison que le statut donnera.
+            if not _cos_rep.get("error"):
+                _cos_rep["error"] = f"{type(_e_rr).__name__}: {_e_rr}"
 
         # ── Honnêteté de l'état : trois issues DISTINCTES, pas deux ──────────
         # `_run_semantic_rerank_inline` avale ses erreurs et renvoie 0 (OpenAI
@@ -3810,12 +4728,17 @@ def _run_user_scenario_populate(
         # OpenAI, l'utilisateur voyait « la construction du corpus a échoué » alors
         # que ses articles étaient en base. 'done' mentait dans l'autre sens.
         _scoring_state = "ok"
+        # Le nombre d'articles qui ont un résumé, les seuls qu'un score fait entrer dans le
+        # sous-ensemble pertinent (le passage note aussi un titre seul) : None tant qu'il
+        # n'est pas compté, et la raison d'un corpus non classé ne dit pas « aucun résumé »
+        # sur un compte raté, ni sur un passage qui a cassé (son erreur, dans `_cos_rep`).
+        _scorable = None
         try:
             with engine.begin() as conn:
                 _scorable = conn.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                       AND {has_abstract_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0
                 _ok = (not _scoring_failed) and (_n_scored > 0 or _scorable == 0)
@@ -3830,6 +4753,25 @@ def _run_user_scenario_populate(
                                    f"(corpus construit, non classé).")
         except Exception as _e_st:
             logger.warning(f"populate_status update {scenario_id}: {_e_st}")
+        # Ce qui a vraiment empêché le classement, dit d'après ce que le passage sait : le
+        # plafond quotidien, une pause, une clé absente, rien à noter. La raison disait
+        # « clé OpenAI indisponible ? » en toutes circonstances (cf. empty_scoring_reason).
+        _unranked_scoring = None
+        if not _auto_ok[0]:
+            try:
+                _unranked_scoring = empty_scoring_reason(_cos_rep, _scorable, lang)
+            except Exception as _e_why:                       # noqa: BLE001 - un compte rendu
+                logger.warning(f"Populate {scenario_id}: raison du non-classement illisible ({_e_why}).")
+                _unranked_scoring = {"ok": False, "reason_code": "no_scores", "detail": None,
+                                     "reason": "Le scoring sémantique n'a produit aucun score : "
+                                               "corpus construit mais non classé."}
+            logger.warning(f"Populate {scenario_id}: non classé, {_unranked_scoring['reason_code']} : "
+                           f"{_unranked_scoring['reason']}")
+
+        # Supprimé pendant l'assemblage ou le scoring : ce qu'ils ont écrit est effacé, et
+        # ni statut final ni travail d'arrière-plan ne part pour un scénario disparu.
+        if _scenario_gone():
+            return _stop_for_deleted_scenario("après l'assemblage")
 
         # ── Le corpus est scoré (cosinus) → on le publie MAINTENANT ──────────
         # Le cross-encoder Cohere (plus lent) et les visualisations tournent
@@ -3859,15 +4801,10 @@ def _run_user_scenario_populate(
                 **({} if _auto_ok[0] else {
                     # PAS une erreur de recherche : le corpus est construit et lisible,
                     # c'est son CLASSEMENT qui manque. L'interface l'affiche donc avec un
-                    # avertissement, au lieu de jeter des articles qui sont bien là.
-                    "scoring": {
-                        "ok": False,
-                        "reason_code": "no_scores",
-                        "reason": "Le scoring sémantique n'a produit aucun score : corpus "
-                                  "construit mais non classé (clé OpenAI indisponible ?). "
-                                  "L'ordre des articles et le seuil de similarité ne "
-                                  "s'appliquent pas tant qu'il n'a pas tourné.",
-                    },
+                    # avertissement, au lieu de jeter des articles qui sont bien là, et
+                    # dit pourquoi : `reason_code` ("nothing_to_embed", "no_openai_key",
+                    # "brake", "openai_paused", sinon "no_scores"), qu'elle traduit.
+                    "scoring": _unranked_scoring,
                 }),
                 # Sources rejouées depuis le cache : l'état final remplace le dict du job,
                 # la liste serait perdue et la page de résultats ne pourrait plus dire
@@ -3906,42 +4843,42 @@ def _run_user_scenario_populate(
                 "local_match_capped": bool(_local_capped[0]),
             }
 
-        # Arrière-plan : cross-encoder (réordonne le sous-ensemble pertinent) puis
-        # clustering UMAP/HDBSCAN + knowledge graph (cache DB). Réservé au chemin
-        # /populate (le pipeline complet a ses propres étapes).
-        # Le garde `if _pipeline_callback is None` réservait ce bloc au chemin /populate,
-        # donc le cross-encoder n'était JAMAIS appelé quand le pipeline complet tournait,
-        # c'est-à-dire sur le chemin normal. Huit scénarios de production n'ont aucun
-        # score de rerank pour cette seule raison, et l'étape 4 du pipeline, qui s'appelle
-        # « rerank », est un cosinus qui n'écrit jamais rerank_score : l'utilisateur
-        # voyait donc une étape de rerank réussir sans qu'un seul score soit produit.
-        if True:
-            # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
-            # brief, variables et modèle, actions, carte des concepts) dès que le corpus
-            # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
-            # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
-            # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
-            # enrichit soi-même le sous-ensemble pertinent, par exemple).
-            _follow = bool(_auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline)
-            try:
-                import threading as _vth
-                _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
-                            daemon=True).start()
-            except Exception as _e_viz:
-                logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
+        # Arrière-plan, sur TOUS les chemins, /populate comme le pipeline complet : le
+        # cross-encoder, puis le pipeline s'il suit, puis les cartes qu'aucun pipeline ne
+        # calculera (`_post_search_background`). Un garde le réservait autrefois à /populate,
+        # et le cross-encoder n'était alors jamais appelé sur le chemin normal.
+        # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
+        # brief, variables et modèle, actions, carte des concepts) dès que le corpus
+        # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
+        # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
+        # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
+        # enrichit soi-même le sous-ensemble pertinent, par exemple).
+        _follow = bool(_auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline)
+        try:
+            import threading as _vth
+            _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
+                        daemon=True).start()
+        except Exception as _e_viz:
+            logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
 
         logger.info(f"Populate user_scenario {scenario_id}: {ingested} articles ingérés "
                     f"({len(source_funcs)} sources, parallèle).")
+        log_rss("search", scenario_id)
         return ingested
 
     except Exception as e:
         logger.error(f"Populate user_scenario {scenario_id} fatal: {e}", exc_info=True)
+        # Le gel a pu déplacer le sous-ensemble pertinent avant l'erreur sans pouvoir le
+        # dater : il l'est, sauf pour un scénario supprimé (la date recréerait sa ligne de
+        # réglages).
+        if _move_undated[0] and not _scenario_gone():
+            date_left_undated(scenario_id, _move_undated)
         if _pipeline_callback is None:
             _user_scenario_populate_jobs[scenario_id] = {
                 **(_user_scenario_populate_jobs.get(scenario_id) or {}),   # complétée, pas remplacée
                 "status": "error",
                 "error": redact_keys(e)[:500],
-                "ingested": _ingested_total[0],
+                "ingested": fed.ingested_total,
             }
         # En base aussi : le statut persistant restait « running », l'indicateur global
         # listait la recherche pour toujours et chaque redémarrage la relançait (audit A1-03).
@@ -3951,6 +4888,7 @@ def _run_user_scenario_populate(
                                     "WHERE id = :sid"), {"sid": scenario_id})
         except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_status=error {scenario_id}: {_e2}")
+        log_rss("search (error)", scenario_id)
         return 0
 
 
@@ -4054,7 +4992,7 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             _full = needs_full_score_pass(scenario_id, query, "rerank")
             _ce = _run_cross_encoder_rerank(scenario_id, query, only_missing=not _full)
             if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                note_full_score_pass(scenario_id, query, "rerank")
+                note_full_score_pass(scenario_id, query, "rerank", scored_sha=_ce.get("scored_query_sha"))
             if _ce.get("scored"):
                 logger.info(f"Post-populate cross-encoder {scenario_id}: {_ce['scored']}/"
                             f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
@@ -4087,7 +5025,7 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             try:
                 # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
                 # recherche (sinon la première ouverture attendait le LLM)
-                _run_clustering_background(scenario_id, True, lang)
+                _run_clustering_background(scenario_id, lang)
             except Exception as _e1:
                 logger.warning(f"Précalcul clustering {scenario_id}: {_e1}")
         if plan["knowledge_graph"]:
@@ -4201,6 +5139,19 @@ def _pipeline_read_mark(scenario_id: str):
         return None
 
 
+def _read_mark_of(value: Any):
+    """The read mark a pass record keeps (`pipeline_pass.read_from`, ISO), as the aware datetime
+    `_pipeline_read_mark` gives, or None when it names none or cannot be read. Pure."""
+    from datetime import datetime as _dt_mark, timezone as _tz_mark
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = _dt_mark.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=_tz_mark.utc)
+
+
 def _pipeline_run_sha_or_none(scenario_id: str, query: str | None, lang: str | None) -> str | None:
     """`scenarios.pipeline_run_sha`, ou None quand elle ne se calcule pas. Jamais bloquant :
     sans empreinte, l'épinglage relance, ce qui est le sens sûr."""
@@ -4216,7 +5167,7 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                           progress: int | None = None, article_count: int | None = None,
                           budget_paused_at: float | None = None, extraction_left_running: bool = False,
                           done_sha: str | None = None, read_from=None,
-                          budget_paused_by: str | None = None) -> None:
+                          budget_paused_by: str | None = None, resume_mark: dict | None = None) -> None:
     """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
     normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
     l'indicateur global listait le scénario pour toujours et chaque redémarrage le
@@ -4253,7 +5204,13 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
     même façon (`budget_paused_by="brake"`, `ceiling` sinon) : ses étapes payantes refusées,
     il n'est pas allé au bout, et il attend que le frein soit relâché
     (`pipeline_budget_paused_by`, cf. schema_boot.relaunch_budget_paused_pipelines). Il
-    s'écrivait « fini » : le scénario neuf n'était plus jamais relancé, à moitié construit."""
+    s'écrivait « fini » : le scénario neuf n'était plus jamais relancé, à moitié construit.
+
+    `resume_mark` (`scenario_store.provider_resume_mark`): the provider cut a paid step of this
+    pass, which resumes by itself from that step once it answers again
+    (schema_boot.resume_cut_pipelines). Written as `pipeline_resume`, and the pass is not
+    finished either: no `pipeline_done_at`, no fingerprint. Every end writes its own mark, or
+    clears the one before (a restart's, a refusal's): a pass that ends owes no resume but its own."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -4270,6 +5227,12 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
             _conn.execute(text(f"UPDATE user_scenarios SET {', '.join(sets)} WHERE id = :sid"), params)
     except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"Pipeline {scenario_id}: état final '{status}' non écrit en base: {_e}")
+    try:
+        with engine.begin() as _conn:
+            _conn.execute(text("UPDATE user_scenarios SET pipeline_resume = CAST(:m AS jsonb) WHERE id = :sid"),
+                          {"m": json.dumps(resume_mark) if resume_mark else None, "sid": scenario_id})
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: resume mark not written: {_e}")
     if status == "done":
         try:
             with engine.begin() as _conn:
@@ -4289,7 +5252,7 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                                    "by": "brake" if budget_paused_by == "brake" else "ceiling",
                                    "new_hours": _relaunch_new_scenario_hours()})
                     _write_run_sha(_conn, scenario_id, None)
-                elif extraction_left_running:
+                elif extraction_left_running or resume_mark:
                     _write_run_sha(_conn, scenario_id, None)
                 else:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
@@ -4423,6 +5386,10 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
         return
     from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
     _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
+    if _resume == "manual":
+        # Its extraction waits with it, as before the pipeline's step recorded a request.
+        from .extraction import drop_pipeline_request  # lazy, like the extraction step
+        drop_pipeline_request(scenario_id)
     # Le job en mémoire de ce passage, s'il est encore là, le dit aussi (cf. _end_pipeline_job).
     _job = _user_scenario_pipeline_jobs.get(scenario_id)
     if _job is not None and _job.get("overall_status") == "done":
@@ -4526,6 +5493,20 @@ def _budget_refusal_of_this_run(scope, job: dict | None) -> float | None:
     return found[0] if found else None
 
 
+def _stop_pipeline_for_deleted_scenario(scenario_id: str) -> None:
+    """Le pipeline d'un scénario supprimé pendant qu'il tournait : arrêté à l'étape où il en
+    était, ce que cette étape a écrit depuis la suppression est effacé, et rien n'est écrit
+    en base pour un scénario qui n'existe plus ; le job le dit (audit A4-19)."""
+    _removed = clean_after_deleted_scenario(scenario_id)
+    with _pipeline_jobs_lock:
+        _job = _user_scenario_pipeline_jobs.setdefault(scenario_id, {})
+        _stopped_at = _job.get("current_step")
+        _end_pipeline_job(_job, "cancelled", cancelled=True,
+                          message=f"Scénario supprimé pendant le pipeline : arrêté à l'étape « {_stopped_at} ».")
+    logger.info(f"Pipeline {scenario_id}: scénario supprimé, arrêté à l'étape {_stopped_at} "
+                f"({sum(_removed.values()) if _removed else 0} ligne(s) réécrite(s) effacée(s)).")
+
+
 def _end_pipeline_job(job: dict, status: str, **fields) -> None:
     """L'état final du job en mémoire : les champs d'abord (message, compteurs, erreur),
     puis `overall_status`, en dernier, pour qu'un lecteur qui voit « done » lise aussi le
@@ -4554,12 +5535,6 @@ def _rerank_status_after(ce: dict | None) -> str:
     return "done"
 
 
-#: Les morceaux qu'il reste à vectoriser : la règle du worker de fond et de la route admin
-#: (types standard, contenu vectorisable, sortis de la file après trois refus).
-_EMB_TODO_SQL = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
-                 " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
-
-
 def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_size: int = 500) -> dict:
     """L'étape 3 du pipeline : les morceaux en attente du scénario, vectorisés.
 
@@ -4584,7 +5559,7 @@ def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_
             SELECT COUNT(*), COUNT(DISTINCT c.document_id)
             FROM document_chunk c
             JOIN article_scenarios ars ON ars.document_id = c.document_id
-            WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL}
+            WHERE ars.scenario_id = :sid AND {pending_embedding_sql('c')}
         """), {"sid": scenario_id}).one()
     total, docs_total = int(total or 0), int(docs_total or 0)
     done, errors, after = 0, 0, 0
@@ -4595,7 +5570,7 @@ def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_
                 SELECT c.id, c.document_id, c.content
                 FROM document_chunk c
                 JOIN article_scenarios ars ON ars.document_id = c.document_id
-                WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL} AND c.id > :after
+                WHERE ars.scenario_id = :sid AND {pending_embedding_sql('c')} AND c.id > :after
                 ORDER BY c.id
                 LIMIT :n
             """), {"sid": scenario_id, "after": after, "n": page_size}).mappings().fetchall()
@@ -4682,7 +5657,8 @@ def pipeline_produced_its_outputs(steps: dict | None, waited_for_threshold: bool
 
 
 def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict,
-                                     max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None) -> None:
+                                     max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None,
+                                     resume: dict | None = None) -> None:
     # max_results : MÊME plafond par source que le populate appelé par l'API
     # (LIVE_MAX_PER_SOURCE, 2000 par défaut). Il valait 500 ici, d'où deux corpus
     # différents pour la même requête selon qu'elle partait de l'interface ou de l'API
@@ -4699,6 +5675,17 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                    puis ce résultat pour les PICO pertinents écrits avant ce champ
     6. metadata  – Extraction métadonnées étude (LLM)
     7. clustering – K-means sur embeddings pgvector
+
+    `resume` (a pass that resumes another one: schema_boot._relaunch_orphans after a restart,
+    schema_boot.resume_cut_pipelines once the provider answers again): {"from": the first step
+    the pass it resumes left unfinished or the provider cut, None when it finished them all,
+    "why": "restart", "crash" or "provider", "pass": that pass's record (`pipeline_pass`),
+    "fruitless": the resumes in a row the provider cut again at the same step}. Every step
+    runs as in any pass, and finds nothing left to do where that pass did it, except the
+    steps it takes over from that pass (`scenario_store.carried_steps`), never redone: a
+    clustering, a concept map, a brief, a spec or actions it finished before `from`, and its
+    extraction, whose request carries it on by itself. Taken over only while the question, the
+    threshold, the language and the nature are those that pass read (`pipeline_run_sha`).
     """
     from .variables import _generate_variables_from_pico  # lazy: variables is loaded after this module
     # Ces deux noms n'étaient importés nulle part dans ce module : l'étape cross-encoder
@@ -4717,23 +5704,59 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     # stockés : elle n'écrivait JAMAIS rerank_score. L'utilisateur voyait donc une étape
     # de rerank réussir sans qu'un seul score de rerank existe, et le cross-encoder, lui,
     # ne tournait que sur le chemin /populate. Deux étapes, nommées pour ce qu'elles font.
-    STEP_ORDER = ["ingest", "embed", "semantic_scoring", "cross_encoder", "fulltext",
-                  "pico", "metadata", "extraction", "clustering", "knowledge_graph",
-                  "evidence", "variables", "actions"]
+    # Leur ordre : `scenario_store.STEP_ORDER`, que lisent aussi le lanceur, la relance au
+    # démarrage et la réponse de la route (audit A1-16).
 
     _step_write_state: dict = {}
+    # This pass's record in the base (`pipeline_pass`): its steps and what it read, which a
+    # resume reads after a restart (the job in memory goes with the process). `_carry`: the steps
+    # this pass takes over from the pass it resumes (decided once the question it reads is known).
+    _pass_meta: dict[str, Any] = {"sha_at_start": None, "read_from": None}
+    _resumed_pass: dict = resume.get("pass") if resume and isinstance(resume.get("pass"), dict) else {}
+    # The steps it may take over, in its own record from its start: a restart that cuts this
+    # resumed pass before it reaches them leaves them to the next resume, never to be paid again.
+    # With what that pass read, which they were written from.
+    _carry: dict[str, dict] = carried_steps(_resumed_pass.get("steps"), resume.get("from")) if resume else {}
+    if resume:
+        _pass_meta["resumed"] = {"from": resume.get("from"), "why": resume.get("why")}
+        if _carry:
+            _pass_meta.update(sha_at_start=_resumed_pass.get("sha_at_start"),
+                              read_from=_resumed_pass.get("read_from"))
+    _taken: set[str] = set()
+
+    def _write_pass(steps_now: dict) -> None:
+        """This pass's record in the base, its steps as they stand. Never blocking: a pass whose
+        record is not written is resumed from the step the base names (`pipeline_step`)."""
+        try:
+            _rec = json.dumps({**_pass_meta, "steps": steps_now}, default=str)
+            with engine.begin() as _conn:
+                _conn.execute(text("UPDATE user_scenarios SET pipeline_pass = CAST(:p AS jsonb) WHERE id = :sid"),
+                              {"p": _rec, "sid": scenario_id})
+        except Exception as _e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: pass record not written: {_e}")
 
     def update_step(step: str, status: str, **kwargs):
         import time as _hb
-        job = _user_scenario_pipeline_jobs.get(scenario_id, {})
-        job["current_step"] = step
-        job["heartbeat"] = _hb.time()               # signe de vie : lu par le garde « already_running »
-        job["steps"] = job.get("steps", {})
-        # `held_at` : l'instant d'un refus du plafond ou du frein que l'étape rapporte (cf.
-        # _step_record), qui date la marque d'attente du passage (_hold_of_this_run).
-        job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, job["heartbeat"])
-        job["overall_status"] = "running"
-        _user_scenario_pipeline_jobs[scenario_id] = job
+        # Un scénario supprimé pendant le pipeline : on s'arrête ICI, avant d'écrire quoi
+        # que ce soit, et le gestionnaire de fin efface ce que l'étape en cours a écrit. Le
+        # pipeline continuait d'écrire liens, réglages et scores pour un scénario disparu
+        # (audit A4-19). Chaque étape commence par cet appel : il s'arrête au plus tard à
+        # l'étape suivante.
+        if scenario_deleted(scenario_id):
+            raise ScenarioDeleted(scenario_id)
+        # Sous le verrou des jobs : la route de statut en prend une copie sous le même
+        # verrou (audit A3-14).
+        with _pipeline_jobs_lock:
+            job = _user_scenario_pipeline_jobs.get(scenario_id, {})
+            job["current_step"] = step
+            job["heartbeat"] = _hb.time()           # signe de vie : lu par le garde « already_running »
+            job["steps"] = job.get("steps", {})
+            # `held_at` : l'instant d'un refus du plafond ou du frein que l'étape rapporte (cf.
+            # _step_record), qui date la marque d'attente du passage (_hold_of_this_run).
+            job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, job["heartbeat"])
+            job["overall_status"] = "running"
+            _user_scenario_pipeline_jobs[scenario_id] = job
+            _steps_snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in job["steps"].items()}
         # La base et le journal à chaque transition, sinon toutes les
         # PIPELINE_STEP_WRITE_EVERY_S secondes au plus (`step_write_due`, audit A1-22) ;
         # l'état en mémoire ci-dessus suit chaque tic.
@@ -4742,19 +5765,50 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             return
         step_idx = STEP_ORDER.index(step) if step in STEP_ORDER else 0
         progress = int((step_idx / len(STEP_ORDER)) * 100)
+        _written = None
         try:
             with engine.begin() as _conn:
-                _conn.execute(text("""
+                _written = _conn.execute(text("""
                     UPDATE user_scenarios
                     SET pipeline_status = 'running',
                         pipeline_step = :step,
                         pipeline_progress = :progress,
                         pipeline_started_at = COALESCE(pipeline_started_at, NOW())
                     WHERE id = :sid
-                """), {"step": step, "progress": progress, "sid": scenario_id})
+                """), {"step": step, "progress": progress, "sid": scenario_id}).rowcount
         except Exception as _e:
             logger.warning(f"update_step DB write failed: {_e}")
+        if _written == 0:
+            # La ligne du scénario n'existe plus : supprimé, par ce processus ou un autre.
+            raise ScenarioDeleted(scenario_id)
+        _write_pass(_steps_snapshot)
         logger.info(f"Pipeline {scenario_id} [{step}]: {status} {kwargs}")
+        if status not in ("running", "pending"):
+            # La mémoire du processus à la fin de chaque étape : une croissance se date et se
+            # place dans le journal (WP-19, audit A0-16).
+            log_rss(f"pipeline step {step} ({status})", scenario_id)
+
+    def _taken_over(step: str) -> bool:
+        """Does this resumed pass take `step` over from the pass it resumes (`_carry`)? Its record
+        is written once, marked `taken_over`, and its work is not redone."""
+        if step in _taken:
+            return True
+        record = _carry.get(step)
+        if record is None:
+            return False
+        fields = {k: v for k, v in record.items() if k != "status"}
+        fields["taken_over"] = True
+        if step == "extraction":
+            # Its job runs again by its request, or has ended: the record says which, now, and
+            # the end of this pass waits for it only if it runs (`when_extraction_ends`).
+            try:
+                from .extraction import extraction_status
+                fields["still_running"] = bool(extraction_status(scenario_id).get("running"))
+            except Exception:                                 # noqa: BLE001 - then it is not waited for
+                fields["still_running"] = False
+        update_step(step, str(record.get("status") or "done"), **fields)
+        _taken.add(step)
+        return True
 
     def ingest_callback(event: str, value):
         if event == "pubmed_found":
@@ -4772,21 +5826,34 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _thr_at_start = scenario_threshold_info(scenario_id)["threshold"]
     except Exception:                                        # noqa: BLE001
         _thr_at_start = None
-    # L'heure de départ du lanceur est gardée (comme pour la recherche) : le moniteur
-    # d'administration dit depuis quand ce passage tourne, et le garde « already_running »
-    # lit le signe de vie.
+    # L'entrée que le lanceur vient de poser est COMPLÉTÉE, jamais remplacée (audit A1-16) :
+    # son heure de départ (le moniteur d'administration dit depuis quand ce passage tourne,
+    # et le garde « already_running » lit le signe de vie), et ce que la relance au
+    # démarrage y écrit, `auto_restarted` et `restarts`, que ce passage effaçait à son
+    # premier pas. Une entrée d'un passage fini (un appel sans lanceur) est remplacée :
+    # son message, son erreur ou ses marques d'attente ne sont pas ceux de ce passage-ci.
     import time as _start_clock
-    _launcher = _user_scenario_pipeline_jobs.get(scenario_id) or {}
-    _started = (_launcher.get("started_at") if _launcher.get("overall_status") in ("starting", "running")
-                else None) or _start_clock.time()
-    _user_scenario_pipeline_jobs[scenario_id] = {
+    _now = _start_clock.time()
+    _this_run = {
         "overall_status": "running",
         "current_step": "ingest",
         "lang": lang or "fr",
         "threshold_at_start": _thr_at_start,
-        "started_at": _started, "heartbeat": _start_clock.time(),
-        "steps": {k: {"status": "pending"} for k in STEP_ORDER},
+        "started_at": _now, "heartbeat": _now,
+        "steps": {**pending_steps(), **{k: dict(v) for k, v in _carry.items()}},
     }
+    if resume:
+        # A resumed pass says so, and from which step (None: the pass it resumes had finished its
+        # steps and was cut while it wrote its end).
+        _this_run["resumed_from"] = resume.get("from") or "end"
+        _this_run["resume_why"] = resume.get("why")
+    with _pipeline_jobs_lock:
+        _launcher = _user_scenario_pipeline_jobs.get(scenario_id)
+        if _launcher is not None and _launcher.get("overall_status") in ("starting", "running"):
+            _this_run["started_at"] = _launcher.get("started_at") or _now
+            _launcher.update(_this_run)
+        else:
+            _user_scenario_pipeline_jobs[scenario_id] = _this_run
 
     # La portée de CE passage, dans son fil : un refus du plafond quotidien de dépense
     # qu'elle entend est un refus de ses étapes payantes, et de rien d'autre (cf.
@@ -4875,6 +5942,22 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # répondait « à jour » sur des scores et un spec qui ne les avaient jamais vues
         # (revue de WP-08). None si elle ne se calcule pas : pas d'empreinte, dans le doute.
         _sha_at_start = _pipeline_run_sha_or_none(scenario_id, query, lang)
+        if not _carry:
+            _pass_meta["sha_at_start"] = _sha_at_start
+        if resume:
+            # What this resumed pass takes over from the pass it resumes, never redone: only
+            # while it reads what that pass read (question, threshold, language, nature).
+            if _carry and (not _sha_at_start or _resumed_pass.get("sha_at_start") != _sha_at_start):
+                logger.info(f"Pipeline {scenario_id}: question, threshold, language or nature changed since "
+                            f"the pass it resumes: nothing taken over, every step runs.")
+                with _pipeline_jobs_lock:
+                    _steps_job = (_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps")
+                    if isinstance(_steps_job, dict):
+                        _steps_job.update({k: {"status": "pending"} for k in _carry})
+                _carry = {}
+                _pass_meta["sha_at_start"] = _sha_at_start
+            logger.info(f"Pipeline {scenario_id}: resumed ({resume.get('why')}) from "
+                        f"{resume.get('from') or 'its end'}; taken over: {sorted(_carry) or 'nothing'}.")
 
         # ── Étape 4 : Score SÉMANTIQUE via pgvector (cosinus sur embeddings stockés) ───
         # Ce qui est écrit ici est `similarity_score`, et rien d'autre. Le cross-encoder
@@ -4896,12 +5979,17 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # tout à chaque passage, et il repart à chaque redémarrage de l'API.
                 from .relevance import needs_full_score_pass, note_full_score_pass
                 _full_sem = needs_full_score_pass(scenario_id, query, "semantic")
+                _sem_rep: dict = {}
                 n_reranked = _run_semantic_rerank_inline(
-                    scenario_id, query, missing_only=not _full_sem,
+                    scenario_id, query, missing_only=not _full_sem, report=_sem_rep,
                     # Chaque lot du repli est un signe de vie de l'étape (audit A3-05).
                     progress=lambda p: update_step("semantic_scoring", "running", **p))
                 if _full_sem:
-                    note_full_score_pass(scenario_id, query, "semantic")
+                    # L'empreinte du texte que le balayage a comparé, prise à son début : une
+                    # question enregistrée pendant ce balayage reste à rescorer, et
+                    # l'extraction qui suit ne paie pas le sous-ensemble de l'ancienne.
+                    note_full_score_pass(scenario_id, query, "semantic",
+                                         scored_sha=_sem_rep.get("scored_query_sha"))
                 update_step("semantic_scoring", "done", updated=n_reranked, full_pass=_full_sem)
 
                 # Seuil SÉMANTIQUE = SOFT : on ne supprime JAMAIS d'article du
@@ -4913,14 +6001,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # On recalcule simplement article_count sur le corpus complet.
                 try:
                     with engine.begin() as _ac:
-                        _ac.execute(text("""
+                        _ac.execute(text(f"""
                             UPDATE user_scenarios
                             SET article_count = (
                                 SELECT COUNT(DISTINCT ars.document_id)
                                 FROM article_scenarios ars
                                 JOIN literature_document d ON d.id = ars.document_id
                                 WHERE ars.scenario_id = :sid
-                                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                                  AND {not_duplicate_sql('d')}
                             )
                             WHERE id = :sid
                         """), {"sid": scenario_id})
@@ -4958,7 +6046,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     update_step("cross_encoder", "skipped", reason="Clé Cohere non configurée")
                 else:
                     if _full_ce and not _ce_res.get("stopped"):
-                        note_full_score_pass(scenario_id, query, "rerank")
+                        note_full_score_pass(scenario_id, query, "rerank",
+                                             scored_sha=_ce_res.get("scored_query_sha"))
                     # `stopped` : le fournisseur a refusé et le balayage s'est arrêté avant
                     # la fin (les articles non notés restent sans score, donc gardés).
                     update_step("cross_encoder", "done",
@@ -4991,6 +6080,13 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # avant ce mouvement, sans le texte intégral ni le PICO des nouveaux articles (revue
         # de WP-08). `pipeline_done_at`, elle, reste la fin du passage.
         _read_from = _pipeline_read_mark(scenario_id)
+        if _carry:
+            # What this pass takes over was written from what the pass it resumes read, from that
+            # pass's mark: the earlier one, so that a move of the corpus since it is one the
+            # steps taken over did not read (`_sha_of_what_was_read`). Unknown: no fingerprint.
+            _read_from = _read_mark_of(_resumed_pass.get("read_from"))
+        if not _carry:
+            _pass_meta["read_from"] = _read_from.isoformat() if hasattr(_read_from, "isoformat") else None
         _enrich_scope = pipeline_enrich_scope()
         # Les étapes payantes attendent-elles ? Un seuil choisi, ou un sous-ensemble pertinent
         # au seuil par défaut qui tient sous PIPELINE_AUTO_ENRICH_MAX_ARTICLES (décision du
@@ -5032,8 +6128,18 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     rows_without_fulltext(scenario_id, _enrich_scope),
                     progress=lambda d, t, f: update_step("fulltext", "running", done=d, total=t, paywall=f,
                                                          pct=round(d / t * 100, 1) if t else 0))
-                update_step("fulltext", "done", fetched=_ft["fetched"], total=_ft["total"],
+                # Ce que l'étape vient de laisser en erreur, et les erreurs d'avant encore dans
+                # leur délai, sont tranchés ICI (réseau seulement) : l'étape d'extraction qui
+                # suit lit alors chaque article pertinent, depuis son texte ou depuis son
+                # résumé, sans attendre une action que personne ne ferait.
+                try:
+                    _settle = settle_waiting_fulltexts(scenario_id)
+                except Exception as _st_e:                   # noqa: BLE001 - the batch stands
+                    logger.warning(f"fulltext {scenario_id}: settling the errors: {_st_e}")
+                    _settle = {"total": 0, "fetched": 0, "failed": 0, "errors": 0}
+                update_step("fulltext", "done", fetched=_ft["fetched"] + _settle["fetched"], total=_ft["total"],
                             paywall_or_failed=_ft["failed"], errors=_ft.get("errors", 0),
+                            retried=_settle["total"], still_errors=_settle["errors"],
                             skipped_recent=_ft.get("skipped_recent", 0), scope=_enrich_scope)
             except Exception as e:
                 update_step("fulltext", "error", error=str(e))
@@ -5045,7 +6151,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             if openai_key and not _enrich_waits:
                 from llm_usage import MeteredOpenAI as _OAI, ProviderWatch as _PicoWatch
                 from .enrichment import pico_todo_sql, run_pico_rows
-                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico")
+                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico", background=True)
                 # Le PICO est AFFICHÉ tel quel (onglet PICO, export CSV) : sa PROSE suit
                 # donc la langue de l'interface, comme le reste du pipeline. `study_design`
                 # et `finding_direction` restent en anglais : ce sont des identifiants que
@@ -5087,20 +6193,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 except Exception as _fe:
                     logger.warning(f"Pipeline résultats principaux {scenario_id}: {_fe}")
                     _findings = {"status": "error", "error": str(_fe)[:300]}
-                # Total coverage from DB (includes previously extracted articles)
-                with engine.connect() as _pico_stat_conn:
-                    _pico_total_in_scenario = _pico_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid
-                    """), {"sid": scenario_id}).scalar() or 0
-                    _pico_total_with = _pico_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM literature_document ld
-                        JOIN article_scenarios ars ON ars.document_id = ld.id
-                        WHERE ars.scenario_id = :sid AND ld.pico_json IS NOT NULL
-                    """), {"sid": scenario_id}).scalar() or 0
+                # La couverture sur le périmètre que l'étape couvre (A1-21), PICO de faible
+                # confiance compris comme « à reprendre » : la règle du lot.
+                from .enrichment import pico_done_sql
+                _pico_total_in_scenario, _pico_total_with = _enrich_coverage(
+                    scenario_id, pico_done_sql("ld"))
                 update_step("pico", "done",
                             extracted_this_run=pico_extracted,
                             total_with_pico=_pico_total_with,
-                            total_articles=_pico_total_in_scenario,
+                            total_articles=_pico_total_in_scenario, scope=_enrich_scope,
                             pct=round(_pico_total_with / _pico_total_in_scenario * 100, 1) if _pico_total_in_scenario > 0 else 0,
                             errors=pico_errors,
                             skipped=pico_skipped,
@@ -5123,7 +6224,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 from .enrichment import metadata_one, metadata_system_prompt, metadata_todo_sql
                 # Un délai, comme tous les autres appels : sans lui, une requête pendue
                 # bloquait l'étape, et le pipeline avec elle.
-                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata")
+                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata", background=True)
                 # Le prompt, la sélection et le rédacteur sont ceux du lot /metadata/extract :
                 # l'étape avait les siens, déjà divergents, et sans compteur d'essais un
                 # échec déterministe était repayé à chaque passage (audit A1-07, A5-02).
@@ -5164,20 +6265,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         meta_errors += 1
                     _time.sleep(0.05)
                 # Total coverage from DB (includes previously extracted articles)
-                with engine.connect() as _meta_stat_conn:
-                    _meta_total_in_scenario = _meta_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid
-                    """), {"sid": scenario_id}).scalar() or 0
-                    _meta_total_with = _meta_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM literature_document ld
-                        JOIN article_scenarios ars ON ars.document_id = ld.id
-                        WHERE ars.scenario_id = :sid
-                          AND ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb
-                    """), {"sid": scenario_id}).scalar() or 0
+                _meta_total_in_scenario, _meta_total_with = _enrich_coverage(
+                    scenario_id, "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb")
                 update_step("metadata", "done",
                             extracted_this_run=meta_extracted,
                             total_with_metadata=_meta_total_with,
-                            total_articles=_meta_total_in_scenario,
+                            total_articles=_meta_total_in_scenario, scope=_enrich_scope,
                             pct=round(_meta_total_with / _meta_total_in_scenario * 100, 1) if _meta_total_in_scenario > 0 else 0,
                             errors=meta_errors,
                             skipped=meta_skipped,
@@ -5197,152 +6290,181 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # C'est maintenant une étape comme les autres : TOUS les articles pertinents qui
         # n'en ont pas encore, jamais un échantillon, et le pipeline l'ATTEND pour que
         # les étapes suivantes lisent ce qu'elle vient d'écrire.
-        update_step("extraction", "running")
-        try:
-            from .extraction import extraction_status, start_extraction
-            _ex0 = extraction_status(scenario_id)
-            if _enrich_waits:
-                update_step("extraction", "skipped", reason=_WAIT_REASON)
-            elif not os.getenv("OPENAI_API_KEY"):
-                update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
-            elif not _ex0.get("n_pending"):
-                update_step("extraction", "done", relevant=_ex0.get("n_relevant", 0),
-                            extracted=_ex0.get("n_extracted", 0), pending=0,
-                            observations=_ex0.get("n_observations", 0))
-            else:
-                # Le nom du scénario sert d'indice de maladie dans le prompt, comme
-                # pour le bouton : sans lui l'étape extrairait autrement que lui.
-                try:
-                    _ex_hint = (_get_user_scenario_or_404(scenario_id) or {}).get("name")
-                except Exception:                            # noqa: BLE001
-                    _ex_hint = None
-                _ex_out = start_extraction(scenario_id, _ex_hint, 0)
-                if _ex_out.get("status") in ("no_llm", "paused"):
-                    update_step("extraction", "skipped",
-                                reason=_ex_out.get("reason") or _ex_out.get("status"))
+        if _taken_over("extraction"):
+            pass
+        else:
+            update_step("extraction", "running")
+            try:
+                from .extraction import extraction_status, start_extraction
+                _ex0 = extraction_status(scenario_id)
+                if _enrich_waits:
+                    update_step("extraction", "skipped", reason=_WAIT_REASON)
+                elif not os.getenv("OPENAI_API_KEY"):
+                    update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
+                elif not _ex0.get("n_pending"):
+                    # Rien à lire : y compris quand des articles ATTENDENT leur texte intégral
+                    # (lus une fois, quand son issue sera définitive, `n_waiting_fulltext`). Le
+                    # passage est daté : la relance de fond des erreurs de texte intégral lancera
+                    # leur lecture une fois leur issue tranchée.
+                    if _ex0.get("n_waiting_fulltext"):
+                        from .extraction import note_extraction_step
+                        note_extraction_step(scenario_id)
+                    update_step("extraction", "done", relevant=_ex0.get("n_relevant", 0),
+                                extracted=_ex0.get("n_extracted", 0), pending=0,
+                                waiting_fulltext=_ex0.get("n_waiting_fulltext", 0),
+                                observations=_ex0.get("n_observations", 0))
                 else:
-                    # Attente bornée : une extraction qui dure (plusieurs milliers
-                    # d'articles) ne doit pas retenir le pipeline pour toujours. Passé le
-                    # budget, elle CONTINUE en arrière-plan et l'étape le dit, au lieu de
-                    # se déclarer finie.
-                    _ex_budget = _extraction_wait_budget_s()
-                    _ex_t0 = _time.time()
-                    _ex = _ex0
-                    while True:
-                        _time.sleep(3)
-                        _ex = extraction_status(scenario_id)
-                        if not _ex.get("running"):
-                            break
-                        _job = _ex.get("job") or {}
-                        _tot, _dn = int(_job.get("total") or 0), int(_job.get("done") or 0)
-                        update_step("extraction", "running", done=_dn, total=_tot,
-                                    failed=int(_job.get("failed") or 0),
-                                    pct=round(_dn / _tot * 100, 1) if _tot else 0)
-                        if _time.time() - _ex_t0 > _ex_budget:
-                            break
-                    # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
-                    # dans son propre fil, avec son propre client), lue par la fin du passage ;
-                    # `held_at`, l'instant où elle a été arrêtée, qui date l'attente du passage.
-                    update_step("extraction",
-                                "running" if _ex.get("running") else "done",
-                                relevant=_ex.get("n_relevant", 0),
-                                extracted=_ex.get("n_extracted", 0),
-                                pending=_ex.get("n_pending", 0),
-                                observations=_ex.get("n_observations", 0),
-                                still_running=bool(_ex.get("running")),
-                                paused=(_ex.get("job") or {}).get("paused"),
-                                held_at=(_ex.get("job") or {}).get("paused_at"))
-        except Exception as e:
-            update_step("extraction", "error", error=str(e))
+                    # Le nom du scénario sert d'indice de maladie dans le prompt, comme
+                    # pour le bouton : sans lui l'étape extrairait autrement que lui.
+                    try:
+                        _ex_hint = (_get_user_scenario_or_404(scenario_id) or {}).get("name")
+                    except Exception:                            # noqa: BLE001
+                        _ex_hint = None
+                    # Recorded as the scenario's request (`persist="pipeline"`): a restart or an
+                    # outage that cuts it, it resumes by itself (api/extraction.py), and a resume
+                    # of this pass that starts after this step takes it over instead of waiting.
+                    _ex_out = start_extraction(scenario_id, _ex_hint, 0, persist="pipeline")
+                    # `scores_stale` : la question de scoring a changé et le corpus n'est pas
+                    # encore rescoré sur elle (un balayage arrêté en route) : rien n'est payé
+                    # sur le sous-ensemble de l'ancienne question.
+                    if _ex_out.get("status") in ("no_llm", "paused", "scores_stale"):
+                        update_step("extraction", "skipped",
+                                    reason=_ex_out.get("reason") or _ex_out.get("status"))
+                    else:
+                        # Attente bornée : une extraction qui dure (plusieurs milliers
+                        # d'articles) ne doit pas retenir le pipeline pour toujours. Passé le
+                        # budget, elle CONTINUE en arrière-plan et l'étape le dit, au lieu de
+                        # se déclarer finie.
+                        _ex_budget = _extraction_wait_budget_s()
+                        _ex_t0 = _time.time()
+                        _ex = _ex0
+                        while True:
+                            _time.sleep(3)
+                            _ex = extraction_status(scenario_id)
+                            if not _ex.get("running"):
+                                break
+                            _job = _ex.get("job") or {}
+                            _tot, _dn = int(_job.get("total") or 0), int(_job.get("done") or 0)
+                            update_step("extraction", "running", done=_dn, total=_tot,
+                                        failed=int(_job.get("failed") or 0),
+                                        pct=round(_dn / _tot * 100, 1) if _tot else 0)
+                            if _time.time() - _ex_t0 > _ex_budget:
+                                break
+                        # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
+                        # dans son propre fil, avec son propre client), lue par la fin du passage ;
+                        # `held_at`, l'instant où elle a été arrêtée, qui date l'attente du passage.
+                        update_step("extraction",
+                                    "running" if _ex.get("running") else "done",
+                                    relevant=_ex.get("n_relevant", 0),
+                                    extracted=_ex.get("n_extracted", 0),
+                                    pending=_ex.get("n_pending", 0),
+                                    waiting_fulltext=_ex.get("n_waiting_fulltext", 0),
+                                    observations=_ex.get("n_observations", 0),
+                                    still_running=bool(_ex.get("running")),
+                                    paused=(_ex.get("job") or {}).get("paused"),
+                                    held_at=(_ex.get("job") or {}).get("paused_at"))
+            except Exception as e:
+                update_step("extraction", "error", error=str(e))
 
         # ── Étape 9 : Clustering (UMAP+HDBSCAN avec fallback KMeans) ────────────
-        update_step("clustering", "running")
-        try:
-            # Clustering du pipeline sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique
-            # OU inclus manuellement ; jamais exclus) - cohérent avec le clustering à la
-            # demande et le knowledge graph.
-            _thr = _get_scenario_threshold(scenario_id)
-            cl_docs, _cl_total = _clustering_docs(scenario_id, _thr)   # plafonné (CLUSTER_MAX_DOCS)
+        if _taken_over("clustering"):
+            pass
+        else:
+            update_step("clustering", "running")
+            try:
+                # Clustering du pipeline sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique
+                # OU inclus manuellement ; jamais exclus) - cohérent avec le clustering à la
+                # demande et le knowledge graph.
+                _thr = _get_scenario_threshold(scenario_id)
+                cl_docs, _cl_total = _clustering_docs(scenario_id, _thr)   # plafonné (CLUSTER_MAX_DOCS)
 
-            if len(cl_docs) >= 5:
-                texts = [f"{d['title']} {d['abstract'] or ''}" for d in cl_docs]
+                if len(cl_docs) >= 5:
+                    texts = [f"{d['title']} {d['abstract'] or ''}" for d in cl_docs]
 
-                # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ──
-                _cc = _cluster_core(cl_docs, texts, openai_key=None,
-                                    allow_openai_embeddings=False, tfidf_min_df=1)
-                labels = _cc["labels"]
-                embedding_2d = _cc["embedding_2d"]
-                method_used = _cc["method"]
-                feature_names = _cc["feature_names"]
-                X_dense = _cc["X_dense"]
-                logger.info(f"Pipeline clustering {scenario_id}: {len(cl_docs)} docs, "
-                            f"source={_cc['embedding_source']}, method={method_used}")
+                    # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ──
+                    _cc = _cluster_core(cl_docs, texts, openai_key=None,
+                                        allow_openai_embeddings=False, tfidf_min_df=1)
+                    # Les documents PROJETÉS : un document sans vecteur stocké est laissé hors de
+                    # la carte (et compté), plus posé au centroïde (audit A7-14).
+                    cl_docs = _cc["docs"]
+                    labels = _cc["labels"]
+                    method_used = _cc["method"]
+                    logger.info(f"Pipeline clustering {scenario_id}: {len(cl_docs)} docs projected "
+                                f"({_cc['n_no_vector']} without a vector left out), "
+                                f"source={_cc['embedding_source']}, method={method_used}, "
+                                f"projection={_cc['projection']}")
 
-                n_clusters = len(set(int(l) for l in labels if int(l) != -1))
+                    n_clusters = len(set(int(l) for l in labels if int(l) != -1))
 
-                # ── Persister en DB ───────────────────────────────────────────
-                with engine.begin() as _cl_conn:
-                    for _cl_idx, _cl_doc in enumerate(cl_docs):
-                        _cl_id = int(labels[_cl_idx])
-                        _cl_conn.execute(text("""
-                            UPDATE article_scenarios
-                            SET cluster_id = :cid, cluster_label = :clabel
-                            WHERE scenario_id = :sid AND document_id = :did
-                        """), {
-                            "cid": _cl_id,
-                            "clabel": f"Cluster {_cl_id + 1}" if _cl_id != -1 else "Non-classés",
-                            "sid": scenario_id,
-                            "did": _cl_doc["id"],
-                        })
+                    # ── Persister en DB ───────────────────────────────────────────
+                    with engine.begin() as _cl_conn:
+                        for _cl_idx, _cl_doc in enumerate(cl_docs):
+                            _cl_id = int(labels[_cl_idx])
+                            _cl_conn.execute(text("""
+                                UPDATE article_scenarios
+                                SET cluster_id = :cid, cluster_label = :clabel
+                                WHERE scenario_id = :sid AND document_id = :did
+                            """), {
+                                "cid": _cl_id,
+                                "clabel": f"Cluster {_cl_id + 1}" if _cl_id != -1 else "Non-classés",
+                                "sid": scenario_id,
+                                "did": _cl_doc["id"],
+                            })
 
-                # Cache de visualisation : MÊME helper que le calcul en arrière-plan
-                # (plus de duplication) → DB durable (+ /tmp pour compat). AVEC les résumés,
-                # dans la langue de l'interface qui a lancé le pipeline : la première
-                # ouverture de l'onglet ne doit rien attendre (avant : « sans résumés, générés
-                # à la première ouverture » - soit 12 appels LLM sous les yeux de l'utilisateur).
-                _cl_payload = _build_clusters_payload(scenario_id, cl_docs, _cc, with_summaries=True,
-                                                      openai_key=os.getenv("OPENAI_API_KEY"),
-                                                      lang=lang or "fr", n_docs_total=_cl_total)
-                _persist_clustering_result(scenario_id, _cl_payload)
-                update_step("clustering", "done", n_clusters=n_clusters, n_docs=len(cl_docs),
-                            n_docs_total=_cl_total, method=method_used)
-            else:
-                update_step("clustering", "skipped", reason=f"Corpus insuffisant ({len(cl_docs)} articles)")
-        except Exception as e:
-            update_step("clustering", "error", error=str(e))
+                    # Cache de visualisation : MÊME helper que le calcul en arrière-plan
+                    # (plus de duplication) → le cache DB, et lui seul. AVEC les résumés,
+                    # dans la langue de l'interface qui a lancé le pipeline : la première
+                    # ouverture de l'onglet ne doit rien attendre (avant : « sans résumés, générés
+                    # à la première ouverture » - soit 12 appels LLM sous les yeux de l'utilisateur).
+                    _cl_payload = _build_clusters_payload(scenario_id, cl_docs, _cc, with_summaries=True,
+                                                          openai_key=os.getenv("OPENAI_API_KEY"),
+                                                          lang=lang or "fr", n_docs_total=_cl_total)
+                    _persist_clustering_result(scenario_id, _cl_payload)
+                    update_step("clustering", "done", n_clusters=n_clusters, n_docs=len(cl_docs),
+                                n_docs_total=_cl_total, method=method_used)
+                else:
+                    update_step("clustering", "skipped", reason=f"Corpus insuffisant ({len(cl_docs)} articles)")
+            except Exception as e:
+                update_step("clustering", "error", error=str(e))
 
         # ── Knowledge graph (cache DB) - visualisation prête ──────────────────
-        try:
-            update_step("knowledge_graph", "running")
-            _precompute_user_kg(scenario_id)
-            # Carte des concepts : annotation LLM (une fois par article) des articles
-            # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
-            # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble
-            # qu'elle paierait n'est pas celui qui sera retenu (audit A1-06) ; la carte se
-            # calcule sur ce qui est déjà en base.
-            from .knowledge_graph import _precompute_concept_graph  # lazy: keeps the import list short
-            _cg = _precompute_concept_graph(scenario_id, extract=not _enrich_waits) or {}
-            _kg_note = {"concepts_waiting": True, "reason": _WAIT_REASON} if _enrich_waits else {}
-            update_step("knowledge_graph", "done", concepts_articles=_cg.get("n_with_concepts"),
-                        concept_nodes=len(_cg.get("nodes") or []), **_kg_note)
-        except Exception as _e_kg:
-            logger.warning(f"Précalcul KG pipeline {scenario_id}: {_e_kg}")
-            update_step("knowledge_graph", "error", error=str(_e_kg))
+        if _taken_over("knowledge_graph"):
+            pass
+        else:
+            try:
+                update_step("knowledge_graph", "running")
+                _precompute_user_kg(scenario_id, concepts=False)     # the concept map is computed below, once
+                # Carte des concepts : annotation LLM (une fois par article) des articles
+                # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
+                # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble
+                # qu'elle paierait n'est pas celui qui sera retenu (audit A1-06) ; la carte se
+                # calcule sur ce qui est déjà en base.
+                from .knowledge_graph import _precompute_concept_graph  # lazy: keeps the import list short
+                _cg = _precompute_concept_graph(scenario_id, extract=not _enrich_waits) or {}
+                _kg_note = {"concepts_waiting": True, "reason": _WAIT_REASON} if _enrich_waits else {}
+                update_step("knowledge_graph", "done", concepts_articles=_cg.get("n_with_concepts"),
+                            concept_nodes=len(_cg.get("nodes") or []), **_kg_note)
+            except Exception as _e_kg:
+                logger.warning(f"Précalcul KG pipeline {scenario_id}: {_e_kg}")
+                update_step("knowledge_graph", "error", error=str(_e_kg))
 
         # ── Evidence Brief (narratif LLM, mis en cache) - prêt sans clic ───────
         # Les trois générateurs (brief, variables, actions) écrivent sur le sous-ensemble
         # pertinent : tant que le seuil n'est pas choisi, ils attendent, comme le texte
         # intégral, le PICO et les métadonnées (audit A1-06).
         # Le portrait du corpus, lui, est du SQL : il se calcule même pendant l'attente.
-        _evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)
+        if not _taken_over("evidence"):
+            _evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)
 
         # ── Variables & Modèle (spec déterministe : outcome, features, algorithme,
         # data_template, paramètres SEIR) - le scénario est « modèle-prêt » d'emblée.
         #
-        # La SEULE étape des onze qui ne serve qu'à un scénario prédictif, et la seule
-        # qui coûte un appel de modèle pour une question qui n'en attend pas. Une revue
-        # de littérature la saute : la décision est prise AVANT la dépense, au lieu
-        # d'être découverte après par les écrans qui refusent ensuite de s'ouvrir.
+        # One of the two steps that only serve a predictive scenario, with the actions below,
+        # and each costs a model call for a question that does not call for one. A literature
+        # review (the nature of every new search since 6 November 2026) skips both: the
+        # decision is taken BEFORE the spend, read once for the two, instead of being found
+        # out afterwards by the screens that then refuse to open. Made predictive later, the
+        # scenario gets both from its switch (`scenarios.start_predictive_steps`).
         # La lecture de la nature est DANS le try de l'étape : elle ouvre une connexion,
         # et une connexion peut échouer. Laissée dehors, son exception remontait au
         # gestionnaire du pipeline entier, qui saute alors non seulement cette étape
@@ -5356,7 +6478,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # doit pas retirer une moitié de l'application sur une panne de lecture.
             logger.warning(f"Nature du scénario illisible pour {scenario_id}: {_e_kind}")
             _wants_model = True
-        if not _wants_model:
+        if _taken_over("variables"):
+            pass
+        elif not _wants_model:
             update_step("variables", "skipped",
                         reason="Revue de littérature : pas de variables prédictives")
             logger.info(f"Variables & modèle ignorés pour {scenario_id} : revue de littérature")
@@ -5389,7 +6513,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
 
         # ── Actions recommandées (carte du tableau de bord) : générées ICI, dans la
         # langue de l'interface - elles l'étaient à la première ouverture de la carte.
-        if _enrich_waits:
+        # They serve the forecast too: a review skips them, on the nature read above.
+        if _taken_over("actions"):
+            pass
+        elif not _wants_model:
+            update_step("actions", "skipped",
+                        reason="Revue de littérature : pas d'actions recommandées")
+            logger.info(f"Actions recommandées ignorées pour {scenario_id} : revue de littérature")
+        elif _enrich_waits:
             update_step("actions", "skipped", reason=_WAIT_REASON)
         else:
             try:
@@ -5407,6 +6538,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
                 update_step("actions", "error", error=str(_e_act))
 
+        # Supprimé pendant la dernière étape : pas de « done » pour un scénario disparu.
+        if scenario_deleted(scenario_id) or not scenario_row_exists(scenario_id):
+            raise ScenarioDeleted(scenario_id)
+
         # ── Fin du pipeline ───────────────────────────────────────────────────
         # L'ordre compte (audit A1-19) : le compte final, l'état EN BASE, les compteurs de
         # cohérence, puis le message et, en dernier, `overall_status = "done"`. Il était
@@ -5416,10 +6551,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _final_count: int | None = None
         try:
             with engine.connect() as _conn:
-                _final_count = int(_conn.execute(text("""
+                _final_count = int(_conn.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0)
         except Exception as _e:
             logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")
@@ -5430,9 +6565,20 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _hold = _hold_of_this_run(_ceiling_scope, _user_scenario_pipeline_jobs.get(scenario_id))
         _budget_refused = _hold[0] if _hold else None
         _held_by = _hold[1] if _hold else None
+        # The AI provider cut a paid step of this pass (its credit or quota spent, its key
+        # refused, an outage): the pass has not finished. It resumes by itself from that step
+        # once the provider answers again (schema_boot.resume_cut_pipelines), paying only what is
+        # left. Not when the ceiling or the brake held it: that pass waits on its own mark.
+        _cut = None if _budget_refused else first_provider_cut(
+            (_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps"))
+        _resume_mark = None
+        if _cut:
+            from datetime import datetime as _dt_cut, timezone as _tz_cut
+            _resume_mark = provider_resume_mark(_cut, resume, _dt_cut.now(_tz_cut.utc).isoformat())
         # L'extraction a dépassé son attente et tourne encore : ce passage n'est fini, ou en
-        # attente du budget, que quand elle l'est (cf. _close_pipeline_after_extraction).
-        _extraction_left_running = (not _budget_refused and bool(
+        # attente du budget, que quand elle l'est (cf. _close_pipeline_after_extraction). Pas
+        # un passage que le fournisseur a coupé : sa reprise le finira.
+        _extraction_left_running = (not _budget_refused and not _cut and bool(
             ((_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps") or {})
             .get("extraction", {}).get("still_running")))
         # L'empreinte de ce passage : un épinglage qui ne change rien ne relance pas un
@@ -5455,6 +6601,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             elif _unranked:
                 logger.info(f"Pipeline {scenario_id}: aucun article scoré : pas d'empreinte, "
                             f"l'épinglage relancera.")
+            elif _cut:
+                logger.info(f"Pipeline {scenario_id}: step {_cut} cut by the provider: no fingerprint, "
+                            f"the resume writes it.")
             elif pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
                                                _enrich_waits, _chosen_now is not False):
                 # L'empreinte de la fin doit être celle du début (`_sha_at_start`) : une
@@ -5477,7 +6626,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
                               budget_paused_at=_budget_refused, budget_paused_by=_held_by,
                               extraction_left_running=_extraction_left_running,
-                              done_sha=_done_sha, read_from=_read_from)
+                              done_sha=_done_sha, read_from=_read_from, resume_mark=_resume_mark)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans
@@ -5510,10 +6659,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # ce que la relance fera.
             from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
             _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
+            if _resume == "manual":
+                # Its extraction waits with it, as before the step recorded a request.
+                from .extraction import drop_pipeline_request  # lazy, like the extraction step
+                drop_pipeline_request(scenario_id)
             _budget_fields = {"waiting_budget": _resume, "waiting_for": _held_by}
             if _held_by == "brake":
                 # Le frein d'urgence : la reprise vient quand il est relâché, pas à minuit.
-                _message += (" Des étapes payantes ont été refusées : les appels OpenAI sont suspendus "
+                _message += (" Des étapes payantes ont été refusées : les appels LLM payants sont suspendus "
                              "depuis le panneau d'administration. " + (
                                  "Le pipeline reprendra de lui-même quand ils seront rétablis."
                                  if _resume == "auto" else "Relancez-le quand ils seront rétablis."))
@@ -5521,11 +6674,19 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                f"d'administration, en attente de sa levée ({_resume}).")
             else:
                 _message += (" Des étapes payantes ont été refusées par le plafond quotidien de dépense "
-                             "OpenAI : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
+                             "LLM : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
                                             if _resume == "auto" else
                                             "relancez-le après minuit, heure de Genève."))
                 logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "
                                f"de dépense, en attente du budget ({_resume}).")
+        if _cut:
+            _budget_fields.update(waiting_provider=True, resume_from=_cut)
+            _message += (f" Des étapes payantes ont été refusées par le fournisseur d'IA (crédit, quota ou "
+                         f"panne) : le pipeline reprendra de lui-même à l'étape « {_cut} » dès qu'il "
+                         f"répondra, sans repayer ce qui est fait.")
+            logger.warning(f"Pipeline {scenario_id}: step {_cut} cut by the provider "
+                           f"({_resume_mark.get('fruitless') if _resume_mark else 0} fruitless resume(s) "
+                           f"before): resumes by itself once it answers again.")
         # Ce que ce passage a lu, tant que son extraction tourne : la base n'en porte rien
         # avant la fin de l'extraction (#419), et un épinglage sans changement relançait un
         # pipeline complet à côté d'elle (cf. scenarios._pipeline_awaits_its_extraction).
@@ -5591,7 +6752,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         except Exception as _e_relaunch:                     # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: relance après changement de seuil: {_e_relaunch}")
 
+    except ScenarioDeleted:
+        _stop_pipeline_for_deleted_scenario(scenario_id)
+
     except Exception as e:
+        # Une étape qui échoue PARCE QUE la ligne a disparu (une lecture qui ne trouve plus
+        # le scénario) : c'est une suppression, pas une panne.
+        if scenario_deleted(scenario_id) or not scenario_row_exists(scenario_id):
+            _stop_pipeline_for_deleted_scenario(scenario_id)
+            return
         logger.error(f"Pipeline user_scenario {scenario_id} fatal: {e}", exc_info=True)
         # Persister l'échec en DB (symétrique du succès) : sinon la carte lit
         # pipeline_status='running' indéfiniment et le scénario est relancé comme
@@ -5601,51 +6770,3 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                           error=redact_keys(e)[:500])
     finally:
         _llm_usage.leave_ceiling_scope(_ceiling_scope_before)
-
-
-# ─── PIPELINE COMPLET AVEC BRIEF LLM ─────────────────────────────────────────
-
-@app.post("/scenarios/{scenario_id}/full-pipeline")
-def trigger_full_pipeline_with_brief(scenario_id: str, lang: str | None = Query(None),
-                                     _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """
-    Déclenche le pipeline complet incluant :
-    1. Reranking sémantique
-    2. Génération Evidence Brief LLM
-    3. Génération Variables & Modèle
-    Fonctionne pour GESICA et user_scenarios.
-
-    `lang` : langue de production, comme tous les autres déclencheurs. Sans elle, cet
-    endpoint régénérait en français (et, comme il force la régénération du brief,
-    REMPLAÇAIT un brief anglais existant par sa version française).
-    """
-    from .relevance import _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
-    from .evidence import _generate_evidence_brief_llm  # lazy: evidence is loaded after this module
-    from .variables import _generate_variables_from_pico  # lazy: variables is loaded after this module
-    import threading
-
-    if scenario_id.startswith("usr-"):
-        row = _get_user_scenario_or_404(scenario_id)
-        query = row["query"]
-    else:
-        meta = _get_db_gesica_scenario_or_404(scenario_id)
-        nl = meta.get("nl_queries") or []
-        query = nl[0] if nl else _gesica_title(meta)
-
-    _lang = _norm_lang(lang) or "fr"
-
-    def _run():
-        logger.info(f"Full pipeline with brief: {scenario_id} (lang={_lang})")
-        # 1. Reranking
-        _run_semantic_rerank_inline(scenario_id, query)
-        # 2. Evidence Brief LLM
-        _generate_evidence_brief_llm(scenario_id, force=True, lang=_lang)
-        # 3. Variables & Modèle - sautées pour une revue de littérature, comme dans
-        #    le pipeline complet : la même question, la même réponse.
-        from .scenario_store import CAP_MODEL, scenario_can  # lazy: ordre de chargement
-        if scenario_can(scenario_id, CAP_MODEL):
-            _generate_variables_from_pico(scenario_id, lang=_lang)
-        logger.info(f"Full pipeline with brief done: {scenario_id}")
-
-    threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started", "scenario_id": scenario_id, "steps": ["rerank", "evidence_brief", "variables"]}

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  appendCorpusPage,
   askScenarioRagStreamFiltered,
   clearApiKey,
+  errorText,
   exportArticleIds,
   exportConceptArticles,
   exportRelevantArticles,
@@ -10,11 +12,14 @@ import {
   fetchUnmappedLabelsUpTo,
   startEnrichmentBatch,
   fetchConceptGraph,
-  fetchGesicaScenarios,
+  fetchExtractionStatus,
   fetchScenarioCorpus,
   fetchScenarioDetail,
+  fetchScenarioOutputs,
   fetchSearchLimits,
   fetchThresholdCurve,
+  fetchUserScenarios,
+  getYearBounds,
   applyScenarioSubset,
   previewScenarioSubset,
   getApiKey,
@@ -26,7 +31,9 @@ import {
   safeFetch,
   setApiKey,
   startUserScenarioPipeline,
+  triggerLivingReview,
   extractEpidemicParameters,
+  type ScenarioCorpus,
 } from "./api";
 import { en } from "../i18n/locales/en";
 
@@ -96,6 +103,26 @@ describe("safeFetch", () => {
     const fetchMock = stubFetch(reply(404), reply(200));
     expect((await safeFetch("/api/x")).status).toBe(404);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // The API wrote its refusals in French whatever the toggle said: it now answers in the
+  // language each call names (api/messages.py).
+  it("names the interface's language on every call to the API, and to no other site", async () => {
+    const fetchMock = stubFetch(reply(200), reply(200), reply(200), reply(200));
+    localStorage.setItem("literev-lang", "fr");
+    await safeFetch("/api/user-scenarios");
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ "X-LiteRev-Lang": "fr" });
+    localStorage.setItem("literev-lang", "en");
+    await safeFetch("/api/user-scenarios", { headers: new Headers({ Accept: "text/csv" }) });
+    const sent = (fetchMock.mock.calls[1][1] as RequestInit).headers as Headers;
+    expect(sent.get("X-LiteRev-Lang")).toBe("en");
+    expect(sent.get("Accept")).toBe("text/csv");
+    // A call that names its own language keeps it; a third-party URL gets nothing added.
+    await safeFetch("/api/x", { headers: { "x-literev-lang": "fr" } });
+    expect((fetchMock.mock.calls[2][1] as RequestInit).headers).toEqual({ "x-literev-lang": "fr" });
+    await safeFetch("https://example.org/data.json");
+    expect((fetchMock.mock.calls[3][1] as RequestInit | undefined)?.headers).toBeUndefined();
+    localStorage.removeItem("literev-lang");
   });
 });
 
@@ -242,9 +269,13 @@ describe("calls that start server-side work carry the interface language", () =>
   });
 
   it("reads the server's caps and time budget for the search screen", async () => {
-    const fetchMock = stubFetch(reply(200, { per_source: 100000, ranked_per_source: 2000, budget_s: 2700 }),
+    const fetchMock = stubFetch(reply(200, { per_source: 100000, ranked_per_source: 2000, budget_s: 2700,
+                                             cross_encoder_enabled: false }),
                                 reply(200, { standard_per_source: 2000, exhaustive_per_source: 20000, ranked_per_source: 2000 }));
-    expect(await fetchSearchLimits()).toEqual({ per_source: 100000, ranked_per_source: 2000, budget_s: 2700 });
+    // The cross-encoder's switch comes with them: the search page shows nothing of a rerank
+    // while it is off (lib/crossEncoder.ts).
+    expect(await fetchSearchLimits()).toEqual({ per_source: 100000, ranked_per_source: 2000, budget_s: 2700,
+                                                cross_encoder_enabled: false });
     // An older server's answer: the screen keeps its defaults.
     expect(await fetchSearchLimits()).toBeNull();
     expect(String(fetchMock.mock.calls[0][0])).toBe("/api/search/limits");
@@ -257,6 +288,19 @@ describe("scenario endpoints", () => {
     await fetchScenarioCorpus("usr-abc", { limit: 200, abstractChars: 600, threshold: 0.42, fulltextOnly: true });
     expect(fetchMock.mock.calls[0][0])
       .toBe("/api/user-scenarios/usr-abc/corpus?limit=200&fulltext_only=true&threshold=0.42&abstract_chars=600");
+  });
+
+  it("asks for a slim later page only when told to, and never for the first page", async () => {
+    // A later page without the flag is answered whole: the server keeps the old answer for
+    // a screen loaded before it learned the slim one.
+    const fetchMock = stubFetch(reply(200, { articles: [] }), reply(200, { articles: [] }),
+                                reply(200, { articles: [] }));
+    await fetchScenarioCorpus("usr-abc", { limit: 100, offset: 100, pageOnly: true });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/corpus?limit=100&offset=100&page_only=true");
+    await fetchScenarioCorpus("usr-abc", { limit: 100, offset: 100 });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/usr-abc/corpus?limit=100&offset=100");
+    await fetchScenarioCorpus("usr-abc", { limit: 100, pageOnly: true });
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/user-scenarios/usr-abc/corpus?limit=100");
   });
 
   it("lists the records kept without an abstract on request", async () => {
@@ -277,36 +321,28 @@ describe("scenario endpoints", () => {
     expect(await out.blob.text()).toBe("TY  - JOUR");
   });
 
-  it("reads the concept map from the scenario's own base path", async () => {
+  it("reads the concept map of a scenario under its prefix", async () => {
     const fetchMock = stubFetch(reply(200, { kind: "concepts", nodes: [] }), reply(200, { kind: "concepts", nodes: [] }));
     await fetchConceptGraph("usr-abc");
     await fetchConceptGraph("influenza-surveillance", true);
     expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/concept-graph");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/gesica/scenarios/influenza-surveillance/concept-graph?refresh=true");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/concept-graph?refresh=true");
   });
 
-  it("routes built-in and user scenarios to their own base path, with the language", async () => {
+  it("routes every scenario to the same base path, whatever its id, with the language", async () => {
+    // The built-in scenarios had a /gesica prefix of their own; they were removed on
+    // 7 November 2026, and an id without `usr-` is a scenario like any other.
     localStorage.setItem("literev-lang", "en");
-    const fetchMock = stubFetch(reply(200, {}), reply(200, {}));
+    const fetchMock = stubFetch(reply(200, {}), reply(200, {}), reply(200, {}), reply(200, {}));
     await fetchScenarioDetail("usr-abc");
     await fetchScenarioDetail("influenza-surveillance");
+    await fetchExtractionStatus("influenza-surveillance");
+    await fetchScenarioOutputs("influenza-surveillance", "en");
     expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/detail?lang=en");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/gesica/scenarios/influenza-surveillance/detail?lang=en");
-  });
-
-  it("asks for the catalogue in the interface language and maps the rows", async () => {
-    localStorage.setItem("literev-lang", "fr");
-    const row = {
-      id: "s1", title: "Titre", label_short: "T", description: "d", cluster: "c", article_count: 3,
-      living_evidence_note: "note", recommended_actions: ["a"], relevant_articles: [],
-    };
-    const fetchMock = stubFetch(reply(200, [row]));
-    const out = await fetchGesicaScenarios();
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/gesica/scenarios?lang=fr");
-    expect(out).toEqual([{
-      id: "s1", title: "Titre", labelShort: "T", description: "d", cluster: "c", articleCount: 3,
-      livingEvidenceNote: "note", recommendedActions: ["a"], relevantArticles: [],
-    }]);
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/detail?lang=en");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/user-scenarios/influenza-surveillance/extraction/status");
+    expect(fetchMock.mock.calls[3][0]).toBe("/api/user-scenarios/influenza-surveillance/outputs?lang=en");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/gesica/"))).toBe(false);
   });
 
   it("sends the admin key with a mutation and turns a 401 into a readable error", async () => {
@@ -318,14 +354,17 @@ describe("scenario endpoints", () => {
     expect(url).toBe("/api/scenarios/usr-abc/settings");
     expect(init).toEqual({
       method: "PATCH",
-      headers: { "X-API-Key": "secret", "Content-Type": "application/json" },
+      headers: { "X-API-Key": "secret", "Content-Type": "application/json", "X-LiteRev-Lang": "en" },
       body: JSON.stringify({ similarity_threshold: 0.5 }),
     });
 
     clearApiKey();
     const denied = stubFetch(reply(401));
     await expect(patchScenarioSettings("usr-abc", { similarity_threshold: 0.5 })).rejects.toThrow(en.errors.unauthorized);
-    expect((denied.mock.calls[0][1] as RequestInit).headers).toEqual({ "Content-Type": "application/json" });
+    // Without a key the call still names the interface's language: the refusal comes back in it.
+    expect((denied.mock.calls[0][1] as RequestInit).headers).toEqual({
+      "Content-Type": "application/json", "X-LiteRev-Lang": "en",
+    });
   });
 
   it("asks for a threshold curve, with the target only when there is one", async () => {
@@ -344,7 +383,7 @@ describe("scenario endpoints", () => {
     expect(fetchMock.mock.calls[2][0]).toBe("/api/scenarios/usr-abc/threshold-curve");
   });
 
-  it("previews a narrowing without the write key and applies it with one", async () => {
+  it("previews a narrowing and applies it, both with the access key", async () => {
     const plan = {
       relevant: 5, keep: 3, exclude: 2, undecided: 1, by_dimension: {}, combine: "all",
       unassigned: "keep", reason: "scope: ...", meta: {}, exclude_sample: [1, 2],
@@ -355,15 +394,18 @@ describe("scenario endpoints", () => {
     await previewScenarioSubset("usr-abc", { clusters: [0, 1] });
     const [previewUrl, previewInit] = fetchMock.mock.calls[0];
     expect(previewUrl).toBe("/api/user-scenarios/usr-abc/subset/preview");
-    // A preview writes nothing, so it must not carry the admin key around.
-    expect((previewInit as RequestInit).headers).toEqual({ "Content-Type": "application/json" });
+    // A preview writes nothing, but every route needs a key since 31 October 2026 (one per
+    // user, its own scenarios only): it carries it like every call to the API.
+    expect((previewInit as RequestInit).headers).toEqual({
+      "Content-Type": "application/json", "X-API-Key": "secret", "X-LiteRev-Lang": "en",
+    });
     expect((previewInit as RequestInit).body).toBe(JSON.stringify({ clusters: [0, 1] }));
 
     await applyScenarioSubset("usr-abc", { clusters: [0], unassigned: "exclude" });
     const [applyUrl, applyInit] = fetchMock.mock.calls[1];
     expect(applyUrl).toBe("/api/user-scenarios/usr-abc/subset/apply");
     expect((applyInit as RequestInit).headers).toEqual({
-      "X-API-Key": "secret", "Content-Type": "application/json",
+      "X-API-Key": "secret", "Content-Type": "application/json", "X-LiteRev-Lang": "en",
     });
     clearApiKey();
   });
@@ -483,5 +525,216 @@ describe("the epidemiological extraction runs on the server and is followed", ()
       reply(200, { status: "error", error: "the model refused" }),
     );
     await expect(extractEpidemicParameters("usr-abc", { intervalMs: 1 })).rejects.toThrow("the model refused");
+  });
+});
+
+
+// ── The three calls behind every page open (WP-14) ───────────────────────────
+describe("the calls of a page open", () => {
+  it("reads the year slider's bounds from /corpus/year-bounds, not the seven lists of /filters-options", async () => {
+    const fetchMock = stubFetch(reply(200, { year_min: 1845, year_max: 2026 }), reply(200, { year_min: null, year_max: null }));
+    expect(await getYearBounds()).toEqual({
+      year: [{ value: 1845, label: "1845" }, { value: 2026, label: "2026" }],
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/corpus/year-bounds");
+    expect(await getYearBounds()).toEqual({ year: [] });           // an empty library
+  });
+
+  it("maps a light row of the scenario list into a card", async () => {
+    const row = {
+      id: "usr-abc", name: "Dengue vaccines", query: "dengue",
+      sub_queries: [{ kind: "boolean", text: "dengue", op: null }, { kind: "natural", text: "vaccine efficacy", op: null }],
+      combinator: "intersection", mode: "boolean", kind: "review", filters: {}, pinned: true,
+      article_count: 12, included_count: 2, excluded_count: 1, model: { has_model: false },
+      result_count: 30, folder_id: null, created_at: null, created_ip: null, is_user_scenario: true,
+      populate_status: "done", pipeline_status: "done", pipeline_interrupted: false,
+      pipeline_budget_paused_at: null, pipeline_budget_resume: null,
+    };
+    const fetchMock = stubFetch(reply(200, [row]));
+    const [card] = await fetchUserScenarios();
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios");
+    expect(card.title).toBe("Dengue vaccines");
+    expect(card.cluster).toBe("user");
+    expect(card.description).toBe("(dengue) AND (vaccine efficacy)");
+    expect(card.articleCount).toBe(12);
+    expect("recommendedActions" in card).toBe(false);            // read from their own route
+    expect(card.kind).toBe("review");
+    expect(card.is_user_scenario).toBe(true);
+  });
+
+  it("keeps the first page's counters and distributions when a later page is appended", () => {
+    const first = {
+      scenario_id: "usr-abc", total: 500, counts: { total: 500 }, filtered_total: null,
+      offset: 0, limit: 100, articles: [{ id: 1 }], rerank_running: true,
+      year_distribution: [{ year: 2024, count: 500 }], source_distribution: [{ source: "pubmed", count: 500 }],
+    } as unknown as ScenarioCorpus;
+    const later = {
+      scenario_id: "usr-abc", offset: 100, limit: 100, articles: [{ id: 2 }], rerank_running: false,
+      page_only: true,
+    } as unknown as ScenarioCorpus;
+    const both = appendCorpusPage(first, later);
+    expect(both.articles.map((a) => a.id)).toEqual([1, 2]);
+    expect(both.total).toBe(500);
+    expect(both.counts).toEqual({ total: 500 });
+    expect(both.year_distribution).toEqual([{ year: 2024, count: 500 }]);
+    expect(both.rerank_running).toBe(false);                      // what the later page says replaces
+    expect(both.offset).toBe(100);
+  });
+});
+
+describe("the model export says when its dataset was cut (audit A6-15)", () => {
+  it("reads the counts from the headers and keeps them only when the file is short", async () => {
+    const { datasetCut, datasetRowsOf } = await import("./api");
+    const cut = datasetRowsOf(new Headers({ "X-Dataset-Rows": "50000", "X-Dataset-Rows-Total": "120000" }));
+    expect(cut).toEqual({ rows: 50000, total: 120000 });
+    expect(datasetCut(cut)).toEqual(cut);
+    const whole = datasetRowsOf(new Headers({ "X-Dataset-Rows": "800", "X-Dataset-Rows-Total": "800" }));
+    expect(datasetCut(whole)).toBeNull();
+    expect(datasetRowsOf(new Headers())).toBeNull();
+    expect(datasetCut(null)).toBeNull();
+  });
+});
+
+describe("the cluster map says how it was drawn (audit A7-13)", () => {
+  it("names the reason a map is a PCA projection, and nothing for UMAP", async () => {
+    const { projectionNote } = await import("./api");
+    expect(projectionNote(undefined)).toBeNull();
+    expect(projectionNote({ method: "umap", umap: { status: "done" } })).toBeNull();
+    expect(projectionNote({ method: "pca", umap: { status: "timeout", timeout_s: 60 } }))
+      .toEqual({ key: "umapTimedOut", vars: { s: 60 } });
+    expect(projectionNote({ method: "pca", umap: { status: "skipped", max_docs: 8000 } }))
+      .toEqual({ key: "umapSkipped", vars: { max: 8000 } });
+    expect(projectionNote({ method: "pca", umap: { status: "unavailable" } })?.key).toBe("umapUnavailable");
+  });
+});
+
+// ─── Every call answers with a reason a person can read (WP-21) ─────────────────
+// Each function used to build its own error: a status in English ("Terrain geo failed with
+// status 502"), the raw body of the answer (a proxy's HTML page, word for word), or the
+// bare status where the API had said why. They all go through `fail(r)` now.
+
+/** What a proxy in front of the API answers when it refuses a request: its own HTML. */
+function proxyPage(status: number): Response {
+  const html = `<html><head><title>${status}</title></head><body><center><h1>${status}</h1></center><hr><center>nginx</center></body></html>`;
+  return {
+    ok: false, status,
+    headers: new Headers({ "Content-Type": "text/html" }),
+    json: async () => { throw new SyntaxError("Unexpected token '<'"); },
+    text: async () => html,
+  } as unknown as Response;
+}
+
+describe("fail(r)", () => {
+  it("says the API's own reason when it gave one", async () => {
+    const { fail, ApiError } = await import("./api");
+    const err = await fail(reply(404, { detail: "Article non trouvé dans ce scénario" }));
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.message).toBe("Article non trouvé dans ce scénario");
+    expect(err.status).toBe(404);
+  });
+
+  it("reads the first message of a validation error, and the message of a structured one", async () => {
+    const { fail } = await import("./api");
+    expect((await fail(reply(422, { detail: [{ loc: ["query", "status"], msg: "Field required" }] }))).message)
+      .toBe("Field required");
+    expect((await fail(reply(422, { detail: { message: "Aucune donnée assemblée", fetch_errors: [] } }))).message)
+      .toBe("Aucune donnée assemblée");
+  });
+
+  it("puts the status in words when the body is a proxy's HTML page, never the page", async () => {
+    localStorage.setItem("literev-lang", "en");
+    const { fail } = await import("./api");
+    const err = await fail(proxyPage(502));
+    expect(err.message).toBe(en.errors.serviceUnavailable);
+    expect(err.message).not.toMatch(/<|nginx/);
+    // A detail that is not a sentence is not shown either.
+    expect((await fail(reply(500, { detail: { trace: [1, 2] } }))).message).toBe(en.errors.serverError);
+  });
+
+  it("is what a failed call throws: a terrain read no longer answers in English whatever the language", async () => {
+    localStorage.setItem("literev-lang", "fr");
+    const { fetchTerrainGeo } = await import("./api");
+    stubFetch(proxyPage(404));
+    await expect(fetchTerrainGeo()).rejects.toThrow("Ressource introuvable.");
+  });
+});
+
+describe("the upload calls never show a proxy's HTML page (WP-21)", () => {
+  const file = new File(["title,year\nA,2020\n"], "papers.csv", { type: "text/csv" });
+  type Api = typeof import("./api");
+
+  it.each([
+    ["uploadScenarioPapers", (api: Api) => api.uploadScenarioPapers("usr-abc", [file], true)],
+    ["previewDecisions", (api: Api) => api.previewDecisions("usr-abc", file)],
+    ["importDecisions", (api: Api) => api.importDecisions("usr-abc", file)],
+    ["uploadModelData", (api: Api) => api.uploadModelData("usr-abc", file)],
+  ])("%s says the file was too large, in one sentence of its own", async (_name, call) => {
+    localStorage.setItem("literev-lang", "en");
+    const api = await import("./api");
+    stubFetch(proxyPage(413));
+    const err = await call(api).then(() => null, (e: Error) => e);
+    expect(err?.message).toBe(en.errors.fileTooLarge);
+  });
+
+  it("keeps the API's reason when the upload reached it", async () => {
+    const api = await import("./api");
+    stubFetch(reply(422, { detail: "No usable paper in papers.csv" }));
+    await expect(api.uploadScenarioPapers("usr-abc", [file], true)).rejects.toThrow("No usable paper in papers.csv");
+  });
+});
+
+describe("a read that hangs gives up and says so (WP-22)", () => {
+  it("gives every read a timeout of its own, and leaves writes, streams and files without one", async () => {
+    const { READ_TIMEOUT_MS } = await import("./api");
+    expect(READ_TIMEOUT_MS).toBe(120_000);
+    const fetchMock = stubFetch(reply(200), reply(200), reply(200), reply(200));
+    await safeFetch("/api/user-scenarios");
+    expect((fetchMock.mock.calls[0][1] as RequestInit | undefined)?.signal).toBeInstanceOf(AbortSignal);
+    await safeFetch("/api/user-scenarios/usr-abc", { method: "DELETE" });
+    expect((fetchMock.mock.calls[1][1] as RequestInit | undefined)?.signal).toBeUndefined();
+    const own = new AbortController();
+    await safeFetch("/api/ask/stream/filtered", { signal: own.signal });
+    expect((fetchMock.mock.calls[2][1] as RequestInit).signal).toBe(own.signal);
+    await safeFetch("/api/scenarios/usr-abc/relevant/export", undefined, { timeoutMs: 0 });
+    expect((fetchMock.mock.calls[3][1] as RequestInit | undefined)?.signal).toBeUndefined();
+  });
+
+  it("turns the timeout into a sentence in the interface language", async () => {
+    localStorage.setItem("literev-lang", "en");
+    const timedOut = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(timedOut));
+    await expect(safeFetch("/api/user-scenarios")).rejects.toThrow(en.errors.timeout);
+  });
+});
+
+describe("a caught error reads as a sentence (WP-29)", () => {
+  it("says the error's message, else the screen's own sentence, else that it is unknown", () => {
+    localStorage.setItem("literev-lang", "en");
+    expect(errorText(new Error("No usable paper"))).toBe("No usable paper");
+    expect(errorText("refused")).toBe("refused");
+    expect(errorText(new Error(""), "Could not save the threshold")).toBe("Could not save the threshold");
+    expect(errorText({ message: "not an Error" }, "Upload failed")).toBe("Upload failed");
+    expect(errorText(undefined)).toBe(en.common.unknownError);
+  });
+});
+
+describe("a dashboard card is what fetchUserScenarios answers (WP-29)", () => {
+  it("carries the flag the list sets and the folder a card is filed in", async () => {
+    stubFetch(reply(200, [{ id: "usr-abc", name: "n", query: "q", mode: "boolean", filters: {},
+                             result_count: 0, pinned: true, created_at: null, folder_id: "f-1",
+                             is_user_scenario: true }]));
+    const [u] = await fetchUserScenarios();
+    expect(u.is_user_scenario).toBe(true);
+    expect(u.cluster).toBe("user");
+    expect(u.folder_id).toBe("f-1");
+  });
+
+  it("starts the living review under its own name, without the /gesica prefix", async () => {
+    const fetchMock = stubFetch(reply(200, { status: "dry_run", message: "", scenarios: [] }));
+    await triggerLivingReview("usr-abc", true);
+    const url = String(fetchMock.mock.calls[0][0]);
+    expect(url.startsWith("/api/living-review/trigger?")).toBe(true);
+    expect(url).toContain("scenario_id=usr-abc");
+    expect(url).toContain("dry_run=true");
   });
 });

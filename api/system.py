@@ -1,4 +1,4 @@
-"""Health, LLM usage and filter options endpoints.
+"""Health and LLM usage endpoints.
 
 Extracted from main.py (LiteRev API); `main` re-exports everything for the scripts,
 tools and tests.
@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from fastapi import Depends, Header, Query
+from fastapi import Depends, Header, Query, Request
 from sqlalchemy import text
 
 import lexical_search as _lex
@@ -20,6 +20,9 @@ from .core import (
     RATE_LIMIT_GENERAL_PER_MIN,
     _process_stats,
     app,
+    caller_of,
+    caller_previews,
+    caller_role,
     engine,
     key_is_valid,
     logger,
@@ -78,7 +81,7 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
     """Santé du service - connexion À LA BASE *et* intégrité du schéma.
 
     `SELECT 1` seul mentait : sur une base incomplète, /health répondait « ok » pendant
-    que /user-scenarios, /gesica/scenarios et /corpus/fulltext-stats renvoyaient 500 (le
+    que /user-scenarios et /corpus/fulltext-stats renvoyaient 500 (le
     DDL de démarrage échoue ouvert par conception). On expose donc aussi l'état du
     schéma : `schema.ok` à false nomme les tables manquantes et le nombre d'instructions
     DDL écartées au démarrage.
@@ -179,6 +182,27 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
         # Visible dans la réponse, pas seulement dans les logs du serveur.
         out["schema"]["details"] = _SCHEMA_DDL_FAILURES[:10]
     return out
+
+
+@app.get("/access/me")
+def access_me(request: Request) -> dict[str, Any]:
+    """What the key in hand may do, for the interface to show only the actions it can take:
+    `role`, one of the three the gate knows (`caller_role`: `master` everything, `user` the
+    shared library and its own scenarios, `read_only` reads only), the same as `kind`
+    (`master` or `user`) with `read_only` (the public demo tour's key, refused every write by
+    the gate, `access_refusal`), and the user's name. Never the key, its hash nor an id. With
+    the gate off, the master key: the only one that opens anything then.
+
+    `previews`: the parts of the interface this key tries before everyone (`caller_previews`):
+    every one for the master key, those the admin panel switched on for a user key. The server
+    serves every key the same routes whatever they are.
+
+    `guest`: a key made by accepting an invitation (api/members.py), which works inside the
+    reviews it was invited to and starts none of its own. Its role in each review is on the
+    review's card (`my_role`)."""
+    caller = caller_of(request)
+    return {"role": caller_role(caller), "kind": caller.kind, "read_only": bool(caller.read_only),
+            "name": caller.name, "previews": list(caller_previews(caller)), "guest": bool(caller.guest)}
 
 
 @app.get("/llm-usage")
@@ -299,87 +323,3 @@ def llm_selftest(_: None = Depends(require_api_key)) -> dict[str, Any]:
         "repairs_learned": {m: p for m, p in learned.items() if p},
         "roles": roles,
     }
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Filter options
-# ─────────────────────────────────────────────────────────────────────────────
-@app.get("/filters-options")
-def get_filter_options() -> dict[str, list[dict[str, Any]]]:
-    fields = [
-        ("source", "source"),
-        ("source_type", "source_type"),
-        ("disease_or_condition", "disease_or_condition"),
-        ("scenario_type", "scenario_type"),
-        ("geographic_scope", "geographic_scope"),
-        ("evidence_category", "evidence_category"),
-        ("year", "year"),
-    ]
-    out: dict[str, list[dict[str, Any]]] = {}
-
-    # Normalisation des valeurs : fusionne les variantes avec tiret/underscore
-    def _normalize_key(val: str) -> str:
-        return val.lower().replace("-", "_").strip()
-
-    def _make_label(val: str) -> str:
-        return (
-            str(val)
-            .replace("_", " ")
-            .replace("-", " ")
-            .title()
-            .replace("Covid 19", "COVID-19")
-            .replace("Ems", "EMS")
-            .replace("Ai", "AI")
-            .replace("Uk", "UK")
-            .replace("Usa", "USA")
-        )
-
-    # Pays/régions qui sont des combinaisons (contiennent virgule, 'and', chiffres+Countries)
-    import re as _re
-    def _is_singleton_geo(val: str) -> bool:
-        v = str(val).strip()
-        if _re.search(r'\d+\s+(Countries|Cities|Regions)', v, _re.IGNORECASE):
-            return False
-        if ',' in v or ' and ' in v.lower() or ' & ' in v:
-            return False
-        return True
-
-    with engine.connect() as conn:
-        for key, col in fields:
-            extra_where = "AND year >= 1800 AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int" if key == "year" else ""
-            rows = conn.execute(
-                text(f"""
-                    SELECT DISTINCT {col} AS value
-                    FROM literature_document
-                    WHERE {col} IS NOT NULL {extra_where}
-                    ORDER BY {col}
-                """)
-            ).mappings().all()
-
-            seen_normalized: dict[str, dict[str, str]] = {}  # normalized_key -> {value, label}
-            for row in rows:
-                value = row["value"]
-                if value is None:
-                    continue
-
-                # Filtrer les scénarios usr-XXXX dans scenario_type
-                if key == "scenario_type" and str(value).startswith("usr-"):
-                    continue
-
-                # Pour geographic_scope : ne garder que les pays/régions singletons
-                if key == "geographic_scope" and not _is_singleton_geo(str(value)):
-                    continue
-
-                if key == "year":
-                    label = str(value)
-                    norm = str(value)
-                else:
-                    label = _make_label(str(value))
-                    norm = _normalize_key(str(value))
-
-                # Dédoublonnage par clé normalisée (ex: systematic-review == systematic_review)
-                if norm not in seen_normalized:
-                    seen_normalized[norm] = {"value": value, "label": label}
-
-            out[key] = list(seen_normalized.values())
-    return out

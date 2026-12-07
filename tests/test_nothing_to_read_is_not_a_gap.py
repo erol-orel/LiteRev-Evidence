@@ -20,16 +20,15 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.enrichment import (PICO_MAX_ATTEMPTS, PICO_MIN_ABSTRACT_CHARS,  # noqa: E402
+import main
+from api.enrichment import (PICO_MAX_ATTEMPTS, PICO_MIN_ABSTRACT_CHARS,
                             pico_extractable_sql)
-from api.extraction import extraction_possible_sql  # noqa: E402
-from api.knowledge_graph import (CONCEPTS_MAX_ATTEMPTS, CONCEPTS_MIN_ABSTRACT_CHARS,  # noqa: E402
+from api.extraction import extraction_possible_sql
+from api.knowledge_graph import (CONCEPTS_MAX_ATTEMPTS, CONCEPTS_MIN_ABSTRACT_CHARS,
                                  _concepts_annotatable, concepts_annotatable_sql)
-from api.scenario_store import ABSTRACT_MIN_CHARS  # noqa: E402
+from api.scenario_store import ABSTRACT_MIN_CHARS
 
 SID = "usr-nothing-to-read"
-KEY = {"X-API-Key": "test-write-key"}
 #: (id, résumé, essais, a un morceau de texte intégral, pico, attendu lisible par…)
 #: Un seul jeu de lignes, lu par le test pur ET par le test en base.
 ROWS = (
@@ -64,7 +63,8 @@ def test_the_rule_is_written_once_per_pass():
     pico, extra, conc = (pico_extractable_sql("d"), extraction_possible_sql("d"),
                          concepts_annotatable_sql("d"))
     assert f"> {PICO_MIN_ABSTRACT_CHARS}" in pico and f"< {PICO_MAX_ATTEMPTS}" in pico
-    assert "extraction_attempts" in extra and "document_chunk" in extra
+    # A stored full-text chunk, read on the flag the database keeps (Cost PR C).
+    assert "extraction_attempts" in extra and "d.has_fulltext_chunk" in extra
     assert (f"> {CONCEPTS_MIN_ABSTRACT_CHARS}" in conc
             and f"< {CONCEPTS_MAX_ATTEMPTS}" in conc)
     # Et le panneau les lit, plutôt que d'en garder une copie.
@@ -79,7 +79,7 @@ def test_the_rule_is_written_once_per_pass():
 _LATE_COLUMNS = ("pico_attempts", "pico_fulltext_attempted", "abstract_backfill_attempted")
 
 
-def test_a_column_the_panel_reads_is_created_at_startup(db_conn):
+def test_a_column_the_panel_reads_is_created_at_startup(scratch_schema):
     """Le panneau lit `pico_attempts` depuis que l'illisible n'est plus une lacune, et
     cette colonne naissait dans le fil du worker de fond : une requête qui la lit courait
     contre ce fil et, sur une base neuve, perdait. Le panneau ne tombe pas (il est à
@@ -87,41 +87,35 @@ def test_a_column_the_panel_reads_is_created_at_startup(db_conn):
     couverture en « inconnu », parce que l'agrégat entier échoue pour une colonne.
 
     On le reproduit en retirant les colonnes, puis on vérifie que le DDL de DÉMARRAGE les
-    rend. Elles sont remises dans tous les cas : la base du lot est partagée."""
+    rend. Sur une copie de la table des documents, dans un schéma propre au test : la table
+    partagée garde les siennes."""
     from sqlalchemy import text
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     sid = f"{SID}-ddl"
-    try:
-        with main.engine.begin() as c:
-            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": sid})
-            c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, kind)"
-                           " VALUES (:s, 'DDL', 'dengue', 'boolean', '{}', 'review')"),
-                      {"s": sid})
-            for col in _LATE_COLUMNS:
-                c.execute(text(f"ALTER TABLE literature_document DROP COLUMN IF EXISTS {col}"))
-        unknown = [o["key"] for o in (main.scenario_outputs(sid, lang="en")["outputs"])
-                   if o.get("state") == main.UNKNOWN]
-        assert "pico" in unknown and "extraction" in unknown, (
-            "la reproduction ne reproduit rien : le panneau répond déjà")
-        # Le DDL de DÉMARRAGE les rend, et le prédicat du panneau s'exécute ensuite contre
-        # la vraie table. On vérifie le prédicat lui-même et non l'absence totale de ligne
-        # « inconnu » : l'agrégat du panneau est UNE requête, qui lit aussi des colonnes
-        # créées par d'autres modules, et un fichier de tests qui recrée
-        # `literature_document` les emporte (cf. le commentaire de la fixture).
-        main._ensure_bibliographic_columns()
-        with main.engine.connect() as c:
-            present = {r[0] for r in c.execute(text(
-                "SELECT column_name FROM information_schema.columns WHERE table_name ="
-                " 'literature_document' AND column_name = ANY(:c)"), {"c": list(_LATE_COLUMNS)})}
-            assert present == set(_LATE_COLUMNS), f"le DDL de démarrage ne crée que {present}"
-            n = c.execute(text(f"SELECT COUNT(*) FILTER (WHERE "
-                               f"{pico_extractable_sql('d')}) FROM literature_document d")).scalar()
-        assert n is not None, "le prédicat du PICO ne s'exécute pas contre la table"
-    finally:
-        main._ensure_bibliographic_columns()                 # jamais laisser la base amputée
-        with main.engine.begin() as c:
-            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": sid})
+    scratch_schema("literature_document")
+    with main.engine.begin() as c:
+        c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, kind)"
+                       " VALUES (:s, 'DDL', 'dengue', 'boolean', '{}', 'review')"),
+                  {"s": sid})
+        for col in _LATE_COLUMNS:
+            c.execute(text(f"ALTER TABLE literature_document DROP COLUMN {col}"))
+    unknown = [o["key"] for o in (main.scenario_outputs(sid, lang="en")["outputs"])
+               if o.get("state") == main.UNKNOWN]
+    assert "pico" in unknown and "extraction" in unknown, (
+        "la reproduction ne reproduit rien : le panneau répond déjà")
+    # Le DDL de DÉMARRAGE les rend, et le prédicat du panneau s'exécute ensuite contre
+    # la vraie table. On vérifie le prédicat lui-même et non l'absence totale de ligne
+    # « inconnu » : l'agrégat du panneau est UNE requête, qui lit aussi des colonnes
+    # créées par d'autres modules.
+    main._ensure_bibliographic_columns()
+    with main.engine.connect() as c:
+        present = {r[0] for r in c.execute(text(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema()"
+            " AND table_name = 'literature_document' AND column_name = ANY(:c)"),
+            {"c": list(_LATE_COLUMNS)})}
+        assert present == set(_LATE_COLUMNS), f"le DDL de démarrage ne crée que {present}"
+        n = c.execute(text(f"SELECT COUNT(*) FILTER (WHERE "
+                           f"{pico_extractable_sql('d')}) FROM literature_document d")).scalar()
+    assert n is not None, "le prédicat du PICO ne s'exécute pas contre la table"
 
 
 @pytest.mark.parametrize("row", ROWS, ids=[str(r[0]) for r in ROWS])
@@ -134,52 +128,9 @@ def test_the_python_predicate_of_the_concepts_agrees_with_its_sql(row):
     assert verdict is ("concepts" in readable), f"ligne {_id}"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def corpus(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
+def corpus(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        # Autosuffisant : un autre fichier du lot recrée `literature_document` avec ses
-        # propres colonnes (tests/test_the_maps_draw_the_relevant_set.py la DROP), et le
-        # panneau lit TOUTES les lignes du contrat, pas seulement les trois d'ici. Une
-        # colonne manquante faisait échouer sa requête entière, et ses lignes revenaient
-        # sans `of` : la liste ci-dessous est donc celle que le PANNEAU lit, pas celle que
-        # ce test écrit.
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("source", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE"), ("pico_json", "JSONB"),
-                         ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),
-                         ("epi_params_json", "JSONB"), ("epi_params_at", "TIMESTAMP"),
-                         ("country", "TEXT"),
-                         ("pico_attempts", "INTEGER DEFAULT 0"),
-                         ("extraction_attempts", "INTEGER DEFAULT 0"),
-                         ("concepts_attempts", "INTEGER DEFAULT 0"),
-                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"),
-                         ("project_context", "TEXT DEFAULT 'literev'")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION"),
-                         ("screening_status", "TEXT"),
-                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         ids = [r[0] for r in ROWS]
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (ids,))
@@ -203,8 +154,8 @@ def corpus(db_conn):
                         " similarity_score, screening_status) VALUES (%s, %s, 0.9, %s)",
                         (SID, _id, "included" if no_abstract else None))
             if has_ft:
-                cur.execute("INSERT INTO document_chunk (document_id, content, chunk_type)"
-                            " VALUES (%s, 'the whole paper', 'fulltext_section')", (_id,))
+                cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type)"
+                            " VALUES (%s, 0, 'the whole paper', 'fulltext_section')", (_id,))
     yield db_conn
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
@@ -212,8 +163,6 @@ def corpus(db_conn):
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", ([r[0] for r in ROWS],))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _panel(key: str) -> dict:

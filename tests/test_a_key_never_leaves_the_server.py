@@ -22,24 +22,11 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import core  # noqa: E402
+import main
+from api import core
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
-KEY = {"X-API-Key": "test-write-key"}
 SECRET = "nCbIsecretVALUE0123456789"
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 # ── redact_keys: every metered key, in every form it travels ─────────────────
@@ -172,9 +159,7 @@ def test_the_redaction_is_installed_once_per_handler_and_again_at_startup():
 
 # ── /health: a public pulse, the detail behind the key ───────────────────────
 
-def test_the_anonymous_health_body_names_no_path_and_no_internals():
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_the_anonymous_health_body_names_no_path_and_no_internals(engine):
     body = _client().get("/health").json()
     assert body["status"] == "ok" and body["database"] == "ok"
     assert set(body["schema"]) >= {"ok", "missing_tables", "ddl_failures"}
@@ -192,13 +177,11 @@ def test_the_anonymous_health_body_names_no_path_and_no_internals():
     assert "ddl_failures" in full["lexical_search"]
 
 
-def test_the_deploy_smoke_test_still_reads_what_it_needs_anonymously():
+def test_the_deploy_smoke_test_still_reads_what_it_needs_anonymously(engine):
     """`scripts/check_health.py` runs on the server without a key: the public body has to
     satisfy it. A suite-bootstrapped database (CI: no pgvector, tables created by the
     fixtures as they go) may be degraded at this point: the verdict must then name that
     degradation from the public body alone, and nothing else."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     import os
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
@@ -212,9 +195,7 @@ def test_the_deploy_smoke_test_still_reads_what_it_needs_anonymously():
         assert "write key" in found[0]          # where the statements are, not the statements
 
 
-def test_a_degraded_schema_shows_its_statements_with_the_key_only():
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_a_degraded_schema_shows_its_statements_with_the_key_only(engine):
     saved = list(main._SCHEMA_DDL_FAILURES)
     try:
         # In place: the list object is shared with api.system. One failure, ours, whatever

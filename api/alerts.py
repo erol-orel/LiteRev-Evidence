@@ -5,18 +5,24 @@ tools and tests.
 """
 from __future__ import annotations
 
-import json as _json
+import base64 as _base64
+import hashlib as _hashlib
+import hmac as _hmac
+import html as _html_mod
 import os
 import re
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
-from .gesica import _get_scenario_name
-from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
+from .core import (InMemoryRateLimiter, _FailedAttempts, _msg, app, client_ip, engine, logger,
+                   public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql, TwoLanguageError,
+                   say)
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, relevance_order_sql,
+                             relevant_gate_tail_sql)
 
 # ─── ALERTES EMAIL ────────────────────────────────────────────────────────────
 
@@ -32,19 +38,10 @@ def _clean_email(v) -> str | None:
 
 
 def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: str = "weekly") -> None:
-    """Crée la table si besoin puis (ré)active l'abonnement email↔scénario (idempotent)."""
-    conn.execute(text("""
-        CREATE TABLE IF NOT EXISTS alert_subscriptions (
-            id SERIAL PRIMARY KEY,
-            email VARCHAR(255) NOT NULL,
-            scenario_id VARCHAR(100) NOT NULL,
-            frequency VARCHAR(20) DEFAULT 'weekly',
-            created_at TIMESTAMP DEFAULT NOW(),
-            last_notified_at TIMESTAMP DEFAULT NULL,
-            is_active BOOLEAN DEFAULT TRUE,
-            UNIQUE(email, scenario_id)
-        )
-    """))
+    """(Ré)active l'abonnement email↔scénario (idempotent). La table naît au démarrage
+    (schema_boot._ensure_alert_subscriptions_table) : elle n'était créée qu'ici, au premier
+    abonnement, et la liste des abonnements comme l'envoi des digests échouaient jusque-là
+    (audit A7-31)."""
     # `last_notified_at = NOW()` DÈS l'abonnement : le premier digest porte alors sur ce
     # qui est arrivé APRÈS l'inscription, ce que l'abonné attend. Laissé à NULL, « depuis
     # la dernière notification » n'avait pas de borne basse et le premier envoi comptait
@@ -73,69 +70,87 @@ class AlertSubscriptionIn(BaseModel):
     def _validate_email(cls, v: str) -> str:
         v = v.strip()
         if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v):
-            raise ValueError("Adresse email invalide")
+            raise TwoLanguageError("Invalid email address", "Adresse email invalide")
         return v
 
     @field_validator("frequency")
     @classmethod
     def _validate_frequency(cls, v: str) -> str:
         if v not in ("daily", "weekly", "immediate"):
-            raise ValueError("frequency doit être 'daily', 'weekly' ou 'immediate'")
+            raise TwoLanguageError("frequency must be 'daily', 'weekly' or 'immediate'",
+                                   "frequency doit être 'daily', 'weekly' ou 'immediate'")
         return v
 
 
 @app.post("/alerts/subscribe")
-def subscribe_alerts(payload: AlertSubscriptionIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
+                     _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Enregistre une alerte email pour un scénario.
 
     ATTENTION, ce que cet endpoint fait vraiment : il ENREGISTRE l'abonnement, il
-    n'envoie rien et ne programme rien. L'envoi est fait par `/alerts/run-digests`,
-    qu'il faut appeler depuis un cron (ou un timer systemd) : l'API n'a pas de
-    planificateur interne. Sans cron, ou sans `SMTP_HOST`, l'abonnement est bien
-    stocké mais aucun email ne partira jamais. La réponse porte donc `delivery`, qui
-    dit lequel des deux prérequis manque, plutôt que de promettre un envoi.
+    n'envoie rien. L'envoi est fait par le traitement de `/alerts/run-digests`, que le
+    worker de l'API lance chaque jour à ALERT_DIGESTS_SCHEDULE_AT (api/scheduled_jobs.py)
+    et qu'un cron peut encore appeler. Sans ce planning (worker éteint, heure « off »), ou
+    sans `SMTP_HOST`, l'abonnement est bien stocké mais aucun email ne partira jamais. La
+    réponse porte donc `delivery`, qui dit lequel des prérequis manque, plutôt que de
+    promettre un envoi.
     """
+    scenario_id = payload.scenario_id
+    # Une clé d'utilisateur : ses scénarios seulement (un autre n'existe pas pour elle, 404).
+    require_scenario_access(request, scenario_id)
     email = _clean_email(payload.email) or payload.email
     with engine.begin() as conn:
-        _ensure_alert_subscription(conn, email, payload.scenario_id, payload.frequency)
-        # S'abonner à SON scénario utilisateur = en devenir propriétaire (si aucun),
-        # pour que la living review le crawle (run_user_scenarios filtre sur owner_email).
-        owner_set = False
-        if payload.scenario_id.startswith("usr-"):
-            res = conn.execute(text(
-                "UPDATE user_scenarios SET owner_email = :e, updated_at = NOW() "
-                "WHERE id = :id AND (owner_email IS NULL OR owner_email = '')"
-            ), {"e": email, "id": payload.scenario_id})
-            owner_set = (res.rowcount or 0) > 0
+        _ensure_alert_subscription(conn, email, scenario_id, payload.frequency)
+        # S'abonner à SON scénario = en devenir propriétaire (si aucun), pour que la living
+        # review le crawle (run_user_scenarios filtre sur owner_email).
+        res = conn.execute(text(
+            "UPDATE user_scenarios SET owner_email = :e, updated_at = NOW() "
+            "WHERE id = :id AND (owner_email IS NULL OR owner_email = '')"
+        ), {"e": email, "id": scenario_id})
+        owner_set = (res.rowcount or 0) > 0
 
     smtp_ok = bool(os.getenv("SMTP_HOST", ""))
+    from .scheduled_jobs import JOB_ALERT_DIGESTS, job_schedule
+    schedule = job_schedule(JOB_ALERT_DIGESTS)
     return {
         "status": "subscribed",
         "email": email,
-        "scenario_id": payload.scenario_id,
+        "scenario_id": scenario_id,
         "frequency": payload.frequency,
         "owner_set": owner_set,
         # État RÉEL de la distribution, pas une promesse : l'abonnement est stocké dans
-        # tous les cas, mais l'email ne part que si SMTP est configuré ET si
-        # /alerts/run-digests est appelé par un cron (l'API ne planifie rien).
+        # tous les cas, mais l'email ne part que si SMTP est configuré ET si le traitement
+        # de /alerts/run-digests tourne chaque jour (le worker de l'API, ou un cron).
         "delivery": {
             "smtp_configured": smtp_ok,
             "requires_scheduled_runner": True,
             "runner_endpoint": "POST /alerts/run-digests",
+            "scheduled_by_api": schedule["enabled"],
+            "schedule": schedule,
         },
-        "message": (
-            f"Abonnement {payload.frequency} enregistré pour le scénario "
-            f"'{payload.scenario_id}'. L'envoi dépend de l'appel périodique de "
-            f"/alerts/run-digests"
-            + ("" if smtp_ok else " et de la configuration de SMTP_HOST, absente ici")
+        "message": say(
+            f"{payload.frequency} subscription saved for the scenario '{scenario_id}'. "
+            + (f"The digests go out every day at {schedule['at']} (Geneva time)"
+               if schedule["enabled"] else
+               "Sending depends on a periodic call of /alerts/run-digests")
+            + ("" if smtp_ok else ", if SMTP_HOST is configured, which it is not here")
+            + ".",
+            f"Abonnement {payload.frequency} enregistré pour le scénario '{scenario_id}'. "
+            + (f"Les digests partent chaque jour à {schedule['at']} (heure de Genève)"
+               if schedule["enabled"] else
+               "L'envoi dépend de l'appel périodique de /alerts/run-digests")
+            + ("" if smtp_ok else ", si SMTP_HOST est configuré, ce qui n'est pas le cas ici")
             + "."
         ),
     }
 
 
 @app.delete("/alerts/unsubscribe")
-def unsubscribe_alerts(email: str, scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Désabonnement des alertes email."""
+def unsubscribe_alerts(email: str, scenario_id: str, lang: str | None = None,
+                       _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Désabonnement des alertes email, avec une clé : l'onglet Alertes d'un scénario. Le
+    gate a vérifié que la clé voit `scenario_id` (une clé d'utilisateur : ses scénarios).
+    Sans clé, le lien signé du digest (`unsubscribe_by_token`, plus bas)."""
     # subscribe stocke l'email NORMALISÉ (_clean_email : trim + minuscule). Comparer
     # l'email brut échouait silencieusement (0 ligne) tout en renvoyant "unsubscribed"
     # → l'utilisateur continuait de recevoir les digests.
@@ -147,22 +162,33 @@ def unsubscribe_alerts(email: str, scenario_id: str, _: None = Depends(require_a
             WHERE email = :email AND scenario_id = :scenario_id
         """), {"email": email, "scenario_id": scenario_id})
         if res.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Abonnement non trouvé")
+            raise HTTPException(status_code=404, detail=_msg(lang, "Abonnement non trouvé",
+                                                             "No subscription found"))
     return {"status": "unsubscribed", "email": email, "scenario_id": scenario_id}
 
 
 @app.get("/alerts/subscriptions")
-def list_subscriptions(email: str) -> list[dict[str, Any]]:
-    """Liste les abonnements actifs pour un email."""
+def list_subscriptions(email: str, request: Request = None,
+                       _: None = Depends(require_api_key)) -> list[dict[str, Any]]:
+    """Les abonnements actifs d'une adresse, sur les scénarios que la clé voit.
+
+    Ce que la route laissait voir : elle n'avait aucune clé à elle et s'en remettait au
+    contrôle d'accès, donc sans lui (ACCESS_GATE=0) n'importe qui lisait à quels scénarios
+    une adresse est abonnée. Elle demande la clé, et ne rend que les abonnements des
+    scénarios que cette clé voit (`visible_scenarios_sql`) : la clé maître tous, une clé
+    d'utilisateur ceux de ses scénarios, jamais les abonnés d'un autre. Le contrôle d'accès
+    la refuse d'ailleurs à une clé d'utilisateur (403, une route de tout le serveur) ; la
+    règle tient ici aussi pour le jour où cela changerait."""
     email = _clean_email(email)   # même normalisation qu'à l'abonnement (sinon 0 résultat)
+    cond, vparams = visible_scenarios_sql(request, scenario_id="scenario_id")
     try:
         with engine.connect() as conn:
-            rows = conn.execute(text("""
+            rows = conn.execute(text(f"""
                 SELECT scenario_id, frequency, created_at, last_notified_at, is_active
                 FROM alert_subscriptions
-                WHERE email = :email AND is_active = TRUE
+                WHERE email = :email AND is_active = TRUE AND {cond}
                 ORDER BY created_at DESC
-            """), {"email": email}).mappings().all()
+            """), {"email": email, **vparams}).mappings().all()
         return [dict(r) for r in rows]
     except Exception:
         return []
@@ -174,19 +200,20 @@ def list_subscriptions(email: str) -> list[dict[str, Any]]:
 # lie ensuite au scénario, n'était donc jamais signalé, alors que c'est l'arrivée la plus
 # courante sur une bibliothèque de près d'un demi-million de documents. La date qui compte
 # est celle du LIEN (`article_scenarios.assigned_at`, désormais posée par défaut à
-# l'insertion) ; à défaut, pour un lien antérieur à ce défaut et pour l'appartenance par
-# `scenario_type`, celle de la création du document, comme avant. Un article présent par
-# les deux voies est arrivé à la PREMIÈRE : un lien posé après coup ne le refait pas neuf.
+# l'insertion) ; à défaut, pour un lien antérieur à ce défaut, celle de la création du
+# document, comme avant.
+#
+# Le corpus d'un scénario est l'ensemble de ses liens, et rien d'autre (la migration 1,
+# docs/archive/scenario-type-migration.md). Le digest lisait encore une seconde voie, la
+# colonne héritée `literature_document.scenario_type` posée à l'ingestion : il annonçait
+# donc comme nouveaux des articles que le corpus, les compteurs et le seuil ignorent, et il
+# était le dernier lecteur de cette colonne (audit A10-36). Il lit les liens seuls.
 _ARRIVALS_CTE = """
     WITH arrivals AS (
         SELECT a.document_id AS id, COALESCE(a.assigned_at, d.created_at) AS arrived_at
           FROM article_scenarios a
           JOIN literature_document d ON d.id = a.document_id
          WHERE a.scenario_id = :sid
-        UNION ALL
-        SELECT d.id, d.created_at
-          FROM literature_document d
-         WHERE d.scenario_type = :sid
     ), first_arrival AS (
         SELECT id, MIN(arrived_at) AS arrived_at FROM arrivals GROUP BY id
     )
@@ -195,10 +222,9 @@ _IS_NEW = "(CAST(:since AS timestamp) IS NULL OR f.arrived_at > CAST(:since AS t
 
 
 def _new_articles_for_scenario(conn, scenario_id: str, since, limit: int = 25) -> list[dict]:
-    """Articles ARRIVÉS dans le corpus d'un scénario après `since` (cf. _ARRIVALS_CTE).
-    Couvre les deux modèles d'appartenance : préréglé (literature_document.scenario_type)
-    ET lien (article_scenarios). since=None (1re notification) → les plus récents
-    (bornés)."""
+    """Articles ARRIVÉS dans le corpus d'un scénario après `since` (cf. _ARRIVALS_CTE) :
+    ses liens `article_scenarios`, la seule appartenance que l'application lit.
+    since=None (1re notification) → les plus récents (bornés)."""
     rows = conn.execute(text(f"""
         {_ARRIVALS_CTE}
         SELECT d.id, d.title, d.year, d.doi, d.url, d.created_at, f.arrived_at
@@ -214,15 +240,16 @@ def _new_articles_for_scenario(conn, scenario_id: str, since, limit: int = 25) -
 def _count_new_linked_articles(conn, scenario_id: str, since) -> int:
     """Combien de ces articles nouveaux sont LIÉS au scénario.
 
-    Deux populations se mélangeaient dans la même phrase. Le total annoncé compte les
+    Deux populations se mélangeaient dans la même phrase. Le total annoncé comptait les
     articles rattachés PAR L'UNE OU L'AUTRE voie : un lien `article_scenarios`, ou un
     `scenario_type` posé à l'ingestion. Le compte des pertinents, lui, JOINT
-    `article_scenarios` : il ne peut voir que les premiers. Les articles qu'un ancien
+    `article_scenarios` : il ne pouvait voir que les premiers. Les articles qu'un ancien
     passage de la living review a rangés par `scenario_type`, sans lien, comptaient
     dans le total et jamais dans les pertinents : l'email annonçait « 0 of 12 clear the
     relevance threshold » pour exactement les articles qu'une veille apporte.
-    On compte donc la population qui PEUT être scorée, et la phrase le dit. Même arrivée
-    que le total (_ARRIVALS_CTE), pour que l'une reste une partie de l'autre."""
+    Le total ne lit plus que les liens (_ARRIVALS_CTE) : les deux comptes portent sur la
+    même population, et celui-ci le vérifie encore, pour que l'un reste une partie de
+    l'autre si une seconde voie revenait."""
     return int(conn.execute(text(f"""
         {_ARRIVALS_CTE}
         SELECT COUNT(*)
@@ -289,36 +316,9 @@ def _new_relevant_rows(conn, scenario_id: str, since, threshold: float) -> list[
         WHERE d.is_duplicate IS NOT TRUE
           AND {_IS_NEW}
           {_relevant_gate()}
-        ORDER BY COALESCE(a.rerank_score, a.similarity_score, 0) DESC NULLS LAST, d.id
+        -- L'ordre de pertinence de l'application, et non un quatrième écrit ici (A5-15).
+        ORDER BY {relevance_order_sql('d', 'a', ':thr')}
     """), {"sid": scenario_id, "since": since, "thr": float(threshold)}).mappings().all()]
-
-
-def _known_concept_labels(scenario_id: str) -> set[str] | None:
-    """Les concepts DÉJÀ sur la carte en cache, en minuscules. None si aucune carte :
-    sans référence, « nouveau concept » ne veut rien dire et le signal se tait."""
-    try:
-        with engine.connect() as conn:
-            row = conn.execute(text(
-                "SELECT concept_graph_json FROM scenario_settings WHERE scenario_id = :sid"
-            ), {"sid": scenario_id}).mappings().first()
-    except Exception as _e:                                   # noqa: BLE001
-        logger.warning(f"alert signals, concept map {scenario_id}: {_e}")
-        return None
-    payload = (row or {}).get("concept_graph_json")
-    if isinstance(payload, str):
-        try:
-            payload = _json.loads(payload)
-        except Exception:
-            payload = None
-    if not isinstance(payload, dict) or not payload.get("nodes"):
-        return None
-    out: set[str] = set()
-    for n in payload["nodes"]:
-        lab = (n.get("label") or {}) if isinstance(n, dict) else {}
-        for v in (lab.get("en"), lab.get("fr")):
-            if v:
-                out.add(str(v).strip().lower())
-    return out or None
 
 
 def change_signals(scenario_id: str, since, threshold: float) -> dict[str, Any]:
@@ -359,29 +359,22 @@ def change_signals(scenario_id: str, since, threshold: float) -> dict[str, Any]:
     except Exception as _e:                                   # noqa: BLE001
         logger.warning(f"alert signals, parameters {scenario_id}: {_e}")
 
-    # 2. Concepts absents de la carte en cache.
+    # 2. A gap the new papers fill: a pair of the gap map's default axes that was a gap by
+    #    the one rule of the application (concept_gaps.is_gap) among the relevant papers
+    #    before them, and that a new one now studies. It replaced "concepts absent from the
+    #    concept map", which compared the new papers with the sixty concepts the map drew,
+    #    so nearly every new paper carried one and the signal fired on nearly every run
+    #    (audit of 5 November 2026, defect 10).
     try:
-        known = _known_concept_labels(scenario_id)
-        if known is not None:
-            fresh: dict[str, int] = {}
-            for r in rows:
-                cj = r.get("concepts_json")
-                if isinstance(cj, str):
-                    try:
-                        cj = _json.loads(cj)
-                    except Exception:
-                        cj = None
-                for c in ((cj or {}).get("concepts") or []) if isinstance(cj, dict) else []:
-                    lab = str((c or {}).get("en") or "").strip()
-                    if lab and lab.lower() not in known:
-                        fresh[lab] = fresh.get(lab, 0) + 1
-            if fresh:
-                _top = ", ".join(k for k, _ in sorted(fresh.items(), key=lambda kv: -kv[1])[:4])
-                out["signals"].append({
-                    "code": "new_concepts", "n": len(fresh), "tab": "concepts", "detail": _top,
-                })
+        from .concept_gaps import gaps_filled            # lazy: concept_gaps charge après alerts
+        filled = gaps_filled(scenario_id, [int(r["id"]) for r in rows], threshold)
+        if filled["papers"]:
+            _top = ", ".join(f"{p['row']} × {p['col']}" for p in filled["pairs"][:3])
+            out["signals"].append({
+                "code": "gaps_filled", "n": filled["papers"], "tab": "concepts", "detail": _top,
+            })
     except Exception as _e:                                   # noqa: BLE001
-        logger.warning(f"alert signals, concepts {scenario_id}: {_e}")
+        logger.warning(f"alert signals, gaps {scenario_id}: {_e}")
 
     # 3. Devis qui relèvent le niveau de preuve.
     try:
@@ -401,26 +394,36 @@ def change_signals(scenario_id: str, since, threshold: float) -> dict[str, Any]:
     return out
 
 
+#: How much sooner than its full period a digest is due again. The digests run at the same
+#: hour every day (ALERT_DIGESTS_SCHEDULE_AT), and `last_notified_at` is the moment the last
+#: email went: the next day's run comes a few seconds short of one full day after it, and a
+#: daily digest compared with exactly one day was not due, so it went every OTHER day (and a
+#: weekly one every eighth day). Due after 20 hours for a daily digest, 6 days 20 hours for a
+#: weekly one: still never twice in a day.
+DIGEST_DUE_SLACK_HOURS = 4
+
+
 def _digest_is_due(frequency: str | None, last_notified, now) -> bool:
     """Un abonnement est-il dû ? immediate = toujours ; daily/weekly selon le délai
-    depuis la dernière notification ; jamais notifié = dû."""
+    depuis la dernière notification, moins DIGEST_DUE_SLACK_HOURS ; jamais notifié = dû."""
     from datetime import timedelta
     if last_notified is None:
         return True
     if (frequency or "weekly") == "immediate":
         return True
-    delta = now - last_notified
-    return delta >= (timedelta(days=1) if frequency == "daily" else timedelta(days=7))
+    period = timedelta(days=1) if frequency == "daily" else timedelta(days=7)
+    return now - last_notified >= period - timedelta(hours=DIGEST_DUE_SLACK_HOURS)
 
 
 def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
-                         base_url: str = "https://literev-scenario.com",
+                         base_url: str | None = None,
                          scenario_name: str | None = None,
                          first_digest: bool = False,
                          n_relevant: int | None = None,
                          n_linked: int | None = None,
                          signals: list[dict] | None = None,
-                         can_model: bool = True) -> tuple[str, str, str]:
+                         can_model: bool = True,
+                         unsubscribe_url: str | None = None) -> tuple[str, str, str]:
     """(subject, html, text) d'un digest - liste les VRAIS nouveaux articles. Pur/testable.
     Utilise le NOM lisible du scénario (pas l'ID) et un lien PROFOND vers sa page
     (?scenario=<id>, ouvert directement par le front).
@@ -434,9 +437,13 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
     seul ne dit pas si trois d'entre eux comptent ou aucun.
 
     `signals` : ce qui mérite une relecture (paramètres épidémiologiques rapportés,
-    concepts absents de la carte, devis qui relèvent le niveau de preuve). Formulés comme
+    lacunes que les nouveaux articles comblent, devis qui relèvent le niveau de preuve). Formulés comme
     des INVITATIONS À VÉRIFIER : l'email ne peut pas savoir si le modèle a changé, seule
-    une régénération le peut, et il le dit."""
+    une régénération le peut, et il le dit.
+
+    `unsubscribe_url` : le lien signé qui désabonne sans clé (`unsubscribe_url`, plus bas),
+    quand le serveur a son secret. Sans lui, le pied de l'email dit comment se désabonner
+    depuis l'application : un abonné n'avait aucun moyen de le faire depuis l'email."""
     import html as _html
     from urllib.parse import quote as _q
     label = (scenario_name or scenario_id).strip() or scenario_id
@@ -450,7 +457,7 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
         noun = f"{total_new} {_n}"
         subj = f"[LiteRev] {noun} - {label}"
         intro = ""
-    scen_url = f"{base_url}/?scenario={_q(scenario_id, safe='')}"
+    scen_url = f"{(base_url or public_base_url()).rstrip('/')}/?scenario={_q(scenario_id, safe='')}"
 
     def _row(a):
         title = _html.escape(str(a.get("title") or "Article"))
@@ -487,9 +494,11 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
             + _param_tail,
             "articles reporting an epidemiological parameter ({detail})"
             + _param_tail),
-        "new_concepts": (
-            "concept absent from the concept map ({detail})",
-            "concepts absent from the concept map ({detail})"),
+        "gaps_filled": (
+            "article that studies a pair the corpus had left as a gap ({detail})"
+            ": the evidence gap map is worth rereading",
+            "articles that study a pair the corpus had left as a gap ({detail})"
+            ": the evidence gap map is worth rereading"),
         "strong_designs": (
             "study design that raises the level of evidence ({detail})"
             ": the evidence brief is worth rereading",
@@ -545,8 +554,11 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
         + f'<ul>{"".join(_row(a) for a in shown)}</ul>{more}'
         + _button_html
         + '<hr><p style="font-size:11px;color:#6b7280">You are receiving this because you '
-          'subscribed to LiteRev alerts for this scenario.</p>'
-          '</body></html>'
+          'subscribed to LiteRev alerts for this scenario. '
+        + (f'<a href="{_html.escape(unsubscribe_url)}" style="color:#6b7280">'
+           'Unsubscribe from these alerts</a>.'
+           if unsubscribe_url else _html.escape(_UNSUBSCRIBE_IN_APP))
+        + '</p></body></html>'
     )
     text_body = (f"LiteRev - {noun} for the scenario \"{label}\":\n\n"
                  + (f"{intro}\n\n" if intro else "")
@@ -556,8 +568,21 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
                  + f"Open this scenario in LiteRev: {scen_url}\n\n"
                  + "\n".join(f"- {a.get('title', '')}" + (f" ({a['year']})" if a.get("year") else "") for a in shown)
                  + (f"\nand {total_new - len(shown)} more." if total_new > len(shown) else "")
-                 + f"\n\n{scen_url}\n")
+                 + f"\n\n{scen_url}\n"
+                 + "\n--\nYou are receiving this because you subscribed to LiteRev alerts for "
+                   "this scenario.\n"
+                 + (f"Unsubscribe from these alerts: {unsubscribe_url}\n" if unsubscribe_url
+                    else f"{_UNSUBSCRIBE_IN_APP}\n"))
     return subj, html_body, text_body
+
+
+#: What the footer of a digest says when the server has no unsubscribe secret: the way out
+#: that needs no link. The Alerts tab of a scenario unsubscribes an address (DELETE
+#: /alerts/unsubscribe, with the key), and a subscriber without a key asks whoever gave
+#: them access.
+_UNSUBSCRIBE_IN_APP = ("To stop these emails, open this scenario in LiteRev, tab Alerts, and "
+                       "unsubscribe your address there, or ask the person who gave you access "
+                       "to LiteRev.")
 
 
 def _smtp_mode_for(port, security: str | None) -> str:
@@ -576,14 +601,18 @@ def _smtp_mode_for(port, security: str | None) -> str:
 
 
 def _send_email_smtp(host: str, user: str, pw: str, to: str, subject: str, html_body: str, text_body: str,
-                     port=None, security: str | None = None) -> None:
+                     port=None, security: str | None = None,
+                     headers: dict[str, str] | None = None) -> None:
     """Envoi SMTP, port/mode configurables (env SMTP_PORT / SMTP_SECURITY ; défaut
-    465 SSL). Lève en cas d'échec (l'appelant journalise)."""
+    465 SSL). Lève en cas d'échec (l'appelant journalise). `headers` : des en-têtes de
+    plus (List-Unsubscribe d'un digest)."""
     import smtplib
     from email.mime.text import MIMEText
     from email.mime.multipart import MIMEMultipart
     msg = MIMEMultipart("alternative")
     msg["Subject"], msg["From"], msg["To"] = subject, user, to
+    for _k, _v in (headers or {}).items():
+        msg[_k] = _v
     msg.attach(MIMEText(text_body, "plain"))
     msg.attach(MIMEText(html_body, "html"))
     port = int(port or os.getenv("SMTP_PORT") or 465)
@@ -622,12 +651,23 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
             if scenario_id:
                 q += " AND scenario_id = :sid"
                 params["sid"] = scenario_id
+            # Dans l'ordre des lignes : sur deux abonnements d'une même adresse au même
+            # scénario (l'adresse écrite avec d'autres majuscules), c'est toujours le même
+            # qui part.
+            q += " ORDER BY id"
             subs = [dict(r) for r in conn.execute(text(q), params).mappings().all()]
     except Exception as e:
         return {"status": "error", "error": str(e), "processed": 0, "sent": 0}
 
     results, sent = [], 0
+    seen: set[tuple[str, str]] = set()
     for sub in subs:
+        _pair = (str(sub["email"] or "").strip().lower(), sub["scenario_id"])
+        if _pair in seen:
+            results.append({"email": sub["email"], "scenario_id": sub["scenario_id"],
+                            "skipped": "duplicate"})
+            continue
+        seen.add(_pair)
         if respect_frequency and not _digest_is_due(sub.get("frequency"), sub.get("last_notified_at"), now):
             results.append({"email": sub["email"], "scenario_id": sub["scenario_id"], "skipped": "not_due"})
             continue
@@ -697,13 +737,18 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
             _can_model = scenario_can(sub["scenario_id"], CAP_MODEL)
         except Exception:                                             # noqa: BLE001
             _can_model = True
+        # Le lien qui désabonne sans clé, signé pour CETTE ligne et CETTE adresse ; None
+        # sans secret, et le pied de l'email dit alors comment le faire depuis l'application.
+        _unsub = unsubscribe_url(sub["id"], sub["email"])
         subj, html_body, text_body = _render_alert_digest(
             sub["scenario_id"], arts, total_new, scenario_name=_scen_name,
             first_digest=_first, n_relevant=_sig.get("new_relevant"),
             n_linked=_n_linked,
-            signals=_sig.get("signals") or [], can_model=_can_model)
+            signals=_sig.get("signals") or [], can_model=_can_model,
+            unsubscribe_url=_unsub)
         try:
-            _send_email_smtp(smtp_host, smtp_user, smtp_pass, sub["email"], subj, html_body, text_body)
+            _send_email_smtp(smtp_host, smtp_user, smtp_pass, sub["email"], subj, html_body, text_body,
+                             headers=list_unsubscribe_headers(_unsub))
             with engine.begin() as conn:
                 conn.execute(text("UPDATE alert_subscriptions SET last_notified_at = NOW() WHERE id = :id"), {"id": sub["id"]})
             sent += 1
@@ -722,7 +767,10 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
             "dry_run": dry_run,
             # Au niveau de la réponse aussi : un aperçu qui ne dit pas si SMTP est
             # configuré ne permet pas de décider s'il est sûr d'activer le cron.
-            "smtp_configured": bool(smtp_host), "results": results}
+            "smtp_configured": bool(smtp_host),
+            # Et si l'email portera son lien de désabonnement (ALERT_UNSUBSCRIBE_SECRET).
+            "unsubscribe_link": _unsubscribe_secret() is not None,
+            "results": results}
 
 
 @app.post("/alerts/send-digest")
@@ -736,8 +784,341 @@ def send_alert_digest(scenario_id: str | None = None, dry_run: bool = True,
 
 
 @app.post("/alerts/run-digests")
-def run_due_alert_digests(dry_run: bool = False, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Traite tous les abonnements DUS selon leur fréquence (daily/weekly/immediate).
-    Appelable par cron après la living review (ex. `curl -XPOST .../alerts/run-digests`)
-    pour notifier les utilisateurs des nouveaux articles de LEURS scénarios."""
-    return _process_alert_digests(None, dry_run=dry_run, respect_frequency=True)
+def run_due_alert_digests(dry_run: bool = False, force: bool = False,
+                          _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Traite tous les abonnements DUS selon leur fréquence (daily/weekly/immediate), pour
+    notifier les utilisateurs des nouveaux articles de LEURS scénarios.
+
+    Le worker de l'API le fait chaque jour à ALERT_DIGESTS_SCHEDULE_AT (07:10 à Genève,
+    api/scheduled_jobs.py). L'ancien cron (`/etc/cron.d/literev-alerts`) appelle encore cette
+    route tant qu'il n'est pas retiré : un appel qui n'est pas un essai à blanc prend le
+    verrou du jour (`scheduled_job_run`), si bien que les digests ne partent qu'une fois par
+    jour, quel que soit le premier des deux. `force=true` les relance quand même, inscrit
+    comme une exécution à la main ; `dry_run=true` n'écrit rien."""
+    if dry_run:
+        return _process_alert_digests(None, dry_run=True, respect_frequency=True)
+    from .scheduled_jobs import JOB_ALERT_DIGESTS, SERVER_WIDE, digest_outcome, run_recorded
+    status, result = run_recorded(
+        JOB_ALERT_DIGESTS, SERVER_WIDE,
+        lambda: _process_alert_digests(None, dry_run=False, respect_frequency=True),
+        triggered_by="manual" if force else "cron", outcome=digest_outcome)
+    if status == "skipped":
+        return {"status": "already_ran_today", "subscriptions": None, "processed": 0, "sent": 0,
+                "dry_run": False, "results": [],
+                "message": "The digests already went out today (the API's schedule or this route); "
+                           "force=true sends the due ones again."}
+    if status == "unlocked":
+        # The record cannot be read: the digests go as before, unrecorded (each subscription's
+        # `last_notified_at` still keeps a digest from carrying the same articles twice).
+        return _process_alert_digests(None, dry_run=False, respect_frequency=True)
+    if status == "failed":
+        return {"status": "error", "error": str(result), "processed": 0, "sent": 0}
+    return result
+
+
+# ─── The unsubscribe link of a digest, which needs no key (WP-33) ────────────────────
+# A subscriber had no way out of the digests from the email: every route needs a key since
+# 31 October 2026, and the keyed DELETE takes an address and a scenario a subscriber does not
+# type. Each digest now carries a link signed for its subscription: an HMAC-SHA256, under a
+# server secret, over (the subscription's id, its address). The link names the id alone; the
+# address stays in the database, and the signature binds the two. It works without a key
+# (core.OPEN_ROUTES), and it is the only thing that route accepts.
+#
+# The link leads to a page that asks, and the button on it unsubscribes (a POST to the same
+# address). A GET that unsubscribed at once would be clicked by the link scanners of mail
+# services (Microsoft's Safe Links among them) before the subscriber ever opened the email,
+# and the subscription would vanish unseen. Mail clients that offer their own button use the
+# List-Unsubscribe headers (RFC 2369, RFC 8058: a POST to the same address).
+
+#: The secret is ALERT_UNSUBSCRIBE_SECRET, at least UNSUBSCRIBE_SECRET_MIN_CHARS long
+#: (`openssl rand -hex 32`, docs/ops-runbook.md, section 10). Unset or shorter, a digest
+#: carries no link and says how to unsubscribe from the app, and the route answers 404.
+#: Changing it voids every link already sent: they answer 400, and the app's way remains.
+UNSUBSCRIBE_SECRET_MIN_CHARS = 32
+#: An id, a dot, and the 43 characters of an unpadded base64url SHA-256.
+_TOKEN_RE = re.compile(r"^([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{43})$")
+#: The same for an email of a forecast's alert levels (api/forecast_sharing.py): an `f`, then
+#: the id of its `forecast_subscriptions` row, signed in a domain of its own.
+_FORECAST_TOKEN_RE = re.compile(r"^f([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{43})$")
+#: `alert_subscriptions.id` is a SERIAL: a larger number names no row and would not bind.
+_MAX_SUBSCRIPTION_ID = 2**31 - 1
+#: Per client address: the route's own ceiling, and the refused tokens after which every
+#: attempt is refused for a while (the admin key's rule, `core._FailedAttempts`).
+_unsubscribe_limiter = InMemoryRateLimiter(requests_limit=30, window_seconds=60)
+unsubscribe_failures = _FailedAttempts(20, 600)
+
+
+def _unsubscribe_secret() -> bytes | None:
+    """The secret, read at each call (never kept, never logged), or None when unset or too short."""
+    value = (os.getenv("ALERT_UNSUBSCRIBE_SECRET") or "").strip()
+    return value.encode("utf-8") if len(value) >= UNSUBSCRIBE_SECRET_MIN_CHARS else None
+
+
+def _token_signature(secret: bytes, sub_id: int, email: str, domain: str = "alert") -> str:
+    message = f"literev-{domain}-unsubscribe:v1:{int(sub_id)}:{email}".encode("utf-8")
+    mac = _hmac.new(secret, message, _hashlib.sha256).digest()
+    return _base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
+
+
+def unsubscribe_token(sub_id, email) -> str | None:
+    """The token of one subscription, over its id and its address as stored; None without
+    the secret."""
+    secret = _unsubscribe_secret()
+    if secret is None or sub_id is None or not email:
+        return None
+    return f"{int(sub_id)}.{_token_signature(secret, int(sub_id), str(email))}"
+
+
+def forecast_unsubscribe_token(sub_id, email) -> str | None:
+    """The token of one forecast subscription (`forecast_subscriptions`); None without the secret."""
+    secret = _unsubscribe_secret()
+    if secret is None or sub_id is None or not email:
+        return None
+    return f"f{int(sub_id)}.{_token_signature(secret, int(sub_id), str(email), 'forecast')}"
+
+
+def forecast_unsubscribe_url(sub_id, email, base_url: str) -> str | None:
+    token = forecast_unsubscribe_token(sub_id, email)
+    return f"{base_url}/api/alerts/unsubscribe?token={token}" if token else None
+
+
+def unsubscribe_url(sub_id, email, base_url: str = "https://literev-scenario.com") -> str | None:
+    """The link a digest carries: the site's /api/, which nginx relays to the API."""
+    token = unsubscribe_token(sub_id, email)
+    return f"{base_url}/api/alerts/unsubscribe?token={token}" if token else None
+
+
+def list_unsubscribe_headers(url: str | None) -> dict[str, str]:
+    """The headers that let a mail client offer its own unsubscribe button (RFC 2369), which
+    sends one POST to the link (RFC 8058); none without a link."""
+    if not url:
+        return {}
+    return {"List-Unsubscribe": f"<{url}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"}
+
+
+def subscription_for_token(token) -> dict | None:
+    """The subscription a token names, or None for anything that does not verify: no
+    secret, a malformed token, an unknown id, a signature that does not match. An unknown id
+    is checked against an empty address all the same, so that it takes the path of a wrong
+    signature; the caller answers every None the same way."""
+    secret = _unsubscribe_secret()
+    if secret is not None and isinstance(token, str) and token.startswith("f"):
+        return _forecast_subscription_for_token(secret, token)
+    m = _TOKEN_RE.match(token) if (secret is not None and isinstance(token, str)) else None
+    if m is None or int(m.group(1)) > _MAX_SUBSCRIPTION_ID:
+        return None
+    sub_id = int(m.group(1))
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT id, email, scenario_id, is_active FROM alert_subscriptions WHERE id = :id"
+        ), {"id": sub_id}).mappings().first()
+    expected = _token_signature(secret, sub_id, str(row["email"]) if row else "")
+    if not _hmac.compare_digest(expected.encode("ascii"), m.group(2).encode("ascii")) or row is None:
+        return None
+    return dict(row)
+
+
+def _forecast_subscription_for_token(secret: bytes, token: str) -> dict | None:
+    """A forecast's subscription, as `subscription_for_token` reads a review's: `kind`
+    forecast, and the forecast's name for the page."""
+    m = _FORECAST_TOKEN_RE.match(token)
+    if m is None or int(m.group(1)) > _MAX_SUBSCRIPTION_ID:
+        return None
+    sub_id = int(m.group(1))
+    with engine.connect() as conn:
+        row = conn.execute(text("""
+            SELECT s.id, s.email, s.forecast_id, s.is_active, f.name AS forecast_name
+              FROM forecast_subscriptions s LEFT JOIN forecasts f ON f.id = s.forecast_id WHERE s.id = :id
+        """), {"id": sub_id}).mappings().first()
+    expected = _token_signature(secret, sub_id, str(row["email"]) if row else "", "forecast")
+    if not _hmac.compare_digest(expected.encode("ascii"), m.group(2).encode("ascii")) or row is None:
+        return None
+    return {**dict(row), "kind": "forecast"}
+
+
+def _unsubscribe_lang(request: Request, lang: str | None) -> str:
+    """The subscriber's language: `?lang=` when it names one, else the first of French or
+    English their browser prefers (Accept-Language), else English, the digest's language."""
+    if isinstance(lang, str) and lang.strip().lower()[:2] in ("fr", "en"):
+        return lang.strip().lower()[:2]
+    best, best_q = "en", -1.0
+    for part in (request.headers.get("accept-language") or "").split(",")[:20]:
+        tag, _, params = part.strip().partition(";")
+        q = 1.0
+        if params.strip().startswith("q="):
+            try:
+                q = float(params.strip()[2:])
+            except ValueError:
+                q = 0.0
+        primary = tag.strip().lower().split("-")[0]
+        if primary in ("fr", "en") and q > best_q:
+            best, best_q = primary, q
+    return best
+
+
+def _mask_email(email) -> str:
+    """The address as the page shows it: a forwarded link does not spell it out."""
+    local, _, domain = str(email or "").partition("@")
+    return f"{local[:1]}***@{domain}" if domain else "***"
+
+
+_UNSUBSCRIBE_TEXT = {
+    "fr": {
+        "title": "Alertes LiteRev",
+        "confirm": ("Se désabonner de ces alertes ?",
+                    "L'adresse {email} ne recevra plus les alertes du scénario « {scenario} »."),
+        "button": "Me désabonner",
+        "unsubscribed": ("Désabonnement enregistré",
+                         "L'adresse {email} ne reçoit plus les alertes du scénario « {scenario} ». "
+                         "Pour vous réabonner, ouvrez ce scénario dans LiteRev, onglet Alertes."),
+        "invalid": ("Lien non valable",
+                    "Ce lien de désabonnement n'est pas valable. Pour vous désabonner, ouvrez le "
+                    "scénario dans LiteRev, onglet Alertes, ou demandez-le à la personne qui vous "
+                    "a donné accès à LiteRev."),
+        "confirm_forecast": ("Se désabonner de ces emails ?",
+                             "L'adresse {email} ne recevra plus d'email quand un niveau d'alerte de la "
+                             "prévision « {scenario} » change."),
+        "unsubscribed_forecast": ("Désabonnement enregistré",
+                                  "L'adresse {email} ne reçoit plus d'email quand un niveau d'alerte de la "
+                                  "prévision « {scenario} » change. Pour vous réabonner, ouvrez cette "
+                                  "prévision dans LiteRev, onglet Partage."),
+        "busy": ("Trop de tentatives",
+                 "Trop de tentatives depuis cette adresse : réessayez dans quelques minutes."),
+        "error": ("Désabonnement impossible pour l'instant",
+                  "Le désabonnement n'a pas pu être enregistré : réessayez dans quelques minutes."),
+    },
+    "en": {
+        "title": "LiteRev alerts",
+        "confirm": ("Unsubscribe from these alerts?",
+                    "The address {email} will no longer receive the alerts of the scenario "
+                    "\"{scenario}\"."),
+        "button": "Unsubscribe",
+        "unsubscribed": ("You are unsubscribed",
+                         "The address {email} no longer receives the alerts of the scenario "
+                         "\"{scenario}\". To subscribe again, open this scenario in LiteRev, tab Alerts."),
+        "invalid": ("This link is not valid",
+                    "This unsubscribe link is not valid. To unsubscribe, open the scenario in "
+                    "LiteRev, tab Alerts, or ask the person who gave you access to LiteRev."),
+        "confirm_forecast": ("Unsubscribe from these emails?",
+                             "The address {email} will no longer receive an email when an alert level "
+                             "of the forecast \"{scenario}\" changes."),
+        "unsubscribed_forecast": ("You are unsubscribed",
+                                  "The address {email} no longer receives an email when an alert level of "
+                                  "the forecast \"{scenario}\" changes. To subscribe again, open this "
+                                  "forecast in LiteRev, tab Sharing."),
+        "busy": ("Too many attempts",
+                 "Too many attempts from this address: try again in a few minutes."),
+        "error": ("Unsubscribing is not possible right now",
+                  "The unsubscription could not be saved: try again in a few minutes."),
+    },
+}
+
+#: The page asks nothing of another site: no script, no image, its own style, a form that
+#: posts back to itself; never cached, never indexed, and its address (which carries the
+#: token) never sent along as a referrer.
+_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex",
+    "Content-Security-Policy": ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                                "base-uri 'none'; frame-ancestors 'none'"),
+}
+
+
+def _unsubscribe_answer(request: Request, lang: str, state: str, *, status: int = 200,
+                        email: str | None = None, scenario: str | None = None,
+                        headers: dict[str, str] | None = None, forecast: bool = False):
+    """A small page for a browser, JSON for anything else, in `lang`; `forecast` for the
+    emails of a forecast's alert levels."""
+    texts = _UNSUBSCRIBE_TEXT[lang]
+    heading, para = texts.get(f"{state}_forecast" if forecast else state) or texts[state]
+    para = para.format(email=email or "", scenario=scenario or "")
+    all_headers = {**_PAGE_HEADERS, **(headers or {})}
+    if "text/html" not in (request.headers.get("accept") or "").lower():
+        body: dict[str, Any] = {"status": state, "lang": lang}
+        body["detail" if status >= 400 else "message"] = para
+        if email:
+            body["email"] = email
+        if scenario:
+            body["scenario"] = scenario
+        if state == "confirm":
+            body["confirm"] = {"method": "POST"}       # to this same address
+        return JSONResponse(body, status_code=status, headers=all_headers)
+    esc = _html_mod.escape
+    form = (f'<form method="post"><button type="submit">{esc(texts["button"])}</button></form>'
+            if state == "confirm" else "")
+    page = (
+        f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>{esc(texts["title"])}</title>'
+        '<style>:root{color-scheme:light dark}'
+        'body{font-family:system-ui,Arial,sans-serif;max-width:32rem;margin:3rem auto;'
+        'padding:0 1rem;line-height:1.5}h1{font-size:1.25rem}'
+        'button{font:inherit;font-weight:600;padding:.5rem 1rem;border-radius:.5rem;cursor:pointer}'
+        '</style></head><body>'
+        f'<p>{esc(texts["title"])}</p><h1>{esc(heading)}</h1><p>{esc(para)}</p>{form}'
+        '</body></html>'
+    )
+    return HTMLResponse(page, status_code=status, headers=all_headers)
+
+
+def _unsubscribe_by_token(request: Request, token: str | None, lang: str | None, *, confirm: bool):
+    if _unsubscribe_secret() is None:
+        # No secret, no link was ever sent: the route does not exist on this server.
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    lang = _unsubscribe_lang(request, lang)
+    ip = client_ip(request)
+    if unsubscribe_failures.blocked(ip):
+        return _unsubscribe_answer(request, lang, "busy", status=429,
+                                   headers={"Retry-After": str(unsubscribe_failures.window_s)})
+    if not _unsubscribe_limiter.is_allowed(ip):
+        return _unsubscribe_answer(request, lang, "busy", status=429,
+                                   headers={"Retry-After": str(_unsubscribe_limiter.window_seconds)})
+    try:
+        sub = subscription_for_token(token)
+    except Exception as e:                                    # noqa: BLE001 - the database
+        logger.warning(f"alerts: an unsubscribe link could not be checked ({type(e).__name__})")
+        return _unsubscribe_answer(request, lang, "error", status=503)
+    if sub is None:
+        # One answer for every token that does not verify: which part was wrong is not said.
+        unsubscribe_failures.record(ip)
+        logger.info("alerts: an unsubscribe link that does not verify was refused")
+        return _unsubscribe_answer(request, lang, "invalid", status=400)
+    forecast = sub.get("kind") == "forecast"
+    if forecast:
+        scenario = sub.get("forecast_name") or sub["forecast_id"]
+    else:
+        sid = sub["scenario_id"]
+        try:
+            scenario = _get_scenario_name(sid) or sid
+        except Exception:                                     # noqa: BLE001 - a name, not a refusal
+            scenario = sid
+    masked = _mask_email(sub["email"])
+    if confirm and sub.get("is_active"):
+        table = "forecast_subscriptions" if forecast else "alert_subscriptions"
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"UPDATE {table} SET is_active = FALSE WHERE id = :id AND email = :email"),
+                             {"id": sub["id"], "email": sub["email"]})
+        except Exception as e:                                # noqa: BLE001
+            logger.warning(f"alerts: subscription {sub['id']} could not be left ({type(e).__name__})")
+            return _unsubscribe_answer(request, lang, "error", status=503)
+        logger.info(f"alerts: {'forecast ' if forecast else ''}subscription {sub['id']} left by its unsubscribe link")
+    state = "unsubscribed" if (confirm or not sub.get("is_active")) else "confirm"
+    return _unsubscribe_answer(request, lang, state, email=masked, scenario=scenario, forecast=forecast)
+
+
+@app.get("/alerts/unsubscribe")
+def unsubscribe_by_token_page(request: Request, token: str | None = None,
+                              lang: str | None = None):
+    """The link of a digest, without a key: asks, and its button unsubscribes (POST). A link
+    already used says the address is unsubscribed. 400 for any token that does not verify,
+    404 when the server has no ALERT_UNSUBSCRIBE_SECRET."""
+    return _unsubscribe_by_token(request, token, lang, confirm=False)
+
+
+@app.post("/alerts/unsubscribe")
+def unsubscribe_by_token(request: Request, token: str | None = None, lang: str | None = None):
+    """The unsubscription itself, without a key: the button of the page above, and the
+    one-click POST of a mail client (RFC 8058). Idempotent."""
+    return _unsubscribe_by_token(request, token, lang, confirm=True)

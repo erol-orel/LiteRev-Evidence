@@ -41,16 +41,17 @@ from fastapi.responses import Response
 from sqlalchemy import text
 
 from .codebook import find_variable, get_codebook, get_index, normalise, sheet_key
-from .core import _norm_lang, app, engine, logger
+from .core import _norm_lang, app, engine, logger, say, TwoLanguageError
 from .digest import _rows
 from .extraction import COVERAGE_KEYS, _OBS_FROM
 from .geography import geography
 from .pico_map import FINDING_DIRECTIONS
 from .pooling import display_names, display_path
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, screening_status_sql)
+                             has_fulltext_chunk_sql, relevant_gate_sql, screening_status_sql)
 from .study_design import design_label, level_label
 from .subsets import _cluster_membership, _design_membership
+from .variables import epi_has_value_sql
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The vocabulary of the register itself
@@ -178,7 +179,9 @@ def _head_counts(conn, scenario_id: str, thr: float) -> dict[str, int]:
                COUNT(*) FILTER (WHERE COALESCE(TRIM(d.publication_type), '') <> '') AS publication_type,
                COUNT(*) FILTER (WHERE COALESCE(TRIM(d.source), '') <> '') AS source_db,
                COUNT(*) FILTER (WHERE d.open_access IS NOT NULL) AS open_access,
-               COUNT(*) FILTER (WHERE d.has_fulltext IS TRUE) AS has_fulltext,
+               -- A full text HELD (a stored chunk, `has_fulltext_chunk`), never the
+               -- `has_fulltext` link flag the enrichment sets on an open-access link alone.
+               COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS has_fulltext,
                COUNT(*) FILTER (WHERE d.citation_count IS NOT NULL) AS citations,
                COUNT(*) FILTER (WHERE COALESCE(TRIM(d.doi), '') <> '') AS has_doi,
                COUNT(*) FILTER (WHERE {screened} IN ('included', 'excluded')) AS screening,
@@ -188,7 +191,7 @@ def _head_counts(conn, scenario_id: str, thr: float) -> dict[str, int]:
                COUNT(*) FILTER (WHERE COALESCE(d.pico_json->>'key_finding', '') <> '') AS key_finding,
                COUNT(*) FILTER (WHERE COALESCE(d.pico_json->>'finding_direction', '') <> '') AS finding_direction,
                COUNT(*) FILTER (WHERE jsonb_typeof(d.concepts_json->'concepts') = 'array') AS concepts,
-               COUNT(*) FILTER (WHERE jsonb_typeof(d.epi_params_json) = 'object') AS epi_params,
+               COUNT(*) FILTER (WHERE {epi_has_value_sql('d')}) AS epi_params,
                COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) = 'object') AS n_extracted,
                COUNT(*) FILTER (WHERE d.extraction_json->>'source' IN ('fulltext', 'abstract')) AS read_from,
                COUNT(*) FILTER (WHERE d.extraction_json->'ref'->>'math_model' IS NOT NULL) AS math_model,
@@ -236,7 +239,7 @@ _VALUE_SOURCES: tuple[tuple[str, str], ...] = (
     ("finding_direction", "COALESCE(NULLIF(TRIM(d.pico_json->>'finding_direction'), ''), '')"),
     ("read_from", "COALESCE(NULLIF(TRIM(d.extraction_json->>'source'), ''), '')"),
     ("open_access", "CASE WHEN d.open_access IS TRUE THEN 'yes' WHEN d.open_access IS FALSE THEN 'no' ELSE '' END"),
-    ("has_fulltext", "CASE WHEN d.has_fulltext IS TRUE THEN 'yes' ELSE 'no' END"),
+    ("has_fulltext", f"CASE WHEN {has_fulltext_chunk_sql('d')} THEN 'yes' ELSE 'no' END"),
     ("math_model", "COALESCE(NULLIF(TRIM(d.extraction_json->'ref'->>'math_model'), ''), '')"),
     ("year", "COALESCE(d.year::text, '')"),
 )
@@ -251,20 +254,29 @@ _MEMBERSHIP_ONLY: tuple[tuple[str, str], ...] = (
 
 def _value_counts(conn, scenario_id: str, thr: float) -> dict[str, list[dict[str, Any]]]:
     """The values of each column-backed categorical variable, with the number of papers, over
-    the relevant subset. One query with one branch per variable: Postgres scans the subset
-    once per branch, which is cheap on a few thousand rows, and the caller gets everything in
-    one round trip instead of thirteen."""
+    the relevant subset, in ONE scan of it.
+
+    It was one UNION ALL branch per variable, each with its own join and its own gate: thirteen
+    scans of the relevant subset for one panel (audit A6-23), 0.33 s of the register's 0.69 s on
+    a synthetic corpus of 41,000 articles and the bulk of its 7.7 s on COVID in production. The
+    subset is now read once into a CTE that carries the thirteen values of each paper, which
+    a lateral VALUES turns into (variable, value) pairs for one GROUP BY: the same counts, the
+    same order."""
     gate = relevant_gate_sql("d", "ars", ":thr")
-    branches = []
-    for key, expr in _VALUE_SOURCES:
-        branches.append(f"""
-            SELECT '{key}' AS var, {expr} AS value, COUNT(*) AS n
+    cols = ",\n                   ".join(f"{expr} AS v{i}" for i, (_, expr) in enumerate(_VALUE_SOURCES))
+    pairs = ", ".join(f"('{key}', rel.v{i})" for i, (key, _) in enumerate(_VALUE_SOURCES))
+    sql = f"""
+        WITH rel AS MATERIALIZED (
+            SELECT {cols}
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate}
-            GROUP BY 2
-        """)
-    sql = " UNION ALL ".join(branches) + " ORDER BY 1, 3 DESC, 2"
+        )
+        SELECT u.var, u.value, COUNT(*) AS n
+        FROM rel CROSS JOIN LATERAL (VALUES {pairs}) AS u(var, value)
+        GROUP BY 1, 2
+        ORDER BY 1, 3 DESC, 2
+    """
     out: dict[str, list[dict[str, Any]]] = {}
     for r in _rows(conn, sql, scenario_id, thr):
         # Une valeur vide n'est pas une valeur : elle dit « cet article ne la porte pas ».
@@ -775,7 +787,7 @@ def variable_membership(scenario_id: str, variable: str,
     # ── Une colonne ou un champ caché, par la MÊME expression que le comptage.
     expr = dict(_VALUE_SOURCES + _MEMBERSHIP_ONLY).get(variable)
     if expr is None:
-        raise ValueError(f"unknown variable {variable!r}")
+        raise TwoLanguageError(f"unknown variable {variable!r}", f"variable inconnue : {variable!r}")
     number = variable in _NUMBER_KEYS
     of_v: dict[int, Any] = {}
     with engine.connect() as conn:
@@ -947,14 +959,17 @@ def crosstab(scenario_id: str, rows: str, cols: str, lang: str = "en",
     out: dict[str, Any] = {"scenario_id": scenario_id, "rows_variable": rows,
                            "cols_variable": cols, "threshold": thr, "lang": lang}
     if rows == cols:
-        raise HTTPException(status_code=422, detail="Croisez deux variables différentes.")
+        raise HTTPException(status_code=422, detail=say("Cross two different variables.",
+                                                        "Croisez deux variables différentes."))
     crossable = {v["key"] for v in STANDARD if v["crossable"]}
     for key in (rows, cols):
         if "." not in key and key not in crossable:
             raise HTTPException(
                 status_code=404,
-                detail=f"La variable « {key} » ne se croise pas. Croisables : "
-                       f"{', '.join(sorted(crossable))}, ou un groupe du codebook (sheet.group).")
+                detail=say(f"The variable '{key}' cannot be crossed. Crossable: "
+                           f"{', '.join(sorted(crossable))}, or a codebook group (sheet.group).",
+                           f"La variable « {key} » ne se croise pas. Croisables : "
+                           f"{', '.join(sorted(crossable))}, ou un groupe du codebook (sheet.group)."))
     try:
         of_r, labels_r = membership_for_crossing(scenario_id, rows, thr, lang)
         of_c, labels_c = membership_for_crossing(scenario_id, cols, thr, lang)

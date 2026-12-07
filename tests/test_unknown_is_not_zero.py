@@ -21,7 +21,6 @@ import json
 import pytest
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
 
 SID = "usr-unknown-not-zero"
 OTHER = "usr-unknown-not-zero-other"
@@ -109,36 +108,10 @@ def test_the_block_never_carries_an_em_dash():
 
 # ── the database: digest, batch endpoint, scoped backfill ───────────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
 
 @pytest.fixture()
-def corpus(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def corpus(db_conn, engine):
     with db_conn.cursor() as cur:
-        # Runs alone on an empty database too: the base tables, then the columns
-        # production has (same bootstrap as tests/test_rag_whole_corpus.py).
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("citation_count", "INTEGER"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         _clean(cur)
         for sid in (SID, OTHER):
             cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "
@@ -157,8 +130,6 @@ def corpus(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
 
 
 def _clean(cur):

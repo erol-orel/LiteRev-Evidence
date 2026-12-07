@@ -8,19 +8,21 @@ from __future__ import annotations
 import os
 import re
 import threading as _threading_ncbi
-from typing import Any
+from typing import Any, NamedTuple
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 from requests import HTTPError as _HTTPError
 from sqlalchemy import text
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, app,
-                   engine, logger, redact_keys, require_api_key)
+from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, actor_of,
+                   app, engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
+from .languages import SOURCE_GIVEN, classify_language, source_language_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             has_abstract_sql, relevant_gate_tail_sql)
-from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, RANKED_PASS_MAX,
-                     _federated_queries, _plain_keywords, _strip_field_tags)
+                             cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
+from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, LIVE_PANEL_SOURCES, RANKED_PASS_MAX,
+                     _federated_queries, _plain_keywords, _portable_boolean,
+                     source_record_keys)
 from llm_usage import model_for as _model
 
 
@@ -85,6 +87,11 @@ def s2_headers_paced() -> dict:
 
 #: L'URL de base de la recherche Europe PMC, écrite une fois : quatre appels la répétaient.
 EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+#: La même recherche, ses paramètres dans le CORPS d'un POST. `/search` ne prend que le GET :
+#: un POST y répond 405 (mesuré le 5 novembre 2026), si bien que toute requête longue
+#: retombait dans l'URL par le repli ci-dessous, et qu'au-delà de 8 Ko d'URL leur serveur
+#: répond 414. `/searchPOST` rend le même `hitCount` et le même curseur que le GET.
+EPMC_SEARCH_POST_URL = EPMC_SEARCH_URL + "POST"
 
 #: Au-delà de cette longueur de requête ENCODÉE, Europe PMC est interrogée en POST.
 #: Mesuré sur trois scénarios de production, la même stratégie envoyée en GET :
@@ -102,6 +109,12 @@ EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 #: the COVID exposure run came back 503 on a GET whose query was under that, and the same
 #: query in a body had worked all week on HPAI. A long query has no business in a URL, so
 #: the threshold now sits where only short ones stay there.
+#: Measured on 5 November 2026, the 503 is not a URL limit: the body went to `/search`,
+#: which answered 405, and the call fell back to the URL. Europe PMC answers 503 ("Search
+#: service is temporarily unavailable") after about ten seconds when its engine cannot finish
+#: a query, in a body as in a URL; a long strategy is therefore split
+#: (`EPMC_MAX_QUERY_CHARS`, api/search.py) and a part refused that way is halved
+#: (`_fetch_europepmc`, api/pipeline.py).
 EPMC_POST_ABOVE_ENCODED = 1200
 
 
@@ -116,7 +129,7 @@ def epmc_send(requests_mod, params: dict, timeout: float = 20.0, headers: dict |
     encoded = len(_up.quote_plus(str(params.get("query") or "")))
     if encoded <= EPMC_POST_ABOVE_ENCODED:
         return requests_mod.get(EPMC_SEARCH_URL, params=params, timeout=timeout, headers=headers)
-    resp = requests_mod.post(EPMC_SEARCH_URL, data=params, timeout=timeout,
+    resp = requests_mod.post(EPMC_SEARCH_POST_URL, data=params, timeout=timeout,
                              headers={**(headers or {}), "Content-Type": "application/x-www-form-urlencoded"})
     if getattr(resp, "status_code", 0) in (405, 501):
         logger.warning("Europe PMC refuse le POST (%s) : nouvel essai en GET.", resp.status_code)
@@ -146,8 +159,31 @@ def epmc_query(boolean: str) -> str:
 
     Une entrée faite UNIQUEMENT de tags rend la chaîne vide, et non l'entrée : un repli
     « si le retrait ne laisse rien, garde l'original » rendait précisément le tag que
-    cette fonction existe pour enlever."""
-    return " ".join(_strip_field_tags(boolean or "").split())
+    cette fonction existe pour enlever.
+
+    Lue comme la recherche la lit (`_portable_boolean`) : une phrase entre apostrophes part
+    entre guillemets doubles, et des parenthèses déséquilibrées équilibrées comme le parseur
+    les lit. Une requête bien formée est inchangée par cette lecture.
+
+    Une étoile DANS une phrase part aussi : Europe PMC l'ignore (« "household contact*" »
+    rend exactement les notices de « "household contact" », mesuré le 5 novembre 2026), et
+    elle alourdit une requête que leur moteur doit finir en dix secondes. Un MOT seul entre
+    guillemets garde sa troncature, sans les guillemets, comme l'écrit le rendu des morceaux
+    (`_boolean_to_epmc`) : entre guillemets, Europe PMC l'ignore aussi (« "forecast*" » rend
+    122 290 notices comme « forecast », forecast* en rend 322 517), là où PubMed tronque
+    « "forecast*"[tiab] »."""
+    return " ".join(_PHRASE_RE.sub(_epmc_phrase, _portable_boolean(boolean or "")).split())
+
+
+#: Une phrase entre guillemets droits.
+_PHRASE_RE = re.compile(r'"[^"]*"')
+_TRUNCATED_WORD_RE = re.compile(r"[\w-]+\*")
+
+
+def _epmc_phrase(m) -> str:
+    """Une phrase pour Europe PMC : sans étoile, sauf un mot seul tronqué, sans guillemets."""
+    inner = m.group(0)[1:-1].strip()
+    return inner if _TRUNCATED_WORD_RE.fullmatch(inner) else m.group(0).replace("*", "")
 
 
 #: Au-delà de cette longueur de paramètres encodés, eutils est interrogé en POST. NCBI
@@ -309,7 +345,7 @@ def pubmed_slice_quotas(counts: list[int], cap: int, total: int,
         return avail
     weight = sum(counts) or 1
     raw = [cap * c / weight for c in counts]
-    quota = [min(a, int(r)) for a, r in zip(avail, raw)]
+    quota = [min(a, int(r)) for a, r in zip(avail, raw, strict=True)]
     left = cap - sum(quota)
     order = sorted(range(len(counts)), key=lambda i: (-(raw[i] - int(raw[i])), i))
     while left > 0:
@@ -425,7 +461,7 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
 
     quotas = pubmed_slice_quotas([c for _r, c, _k in leaves], cap, total, ceiling)
     lists: list[list[str]] = []
-    for (rng, c, capped), want in zip(leaves, quotas):
+    for (rng, c, capped), want in zip(leaves, quotas, strict=True):
         got: list[str] = []
         while len(got) < want and not out["stopped"]:
             if stop is not None and stop():
@@ -454,80 +490,298 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
 #: Les notices que chaque source du panneau en direct rend au plus, quel que soit
 #: `max_per_source` : le panneau compare des nombres par source, ils comptent la même chose.
 LIVE_PREVIEW_MAX_PER_SOURCE = 50
-#: Les sources du panneau en direct (`live_source_queries`) : PubMed, OpenAlex, Crossref,
-#: Europe PMC et sa facette des préprints.
-LIVE_PREVIEW_SOURCES = 5
+#: Le nombre de sources du panneau en direct (`LIVE_PANEL_SOURCES`) : PubMed, OpenAlex,
+#: Crossref, Europe PMC et sa facette des préprints.
+LIVE_PREVIEW_SOURCES = len(LIVE_PANEL_SOURCES)
 #: Les notices qu'un ajout depuis l'aperçu accepte en un appel : tout ce qu'un aperçu peut
 #: montrer, cinq sources de cinquante. Le bouton envoie toutes les nouvelles d'un coup.
 LIVE_INGEST_MAX_RECORDS = LIVE_PREVIEW_MAX_PER_SOURCE * LIVE_PREVIEW_SOURCES
 
 
-def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
-    """Fetch from PubMed eSearch+eSummary.
+# ── Fetchers written once: the live panel and the populate (WP-32) ────────────
+# PubMed, OpenAlex, Crossref, Europe PMC and its preprint facet were each fetched twice,
+# once by the live panel and once by the populate, with their own request and their own
+# parser, and the copies answered different questions (audit A2-12): the panel showed
+# OpenAlex without the abstract the populate rebuilds, under an identifier the library
+# never stores, and counted the records it had fetched where the populate read the total
+# each API announces. Each source now has one `fetch_<source>(query, cursor, size)` that
+# makes the request and one pure `parse_<source>` that reads the answer, beside the six
+# parsers of the other sources; the panel calls the fetcher for one page, the populate's
+# paging loop calls it page after page. Where the two copies disagreed, the populate's
+# side was kept. `tests/test_fetchers_are_written_once.py` pins both callers to them.
+class SourcePage(NamedTuple):
+    """One page of a source, as both callers read it."""
+    #: The records of the page, parsed by `parse_<source>`, in the order of the answer.
+    records: list[dict]
+    #: The total the API announces for the query (its site's counter), None when it
+    #: announces none or one that does not read as a count.
+    total: int | None
+    #: Where the next page starts, as the API says it (a cursor), None when it says none.
+    next_cursor: Any
+    #: How many items the page held before parsing: what a paging loop counts and stops on.
+    raw_count: int
 
-    Renvoie (résultats, hitcount_réel). `hitcount_réel` = esearchresult.count = le
-    NOMBRE VRAI d'enregistrements PubMed correspondant à la requête - le même
-    compteur que sur pubmed.ncbi.nlm.nih.gov - qui peut dépasser de loin les
-    `max_results` réellement rapatriés dans le panneau. Surfacé pour que le badge
-    de source affiche le vrai total trouvé, et non les seules lignes récupérées
-    (cause du « 306 sur PubMed mais 35 ici »)."""
-    results: list[dict] = []
-    total = 0
+
+class RefusedPage(Exception):
+    """Raised by a caller's `send` to take back an answer before the fetcher reads it: the
+    populate cuts a query that OpenAlex refuses in two and asks again, instead of failing
+    the source on the refusal (`_bisect_boolean`)."""
+
+    def __init__(self, response):
+        super().__init__(f"HTTP {getattr(response, 'status_code', None)}")
+        self.response = response
+
+
+def _send(send, request, label: str):
+    """The answer to `request()`: directly, or through the caller's `send(request, label)`,
+    which is how the populate adds its bounded retries (`_with_retries`)."""
+    return request() if send is None else send(request, label)
+
+
+def _as_total(value) -> int | None:
+    """An announced total as a count, or None: the populate's `_note_total` reads it the
+    same way (an integer, never negative)."""
     try:
-        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        r = _ncbi_get(f"{base}/esearch.fcgi", {
-            # Le même plafond que les quatre autres sources du panneau
-            # (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source, ils
-            # doivent compter la même chose.
-            "db": "pubmed", "term": query, "retmax": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            # Le même ordre que le populate : le panneau montrait les plus récents pendant
-            # que le corpus gardait les plus pertinents, deux listes pour une requête.
-            "sort": "relevance",
-            "retmode": "json", "tool": "literev", "email": "api@literev.app"
+        total = int(value)
+    except (TypeError, ValueError):
+        return None
+    return total if total >= 0 else None
+
+
+#: The fields of a record that the live panel shows and sends back to be ingested.
+_PANEL_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal", "url", "external_id")
+
+
+def _panel_record(rec: dict, source_name: str) -> dict:
+    """A parsed record as the live panel lists it: its fields, and the source it came from."""
+    return {**{k: rec.get(k) for k in _PANEL_FIELDS}, "source_name": source_name}
+
+
+def stored_authors(names) -> str | None:
+    """A list of authors as the library stores it: the names joined by « ; », None when
+    there is none. The parsers give the list; the populate stores PubMed's this way."""
+    return "; ".join(names) if names else None
+
+
+def _pubmed_year(article_elem) -> int | None:
+    """L'année d'une notice PubMed (efetch XML) : PubDate/Year, sinon les quatre premiers
+    chiffres de PubDate/MedlineDate (« 1998 Spring », « 1998-1999 », « Winter 2017 »),
+    sinon ArticleDate/Year. Le MedlineDate n'était pas lu : ces notices entraient sans
+    année, et toute recherche bornée en années les perdait. PUR/testable."""
+    year_text = article_elem.findtext(".//PubDate/Year") or ""
+    if not year_text[:4].isdigit():
+        _m = re.search(r"(\d{4})", article_elem.findtext(".//PubDate/MedlineDate") or "")
+        year_text = _m.group(1) if _m else ""
+    if not year_text[:4].isdigit():
+        year_text = article_elem.findtext(".//ArticleDate/Year") or ""
+    return int(year_text[:4]) if year_text[:4].isdigit() else None
+
+
+def pubmed_author_names(article_elem) -> list[str]:
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom », dans l'ordre ; un
+    auteur sans nom de famille (un collectif) n'y est pas. PUR."""
+    names = []
+    for author in article_elem.findall(".//AuthorList/Author"):
+        last = author.findtext("LastName") or ""
+        first = author.findtext("ForeName") or ""
+        if last:
+            names.append(f"{last} {first}".strip())
+    return names
+
+
+def _pubmed_authors(article_elem) -> str | None:
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom » séparés par « ; ».
+    La liste était coupée aux six premiers, sans « et al. », si bien que les exports (RIS,
+    BibTeX) et les citations perdaient les autres. L'affichage abrégé (six puis « et al. »)
+    est celui du rapport (report.format_reference), pas celui du stockage. PUR/testable."""
+    return stored_authors(pubmed_author_names(article_elem))
+
+
+#: eutils, PubMed's API.
+PUBMED_EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+
+
+def pubmed_email() -> str:
+    """The address sent to eutils with each call (NCBI asks for one)."""
+    return os.getenv("PUBMED_EMAIL", "literev@example.com")
+
+
+def pubmed_esearch(term: str, retstart: int = 0, retmax: int = 20, *, send=None, ncbi_get=None,
+                   timeout: float = 30) -> dict:
+    """One page of PMIDs for `term` (or its count alone, `retmax=0`): PubMed's
+    `esearchresult`, whose `count` is its site's counter. `sort=relevance` (PubMed's « Best
+    Match »): at the cap, the most relevant are kept, as for OpenAlex and Europe PMC; sorted
+    by date, a capped PubMed kept the most recent and lost the H5N1 literature of 2004 to
+    2012 (the project owner's decision). Through `_ncbi_get`, the shared throttle that sends
+    a long term in a POST body, or the caller's `ncbi_get`. Raises for an HTTP error."""
+    get = ncbi_get or _ncbi_get
+    params = {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
+              "sort": "relevance", "retmode": "json", "email": pubmed_email()}
+
+    def _request():
+        return _refuse_esearch_error(get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout))
+    r = _send(send, _request, "PubMed")
+    r.raise_for_status()
+    return r.json()["esearchresult"]
+
+
+def _refuse_esearch_error(r):
+    """The esearch answer, or an HTTPError when eutils says, in a 200, that it did not search.
+
+    eutils answers HTTP 200 with `{"esearchresult": {"ERROR": "Search Backend failed: ...
+    Cannot connect to SOLR"}}` and no `count` when its search engine is down (measured on
+    5 November 2026). The populate read `count` with a default of 0, so PubMed was shown as
+    a source that answered and found nothing. Raised as an HTTP error, inside the request,
+    so the caller's retries (`with_retries`) try it again before the source is failed."""
+    if getattr(r, "status_code", None) != 200:
+        return r
+    try:
+        res = (r.json() or {}).get("esearchresult")
+    except Exception:                                        # noqa: BLE001 - read by the caller
+        return r
+    if isinstance(res, dict) and (res.get("ERROR") or "count" not in res):
+        raise _HTTPError(f"PubMed esearch did not search: {str(res.get('ERROR') or 'no count')[:160]}",
+                         response=r)
+    return r
+
+
+def pubmed_zero_reason(esearchresult: dict | None) -> str:
+    """What PubMed said about a search: the quoted phrases it does not know, the fields it
+    does not know, the phrases it ignored, its messages ("Unmatched double quote ignored.").
+    "" when it said nothing. PURE."""
+    res = esearchresult if isinstance(esearchresult, dict) else {}
+    said: list[str] = []
+    for box in ("errorlist", "warninglist"):
+        for key, items in ((res.get(box) or {}) if isinstance(res.get(box), dict) else {}).items():
+            if not isinstance(items, list):
+                continue
+            named = [str(i) for i in items if str(i).strip() and str(i).strip() != "No items found."]
+            if named:
+                said.append(f"{key}: {', '.join(named)[:120]}")
+    return "; ".join(said)[:200]
+
+
+def pubmed_efetch(ids: list[str], *, send=None, timeout: float = 90):
+    """The efetch answer (XML) for these PMIDs, raised for its status. Always a POST, the
+    list of PMIDs in its body. Its START is spaced with every other eutils call (the lock
+    of `_ncbi_get`), the lock not held during the request, which is slow: held, it
+    serialised the whole NCBI traffic behind it."""
+    import time as _time
+
+    import requests as _req
+    data = {"db": "pubmed", "id": ",".join(ids), "rettype": "xml", "retmode": "xml", "email": pubmed_email()}
+    key = os.getenv("NCBI_API_KEY")
+    if key:
+        data["api_key"] = key
+
+    def _once():
+        with _NCBI_LOCK:
+            wait = (0.11 if key else _NCBI_MIN_INTERVAL) - (_time.time() - _NCBI_LAST[0])
+            if wait > 0:
+                _time.sleep(wait)
+            _NCBI_LAST[0] = _time.time()
+        return _req.post(f"{PUBMED_EUTILS}/efetch.fcgi", data=data, timeout=timeout)
+    r = _send(send, _once, "PubMed efetch")
+    r.raise_for_status()
+    return r
+
+
+def parse_pubmed(xml) -> list[dict]:
+    """PubMed efetch XML → records. `external_id` is `pmid:<PMID>`, the convention of every
+    source (`s2:`, `nct:`...); the title and the abstract read whole, inline markup
+    included; every author (`pubmed_author_names`), the year of `_pubmed_year`, the
+    journal's title else its abbreviation. A record without a PMID or a title is left out.
+    The panel read esummary, which has no abstract and an abbreviated journal. PURE."""
+    return pubmed_page(xml).records
+
+
+def pubmed_page(xml) -> SourcePage:
+    """One efetch answer: its records, and how many articles it held (books included), to
+    compare with the PMIDs asked. No total: the esearch announces it. PURE."""
+    import xml.etree.ElementTree as _ET
+    root = _ET.fromstring(xml)
+    out: list[dict] = []
+    for article_elem in root.findall(".//PubmedArticle"):
+        pmid = article_elem.findtext(".//PMID") or ""
+        title_elem = article_elem.find(".//ArticleTitle")
+        title = "".join(title_elem.itertext()).strip() if title_elem is not None else ""
+        abstract_parts = []
+        for node in article_elem.findall(".//Abstract/AbstractText"):
+            txt = "".join(node.itertext()).strip()
+            if txt:
+                abstract_parts.append(txt)
+        doi = None
+        for id_elem in article_elem.findall(".//ArticleIdList/ArticleId"):
+            if id_elem.get("IdType") == "doi":
+                doi = id_elem.text
+                break
+        if not pmid or not title:
+            continue
+        out.append({
+            "title": title,
+            "abstract": " ".join(abstract_parts).strip() or None,
+            "year": _pubmed_year(article_elem),
+            "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+            "doi": doi,
+            "external_id": f"pmid:{pmid}",
+            "source_type": "article",
+            "authors": pubmed_author_names(article_elem),
+            "journal": (article_elem.findtext(".//Journal/Title")
+                        or article_elem.findtext(".//ISOAbbreviation") or None),
+            # The languages the article was published in (ISO 639-2: "eng", "fre"), one
+            # element each: kept as PubMed says them, normalised at ingestion.
+            "language": "; ".join(e.text.strip() for e in article_elem.findall(".//Article/Language")
+                                  if e.text and e.text.strip()) or None,
         })
-        _esr = r.json().get("esearchresult", {})
-        total = int(_esr.get("count", 0) or 0)          # vrai hitcount (comme le site)
-        ids = _esr.get("idlist", [])
-        if not ids:
-            return [], total
-        r2 = _ncbi_get(f"{base}/esummary.fcgi", {
-            "db": "pubmed", "id": ",".join(ids), "retmode": "json",
-            "tool": "literev", "email": "api@literev.app"
-        })
-        res2 = r2.json().get("result", {})
-        _uids = list(res2.get("uids", []))
-        for uid in _uids:
-            item = res2.get(uid, {})
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": next((a["value"] for a in item.get("articleids", []) if a.get("idtype") == "doi"), None),
-                "year": int(item.get("pubdate", "")[:4]) if item.get("pubdate", "")[:4].isdigit() else None,
-                "authors": [a.get("name", "") for a in item.get("authors", [])],
-                "journal": item.get("source", None),
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-                "external_id": f"pmid:{uid}",
-                "source_name": "PubMed",
-            })
+    held = len(root.findall(".//PubmedArticle")) + len(root.findall(".//PubmedBookArticle"))
+    return SourcePage(out, None, None, held)
+
+
+def fetch_pubmed(query: str, cursor: int = 0, size: int = 20, *, send=None, ncbi_get=None,
+                 timeout: float | None = None) -> SourcePage:
+    """One page of PubMed for `query`: the PMIDs from `cursor` (`pubmed_esearch`), their
+    records (`pubmed_efetch`, `parse_pubmed`), and the total PubMed announces. The populate
+    calls the two halves apart, to download only the records the library does not hold.
+
+    A failure after the esearch, or an efetch that returns fewer articles than PMIDs, is a
+    `PartialSourceFetch` that carries the total: neither "ok" nor "no results" (A2-01)."""
+    esr = pubmed_esearch(query, cursor, size, send=send, ncbi_get=ncbi_get, timeout=timeout or 30)
+    total = _as_total(esr.get("count", 0))
+    ids = [str(p).strip() for p in (esr.get("idlist") or []) if str(p).strip()][:size]
+    if not ids:
+        return SourcePage([], total, None, 0)
+    try:
+        got = pubmed_page(pubmed_efetch(ids, send=send, timeout=timeout or 90).content)
     except Exception as _e:
-        logger.warning(f"_live_fetch_pubmed error: {_e}")
-        # Un échec APRÈS l'esearch laisse un vrai total et aucune notice : c'est un
-        # fetch partiel, à dire comme tel. Avant l'esearch, il n'y a rien du tout : un
-        # quota dépassé ou une panne est un ÉCHEC de la source, pas une réponse partielle
-        # à zéro, qui se lisait « aucun résultat » (audit A2-01).
-        if not results and not total:
-            raise SourceFetchError(redact_keys(_e)[:200]) from _e
-        raise PartialSourceFetch(results, total, redact_keys(_e)[:200]) from _e
-    # L'esummary peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants
-    # (sous charge, eutils renvoie `{"result": {"uids": []}}`). Rien ne lève alors, et une
-    # recherche dont l'esearch avait trouvé 306 enregistrements s'affichait « aucun
-    # résultat » : une affirmation sur la littérature pour un aller-retour manqué. C'est le
-    # même fetch partiel que l'exception ci-dessus, et il se dit de la même façon.
-    if len(results) < len(ids):
-        raise PartialSourceFetch(
-            results, total,
-            f"esummary a rendu {len(results)} notice(s) pour {len(ids)} identifiant(s)")
-    return results, total
+        raise PartialSourceFetch([], total, redact_keys(_e)[:200]) from _e
+    # L'efetch peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants.
+    # Rien ne lève alors, et une recherche dont l'esearch avait trouvé 306 enregistrements
+    # s'affichait « aucun résultat » : c'est le même fetch partiel, dit de la même façon.
+    if got.raw_count < len(ids):
+        raise PartialSourceFetch(got.records, total,
+                                 f"efetch a rendu {got.raw_count} notice(s) pour {len(ids)} identifiant(s)")
+    return SourcePage(got.records, total, int(cursor) + len(ids) if len(ids) >= size else None, len(ids))
+
+
+def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of PubMed (`fetch_pubmed`), and its real hitcount.
+
+    Renvoie (résultats, hitcount_réel). `hitcount_réel` = esearchresult.count = le NOMBRE
+    VRAI d'enregistrements PubMed correspondant à la requête, le même compteur que sur
+    pubmed.ncbi.nlm.nih.gov, qui peut dépasser de loin les notices rapatriées dans le
+    panneau (cause du « 306 sur PubMed mais 35 ici »). Le même plafond que les quatre autres
+    sources du panneau (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source.
+    Un échec avant l'esearch est un ÉCHEC de la source (`SourceFetchError`), pas une réponse
+    à zéro, qui se lisait « aucun résultat » (audit A2-01) ; après, un fetch partiel."""
+    try:
+        page = fetch_pubmed(query, 0, min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=12)
+    except PartialSourceFetch as _pe:
+        logger.warning(f"_live_fetch_pubmed partial: {_pe.reason}")
+        raise PartialSourceFetch([_panel_record(r, "PubMed") for r in _pe.items], _pe.total, _pe.reason) from _pe
+    except Exception as _e:
+        logger.warning(f"_live_fetch_pubmed error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "PubMed") for r in page.records], page.total
 
 
 #: L'adresse donnée à OpenAlex avec chaque appel, celle que la recherche donnait déjà.
@@ -552,180 +806,296 @@ def openalex_params(params: dict | None = None) -> dict:
     return out
 
 
-def _live_fetch_openalex(query: str, max_results: int, param: str | None = None) -> list[dict]:
-    """`param` says how `query` travels, as in the populate (`openalex_source_query`):
-    `title_and_abstract`, the `title_and_abstract.search` filter, which takes the boolean;
-    `search`, the default search (title, abstract and full text), `query` sent as given.
-    Absent, `query` is free text and its keyword bag goes to `search`. The panel sent eight
-    keywords where the search sends the clean boolean, and previewed another question
-    (audit A2-04)."""
-    import requests as _req
-    results = []
+#: How `fetch_openalex` sends its query: through the `title_and_abstract.search` filter,
+#: which takes the boolean (paged by cursor); through the default search, title, abstract
+#: and full text (paged by cursor); or through the default search ranked by relevance,
+#: paged by page number (the populate's full-text pass, kept to its ranked cap).
+OPENALEX_MODES = ("title_and_abstract", "search", "relevance")
+
+
+def openalex_abstract(inverted_index) -> str | None:
+    """The abstract OpenAlex gives as an inverted index ({word: [positions]}), rebuilt:
+    each word at each of its positions, in position order. None when there is none. The
+    live panel showed no abstract at all, where the populate rebuilt it. PURE."""
+    if not inverted_index:
+        return None
     try:
-        if param == "title_and_abstract":
-            # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
-            _q_params = {"filter": "title_and_abstract.search:" + query.replace(",", " ")}
-        elif param == "search":
-            _q_params = {"search": query}
+        words = {}
+        for w, positions in inverted_index.items():
+            for pos in positions:
+                words[pos] = w
+        return " ".join([words[i] for i in sorted(words.keys())]) or None
+    except Exception:                                        # noqa: BLE001 - an index that does not read
+        return None
+
+
+def parse_openalex(payload: dict) -> list[dict]:
+    """OpenAlex /works → records. `external_id` is the work's short identifier (W...), the
+    one the library stores; `url` its DOI, else its OpenAlex page. A work without an
+    identifier or a title is left out. `authors` (the first five) and `journal` are read
+    for the live panel; the populate does not store them. PURE."""
+    out: list[dict] = []
+    for work in payload.get("results") or []:
+        ext_id = work.get("id", "").split("/")[-1]
+        title = work.get("title") or ""
+        if not ext_id or not title:
+            continue
+        doi = _normalize_doi(work.get("doi"))
+        loc = work.get("primary_location") or {}
+        out.append({
+            "title": title,
+            "abstract": openalex_abstract(work.get("abstract_inverted_index")),
+            "year": work.get("publication_year"),
+            "url": doi or f"https://openalex.org/{ext_id}",
+            "doi": doi,
+            "external_id": ext_id,
+            "source_type": "article",
+            "authors": [((a or {}).get("author") or {}).get("display_name", "")
+                        for a in (work.get("authorships") or [])[:5]],
+            "journal": (loc.get("source") or {}).get("display_name"),
+            "language": work.get("language") or None,
+        })
+    return out
+
+
+def openalex_page(payload: dict) -> SourcePage:
+    """One answer of OpenAlex: its works, `meta.count`, `meta.next_cursor`. PURE."""
+    meta = payload.get("meta") or {}
+    return SourcePage(parse_openalex(payload), _as_total(meta.get("count")), meta.get("next_cursor"),
+                      len(payload.get("results") or []))
+
+
+def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str = "title_and_abstract",
+                   send=None, timeout: float = 20) -> SourcePage:
+    """One page of OpenAlex for `query`, sent as `mode` says (`OPENALEX_MODES`): `cursor` is
+    OpenAlex's cursor ("*" for the first page), or the page number in mode `relevance`;
+    `size` its `per-page`. Raises for an HTTP error: a 429 or a 500 is not "no results".
+    Through `openalex_params`: `mailto`, and the key in the URL when the server has one."""
+    import requests as _req
+    if mode not in OPENALEX_MODES:
+        raise ValueError(f"OpenAlex mode {mode!r}: one of {OPENALEX_MODES}")
+    if mode == "relevance":
+        # sort=relevance_score:desc : au plafond, les plus pertinents (BM25 d'OpenAlex), pas
+        # les plus récents. `per-page`, avec un TRAIT D'UNION : `per_page` était refusé.
+        params = openalex_params({"search": query, "per-page": size, "page": cursor,
+                                  "sort": "relevance_score:desc"})
+    else:
+        # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
+        sent = ({"filter": "title_and_abstract.search:" + query.replace(",", " ")}
+                if mode == "title_and_abstract" else {"search": query})
+        params = openalex_params({**sent, "per-page": size, "cursor": cursor})
+    resp = _send(send, lambda: _req.get("https://api.openalex.org/works", params=params, timeout=timeout),
+                 "OpenAlex")
+    resp.raise_for_status()
+    return openalex_page(resp.json())
+
+
+def _live_fetch_openalex(query: str, max_results: int,
+                         param: str | None = None) -> tuple[list[dict], int | None]:
+    """The live panel's page of OpenAlex, and the total OpenAlex announces. `param` says how
+    `query` travels, as in the populate (`openalex_source_query`): `title_and_abstract`,
+    the filter, which takes the boolean; `search`, the default search, `query` sent as
+    given. Absent, `query` is free text and its keyword bag goes to `search`. The panel
+    sent eight keywords where the search sends the clean boolean (audit A2-04)."""
+    if param in ("title_and_abstract", "search"):
+        mode, q = param, query
+    else:
+        mode, q = "search", (_plain_keywords(query) or query)
+    try:
+        page = fetch_openalex(q, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), mode=mode, timeout=10)
+    except Exception as _e:
+        # Caviarder AVANT de couper, et avant de journaliser : la clé est un paramètre de
+        # l'URL que requests cite (audit A2-02). Même ordre dans les fetchers suivants.
+        logger.warning(f"_live_fetch_openalex error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "OpenAlex") for r in page.records], page.total
+
+
+def _crossref_year(item: dict) -> int | None:
+    """L'année de publication d'une notice Crossref : `issued` (la date de publication
+    que Crossref retient), puis `published-print`, `published-online`, `published`, et
+    `created` en dernier. `created` seul était lu : c'est la date du DÉPÔT du DOI, si
+    bien qu'un article de 1995 déposé en 2009 entrait daté de 2009 et que les filtres
+    d'années le plaçaient mal. PUR/testable."""
+    for key in ("issued", "published-print", "published-online", "published", "created"):
+        parts = ((item or {}).get(key) or {}).get("date-parts") or []
+        if parts and parts[0] and parts[0][0]:
+            try:
+                return int(parts[0][0])
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def crossref_abstract(abstract):
+    """A Crossref abstract read as text when it is markup that parses on its own; as given
+    otherwise (JATS with its `jats:` prefix undeclared does not, and is kept as given, as
+    the populate always kept it). PURE."""
+    if abstract and abstract.startswith("<"):
+        try:
+            import xml.etree.ElementTree as _ET
+            abstract = "".join(_ET.fromstring(abstract).itertext()).strip()
+        except Exception:                                    # noqa: BLE001 - kept as given
+            pass
+    return abstract
+
+
+def parse_crossref(payload: dict) -> list[dict]:
+    """Crossref /works → records. `external_id` is the DOI, normalised; a work without a DOI
+    or a title is left out, as the populate leaves it out (the panel listed it, with its
+    DOI as a URL written twice). `year` is the publication's (`_crossref_year`), not the
+    deposit's. `authors` (the first five) and `journal` are read for the live panel; the
+    populate does not store them. PURE."""
+    out: list[dict] = []
+    for item in payload.get("message", {}).get("items", []):
+        doi = _normalize_doi(item.get("DOI"))
+        titles = item.get("title", [])
+        title = titles[0] if titles else ""
+        if not doi or not title:
+            continue
+        out.append({
+            "title": title,
+            "abstract": crossref_abstract(item.get("abstract")) or None,
+            "year": _crossref_year(item),
+            "url": f"https://doi.org/{doi}",
+            "doi": doi,
+            "external_id": doi,
+            "source_type": "article",
+            "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
+            "journal": (item.get("container-title") or [None])[0],
+            "language": item.get("language") or None,
+        })
+    return out
+
+
+def fetch_crossref(query: str, cursor: int = 0, size: int = 20, *, send=None, timeout: float = 20) -> SourcePage:
+    """One page of Crossref for `query`, free text (Crossref reads no boolean): `cursor` is
+    the offset, `size` the rows. No `sort`: Crossref's dates are unreliable, a sort by date
+    brings works dated "2121" first; its default is relevance. `next_cursor` is the next
+    offset while a page comes back full. Raises for an HTTP error."""
+    import requests as _req
+    params = {"query": query, "rows": size, "offset": cursor, "mailto": "literev@gesica.ch"}
+    resp = _send(send, lambda: _req.get("https://api.crossref.org/works", params=params, timeout=timeout),
+                 "Crossref")
+    resp.raise_for_status()
+    return crossref_page(resp.json(), cursor, size)
+
+
+def crossref_page(payload: dict, cursor: int = 0, size: int = 20) -> SourcePage:
+    """One answer of Crossref, asked at offset `cursor` for `size` rows: its works,
+    `total-results`, and the next offset while the page comes back full. PURE."""
+    msg = payload.get("message", {})
+    items = msg.get("items", [])
+    return SourcePage(parse_crossref(payload), _as_total(msg.get("total-results")),
+                      int(cursor) + size if len(items) >= size else None, len(items))
+
+
+def _live_fetch_crossref(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of Crossref, and the total it announces."""
+    try:
+        page = fetch_crossref(query, 0, min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=10)
+    except Exception as _e:
+        logger.warning(f"_live_fetch_crossref error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "Crossref") for r in page.records], page.total
+
+
+def europepmc_abstract(abstract):
+    """An Europe PMC abstract without its HTML (`<h4>Background</h4>...`), read as text; as
+    given when it does not read as markup. PURE."""
+    if abstract and abstract.startswith("<"):
+        try:
+            import xml.etree.ElementTree as _ET
+            abstract = "".join(_ET.fromstring(f"<root>{abstract}</root>").itertext()).strip()
+        except Exception:                                    # noqa: BLE001 - kept as given
+            pass
+    return abstract
+
+
+def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
+    """Europe PMC /search (resultType core) → records. `external_id` is the PMC identifier,
+    else the PMID, else the DOI; for the preprint facet (`preprints`), Europe PMC's own
+    identifier (PPR...), else the DOI. A record without one or without a title is left
+    out. `authors` (the first five) and `journal` are read for the live panel; the populate
+    does not store them. PURE."""
+    out: list[dict] = []
+    for res in payload.get("resultList", {}).get("result", []):
+        doi = _normalize_doi(res.get("doi"))
+        pmid, pmcid = res.get("pmid"), res.get("pmcid")
+        ext_id = (res.get("id") or doi) if preprints else (pmcid or pmid or doi)
+        title = res.get("title") or ""
+        if not ext_id or not title:
+            continue
+        yt = res.get("pubYear")
+        if preprints:
+            url = (f"https://europepmc.org/article/{res.get('source','PPR')}/{res.get('id')}"
+                   if res.get("id") else (f"https://doi.org/{doi}" if doi else None))
         else:
-            _q_params = {"search": _plain_keywords(query) or query}
-        r = _req.get("https://api.openalex.org/works", params=openalex_params({
-            **_q_params, "per-page": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "select": "id,title,abstract_inverted_index,doi,publication_year,authorships,primary_location,open_access"
-        }), headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("results", []):
-            doi = item.get("doi", "")
-            if doi and doi.startswith("https://doi.org/"):
-                doi = doi[len("https://doi.org/"):]
-            loc = item.get("primary_location") or {}
-            source = loc.get("source") or {}
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": doi or None,
-                "year": item.get("publication_year"),
-                "authors": [a.get("author", {}).get("display_name", "") for a in item.get("authorships", [])[:5]],
-                "journal": source.get("display_name"),
-                "url": item.get("id"),
-                "external_id": item.get("id"),
-                "source_name": "OpenAlex",
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_openalex error: {_e}")
-        # Caviarder AVANT de couper : la clé est le premier paramètre de l'URL que requests
-        # cite, et une coupe à 200 caractères la gardait entière en perdant ce qui suivait
-        # (audit A2-02). Même ordre dans les trois fetchers suivants et la fédération.
-        raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+            url = (f"https://europepmc.org/article/{pmcid or pmid}" if (pmcid or pmid)
+                   else (f"https://doi.org/{doi}" if doi else None))
+        out.append({
+            "title": title,
+            "abstract": europepmc_abstract(res.get("abstractText")) or None,
+            "year": int(yt) if yt and str(yt).isdigit() else None,
+            "url": url,
+            "doi": doi,
+            "external_id": ext_id,
+            "source_type": "preprint" if preprints else "article",
+            "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
+            "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
+            "language": res.get("language") or None,
+        })
+    return out
 
 
-def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:
+def europepmc_page(payload: dict, preprints: bool = False) -> SourcePage:
+    """One answer of Europe PMC: its records, `hitCount`, `nextCursorMark`. PURE."""
+    return SourcePage(parse_europepmc(payload, preprints), _as_total(payload.get("hitCount")),
+                      payload.get("nextCursorMark"), len(payload.get("resultList", {}).get("result", [])))
+
+
+def fetch_europepmc(query: str, cursor: Any = "*", size: int = 25, *, preprints: bool = False,
+                    send=None, timeout: float = 20) -> SourcePage:
+    """One page of Europe PMC for `query`, sent as given (`europepmc_source_query`, and for
+    the preprint facet `(...) AND (SRC:PPR)`): `cursor` is its `cursorMark` ("*" for the
+    first page), `size` its `pageSize`. `resultType=core`, the one that carries the
+    abstract. No `sort`: Europe PMC ranks by relevance by default, and `sort=RELEVANCE` is
+    a value it refuses with an empty list. A long query goes in a POST body (`epmc_send`).
+    Raises for an HTTP error: a 429 or a 500 is not "no results"."""
     import requests as _req
-    results = []
+    params = {"query": query, "format": "json", "pageSize": size, "resultType": "core", "cursorMark": cursor}
+    resp = _send(send, lambda: epmc_send(_req, params, timeout=timeout),
+                 "Europe PMC preprints" if preprints else "Europe PMC")
+    resp.raise_for_status()
+    return europepmc_page(resp.json(), preprints)
+
+
+def _live_fetch_europepmc(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of Europe PMC, and the total it announces. `query` is the one
+    `live_source_queries` builds, the populate's (`europepmc_source_query`, without
+    PubMed's field tags)."""
     try:
-        r = _req.get("https://api.crossref.org/works", params={
-            "query": query, "rows": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "select": "DOI,title,abstract,published,author,container-title"
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("message", {}).get("items", []):
-            pub = item.get("published", {}).get("date-parts", [[None]])[0]
-            year = pub[0] if pub else None
-            results.append({
-                "title": (item.get("title") or [""])[0],
-                "abstract": item.get("abstract"),
-                "doi": item.get("DOI"),
-                "year": year,
-                "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
-                "journal": (item.get("container-title") or [None])[0],
-                "url": f"https://doi.org/{item.get('DOI')}" if item.get("DOI") else None,
-                "external_id": item.get("DOI"),
-                "source_name": "Crossref",
-            })
+        page = fetch_europepmc(query, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_crossref error: {_e}")
+        logger.warning(f"_live_fetch_europepmc error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+    return [_panel_record(r, "EuropePMC") for r in page.records], page.total
 
 
-def _live_fetch_europepmc(query: str, max_results: int) -> list[dict]:
-    import requests as _req
-    results = []
-    try:
-        # NB : ne PAS passer sort=RELEVANCE - c'est une valeur invalide pour
-        # EuropePMC qui renvoie alors une liste vide. Sans 'sort', l'API trie
-        # par pertinence par défaut.
-        r = epmc_send(_req, {
-            # Sans les tags de champ de PubMed, qu'Europe PMC apparie comme du texte.
-            "query": epmc_query(query), "resultType": "lite",
-            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "format": "json"
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("resultList", {}).get("result", []):
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": item.get("abstractText"),
-                "doi": item.get("doi"),
-                "year": int(item["pubYear"]) if item.get("pubYear", "").isdigit() else None,
-                "authors": item.get("authorString", "").split(", ")[:5] if item.get("authorString") else [],
-                "journal": item.get("journalTitle"),
-                "url": f"https://europepmc.org/article/{item.get('source','')}/{item.get('id','')}",
-                "external_id": item.get("id"),
-                "source_name": "EuropePMC",
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_europepmc error: {_e}")
-        raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
-
-
-def _live_fetch_preprints(query: str, max_results: int) -> list[dict]:
+def _live_fetch_preprints(query: str, max_results: int) -> tuple[list[dict], int | None]:
     """Préprints (bioRxiv, medRxiv, Research Square, …) via Europe PMC (filtre SRC:PPR).
     Europe PMC indexe les préprints AVEC recherche plein-texte par mots-clés - au
     contraire de l'API biorxiv (dates/DOI uniquement) qu'utilisaient les anciens
-    scanners medRxiv/bioRxiv (peu/pas de résultats)."""
-    import requests as _req
-    results = []
+    scanners medRxiv/bioRxiv (peu/pas de résultats). `query` porte déjà la restriction à
+    la collection des préprints (`live_source_queries`), comme celle du populate : le
+    panneau l'ajoutait une seconde fois."""
     try:
-        r = epmc_send(_req, {
-            "query": f"({epmc_query(query)}) AND (SRC:PPR)", "resultType": "lite",
-            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), "format": "json",
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("resultList", {}).get("result", []):
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": item.get("abstractText"),
-                "doi": item.get("doi"),
-                "year": int(item["pubYear"]) if item.get("pubYear", "").isdigit() else None,
-                "authors": item.get("authorString", "").split(", ")[:5] if item.get("authorString") else [],
-                "journal": item.get("journalTitle") or "Preprint",
-                "url": f"https://europepmc.org/article/{item.get('source','PPR')}/{item.get('id','')}",
-                "external_id": item.get("id"),
-                "source_name": "Preprints",
-            })
+        page = fetch_europepmc(query, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), preprints=True,
+                               timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_preprints error: {_e}")
+        logger.warning(f"_live_fetch_preprints error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
-
-
-def _live_fetch_pubmed_term(term: str, source_name: str, id_prefix: str, max_results: int) -> list[dict]:
-    """Helper PubMed générique (esearch+esummary) avec un terme/filtre arbitraire.
-    Sert de proxy pour les sources sans API libre (PROSPERO, Cochrane)."""
-    results = []
-    try:
-        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        r = _ncbi_get(f"{base}/esearch.fcgi", {
-            "db": "pubmed", "term": term, "retmax": max_results,
-            "retmode": "json", "tool": "literev", "email": "api@literev.app"
-        })
-        ids = r.json().get("esearchresult", {}).get("idlist", [])
-        if not ids:
-            return []
-        r2 = _ncbi_get(f"{base}/esummary.fcgi", {
-            "db": "pubmed", "id": ",".join(ids), "retmode": "json",
-            "tool": "literev", "email": "api@literev.app"
-        })
-        res = r2.json().get("result", {})
-        for uid in res.get("uids", []):
-            item = res.get(uid, {})
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": next((a["value"] for a in item.get("articleids", []) if a.get("idtype") == "doi"), None),
-                "year": int(item.get("pubdate", "")[:4]) if item.get("pubdate", "")[:4].isdigit() else None,
-                "authors": [a.get("name", "") for a in item.get("authors", [])],
-                "journal": item.get("source", None),
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-                "external_id": f"{id_prefix}:{uid}",
-                "source_name": source_name,
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_pubmed_term({source_name}) error: {_e}")
-    return results
+    return [_panel_record(r, "Preprints") for r in page.records], page.total
 
 
 def _live_dedup_key(result: dict) -> str | None:
@@ -745,6 +1115,18 @@ def _live_dedup_key(result: dict) -> str | None:
 LIVE_FEDERATION_CUTOFF_S = 30.0
 
 
+def library_check_sql() -> str:
+    """« Ces résultats du panneau en direct sont-ils déjà en bibliothèque ? » : par
+    l'identifiant externe et par le DOI, tous deux repliés en minuscules (paramètres `:eids`
+    et `:dois`, déjà repliés). Chaque moitié lit son index d'expression,
+    `ix_litdoc_external_id_lower` et `ix_litdoc_doi_lower` (schema_boot) : les expressions
+    sont celles des index, à l'identique. Pur."""
+    return ("SELECT external_id, LOWER(doi) FROM literature_document "
+            "WHERE project_context = 'literev' AND ("
+            "  LOWER(external_id) = ANY(CAST(:eids AS text[]))"
+            "  OR LOWER(doi) = ANY(CAST(:dois AS text[])))")
+
+
 def _federated_live_search(
     query: str,
     max_per_source: int = 50,
@@ -752,6 +1134,7 @@ def _federated_live_search(
     general_query: str | None = None,
     filters: dict | None = None,
     cutoff_s: float = LIVE_FEDERATION_CUTOFF_S,
+    pubmed_widen: bool | None = None,
 ) -> tuple[list[dict], list[str], dict[str, int], dict[str, dict]]:
     """Interroge les sources externes en parallèle, déduplique (par DOI puis
     titre normalisé), marque in_local_db, et score chaque résultat
@@ -772,18 +1155,13 @@ def _federated_live_search(
     from .search import live_source_queries  # lazy: circular at module level
     pubmed_query = pubmed_query or query
     general_query = general_query or query
-    _queries = live_source_queries(general_query, pubmed_query, filters)
+    _queries = live_source_queries(general_query, pubmed_query, filters, widen=pubmed_widen)
 
-    _fetchers = {
-        "PubMed": _live_fetch_pubmed,
-        "OpenAlex": _live_fetch_openalex,
-        "Crossref": _live_fetch_crossref,
-        "EuropePMC": _live_fetch_europepmc,
-        # Préprints (bioRxiv/medRxiv/…) via Europe PMC (SRC:PPR) : recherche par
-        # mots-clés réelle. Remplace les scanners medRxiv/bioRxiv (dates seules) et
-        # les proxys PubMed PROSPERO/Cochrane (trompeurs et redondants avec PubMed).
-        "Preprints": _live_fetch_preprints,
-    }
+    # Les sources du panneau, écrites une fois (`LIVE_PANEL_SOURCES`), et le fetcher de
+    # chacune lu au moment de l'appel. Les préprints (bioRxiv/medRxiv/…) passent par Europe
+    # PMC (SRC:PPR), recherche par mots-clés réelle, à la place des scanners medRxiv/bioRxiv
+    # (dates seules) et des proxys PubMed PROSPERO/Cochrane.
+    _fetchers = {name: globals()[f"_live_fetch_{source}"] for name, source in LIVE_PANEL_SOURCES}
     source_fns = [(name, fn, _queries.get(name) or {"query": general_query, "how": "whole"})
                   for name, fn in _fetchers.items()]
 
@@ -868,26 +1246,25 @@ def _federated_live_search(
     # Marquage in_local_db. external_id est hétérogène selon la source (DOI brut pour
     # Crossref/EuropePMC, "pmid:<id>" pour PubMed, URL pour OpenAlex) : on compare donc
     # l'external_id stocké aux external_id des résultats, ET le DOI stocké aux DOI des
-    # résultats. Deux recherches INDEXÉES (audit A2-06) : `external_id` tel quel (son index
-    # partiel), `LOWER(doi)` (l'index d'expression `ix_litdoc_doi_lower`). Comparer
-    # l'identifiant externe replié en minuscules balayait la table entière à chaque aperçu.
+    # résultats, tous deux repliés en minuscules, comme les compare la boucle plus bas (un
+    # DOI tenu pour identifiant externe s'écrit en majuscules chez une source, en
+    # minuscules chez une autre). Deux recherches INDEXÉES (audit A2-06) : `LOWER(external_id)`
+    # (l'index d'expression `ix_litdoc_external_id_lower`, WP-17) et `LOWER(doi)` (l'index
+    # d'expression `ix_litdoc_doi_lower`). Sans le premier, le repli en minuscules balayait
+    # la table entière à chaque aperçu, et la comparaison était faite telle quelle.
     dois: set[str] = set()
     ext_ids: set[str] = set()
     for r in all_results:
         if r.get("doi"):
             dois.add(str(r["doi"]).strip().lower())
         if r.get("external_id"):
-            ext_ids.add(str(r["external_id"]).strip())
+            ext_ids.add(str(r["external_id"]).strip().lower())
     in_db_keys: set[str] = set()
     if dois or ext_ids:
         try:
             with engine.connect() as conn:
-                rows_db = conn.execute(text(
-                    "SELECT external_id, LOWER(doi) FROM literature_document "
-                    "WHERE project_context = 'literev' AND ("
-                    "  external_id = ANY(CAST(:eids AS text[]))"
-                    "  OR LOWER(doi) = ANY(CAST(:dois AS text[])))"
-                ), {"eids": sorted(ext_ids), "dois": sorted(dois)}).fetchall()
+                rows_db = conn.execute(text(library_check_sql()),
+                                       {"eids": sorted(ext_ids), "dois": sorted(dois)}).fetchall()
                 for _r in rows_db:
                     if _r[0]:
                         in_db_keys.add(str(_r[0]).strip().lower())
@@ -971,7 +1348,7 @@ def _federated_live_search(
         if not a or not b:
             return 0.0
         import math as _m
-        dot = sum(x * y for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b, strict=False))
         na = _m.sqrt(sum(x * x for x in a)); nb = _m.sqrt(sum(y * y for y in b))
         return dot / (na * nb) if na and nb else 0.0
 
@@ -1034,17 +1411,18 @@ def search_live(
     query = row["query"]
     # Le booléen que la recherche fédère (sa stratégie, sinon la requête quand elle est
     # absente ou dégradée) et la variante PubMed, choisis par la même règle que le plan :
-    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Élargis aux
-    # facettes OU du scénario comme le populate les élargit (`_federated_queries`, sans
+    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Pliés avec
+    # les facettes du scénario comme le populate les plie (`_federated_queries`, sans
     # appel au modèle) : l'aperçu interrogeait la seule requête principale, plus étroite
     # que la recherche qu'il montre.
     fed = _federated_queries(row)
 
     all_results, sources_queried, raw_counts, source_status = _federated_live_search(
         query, max_per_source, pubmed_query=fed["pubmed"], general_query=fed["general"],
+        pubmed_widen=fed["pubmed_widen"],
         filters=row.get("filters") or {},
     )
-    # Une facette OU que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
+    # Une facette que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
     if fed["note"]:
         for _st in source_status.values():
             if _st.get("status") != "skipped":
@@ -1082,8 +1460,9 @@ def search_live(
         "sources_queried": sources_queried,
         "source_raw_counts": raw_counts,
         "source_status": source_status,
-        # Les facettes OU : combien élargissent la requête, et celles qui n'y sont pas.
-        "facets_federated": fed["or_facets"],
+        # Les facettes : combien sont pliées dans la requête (dont les ET), et celles qui n'y sont pas.
+        "facets_federated": fed["facets"],
+        "facets_and_federated": fed["and_facets"],
         "facets_not_shown": fed["untranslated"],
         "facets_skipped": fed["skipped"],
         # Plus jamais vrai : l'aperçu ne lance rien. Gardé pour les clients qui le lisent.
@@ -1101,9 +1480,9 @@ _LIVE_RECORD_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal",
 #: Le nom d'une base dans l'aperçu, et la `source` que la recherche écrit pour elle. La
 #: facette des préprints s'appelle « Preprints » dans le panneau et `preprint` en base :
 #: écrite `preprints`, la notice échappait à `preprint_sql` (qui lit `source IN
-#: ('preprint', ...)`) et au compte PRISMA des préprints.
-_LIVE_RECORD_SOURCES = {"pubmed": "pubmed", "openalex": "openalex", "crossref": "crossref",
-                        "europepmc": "europepmc", "preprints": "preprint"}
+#: ('preprint', ...)`) et au compte PRISMA des préprints. Tiré de `LIVE_PANEL_SOURCES` et
+#: de `source_record_keys`, et non écrit à la main (audit A2-22).
+_LIVE_RECORD_SOURCES = {name.lower(): source_record_keys(source)[0] for name, source in LIVE_PANEL_SOURCES}
 
 #: Le nom sous lequel une notice ajoutée depuis l'aperçu est mémorisée dans
 #: `scenario_additions`, à la place du fichier d'un ajout par téléversement.
@@ -1118,7 +1497,8 @@ def _live_record_source(source_name: str | None) -> str:
     return _LIVE_RECORD_SOURCES.get(s, "live")
 
 
-def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False) -> dict[str, Any]:
+def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False,
+                        by: str | None = None) -> dict[str, Any]:
     """Les notices d'un aperçu que la personne a choisi d'ajouter, et elles seules : en
     bibliothèque (`_ingest_doc_direct`, la même écriture que la recherche), liées au
     scénario sans score (le scoring automatique les note), incluses à la main si demandé.
@@ -1131,67 +1511,89 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     (un résultat Crossref par mots-clés, une notice sans résumé) quittait le corpus à la
     première relance, en silence, et la carte PRISMA ne la comptait nulle part."""
     from .double_blind import _write_ars_screening          # lazy: double_blind is loaded after this module
+    from .scenario_store import CORPUS_KEPT, corpus_change, in_gate_sql, mark_corpus_change
     out: list[dict] = []
     added = already = failed = 0
-    for i, rec in enumerate(records or []):
-        if not isinstance(rec, dict):
-            continue
-        rec = {k: rec.get(k) for k in _LIVE_RECORD_FIELDS}
-        title = sanitize_db_text(str(rec.get("title") or "").strip())
-        if not title:
-            failed += 1
-            out.append({"status": "failed", "error": "no title"})
-            continue
-        doi = _normalize_doi(rec.get("doi")) if rec.get("doi") else None
-        ext_id = str(rec.get("external_id") or "").strip() or doi or None
-        authors = rec.get("authors")
-        if isinstance(authors, list):
-            authors = ", ".join(str(a) for a in authors if a)
-        try:
-            year = int(rec["year"]) if rec.get("year") not in (None, "") else None
-        except (TypeError, ValueError):
-            year = None
-        try:
-            _src = _live_record_source(rec.get("source_name"))
-            doc_id, is_new = _ingest_doc_direct(
-                source=_src, title=title,
-                abstract=sanitize_db_text(rec.get("abstract")) if rec.get("abstract") else None,
-                year=year, url=rec.get("url"), external_id=ext_id, doi=doi,
-                authors=authors or None, journal=rec.get("journal") or None,
-                # Le type que la recherche écrit pour la facette des préprints.
-                source_type="preprint" if _src == "preprint" else "article")
-        except Exception as e:                               # noqa: BLE001 - une notice, dite
-            logger.warning(f"ingest_live_records {scenario_id}: {e}")
-            failed += 1
-            out.append({"title": title, "status": "failed", "error": redact_keys(e)[:200]})
-            continue
-        if doc_id is None:
-            failed += 1
-            out.append({"title": title, "status": "failed", "error": "not ingested"})
-            continue
-        with engine.begin() as c:
-            linked = c.execute(text("""
-                INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
-                VALUES (:d, :s, NULL)
-                ON CONFLICT (document_id, scenario_id) DO NOTHING
-                RETURNING document_id
-            """), {"d": doc_id, "s": scenario_id}).scalar()
-            # L'ajout à la main, mémorisé avec le lien. Un ajout déjà mémorisé (un fichier
-            # téléversé) garde sa provenance.
-            c.execute(text("""
-                INSERT INTO scenario_additions (scenario_id, document_id, filename)
-                VALUES (:s, :d, :f)
-                ON CONFLICT (scenario_id, document_id) DO NOTHING
-            """), {"s": scenario_id, "d": doc_id, "f": LIVE_PANEL_ADDITION})
-            if include and linked is not None:
-                _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                     "Added by hand from the live search panel")
-        if linked is not None:
-            added += 1
-        else:
-            already += 1
-        out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
-                    else "already_in_corpus", "new_document": bool(is_new)})
+    # Le mouvement du sous-ensemble pertinent, marqué UNE fois après la boucle quand une
+    # notice l'a changé (audit A4-34), et non une écriture de réglages par notice. Un lien
+    # posé sans score reste hors de la porte, sauf sous un seuil nul : c'est elle qui le
+    # dit (`in_gate_sql`), et une notice arrivée dehors ne date rien (audit A3-18). Le plus
+    # fort de ce que chaque notice a fait (`corpus_change`) est marqué.
+    # Dans un `finally` : une notice qui lève après que d'autres ont validé leur
+    # inclusion (chacune dans sa transaction) ne doit pas leur faire perdre la marque.
+    change = CORPUS_KEPT
+    try:
+        for rec in records or []:
+            if not isinstance(rec, dict):
+                continue
+            rec = {k: rec.get(k) for k in _LIVE_RECORD_FIELDS}
+            title = sanitize_db_text(str(rec.get("title") or "").strip())
+            if not title:
+                failed += 1
+                out.append({"status": "failed", "error": "no title"})
+                continue
+            doi = _normalize_doi(rec.get("doi")) if rec.get("doi") else None
+            ext_id = str(rec.get("external_id") or "").strip() or doi or None
+            authors = rec.get("authors")
+            if isinstance(authors, list):
+                # Stockés comme la recherche les stocke (`stored_authors`, « ; ») : la virgule
+                # sépare déjà le nom du prénom dans bien des notices.
+                authors = stored_authors([str(a) for a in authors if a])
+            try:
+                year = int(rec["year"]) if rec.get("year") not in (None, "") else None
+            except (TypeError, ValueError):
+                year = None
+            try:
+                _src = _live_record_source(rec.get("source_name"))
+                doc_id, is_new = _ingest_doc_direct(
+                    source=_src, title=title,
+                    abstract=sanitize_db_text(rec.get("abstract")) if rec.get("abstract") else None,
+                    year=year, url=rec.get("url"), external_id=ext_id, doi=doi,
+                    authors=authors or None, journal=rec.get("journal") or None,
+                    # Le type que la recherche écrit pour la facette des préprints.
+                    source_type="preprint" if _src == "preprint" else "article")
+            except Exception as e:                               # noqa: BLE001 - une notice, dite
+                logger.warning(f"ingest_live_records {scenario_id}: {e}")
+                failed += 1
+                out.append({"title": title, "status": "failed", "error": redact_keys(e)[:200]})
+                continue
+            if doc_id is None:
+                failed += 1
+                out.append({"title": title, "status": "failed", "error": "not ingested"})
+                continue
+            change_here = CORPUS_KEPT
+            with engine.begin() as c:
+                _link = c.execute(text(f"""
+                    INSERT INTO article_scenarios AS ars (document_id, scenario_id, similarity_score)
+                    VALUES (:d, :s, NULL)
+                    ON CONFLICT (document_id, scenario_id) DO NOTHING
+                    RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
+                """), {"d": doc_id, "s": scenario_id}).first()
+                linked = _link[0] if _link is not None else None
+                change_here = corpus_change(_link is not None and _link[1])
+                # L'ajout à la main, mémorisé avec le lien. Un ajout déjà mémorisé (un fichier
+                # téléversé) garde sa provenance.
+                c.execute(text("""
+                    INSERT INTO scenario_additions (scenario_id, document_id, filename)
+                    VALUES (:s, :d, :f)
+                    ON CONFLICT (scenario_id, document_id) DO NOTHING
+                """), {"s": scenario_id, "d": doc_id, "f": LIVE_PANEL_ADDITION})
+                if include and linked is not None:
+                    change_here = max(change_here, _write_ars_screening(
+                        c, scenario_id, doc_id, "included", None,
+                        "Added by hand from the live search panel", mark_moved=False, by=by))
+            # Compté une fois la transaction de la notice validée, pas avant.
+            change = max(change, change_here)
+            if linked is not None:
+                added += 1
+            else:
+                already += 1
+            out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
+                        else "already_in_corpus", "new_document": bool(is_new)})
+    finally:
+        if change:
+            with engine.begin() as c:
+                mark_corpus_change(c, scenario_id, change)
     # Les liens nouveaux attendent un score : le scoring automatique les note sans délai.
     scored = False
     if added:
@@ -1205,7 +1607,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
 
 
 @app.post("/user-scenarios/{scenario_id}/search/live/ingest")
-def ingest_live_search_records(scenario_id: str, payload: dict,
+def ingest_live_search_records(scenario_id: str, payload: dict, request: Request = None,
                                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Ajoute au corpus les notices de l'aperçu données dans `records` (celles de la réponse
     de `POST .../search/live`, telles quelles), et elles seules. `include: true` les inclut
@@ -1220,7 +1622,8 @@ def ingest_live_search_records(scenario_id: str, payload: dict,
     if len(records) > LIVE_INGEST_MAX_RECORDS:
         raise HTTPException(status_code=422,
                             detail=f"records: at most {LIVE_INGEST_MAX_RECORDS} records per call")
-    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")))
+    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")),
+                               by=actor_of(request))
 
 
 @app.get("/search/limits")
@@ -1233,9 +1636,19 @@ def search_limits() -> dict[str, Any]:
     pour une recherche lancée de l'écran (sans `max_results`, donc LIVE_MAX_PER_SOURCE) :
     ce que la carte PRISMA dira après la recherche. Il n'y a plus qu'une recherche, la
     recherche exhaustive. Lecture seule, aucune clé requise.
+
+    Et l'interrupteur du cross-encoder, que l'écran de recherche lit ici, au chargement :
+    éteint, il ne montre ni l'étape « affinage du classement », ni l'avis d'un rerank en
+    cours, ni le score de rerank d'un article.
     """
     live = int(LIVE_MAX_PER_SOURCE)
+    # L'onglet Terrain (décision 5 de l'audit du 28 octobre 2026, au propriétaire) : `banner`
+    # le montre sous un bandeau « données illustratives », `hidden` le retire de la barre
+    # d'onglets. Réglé par TERRAIN_TAB, sans changer une ligne de code.
+    from .terrain import terrain_tab_mode
     return {
+        "cross_encoder_enabled": cross_encoder_enabled(),
+        "terrain_tab": terrain_tab_mode(),
         # Toutes les notices que chaque base apparie, jusqu'à ce garde-fou.
         "per_source": max(live, int(EXHAUSTIVE_MAX_PER_SOURCE)),
         # Crossref et le passage en texte intégral d'OpenAlex, classés par pertinence.
@@ -1243,6 +1656,273 @@ def search_limits() -> dict[str, Any]:
         # Le temps laissé aux bases pour tout rendre, en secondes.
         "budget_s": int(max(POPULATE_FEDERATION_BUDGET, EXHAUSTIVE_FEDERATION_BUDGET)),
     }
+
+
+# ── CORE, watched (30 November 2026) ─────────────────────────────────────────
+# CORE failed for months in ways nobody saw until a search or a backfill came out thin:
+# timeouts, 429s, and from November HTTP 500 to every request ("Azure search failed with
+# status code: 503", its search backend out of capacity, even for the example of its own
+# documentation). Nothing on our side makes CORE answer; what we can do is know at once,
+# in its own words, and never let it slow or hold anything (api/pipeline.py: the breaker of the
+# full-text step, one try in a search while it is down). The background worker makes one cheap
+# search an hour with the server's key, keeps CORE's state in `source_health`, and emails
+# SOURCES_WATCH_EMAIL when an outage has lasted CORE_WATCH_ALERT_AFTER_H hours, then when CORE
+# is back. /sources/health and the owner's monitor show it.
+
+#: The pause between two checks of CORE, in seconds, and the hours an outage lasts before the
+#: owner is told by email.
+CORE_WATCH_EVERY_S = int(os.getenv("CORE_WATCH_EVERY_S", "0") or 0) or 3600
+CORE_WATCH_ALERT_AFTER_H = float(os.getenv("CORE_WATCH_ALERT_AFTER_H", "0") or 0) or 6.0
+#: The search a check makes: one word, one record, the cheapest call CORE has (one token).
+CORE_WATCH_QUERY = "influenza"
+CORE_SEARCH_URL = "https://api.core.ac.uk/v3/search/works"
+#: up: it answered; limited: our key's budget is spent (429); down: no answer, or a refusal
+#: that is CORE's (5xx); no_key: CORE_API_KEY is not set, CORE is not queried at all.
+SOURCE_STATES = ("up", "limited", "down", "no_key", "no_credit")
+_core_watch_last = [0.0]
+
+
+def probe_core(timeout: float = 15.0) -> dict[str, Any]:
+    """One search on CORE with the server's key: its state (SOURCE_STATES), status, time and
+    what CORE said (its hit count, or its own error text, the key masked). Never raises."""
+    import time as _t
+    import requests as _req
+    key = (os.getenv("CORE_API_KEY") or "").strip()
+    if not key:
+        return {"state": "no_key", "http": None, "ms": None, "said": "CORE_API_KEY is not set: CORE is not queried"}
+    t0 = _t.monotonic()
+    try:
+        r = _req.get(CORE_SEARCH_URL, params={"q": CORE_WATCH_QUERY, "limit": 1},
+                     headers={"Authorization": f"Bearer {key}", "User-Agent": "LiteRev-Evidence/1.0"}, timeout=timeout)
+    except Exception as e:                                   # noqa: BLE001 - a silence is a state
+        return {"state": "down", "http": None, "ms": round((_t.monotonic() - t0) * 1000),
+                "said": redact_keys(f"{type(e).__name__}: {e}")[:200]}
+    ms = round((_t.monotonic() - t0) * 1000)
+    if r.status_code == 200:
+        try:
+            hits = (r.json() or {}).get("totalHits")
+        except ValueError:
+            hits = None
+        return {"state": "up", "http": 200, "ms": ms, "said": f"{hits} records for {CORE_WATCH_QUERY!r}"}
+    from .pipeline import core_error_text  # lazy: pipeline is loaded after this module
+    return {"state": "limited" if r.status_code == 429 else "down", "http": r.status_code, "ms": ms,
+            "said": core_error_text(r)}
+
+
+def _core_paused_now() -> bool:
+    from .pipeline import core_paused  # lazy: pipeline is loaded after this module
+    return core_paused()
+
+
+def source_health_rows() -> list[dict[str, Any]]:
+    """What the worker last saw of each watched source, for /sources/health and the monitor."""
+    try:
+        with engine.connect() as c:
+            rows = c.execute(text("SELECT source, state, since, checked_at, last_ok_at, last_http, last_said, "
+                                  "last_ms, alerted_at FROM source_health ORDER BY source")).mappings().all()
+    except Exception as e:                                   # noqa: BLE001 - before the table exists
+        logger.warning(f"source_health: {e}")
+        return []
+    iso = (lambda v: v.isoformat() if v is not None else None)
+    return [{**dict(r), **{k: iso(r[k]) for k in ("since", "checked_at", "last_ok_at", "alerted_at")}} for r in rows]
+
+
+def _core_watch_mail(kind: str, row: dict[str, Any]) -> bool:
+    """The owner told of CORE's outage (`kind` "down") or of its end ("up"), at
+    SOURCES_WATCH_EMAIL, when it and SMTP_HOST are set. True when sent."""
+    if kind == "down":
+        subject = "LiteRev: CORE has not answered for hours"
+        body = (f"CORE has not answered LiteRev since {row['since']} (last check {row['checked_at']}).\n\n"
+                f"What CORE said: {row.get('last_said') or 'nothing (no answer)'}\n\n"
+                "LiteRev goes on without it: searches try CORE once and name it as failed on their PRISMA card, "
+                "and the full-text step does not wait for it. Nothing to do on our side; if it lasts, CORE's "
+                "support is theteam@core.science. Another email will say when CORE answers again.")
+    else:
+        subject = "LiteRev: CORE answers again"
+        body = (f"CORE answers LiteRev again (since {row['since']}). The searches made during the outage did not "
+                "read CORE: run them again from their card if CORE's records matter to them.")
+    return _send_watch_mail(subject, body, "CORE watch")
+
+
+def _send_watch_mail(subject: str, body: str, who: str) -> bool:
+    """One email of a watch to SOURCES_WATCH_EMAIL, when it and SMTP_HOST are set. True when
+    sent; a failure is logged and the watch tries again at its next check."""
+    to = (os.getenv("SOURCES_WATCH_EMAIL") or "").strip()
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    if not to or not host:
+        return False
+    from .alerts import _send_email_smtp  # lazy: alerts is loaded after this module
+    html = "".join(f"<p>{line}</p>" for line in body.split("\n\n"))
+    try:
+        _send_email_smtp(host, os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASS", ""), to, subject, html, body)
+        return True
+    except Exception as e:                                   # noqa: BLE001 - logged, tried again next check
+        logger.warning(f"{who}: the email could not be sent: {redact_keys(e)}")
+        return False
+
+
+def watch_core(force: bool = False, probe=None) -> dict[str, Any]:
+    """One check of CORE by the background worker, at most once every CORE_WATCH_EVERY_S
+    (`force`: the tests; `probe`: a stand-in for `probe_core`). Writes its state to
+    `source_health`, keeps since when it holds, and tells the owner once of an outage that has
+    lasted CORE_WATCH_ALERT_AFTER_H hours, then once of its end. Never raises."""
+    import time as _t
+    from datetime import datetime as _dt, timezone as _tz
+    if not force and _t.monotonic() - _core_watch_last[0] < CORE_WATCH_EVERY_S and _core_watch_last[0]:
+        return {}
+    _core_watch_last[0] = _t.monotonic()
+    try:
+        p = (probe or probe_core)()
+        now = _dt.now(_tz.utc)
+        with engine.connect() as c:
+            old = c.execute(text("SELECT state, since, alerted_at FROM source_health WHERE source = 'core'")).mappings().first()
+        state = p["state"]
+        since = old["since"] if old and old["state"] == state else now
+        alerted_at = old["alerted_at"] if old else None
+        row = {"state": state, "since": since.isoformat(), "checked_at": now.isoformat(), "last_said": p.get("said")}
+        mailed = None
+        if state == "down" and alerted_at is None and (now - since).total_seconds() >= CORE_WATCH_ALERT_AFTER_H * 3600:
+            if _core_watch_mail("down", row):
+                alerted_at, mailed = now, "down"
+        elif state == "up" and alerted_at is not None:
+            if _core_watch_mail("up", row):
+                mailed = "up"
+            alerted_at = None
+        with engine.begin() as c:
+            c.execute(text("""
+                INSERT INTO source_health (source, state, since, checked_at, last_ok_at, last_http, last_said, last_ms,
+                                           alerted_at)
+                VALUES ('core', :st, :since, :now, :ok_at, :http, :said, :ms, :alerted)
+                ON CONFLICT (source) DO UPDATE SET state = EXCLUDED.state, since = EXCLUDED.since,
+                    checked_at = EXCLUDED.checked_at,
+                    last_ok_at = COALESCE(EXCLUDED.last_ok_at, source_health.last_ok_at),
+                    last_http = EXCLUDED.last_http, last_said = EXCLUDED.last_said, last_ms = EXCLUDED.last_ms,
+                    alerted_at = EXCLUDED.alerted_at
+            """), {"st": state, "since": since, "now": now, "ok_at": now if state == "up" else None, "http": p.get("http"),
+                   "said": (p.get("said") or "")[:500], "ms": p.get("ms"), "alerted": alerted_at})
+        if old is None or old["state"] != state:
+            logger.info(f"CORE watch: {state} ({p.get('said')})")
+        return {"state": state, "mailed": mailed}
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"CORE watch: {redact_keys(e)}")
+        return {}
+
+
+# ── The AI providers, watched (2 December 2026) ──────────────────────────────
+# On 1 December 2026 at 22:23 the OpenAI credit ran out: every embedding, extraction, PICO and
+# brief was refused ("You have no credits remaining"), and the owner learned it the next day.
+# The worker now reads, once a minute and without calling anyone, whether a provider has
+# refused a call for want of credit (`core._PROVIDER_CREDIT_REFUSED_AT`) since its last call
+# that was answered (`llm_usage`): its state in `source_health` (`no_credit` or `up`), and
+# SOURCES_WATCH_EMAIL told once PROVIDER_WATCH_ALERT_AFTER_MIN minutes into the refusal, then
+# once the provider answers again. OpenAI is always watched (the embeddings are its); Claude
+# when a chat role is on it.
+
+#: The providers watched, by the name `source_health` keeps them under, and what they are called.
+PROVIDER_NAMES = {"openai": "OpenAI", "anthropic": "Claude (Anthropic)"}
+#: The minutes a refusal for credit lasts before the owner is told.
+PROVIDER_WATCH_ALERT_AFTER_MIN = float(os.getenv("PROVIDER_WATCH_ALERT_AFTER_MIN", "0") or 0) or 10.0
+PROVIDER_WATCH_EVERY_S = 60
+_provider_watch_last = [0.0]
+
+
+def _providers_in_use() -> list[str]:
+    """OpenAI always (the embeddings); Claude when one of the chat roles is on it."""
+    out = ["openai"]
+    try:
+        from llm_usage import CLAUDE_ROLES, is_claude_model, model_for
+        if any(is_claude_model(model_for(r)) for r in CLAUDE_ROLES):
+            out.append("anthropic")
+    except Exception:                                        # noqa: BLE001 - OpenAI alone
+        pass
+    return out
+
+
+def _last_answered(provider: str):
+    """The last call this provider answered, as `llm_usage` metered it, or None."""
+    cond = "model LIKE 'claude%'" if provider == "anthropic" else "model NOT LIKE 'claude%'"
+    with engine.connect() as c:
+        return c.execute(text(f"SELECT ts FROM llm_usage WHERE {cond} ORDER BY ts DESC LIMIT 1")).scalar()
+
+
+def _provider_mail(provider: str, kind: str, row: dict[str, Any]) -> bool:
+    name = PROVIDER_NAMES.get(provider, provider)
+    where = ("platform.openai.com, Settings, Billing" if provider == "openai"
+             else "console.anthropic.com, Settings, Billing")
+    if kind == "down":
+        subject = f"LiteRev: {name} refuses its calls for lack of credit"
+        body = (f"Since {row['since']}, {name} refuses LiteRev's calls for lack of credit. "
+                f"{row.get('last_said') or ''}\n\n"
+                + ("New searches cannot be scored, and the extractions, the PICO, the briefs and the assistant wait. "
+                   if provider == "openai" else "The chat calls Claude answers (extraction, PICO, briefs) wait. ")
+                + f"Add credit ({where}): the work that waits resumes by itself within minutes. Another email will "
+                "say when it answers again.")
+    else:
+        subject = f"LiteRev: {name} answers again"
+        body = (f"{name} answers LiteRev again (since {row['since']}). The extractions and the background reading "
+                "that were waiting resume by themselves; a pipeline cut during the outage may need relaunching "
+                "from its review's card.")
+    return _send_watch_mail(subject, body, f"{name} watch")
+
+
+def watch_providers(force: bool = False, refused: dict | None = None) -> dict[str, Any]:
+    """One look at the AI providers by the background worker, at most once a minute
+    (`force`, `refused`: the tests). No call to any provider: a refusal for credit recorded
+    after its last answered call is `no_credit`, kept until a call is answered again. Writes
+    `source_health`, tells the owner once PROVIDER_WATCH_ALERT_AFTER_MIN minutes into the
+    refusal and once at its end. Never raises."""
+    import time as _t
+    from datetime import datetime as _dt, timezone as _tz
+    if not force and _provider_watch_last[0] and _t.monotonic() - _provider_watch_last[0] < PROVIDER_WATCH_EVERY_S:
+        return {}
+    _provider_watch_last[0] = _t.monotonic()
+    out: dict[str, Any] = {}
+    try:
+        from . import core as _core
+        marks = dict(_core._PROVIDER_CREDIT_REFUSED_AT if refused is None else refused)
+        now = _dt.now(_tz.utc)
+        for provider in _providers_in_use():
+            last_ok = _last_answered(provider)
+            refused_at = marks.get(provider)
+            with engine.connect() as c:
+                old = c.execute(text("SELECT state, since, alerted_at FROM source_health WHERE source = :p"),
+                                {"p": provider}).mappings().first()
+            if refused_at and (last_ok is None or last_ok.timestamp() < float(refused_at)):
+                state = "no_credit"
+            elif old and old["state"] == "no_credit" and (last_ok is None or last_ok <= old["since"]):
+                state = "no_credit"                          # refused before a restart, not answered since
+            else:
+                state = "up"
+            since = old["since"] if old and old["state"] == state else now
+            said = (f"Refused for lack of credit; its last answered call was at {last_ok.isoformat() if last_ok else 'none'}."
+                    if state == "no_credit" else
+                    f"Last answered call at {last_ok.isoformat() if last_ok else 'none yet'}.")
+            alerted_at = old["alerted_at"] if old else None
+            row = {"since": since.isoformat(), "last_said": said}
+            mailed = None
+            if state == "no_credit" and alerted_at is None and \
+                    (now - since).total_seconds() >= PROVIDER_WATCH_ALERT_AFTER_MIN * 60:
+                if _provider_mail(provider, "down", row):
+                    alerted_at, mailed = now, "down"
+            elif state == "up" and alerted_at is not None:
+                if _provider_mail(provider, "up", row):
+                    mailed = "up"
+                alerted_at = None
+            with engine.begin() as c:
+                c.execute(text("""
+                    INSERT INTO source_health (source, state, since, checked_at, last_ok_at, last_said, alerted_at)
+                    VALUES (:p, :st, :since, :now, :ok, :said, :alerted)
+                    ON CONFLICT (source) DO UPDATE SET state = EXCLUDED.state, since = EXCLUDED.since,
+                        checked_at = EXCLUDED.checked_at, last_ok_at = EXCLUDED.last_ok_at,
+                        last_said = EXCLUDED.last_said, alerted_at = EXCLUDED.alerted_at
+                """), {"p": provider, "st": state, "since": since, "now": now, "ok": last_ok, "said": said,
+                       "alerted": alerted_at})
+            if old is None or old["state"] != state:
+                logger.info(f"{PROVIDER_NAMES[provider]} watch: {state}")
+            out[provider] = {"state": state, "mailed": mailed}
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"provider watch: {redact_keys(e)}")
+    return out
 
 
 @app.get("/sources/health")
@@ -1384,8 +2064,19 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
     results.sort(key=lambda r: r["source"])
     # Les fetchers de la fédération que ce diagnostic NE sonde PAS. Les nommer dans la
     # réponse évite de lire « 6 joignables sur 6 » comme « toute la fédération est saine ».
-    not_probed = [s for s in ("Semantic Scholar", "DOAJ", "ClinicalTrials.gov", "CORE", "arXiv")
-                  if not (raw and s == "DOAJ")]
+    # CORE, probed with the server's key (one token): its own error text is relayed, the key
+    # masked and bounded, because it is what tells CORE's outage ("Azure search failed with
+    # status code: 503") from a query it refused.
+    # Without its key CORE is not queried at all, by the search either: not probed, and
+    # `config.core_api_key` says why.
+    _core = probe_core(timeout=float(timeout))
+    if _core["state"] != "no_key":
+        results.append({"source": "CORE", "ok": _core["state"] == "up", "http": _core["http"],
+                        "latency_ms": _core["ms"], "count": None,
+                        "error": None if _core["state"] == "up" else f"{_core['state']}: {_core['said']}"})
+        results.sort(key=lambda r: r["source"])
+    not_probed = [s for s in ("Semantic Scholar", "DOAJ", "ClinicalTrials.gov", "arXiv")
+                  + (("CORE",) if _core["state"] == "no_key" else ()) if not (raw and s == "DOAJ")]
     return {
         "query": query,
         "checked_at": _dtm.now(_tz.utc).isoformat(),
@@ -1401,6 +2092,10 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
             f"{len(results)} sondes ; sources de la recherche non testées par cet endpoint : "
             f"{', '.join(not_probed) or 'aucune'}."
         ),
+        # What the background worker saw of the sources it watches, hour after hour
+        # (`watch_core`), and whether the full-text step leaves CORE out at this moment.
+        "watched": source_health_rows(),
+        "core_left_out_of_full_texts": _core_paused_now(),
         "config": {
             "ncbi_api_key": bool(os.getenv("NCBI_API_KEY")),
             "openai_api_key": bool(os.getenv("OPENAI_API_KEY")),
@@ -1420,7 +2115,9 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
 # Chaque parseur transforme la réponse brute d'une API en une liste de docs
 # {title, abstract, year, url, external_id, doi, source_type}. Le fetcher (closure
 # dans le populate) ne fait que le HTTP + la pagination puis délègue ici - de sorte
-# que la forme de chaque réponse est vérifiée par des tests SANS réseau.
+# que la forme de chaque réponse est vérifiée par des tests SANS réseau. Les cinq
+# sources que le panneau en direct partage avec le populate ont le leur plus haut, avec
+# leur fetcher (`parse_pubmed`, `parse_openalex`, `parse_crossref`, `parse_europepmc`).
 def _parse_semantic_scholar(payload: dict) -> list[dict]:
     """Semantic Scholar Graph API /paper/search → docs. external_id = s2:<paperId>."""
     out: list[dict] = []
@@ -1464,10 +2161,14 @@ def _parse_doaj(payload: dict) -> list[dict]:
             year = int(bj.get("year")) if bj.get("year") else None
         except (TypeError, ValueError):
             year = None
+        # DOAJ gives the JOURNAL's languages, not the article's: read only when the journal
+        # publishes in one language, which is then the article's.
+        _langs = (bj.get("journal") or {}).get("language") if isinstance(bj.get("journal"), dict) else None
         out.append({
             "title": title, "abstract": (bj.get("abstract") or None), "year": year,
             "url": url or (f"https://doi.org/{doi}" if doi else None), "doi": doi,
             "external_id": f"doaj:{did}", "source_type": "article",
+            "language": _langs[0] if isinstance(_langs, list) and len(_langs) == 1 else None,
         })
     return out
 
@@ -1515,6 +2216,8 @@ def _parse_core(payload: dict) -> list[dict]:
             "title": title, "abstract": (it.get("abstract") or None), "year": year,
             "url": it.get("downloadUrl") or (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"core:{cid}", "source_type": "article",
+            # {"code": "en", "name": "English"}, read by api/languages.py as it comes.
+            "language": it.get("language") or None,
         })
     return out
 
@@ -1606,44 +2309,7 @@ def _parse_openaire_graph(payload: dict) -> list[dict]:
             "title": title, "abstract": abstract, "year": year,
             "url": (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"openaire:{oid}", "source_type": "article",
-        })
-    return out
-
-
-def _parse_openaire(payload: dict) -> list[dict]:
-    """OpenAIRE search/publications (format=json) → docs. BEST-EFFORT : structure
-    profondément imbriquée et variable ($-wrapped, dict-ou-liste). external_id = doi:<…>
-    ou openaire:<objIdentifier>."""
-    out: list[dict] = []
-    results = (((payload or {}).get("response") or {}).get("results") or {}).get("result") if isinstance(payload, dict) else None
-    if isinstance(results, dict):
-        results = [results]
-    for r in (results or []):
-        if not isinstance(r, dict):
-            continue
-        res = ((r.get("metadata") or {}).get("oaf:entity") or {}).get("oaf:result")
-        if not isinstance(res, dict):
-            continue
-        title = _openaire_text(res.get("title"))
-        if not title:
-            continue
-        doi = None
-        pids = res.get("pid")
-        if isinstance(pids, dict):
-            pids = [pids]
-        for p in (pids or []):
-            if isinstance(p, dict) and str(p.get("@classid", "")).lower() == "doi":
-                doi = p.get("$"); break
-        oid = _openaire_text((r.get("header") or {}).get("dri:objIdentifier")) or _openaire_text(res.get("objIdentifier"))
-        eid = (f"doi:{doi}" if doi else (f"openaire:{oid}" if oid else None))
-        if not eid:
-            continue
-        date = _openaire_text(res.get("dateofacceptance")) or ""
-        out.append({
-            "title": " ".join(title.split()), "abstract": _openaire_text(res.get("description")),
-            "year": int(date[:4]) if date[:4].isdigit() else None,
-            "url": (f"https://doi.org/{doi}" if doi else None), "doi": doi,
-            "external_id": eid, "source_type": "article",
+            "language": r.get("language") or None,
         })
     return out
 
@@ -1654,6 +2320,16 @@ def _parse_openaire(payload: dict) -> list[dict]:
 _TITLE_MATCH_SQL = ("(:has_tn AND title_norm = :tn AND (NOT :has_doi"
                     " OR NULLIF(btrim(doi), '') IS NULL"
                     " OR lower(btrim(doi)) = lower(CAST(:doi AS text))))")
+
+#: Parmi les notices qui répondent aux clés de l'ingestion, celle qu'elle renvoie : une
+#: notice NON marquée doublon d'abord, puis par l'identifiant externe, puis par le DOI, puis
+#: la plus ancienne. Une notice marquée garde son identifiant et son titre (on ne l'efface
+#: jamais) : sans le premier critère, une notice déjà fusionnée pouvait être renvoyée au
+#: hasard de la table, liée au scénario, et cachée par toutes les lectures, qui écartent les
+#: doublons. `IS TRUE` : une comparaison à NULL (une notice sans identifiant ou sans DOI) trie
+#: comme FALSE, et non en tête, où DESC range NULL. Paramètres liés : eid, has_doi, doi.
+_MATCH_ORDER_SQL = ("is_duplicate IS TRUE, (external_id = :eid) IS TRUE DESC, "
+                    "(:has_doi AND doi = :doi) IS TRUE DESC")
 
 
 def _refresh_title_abstract_chunks(conn, doc_ids) -> list[int]:
@@ -1709,8 +2385,14 @@ def _ingest_doc_direct(
     journal: str | None = None,
     source_type: str = "article",
     project_context: str = "literev",
+    language: Any = None,
 ) -> tuple[int | None, bool]:
     """INSERT SQL direct d'un document + chunk title_abstract.
+
+    `language` : what the source says of the record's language ("eng", "en", a list, CORE's
+    mapping), kept as given in `language` and normalised to ISO 639-1 in `language_iso`
+    (api/languages.py); when the source says nothing, the language is read in the title and
+    abstract by the deterministic detector, and `language_source` says which it was.
     Évite les appels HTTP à l'API locale (POST /documents + POST /chunks).
     Retourne (id_document, is_new) : is_new=True si la ligne vient d'être INSÉRÉE,
     False si le document existait déjà (dédup pré-SELECT, ou course entre fetchers
@@ -1729,6 +2411,9 @@ def _ingest_doc_direct(
     doi = _normalize_doi(doi)
     title_norm = _normalize_title(title)
     content_text = f"{title}\n\n{abstract or ''}".strip()
+    language = sanitize_db_text(source_language_text(language))
+    lang_iso, lang_src = classify_language(language, title, abstract)
+    _lang_params = {"language": language, "liso": lang_iso, "lsrc": lang_src}
 
     # PMID dérivé de l'external_id (« pmid:123 » - format PubMed unifié, cf.
     # _live_fetch_pubmed et le populate) ou d'un external_id purement numérique
@@ -1765,7 +2450,7 @@ def _ingest_doc_direct(
                     external_id = :eid
                     OR {_TITLE_MATCH_SQL}
                     OR (:has_doi AND doi = :doi))
-                ORDER BY (external_id = :eid) DESC, (:has_doi AND doi = :doi) DESC
+                ORDER BY {_MATCH_ORDER_SQL}, id
                 LIMIT 1
             """), _match_params).scalar()
     except Exception:
@@ -1798,7 +2483,7 @@ def _ingest_doc_direct(
         # corpus » l'écartait de toutes les recherches à venir, alors qu'Europe PMC ou
         # Crossref venaient précisément de le fournir dans la même fédération.
         # On ne REMPLACE rien : on ne comble que les champs vides.
-        if any((abstract, year, authors, journal, doi, _pmid)):
+        if any((abstract, year, authors, journal, doi, _pmid)) or lang_src == SOURCE_GIVEN:
             try:
                 with engine.begin() as _uc:
                     _uc.execute(text("""
@@ -1808,11 +2493,23 @@ def _ingest_doc_direct(
                             authors  = COALESCE(NULLIF(TRIM(COALESCE(authors, '')), ''), :authors),
                             journal  = COALESCE(NULLIF(TRIM(COALESCE(journal, '')), ''), :journal),
                             doi      = COALESCE(NULLIF(TRIM(COALESCE(doi, '')), ''), :doi),
-                            pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid)
+                            pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid),
+                            -- The language a source GIVES replaces one that was detected,
+                            -- undetermined, or stored before it was classified (an archived
+                            -- backfill wrote "en" for every record without one).
+                            language = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                             AND language_source IS DISTINCT FROM 'source'
+                                            THEN :language ELSE language END,
+                            language_iso = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                                 AND language_source IS DISTINCT FROM 'source'
+                                                THEN :liso ELSE language_iso END,
+                            language_source = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                                    AND language_source IS DISTINCT FROM 'source'
+                                                   THEN 'source' ELSE language_source END
                         WHERE id = :id
                     """), {"id": existing, "abstract": abstract, "year": year,
                            "authors": authors, "journal": journal, "doi": doi,
-                           "pmid": _pmid})
+                           "pmid": _pmid, **_lang_params})
                     # Résumé enfin présent : le chunk title_abstract doit exister, sinon
                     # le document reste invisible au scoring sémantique.
                     if abstract:
@@ -1835,17 +2532,20 @@ def _ingest_doc_direct(
     # l'origine des documents orphelins observés en production.
     with engine.begin() as _c:
         # ON CONFLICT DO NOTHING SANS cible : capte un conflit sur N'IMPORTE quel
-        # index unique - uq_literature_document_doi (DOI) ET uq_litdoc_title_norm_doi
-        # (titre normalisé len≥20, et DOI). Ferme la course entre fetchers parallèles qui,
-        # avant l'index unique sur le titre, pouvaient tous deux passer le pré-SELECT
-        # puis INSÉRER deux lignes pour le même article sans DOI (préprint, essai).
+        # index unique - uq_literature_document_doi (DOI), uq_litdoc_title_norm_doi
+        # (titre normalisé len≥20, et DOI) ET uq_litdoc_ctx_external_source (projet,
+        # identifiant externe, source ; schema_boot). Ferme la course entre fetchers
+        # parallèles qui pouvaient tous deux passer le pré-SELECT puis INSÉRER deux lignes
+        # pour le même article sans DOI (préprint, essai), ou la même notice deux fois.
         doc_id = _c.execute(text("""
             INSERT INTO literature_document (
                 source, title, abstract, year, url, external_id,
-                project_context, source_type, doi, authors, journal, title_norm, pmid
+                project_context, source_type, doi, authors, journal, title_norm, pmid,
+                language, language_iso, language_source
             ) VALUES (
                 :source, :title, :abstract, :year, :url, :external_id,
-                :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid
+                :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid,
+                :language, :liso, :lsrc
             )
             ON CONFLICT DO NOTHING
             RETURNING id
@@ -1854,7 +2554,7 @@ def _ingest_doc_direct(
             "year": year, "url": url, "external_id": external_id,
             "project_context": project_context, "source_type": source_type,
             "doi": doi, "authors": authors, "journal": journal,
-            "title_norm": (title_norm or None), "pmid": _pmid,
+            "title_norm": (title_norm or None), "pmid": _pmid, **_lang_params,
         }).scalar()
         is_new = doc_id is not None
         if doc_id is None:
@@ -1870,8 +2570,7 @@ def _ingest_doc_direct(
                     external_id = :eid
                     OR (:has_tn AND title_norm = :tn)
                     OR (:has_doi AND doi = :doi))
-                ORDER BY (external_id = :eid) DESC, (:has_doi AND doi = :doi) DESC,
-                         ({_TITLE_MATCH_SQL}) DESC
+                ORDER BY {_MATCH_ORDER_SQL}, ({_TITLE_MATCH_SQL}) IS TRUE DESC, id
                 LIMIT 1
             """), _match_params).scalar()
 

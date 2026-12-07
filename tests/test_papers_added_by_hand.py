@@ -9,19 +9,16 @@ by the PRISMA card on their own line.
 Pure tests for the parsers and the metadata guessed from a PDF's text; database tests
 for the endpoint, the survival of the links, and the kept-link counts.
 """
-import io
-import os
 import shutil
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-from api import additions as A  # noqa: E402
+from api import additions as A
+from conftest import WRITE_HEADERS as KEY
 
 SID = "papers-by-hand"
-KEY = {"X-API-Key": "test-write-key"}
-
 RIS = """TY  - JOUR
 TI  - Seroprevalence of avian influenza among poultry cullers in Lombardy
 AU  - Rossi, Maria
@@ -182,24 +179,11 @@ def test_the_metadata_of_a_pdf_is_guessed_from_its_first_page():
 
 
 # ── With a database ──────────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    import main
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
+def seeded(db_conn, monkeypatch, engine):
     """A user scenario, the tables the ingestion writes, and no background work: the
     scoring trigger and the training are recorded, not run."""
-    import main
     from conftest import patch_app
-    from search_tables import ensure_search_tables
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     scored: list[str] = []
     retrained: list[str] = []
     patch_app(monkeypatch, "score_new_links", lambda sid: scored.append(sid) or True)
@@ -207,42 +191,12 @@ def seeded(db_conn, monkeypatch):
     # Crossref is not called in the tests: the PDF keeps what its text says.
     patch_app(monkeypatch, "crossref_by_doi", lambda doi: None)
     with db_conn.cursor() as cur:
-        created_chunk_table = ensure_search_tables(cur)
-        # The ingestion INSERTs without an id, as production does: a suite-bootstrapped
-        # table is created as a bare `id BIGINT PRIMARY KEY`, with no sequence behind it.
-        # The default is put back as it was at teardown: leaving one behind made the other
-        # integration tests of the session take a path they do not expect.
-        cur.execute("SELECT column_default FROM information_schema.columns"
-                    " WHERE table_name = 'literature_document' AND column_name = 'id'")
-        previous_default = (cur.fetchone() or [None])[0]
-        if not previous_default:
-            cur.execute("CREATE SEQUENCE IF NOT EXISTS papers_by_hand_id_seq")
-            cur.execute("SELECT setval('papers_by_hand_id_seq',"
-                        " GREATEST(1000000, COALESCE((SELECT MAX(id) FROM literature_document), 0) + 1))")
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id"
-                        " SET DEFAULT nextval('papers_by_hand_id_seq')")
-        for col, typ in (("reviewer_2_status", "VARCHAR(20)"), ("kappa_final_status", "VARCHAR(20)"),
-                         ("kappa_resolved", "BOOLEAN DEFAULT FALSE"), ("learned_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("chunk_weight", "DOUBLE PRECISION DEFAULT 1.0"), ("metadata_json", "JSONB DEFAULT '{}'::jsonb"),
-                         ("token_count", "INTEGER")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        main._ensure_additions_table()
         _clean_up(cur)
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Papers by hand', 'avian influenza AND occupational', 'boolean', '{}')", (SID,))
     yield db_conn, scored, retrained
     with db_conn.cursor() as cur:
         _clean_up(cur)
-        if not previous_default:
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id DROP DEFAULT")
-            cur.execute("DROP SEQUENCE IF EXISTS papers_by_hand_id_seq")
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _clean_up(cur) -> None:
@@ -429,3 +383,67 @@ def test_pdf_text_says_when_no_reader_is_available(monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "pypdf", None)
     with pytest.raises(A.PdfReaderMissing):
         A.pdf_text(b"%PDF-1.4")
+
+
+# ── WP-19 (audit A4-35): one file in memory at a time, one pass of the reader ──
+def test_a_pdf_is_read_in_one_pass(monkeypatch):
+    """A PDF of more than 20,000 characters was read twice: whole, then its first two pages
+    for the metadata. One pdftotext pass now gives both, split on its form feeds (which the
+    sanitizer would have removed, gluing the last word of a page to the first of the next)."""
+    import subprocess
+    import types
+
+    calls = []
+    pages = [PDF_PAGE, "Second page of the article.", "Body " + "x" * 30000, ""]
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="\f".join(pages), stderr="")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(A, "crossref_by_doi", lambda doi, strict_429=False: None)
+    full, head = A.pdf_text_and_head(b"%PDF-1.4")
+    assert len(calls) == 1 and "-l" not in calls[0]
+    assert head.endswith("Second page of the article.") and "x" * 100 not in head
+    assert "Second page of the article.\n\nBody" in full and "\f" not in full
+    calls.clear()
+    recs = A.records_from_pdf(b"%PDF-1.4")
+    assert len(calls) == 1, calls
+    assert recs and recs[0]["title"].startswith("Protective equipment use among poultry workers")
+
+
+def test_the_upload_reads_one_file_then_processes_it(monkeypatch):
+    """Fifty files of 30 MB were all read into memory before the first was processed (1.5 GB
+    for one request). Each is now read, processed and released before the next is read; and
+    every size is checked before anything is read or added."""
+    from fastapi.testclient import TestClient
+    from starlette.datastructures import UploadFile
+
+    import main
+    from conftest import patch_app
+
+    log: list[tuple[str, str]] = []
+    real_read = UploadFile.read
+
+    async def logged_read(self, size=-1):
+        log.append(("read", self.filename))
+        return await real_read(self, size)
+    monkeypatch.setattr(UploadFile, "read", logged_read)
+    patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid})
+    monkeypatch.setattr(A, "_process_one_file", lambda sid, name, data, include, by=None: (
+        log.append(("process", name)) or ({"name": name, "records": 1, "added": 1, "already_in_corpus": 0,
+                                           "skipped": 0, "error": None}, [])))
+    monkeypatch.setattr(A, "score_new_links", lambda sid: True)
+    client = TestClient(main.app)
+    files = [("files", (f"f{i}.ris", b"TY  - JOUR\nTI  - T\nER  -\n", "text/plain")) for i in range(3)]
+    r = client.post(f"/user-scenarios/{SID}/articles/upload", headers=KEY, files=files)
+    assert r.status_code == 200, r.text
+    assert log == [(step, f"f{i}.ris") for i in range(3) for step in ("read", "process")]
+    assert r.json()["totals"]["added"] == 3
+
+    log.clear()
+    monkeypatch.setattr(A, "MAX_FILE_BYTES", 30)
+    files = [("files", ("small.ris", b"TY  - JOUR\nER  -\n", "text/plain")),
+             ("files", ("large.ris", b"x" * 31, "text/plain"))]
+    r = client.post(f"/user-scenarios/{SID}/articles/upload", headers=KEY, files=files)
+    assert r.status_code == 413 and "large.ris" in r.json()["detail"]
+    assert log == [], "nothing read or added before every size was checked"

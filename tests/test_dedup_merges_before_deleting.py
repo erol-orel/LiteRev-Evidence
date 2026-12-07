@@ -2,7 +2,7 @@
 
 `_dedup_scenario_links` garde, pour chaque clé (DOI, external_id normalisé, titre long),
 le lien de plus PETIT `document_id`. Ce choix est voulu : il doit rester celui de
-`scripts/_softdedup.py`, sinon la dédup globale marquera d'autres lignes que celles déjà
+`scripts/archive/_softdedup.py`, sinon la dédup globale marquera d'autres lignes que celles déjà
 retirées ici.
 
 Mais le plus petit id n'a aucun rapport avec ce que le lien PORTE. Les deux lignes
@@ -19,50 +19,23 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
+import main
 
 SID = "dedup-merge-test"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def two_links(db_conn):
-    """Deux lignes pour le MÊME article (même DOI), liées au même scénario. Celle de
-    plus grand id porte tout ; celle de plus petit id ne porte rien."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def two_links(db_conn, engine):
+    """Deux lignes pour le MÊME article (même DOI, à la casse près : l'index unique du DOI
+    est sensible à la casse, et deux sources ne l'écrivent pas pareil), liées au même
+    scénario. Celle de plus grand id porte tout ; celle de plus petit id ne porte rien."""
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, "
-                    "literature_document CASCADE")
         cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, external_id text, title_norm text,"
-            "is_duplicate boolean DEFAULT false, screening_status text,"
-            "project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "screening_status text, screening_reason text, screening_notes text,"
-            "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
-            "reviewer_2_status varchar(20), reviewer_2_reason text,"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            "cluster_id integer, cluster_label text,"
-            "PRIMARY KEY (scenario_id, document_id))")
-        cur.execute(
-            "INSERT INTO literature_document (id, title, source, abstract, doi, external_id)"
+            "INSERT INTO literature_document (id, title, source, abstract, doi, external_id, project_context)"
             " VALUES (10, 'Same paper', 'pubmed', 'abstract long enough to count',"
-            "         '10.1000/same', 'pmid:123'),"
+            "         '10.1000/same', 'pmid:123', 'literev'),"
             "        (20, 'Same paper', 'openalex', 'abstract long enough to count',"
-            "         '10.1000/same', '123')")
+            "         '10.1000/SAME', '123', 'literev')")
         # 10 = canonique (plus petit id), vide. 20 = tout le travail du relecteur.
         cur.execute(
             "INSERT INTO article_scenarios (scenario_id, document_id) VALUES (%s, 10)", (SID,))

@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import GENERATION_JOB_STALE_S, _job_beat, _job_is_active, app, engine, logger, require_api_key
+from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, actor_of, app, coded, engine, logger,
+                   require_api_key, register_job_registry, say, asked_lang)
 from .variables import (
     MODEL_SPEC_SCHEMA,
     _DTYPES,
@@ -44,19 +45,27 @@ def get_scenario_model_spec(scenario_id: str, lang: str | None = Query(None)) ->
         """), {"sid": scenario_id}).mappings().first()
 
     if not (row and row["variables_json"]):
-        return {"status": "empty", "message": "Aucune spécification de modèle. Générez d'abord les Variables & Modèle."}
+        return {"status": "empty", "message": say(
+            "No model specification. Generate the Variables & Model first.",
+            "Aucune spécification de modèle. Générez d'abord les Variables & Modèle.")}
 
     # Variables localisées (affichage FR/EN) : le model_spec miroir porte les noms et
     # la justification traduits, mais les machine_name / data_template sont intacts.
-    vj = dict(_get_localized_variables(
+    # The bands of an outcome template carry their two labels: shown in the language asked.
+    import outcome_templates
+    vj = dict(outcome_templates.localize_bands(_get_localized_variables(
         scenario_id, lang, base_variables=dict(row["variables_json"]),
-        variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")))
+        variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")),
+        lang or asked_lang()))
     spec = vj.get("model_spec")
     if not spec:
         # Spec générée avant la Phase 1 : pas encore de schéma machine.
         return {
             "status": "legacy",
-            "message": "Spécification antérieure au schéma machine. Relancez la génération des Variables & Modèle pour obtenir le data_template.",
+            "message": say("This specification predates the machine schema. Generate the "
+                           "Variables & Model again to get the data template.",
+                           "Spécification antérieure au schéma machine. Relancez la génération "
+                           "des Variables & Modèle pour obtenir le data_template."),
             "validated": row["variables_validated"],
         }
 
@@ -146,63 +155,12 @@ def get_scenario_model_spec(scenario_id: str, lang: str | None = Query(None)) ->
 # spec devient actif (version +1) et le modèle est ré-entraîné.
 
 _SPEC_PROPOSAL_JOBS: dict[str, dict] = {}
+register_job_registry("model_spec", _SPEC_PROPOSAL_JOBS)
 
 
-def _ensure_spec_proposal_columns():
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_proposal_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS proposal_generated_at TIMESTAMP"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS recommended_actions_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS actions_generated_at TIMESTAMP"))
-        # Langue des actions en cache : on régénère quand l'UI change de langue.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS recommended_actions_lang VARCHAR(8)"))
-        # Localisation NON destructive des Variables/Modèle : langue de génération +
-        # cache des traductions d'affichage par langue (le spec fonctionnel est intact).
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_lang VARCHAR(8)"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_i18n JSONB"))
-        # Caches de visualisation persistés en DB (durables, contrairement à /tmp).
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS clustering_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS clustering_generated_at TIMESTAMP"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS knowledge_graph_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS kg_generated_at TIMESTAMP"))
-        # Carte des concepts (knowledge_graph.py) et projection SEIR par défaut (seir.py) :
-        # calculées par le pipeline, servies telles quelles à l'ouverture de l'onglet.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_graph_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_graph_generated_at TIMESTAMP"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_projection_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_projection_generated_at TIMESTAMP"))
-        # Série OBSERVÉE (réelle) attachée au modèle SEIR pour superposition + calibration.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_observed_json JSONB"))
-        # Le portrait du corpus de l'onglet Preuves : six agrégats sur tout le corpus, dix
-        # secondes sur 52 765 articles et quatorze sur 86 716. Il ne change qu'avec le
-        # corpus, donc il se calcule une fois (le pipeline le fait) et se sert tel quel.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_at TIMESTAMP"))
-        # Le brief NARRATIF (écrit par un modèle) a sa propre colonne, parce qu'il n'est
-        # pas le portrait ci-dessus. Les deux partageaient `evidence_brief_json`, chacun
-        # avec son propre cachet de fraîcheur (`_stamp` pour le portrait,
-        # `_corpus_fingerprint` pour le récit), et chaque lecteur jugeait la charge de
-        # l'autre invalide : ouvrir l'onglet Preuves recalculait le portrait et ÉCRASAIT
-        # le rapport narratif, dont la lecture refuse ensuite de dépenser. Le rapport
-        # disparaissait donc à l'ouverture de l'onglet qui devait le montrer.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_llm_json JSONB"))
-        # Les rapports déjà écrits sont déménagés une fois, AVANT que le premier portrait
-        # ne vienne écraser l'ancienne colonne. On les reconnaît à leur cachet
-        # (`_corpus_fingerprint`) : un portrait n'en a pas et ne bouge donc pas.
-        conn.execute(text("""
-            UPDATE scenario_settings
-            SET evidence_brief_llm_json = evidence_brief_json
-            WHERE evidence_brief_llm_json IS NULL
-              AND jsonb_typeof(evidence_brief_json) = 'object'
-              AND evidence_brief_json ? '_corpus_fingerprint'
-        """))
-    logger.info("Colonnes de proposition de spec vérifiées/créées.")
-
-
-try:
-    _ensure_spec_proposal_columns()
-except Exception as _e:
-    logger.warning(f"_ensure_spec_proposal_columns: {_e}")
+# Les colonnes du spec en attente de validation, des actions, des caches de visualisation,
+# du portrait et du rapport narratif naissent au démarrage :
+# schema_boot._ensure_spec_proposal_columns (audit A6-29).
 
 
 
@@ -316,7 +274,8 @@ def _diff_model_spec(old: dict | None, new: dict | None) -> dict:
 @app.post("/scenarios/{scenario_id}/model/spec/propose")
 def propose_scenario_spec(scenario_id: str, lang: str | None = Query(None), _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Régénère le spec depuis l'évidence courante dans un slot de proposition (async)."""
-    import threading, time
+    import threading
+    import time
 
     from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
     if not scenario_can(scenario_id, CAP_MODEL):
@@ -351,7 +310,8 @@ def get_scenario_spec_proposal(scenario_id: str) -> dict[str, Any]:
     """Proposition de spec en attente + diff vs spec actif."""
     job = _SPEC_PROPOSAL_JOBS.get(scenario_id, {})
     if job.get("status") == "running":
-        return {"status": "generating", "message": "Régénération en cours, réessayez bientôt."}
+        return {"status": "generating", "message": say("Regeneration in progress, try again soon.",
+                                                       "Régénération en cours, réessayez bientôt.")}
 
     with engine.connect() as conn:
         row = conn.execute(text("""
@@ -362,7 +322,8 @@ def get_scenario_spec_proposal(scenario_id: str) -> dict[str, Any]:
     if job.get("status") == "error":
         return {"status": "error", "error": job.get("error")}
     if not (row and row["variables_proposal_json"]):
-        return {"status": "empty", "message": "Aucune proposition. Lancez /model/spec/propose."}
+        return {"status": "empty", "message": say("No proposal. Run /model/spec/propose.",
+                                                  "Aucune proposition. Lancez /model/spec/propose.")}
 
     proposal = dict(row["variables_proposal_json"])
     active = dict(row["variables_json"]) if row["variables_json"] else {}
@@ -381,20 +342,21 @@ def get_scenario_spec_proposal(scenario_id: str) -> dict[str, Any]:
 
 @app.post("/scenarios/{scenario_id}/model/spec/proposal/validate")
 def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
+                                    request: Request = None,
                                     _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Valide ou rejette la proposition. Body: {"action": "accept"|"reject", "retrain": bool}.
     accept -> la proposition devient le spec actif (version +1), validé, et le
-    modèle est ré-entraîné si un dataset est branché.
+    modèle est ré-entraîné si un dataset est branché. L'un ou l'autre garde qui l'a fait
+    (`spec_decided_by`, `spec_decision`, `spec_decided_at` : WP-39).
     """
-    from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
+    from .model_training import _active_dataset_id, start_training  # lazy: model_training is loaded after this module
     import json as _json
-    import threading
     from datetime import datetime, timezone
 
     action = (payload.get("action") or "").strip().lower()
     if action not in ("accept", "reject"):
-        raise HTTPException(status_code=400, detail="action doit être 'accept' ou 'reject'.")
+        raise HTTPException(status_code=400, detail=coded("spec_action_invalid", "action doit être 'accept' ou 'reject'."))
 
     with engine.connect() as conn:
         row = conn.execute(text("""
@@ -402,15 +364,16 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
             FROM scenario_settings WHERE scenario_id = :sid
         """), {"sid": scenario_id}).mappings().first()
     if not (row and row["variables_proposal_json"]):
-        raise HTTPException(status_code=400, detail="Aucune proposition en attente.")
+        raise HTTPException(status_code=400, detail=coded("no_pending_proposal", "Aucune proposition en attente."))
 
     if action == "reject":
         with engine.begin() as conn:
             conn.execute(text("""
                 UPDATE scenario_settings
-                SET variables_proposal_json = NULL, proposal_generated_at = NULL, updated_at = NOW()
+                SET variables_proposal_json = NULL, proposal_generated_at = NULL, updated_at = NOW(),
+                    spec_decided_by = :by, spec_decision = 'rejected', spec_decided_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"sid": scenario_id})
+            """), {"sid": scenario_id, "by": actor_of(request)})
         return {"status": "rejected", "scenario_id": scenario_id}
 
     # accept : promouvoir la proposition en spec actif, version +1.
@@ -430,22 +393,17 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
                 variables_i18n = NULL,
                 variables_proposal_json = NULL,
                 proposal_generated_at = NULL,
-                updated_at = NOW()
+                updated_at = NOW(),
+                spec_decided_by = :by, spec_decision = 'accepted', spec_decided_at = NOW()
             WHERE scenario_id = :sid
-        """), {"sid": scenario_id, "vars": _json.dumps(proposal)})
+        """), {"sid": scenario_id, "vars": _json.dumps(proposal), "by": actor_of(request)})
 
     # Ré-entraînement automatique si un dataset est branché.
     retrain = payload.get("retrain", True)
     retrain_started = False
-    if retrain:
-        with engine.connect() as conn:
-            ds = conn.execute(text(
-                "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
-            ), {"sid": scenario_id}).first()
-        if ds and _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") != "running":
-            if _claim_model_train(scenario_id):   # atomique : évite 2 entraînements concurrents
-                threading.Thread(target=_run_model_training, args=(scenario_id, 25), daemon=True).start()
-                retrain_started = True
+    if retrain and _active_dataset_id(scenario_id) is not None:
+        # `start_training` réserve atomiquement : jamais deux entraînements concurrents.
+        retrain_started = start_training(scenario_id, 25) is not None
 
     return {
         "status": "accepted",
@@ -508,12 +466,13 @@ def _task_target_sanity(scenario_id: str, outcome: dict) -> tuple[str, dict] | N
 
 
 @app.get("/model/outcome-templates")
-def list_outcome_templates() -> dict[str, Any]:
+def list_outcome_templates(lang: str | None = Query(None)) -> dict[str, Any]:
     """Catalogue des OUTCOMES prêts à l'emploi (GESICA) : surcharge des urgences, taux
     d'occupation des lits, volume d'appels, pic d'appels (forêt extrémale). Le frontend
-    en applique un pour définir proprement la cible, puis on téléverse l'extract hospitalier."""
+    en applique un pour définir proprement la cible, puis on téléverse l'extract hospitalier.
+    Noms et descriptions dans la langue demandée (audit A6-18)."""
     import outcome_templates
-    return {"templates": outcome_templates.as_list()}
+    return {"templates": outcome_templates.as_list(lang)}
 
 
 @app.post("/scenarios/{scenario_id}/model/outcome-template")
@@ -526,10 +485,15 @@ def apply_outcome_template(scenario_id: str, payload: dict[str, Any],
     colonnes EXACTES à téléverser) et incrémente la version. Body : {"template_id": "..."}."""
     import json as _json
     import outcome_templates
-    from datetime import datetime, timezone
     tpl = outcome_templates.get(payload.get("template_id"))
     if not tpl:
-        raise HTTPException(status_code=404, detail="Modèle d'outcome inconnu.")
+        raise HTTPException(status_code=404, detail=coded("unknown_outcome_template", "Modèle d'outcome inconnu."))
+    # Une revue de littérature n'a pas de modèle : le modèle d'outcome lui écrivait pourtant
+    # un spec entier, outcome, variables et algorithme (audit A6-18). La même réponse que
+    # les autres routes du modèle.
+    from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
+    if not scenario_can(scenario_id, CAP_MODEL):
+        return {"status": "not_applicable", **capability_refusal(scenario_id, CAP_MODEL)}
 
     with engine.connect() as conn:
         row = conn.execute(text(
@@ -613,7 +577,7 @@ def apply_outcome_template(scenario_id: str, payload: dict[str, Any],
 
 @app.post("/scenarios/{scenario_id}/model/spec/edit")
 def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
-                             lang: str | None = Query(None),
+                             lang: str | None = Query(None), request: Request = None,
                              _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Édite DIRECTEMENT le spec actif (sans régénérer depuis l'évidence) : choix de
@@ -628,9 +592,8 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
        "add_features": [{"name": "Âge", "dtype": "int", "importance": "medium"}],
        "retrain": true}
     """
-    from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
+    from .model_training import _active_dataset_id, start_training  # lazy: model_training is loaded after this module
     import json as _json
-    import threading
     from datetime import datetime, timezone
 
     with engine.connect() as conn:
@@ -638,11 +601,11 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
             "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
         ), {"sid": scenario_id}).mappings().first()
     if not (row and row["variables_json"]):
-        raise HTTPException(status_code=400, detail="Aucune spécification de modèle à éditer. Générez d'abord les Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("no_spec_to_edit", "Aucune spécification de modèle à éditer. Générez d'abord les Variables & Modèle."))
     vj = dict(row["variables_json"])
     spec = vj.get("model_spec")
     if not spec:
-        raise HTTPException(status_code=400, detail="Spécification antérieure au schéma machine. Relancez la génération des Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("spec_outdated", "Spécification antérieure au schéma machine. Relancez la génération des Variables & Modèle."))
 
     spec = dict(spec)
     outcome = dict(spec.get("outcome") or {})
@@ -716,7 +679,7 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
         changed = True
 
     if not features:
-        raise HTTPException(status_code=400, detail="Le modèle doit conserver au moins une variable explicative.")
+        raise HTTPException(status_code=400, detail=coded("spec_needs_a_feature", "Le modèle doit conserver au moins une variable explicative."))
     if not changed:
         return {"status": "unchanged", "scenario_id": scenario_id}
 
@@ -754,22 +717,17 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
                 variables_generated_at = NOW(),
                 variables_lang = NULL,
                 variables_i18n = NULL,
-                updated_at = NOW()
+                updated_at = NOW(),
+                spec_decided_by = :by, spec_decision = 'edited', spec_decided_at = NOW()
             WHERE scenario_id = :sid
-        """), {"sid": scenario_id, "vars": _json.dumps(vj)})
+        """), {"sid": scenario_id, "vars": _json.dumps(vj), "by": actor_of(request)})
 
     # ── Ré-entraînement si demandé + dataset branché ──
     retrain = payload.get("retrain", True)
     retrain_started = False
-    if retrain:
-        with engine.connect() as conn:
-            ds = conn.execute(text(
-                "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
-            ), {"sid": scenario_id}).first()
-        if ds and _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") != "running":
-            if _claim_model_train(scenario_id):   # atomique : évite 2 entraînements concurrents
-                threading.Thread(target=_run_model_training, args=(scenario_id, 25), daemon=True).start()
-                retrain_started = True
+    if retrain and _active_dataset_id(scenario_id) is not None:
+        # `start_training` réserve atomiquement : jamais deux entraînements concurrents.
+        retrain_started = start_training(scenario_id, 25) is not None
 
     return {
         "status": "updated",
@@ -807,7 +765,8 @@ def get_scenario_change_report(scenario_id: str) -> dict[str, Any]:
     job = _SPEC_PROPOSAL_JOBS.get(scenario_id, {})
     if job.get("status") == "running":
         return {"status": "generating", "scenario_id": scenario_id,
-                "message": "Régénération en cours, réessayez bientôt."}
+                "message": say("Regeneration in progress, try again soon.",
+                               "Régénération en cours, réessayez bientôt.")}
     if job.get("status") == "error":
         return {"status": "error", "scenario_id": scenario_id, "error": job.get("error")}
 
@@ -819,8 +778,10 @@ def get_scenario_change_report(scenario_id: str) -> dict[str, Any]:
         """), {"sid": scenario_id}).mappings().first()
     if not (row and row["variables_proposal_json"]):
         return {"status": "empty", "scenario_id": scenario_id,
-                "message": "Aucune régénération à comparer. Lancez POST "
-                           "/scenarios/{id}/model/spec/propose, puis relisez ce rapport."}
+                "message": say("No regeneration to compare. Run POST "
+                               "/scenarios/{id}/model/spec/propose, then read this report again.",
+                               "Aucune régénération à comparer. Lancez POST "
+                               "/scenarios/{id}/model/spec/propose, puis relisez ce rapport.")}
 
     proposal = dict(row["variables_proposal_json"])
     active = dict(row["variables_json"]) if row["variables_json"] else {}

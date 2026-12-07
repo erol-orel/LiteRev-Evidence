@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import RELIEFWEB_APPNAME, app, engine, logger, require_api_key
+from .core import RELIEFWEB_APPNAME, app, engine, logger, require_api_key, say
 
 # ═════════════════════════════════════════════════════════════════════════════
 # ReliefWeb - rapports de situation humanitaires, EN PARALLÈLE des articles
@@ -22,55 +22,8 @@ from .core import RELIEFWEB_APPNAME, app, engine, logger, require_api_key
 # PRISMA, ni /corpus/stats ne sont touchés - ce que ReliefWeb apporte (la vitesse, le
 # terrain) ne doit pas se mélanger à un corpus revu par les pairs, ni en gonfler les
 # compteurs. Voir reliefweb_source.py pour le pourquoi détaillé.
-def _ensure_reliefweb_tables():
-    """DDL de démarrage, en doublure de la migration f3a9c1d4e8b2 (convention maison :
-    cf. _ensure_dedup_columns). Idempotent."""
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS situation_report (
-                id SERIAL PRIMARY KEY, rw_id TEXT NOT NULL,
-                rw_kind TEXT NOT NULL DEFAULT 'report',
-                title TEXT NOT NULL, body TEXT, url TEXT,
-                published_at TIMESTAMPTZ, changed_at TIMESTAMPTZ,
-                fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                sources JSONB NOT NULL DEFAULT '[]'::jsonb, format TEXT,
-                primary_country TEXT, primary_iso3 TEXT,
-                countries JSONB NOT NULL DEFAULT '[]'::jsonb, glide TEXT,
-                disaster_names JSONB NOT NULL DEFAULT '[]'::jsonb,
-                disaster_types JSONB NOT NULL DEFAULT '[]'::jsonb,
-                themes JSONB NOT NULL DEFAULT '[]'::jsonb,
-                language TEXT, status TEXT,
-                credibility DOUBLE PRECISION NOT NULL DEFAULT 0.2,
-                title_norm TEXT, series_key TEXT)"""))
-        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_sitrep_rw "
-                          "ON situation_report (rw_kind, rw_id)"))
-        for _sql in (
-            "CREATE INDEX IF NOT EXISTS ix_sitrep_published ON situation_report (published_at DESC)",
-            "CREATE INDEX IF NOT EXISTS ix_sitrep_iso3 ON situation_report (primary_iso3)",
-            "CREATE INDEX IF NOT EXISTS ix_sitrep_glide ON situation_report (glide)",
-            "CREATE INDEX IF NOT EXISTS ix_sitrep_series ON situation_report (series_key)",
-        ):
-            conn.execute(text(_sql))
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS situation_report_scenarios (
-                id SERIAL PRIMARY KEY,
-                report_id INTEGER NOT NULL REFERENCES situation_report(id) ON DELETE CASCADE,
-                scenario_id TEXT NOT NULL, relevance DOUBLE PRECISION,
-                linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"""))
-        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_sitrep_scenario "
-                          "ON situation_report_scenarios (report_id, scenario_id)"))
-        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_sitrep_scenario_sid "
-                          "ON situation_report_scenarios (scenario_id)"))
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS reliefweb_quota (
-                day DATE PRIMARY KEY, calls_used INTEGER NOT NULL DEFAULT 0)"""))
-    logger.info("Tables ReliefWeb (situation_report) vérifiées/créées.")
-
-
-try:
-    _ensure_reliefweb_tables()
-except Exception as _e:
-    logger.warning(f"_ensure_reliefweb_tables: {_e}")
+# Les tables (`situation_report`, `situation_report_scenarios`, `reliefweb_quota`) naissent
+# au démarrage : schema_boot._ensure_reliefweb_tables.
 
 
 def _rw_calls_used_today() -> int:
@@ -188,13 +141,18 @@ def reliefweb_ingest(payload: ReliefWebIngestIn,
     (`error`) ; seule une erreur avant toute page répond 502."""
     import reliefweb_source
     if not RELIEFWEB_APPNAME:
-        raise HTTPException(status_code=503, detail=(
+        raise HTTPException(status_code=503, detail=say(
+            "RELIEFWEB_APPNAME is not configured. Since 1 November 2025 the ReliefWeb API "
+            "requires a PRE-APPROVED appname (sign-up form on apidoc.reliefweb.int); "
+            "an arbitrary string is rejected.",
             "RELIEFWEB_APPNAME non configuré. Depuis le 1er novembre 2025 l'API ReliefWeb "
             "exige un appname PRÉ-APPROUVÉ (formulaire d'inscription sur apidoc.reliefweb.int) ; "
             "une chaîne arbitraire est rejetée."))
     budget = _rw_budget_remaining()
     if budget <= 0:
-        raise HTTPException(status_code=429, detail=(
+        raise HTTPException(status_code=429, detail=say(
+            f"The ReliefWeb quota is spent for today "
+            f"({reliefweb_source.QUOTA_CALLS_PER_DAY} calls a day).",
             f"Quota ReliefWeb épuisé pour aujourd'hui "
             f"({reliefweb_source.QUOTA_CALLS_PER_DAY} appels/jour)."))
 

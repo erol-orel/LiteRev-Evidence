@@ -5,16 +5,14 @@ Pure tests cover the folding and the matching (the cases that go wrong in a naiv
 with a matched one); the integration tests run the endpoints against the test database and
 check that editing the codebook corrects extractions already stored."""
 import json
-import types
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import codebook, extraction  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from test_extraction import SID, HDR, PAPER, _fake_client, extracted, seeded  # noqa: E402,F401
+from api import codebook, extraction
+from conftest import patch_app, app_client as _client
+from test_extraction import SID, HDR, PAPER, _fake_client, extracted, seeded  # noqa: F401
 
 IDX = codebook.Index(codebook.DEFAULT_NODES)
 
@@ -97,7 +95,7 @@ def test_the_default_codebook_is_itself_valid():
 
 
 # ── Validation and CSV ──────────────────────────────────────────────────────
-def test_validation_says_what_is_wrong():
+def test_validation_says_what_is_wrong(as_a_script):
     v = codebook.validate_nodes
     with pytest.raises(ValueError, match="at least one"):
         v([])
@@ -113,7 +111,7 @@ def test_validation_says_what_is_wrong():
     assert ok[0]["sheet"] == "human_susc" and ok[0]["synonyms"] == ["man", "boy", "he"]
 
 
-def test_a_csv_in_the_reviewers_shape_is_read():
+def test_a_csv_in_the_reviewers_shape_is_read(as_a_script):
     csv_text = ("sheet,level1,level2,level3,synonyms,label_en,label_fr\n"
                 "HUMAN_COV_SUSC,sex,,,sexe|gender,Sex,Sexe\n"
                 "HUMAN_COV_SUSC,sex,male,,men|males,Male,Homme\n"
@@ -130,15 +128,16 @@ def test_a_csv_in_the_reviewers_shape_is_read():
 
 
 def test_the_extraction_prompt_carries_the_vocabulary():
-    block = codebook.vocabulary_prompt(codebook.DEFAULT_NODES)
-    assert "PREFERRED GROUP NAMES" in block and "sex_gender (male, female" in block
-    assert "human_exp:" in block and "occupation" in block and chr(0x2014) not in block
+    # One block now (Cost PR C, G): the vocabulary and the asked variables were two blocks
+    # that named the same groups twice.
+    block = codebook.codebook_prompt(codebook.DEFAULT_NODES)
+    assert codebook.CODEBOOK_PROMPT_HEADER in block and "PREFERRED GROUP NAMES" not in block
+    assert "(sheet human_susc, group sex_gender): Male, Female" in block
+    assert "(sheet human_exp, group occupation)" in block and chr(0x2014) not in block
+    assert "use a listed group name when one fits" in block
 
 
 # ── Endpoints and the effect on stored extractions ──────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_codebook_endpoints_round_trip(extracted):
@@ -224,7 +223,8 @@ def test_a_scenario_run_sends_the_codebook_vocabulary_and_records_its_own_prompt
     patch_app(monkeypatch, "_llm_client", lambda: base)
     extraction._jobs[SID] = {"running": True, "total": 0, "done": 0, "failed": 0}
     extraction._extract_scenario(SID, "Avian influenza")
-    assert systems and all("PREFERRED GROUP NAMES" in s_ for s_ in systems)
+    assert systems and all(s_.count(codebook.CODEBOOK_PROMPT_HEADER) == 1 for s_ in systems)
+    assert not any("PREFERRED GROUP NAMES" in s_ for s_ in systems), "the codebook is sent once"
     with seeded.cursor() as cur:
         cur.execute("SELECT extraction_json->>'prompt_sha' FROM literature_document WHERE id = 9701")
         sha = cur.fetchone()[0]
@@ -245,7 +245,7 @@ def test_the_workbook_and_csv_carry_the_codebook_label(extracted):
 
 
 # ── Synonyms beyond the limit are refused, never dropped ────────────────────
-def test_a_node_takes_200_synonyms_and_the_201st_is_refused_with_its_count():
+def test_a_node_takes_200_synonyms_and_the_201st_is_refused_with_its_count(as_a_script):
     """The import kept the first 40 synonyms of a node and dropped the rest without a word."""
     syn = "|".join(f"label number {i}" for i in range(200))
     ok = codebook.validate_nodes([{"sheet": "human_exp", "l1": "occupation", "l2": "farmer", "synonyms": syn}])

@@ -3,6 +3,9 @@ import { AlertTriangle, CheckCircle2, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import { fetchTextWindow } from "../lib/api";
 import type { TextWindow } from "../lib/api";
+import { useEscape } from "../lib/useEscape";
+import { Backdrop } from "./Backdrop";
+import { ArticleIdChip } from "./ArticleIdChip";
 
 const STEP = 1500;
 const MAX_CONTEXT = 6000;
@@ -28,11 +31,7 @@ export function SourceTextDrawer({ scenarioId, articleId, quote, onClose }: {
     return () => { alive = false; };
   }, [scenarioId, articleId, quote, context]);
 
-  React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscape(true, onClose);
 
   React.useEffect(() => { mark.current?.scrollIntoView({ block: "center" }); }, [w?.start, w?.window_start]);
 
@@ -40,13 +39,16 @@ export function SourceTextDrawer({ scenarioId, articleId, quote, onClose }: {
   const status = !w ? null : w.found ? "found" : w.partial ? "partial" : "notFound";
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={onClose}>
-      <aside role="dialog" aria-modal="true" aria-label={T("title")} onClick={(e) => e.stopPropagation()}
+    <Backdrop onClose={onClose} className="fixed inset-0 z-50 flex justify-end bg-black/50">
+      <aside role="dialog" aria-modal="true" aria-label={T("title")}
         className="flex h-full w-full max-w-[600px] flex-col border-l border-white/10 bg-[rgb(var(--surface))] shadow-2xl">
         <header className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
           <div className="min-w-0">
             <h3 className="text-xs font-semibold text-white uppercase tracking-wider">{T("title")}</h3>
-            {w && <p className="mt-0.5 truncate text-[11px] text-white/50" title={w.title}>{w.title}</p>}
+            <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+              <ArticleIdChip id={articleId} />
+              {w && <p className="truncate text-[11px] text-white/50" title={w.title}>{w.title}</p>}
+            </div>
           </div>
           <button onClick={onClose} aria-label={T("close")} className="rounded-lg border border-white/10 p-1.5 text-white/60 hover:bg-white/10 hover:text-white transition">
             <X size={14} />
@@ -65,19 +67,19 @@ export function SourceTextDrawer({ scenarioId, articleId, quote, onClose }: {
               {status === "notFound" && <span className="flex items-center gap-1 text-rose-300"><AlertTriangle size={11} />{T("notFound")}</span>}
             </div>
           )}
-          {w?.text_truncated && <p className="text-[10px] text-white/40">{T("truncated")}</p>}
+          {w?.text_truncated && <p className="text-[10px] text-muted">{T("truncated")}</p>}
         </div>
 
         <div className="flex-1 overflow-y-auto px-4 py-4">
           {error && <p className="text-[11px] text-rose-300">{error}</p>}
-          {!w && !error && <p className="text-[11px] text-white/40">{T("loading")}</p>}
+          {!w && !error && <p className="text-[11px] text-muted">{T("loading")}</p>}
           {w && (
             <p className="whitespace-pre-wrap break-words text-[12px] leading-5 text-white/70">
-              {w.window_start > 0 && <span className="text-white/30">... </span>}
+              {w.window_start > 0 && <span className="text-faint">... </span>}
               {w.before}
               {w.match && <mark ref={mark} className="rounded bg-gold-400/30 px-0.5 text-white">{w.match}</mark>}
               {w.after}
-              {w.window_end < w.n_chars && <span className="text-white/30"> ...</span>}
+              {w.window_end < w.n_chars && <span className="text-faint"> ...</span>}
             </p>
           )}
           {more && (
@@ -88,6 +90,6 @@ export function SourceTextDrawer({ scenarioId, articleId, quote, onClose }: {
           )}
         </div>
       </aside>
-    </div>
+    </Backdrop>
   );
 }

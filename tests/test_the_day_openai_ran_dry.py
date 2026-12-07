@@ -23,7 +23,7 @@ import llm_usage
 
 pytest.importorskip("fastapi")
 
-from api import scenario_store as ST  # noqa: E402
+from api import scenario_store as ST
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -83,8 +83,9 @@ def test_the_pipeline_reads_the_gate_and_says_unranked():
 
 
 def test_the_card_says_why_in_both_languages():
-    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert 't("scenarios.pipelineUnranked")' in app and 't("scenarios.pipelineWaitingThresholdLarge")' in app
+    # The scenario cards live in the Scenarios page's module since WP-37.
+    cards = (ROOT / "frontend" / "src" / "components" / "ScenariosView.tsx").read_text(encoding="utf-8")
+    assert 't("scenarios.pipelineUnranked")' in cards and 't("scenarios.pipelineWaitingThresholdLarge")' in cards
     for lang in ("fr", "en"):
         text = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{lang}.ts").read_text(encoding="utf-8")
         line = re.search(r'pipelineWaitingThresholdLarge: "([^"]*)"', text).group(1)
@@ -143,7 +144,7 @@ def test_the_meter_records_the_refusal_and_the_answer_each_on_its_model(monkeypa
             return model != "claude-haiku-5-5"
 
         @staticmethod
-        def create(kwargs, timeout=None):
+        def create(kwargs, timeout=None, max_retries=None):
             sent.append(kwargs["model"])
             if kwargs["model"] == "claude-haiku-5-5":
                 raise _declined()
@@ -171,21 +172,26 @@ def test_a_cluster_summary_has_room_for_its_hundred_and_twenty_words():
 
 # ── The relaunch once the embeddings work ────────────────────────────────────────────────
 
-IDS = ("usr-dry-new", "usr-dry-old", "usr-dry-nopipe", "usr-dry-ranked")
+IDS = ("usr-dry-new", "usr-dry-old", "usr-dry-nopipe", "usr-dry-ranked", "usr-dry-scored")
 
 
 @pytest.fixture()
 def dry(db_conn, monkeypatch):
-    import main
     from api import scenarios as SC
     from api import schema_boot as SB
     with db_conn.cursor() as cur:
-        main._ensure_user_scenarios_table()
         SC._ensure_pipeline_done_at()
         for sid in IDS:
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
+        for sid in IDS:
+            cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
+        # Searched unranked, then scored by its pipeline: the 100,675-article scenario the first
+        # cycle after #436 relaunched.
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
+                    "VALUES ('usr-dry-scored', 1, 0.61)")
         rows = (("usr-dry-new", "unranked", True, 0), ("usr-dry-old", "unranked", True, 240),
-                ("usr-dry-nopipe", "unranked", False, 0), ("usr-dry-ranked", "done", True, 0))
+                ("usr-dry-nopipe", "unranked", False, 0), ("usr-dry-ranked", "done", True, 0),
+                ("usr-dry-scored", "unranked", True, 0))
         for sid, status, done, age_h in rows:
             cur.execute("INSERT INTO user_scenarios (id, name, query, populate_status, pipeline_status, "
                         "pipeline_done_at, created_at, pipeline_lang) VALUES (%s, %s, 'q', %s, %s, "
@@ -202,6 +208,7 @@ def dry(db_conn, monkeypatch):
     SB._UNRANKED_RELAUNCHED.clear()
     with db_conn.cursor() as cur:
         for sid in IDS:
+            cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
 
 
@@ -212,7 +219,8 @@ def test_a_new_scenario_that_scored_nothing_is_relaunched_once_the_embeddings_wo
     assert SB.relaunch_unranked_pipelines() == [] and started == [], "nothing while the embeddings wait"
     monkeypatch.setattr(SB, "_openai_pause_reason", lambda role="bulk": None)
     assert SB.relaunch_unranked_pipelines(now=1000.0) == ["usr-dry-new"]
-    assert started == [("usr-dry-new", "en")], "not the old one, not one without a pipeline, not a ranked one"
+    assert started == [("usr-dry-new", "en")], \
+        "not the old one, not one without a pipeline, not a ranked one, not one with scores"
     # Not again before its wait, which doubles at each relaunch.
     assert SB.relaunch_unranked_pipelines(now=1000.0 + SB.UNRANKED_RELAUNCH_FIRST_S - 1) == []
     assert SB.relaunch_unranked_pipelines(now=1000.0 + SB.UNRANKED_RELAUNCH_FIRST_S) == ["usr-dry-new"]
@@ -236,3 +244,14 @@ def test_the_deploy_writes_the_openai_key_from_its_own_secret_only():
     loops = re.findall(r"for name in ([A-Z_ ]+); do", step)
     assert all("OPENAI_API_KEY" in loop.split() for loop in loops[:2]), loops
     assert "no secret in this environment, server line left as it is" in step
+
+
+def test_a_search_left_unranked_that_has_scores_reads_done_and_is_never_relaunched(dry, db_conn):
+    SB, started = dry
+    SB.relaunch_unranked_pipelines(now=1000.0)
+    assert ("usr-dry-scored", "en") not in started
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT populate_status FROM user_scenarios WHERE id = 'usr-dry-scored'")
+        assert cur.fetchone()[0] == "done"
+        cur.execute("SELECT populate_status FROM user_scenarios WHERE id = 'usr-dry-new'")
+        assert cur.fetchone()[0] == "unranked", "no score: still unranked, relaunched"

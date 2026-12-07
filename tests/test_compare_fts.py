@@ -7,7 +7,6 @@ database is available, that PostgreSQL agrees with the intended semantics.
 """
 import os
 import sys
-import uuid
 
 import pytest
 
@@ -17,8 +16,8 @@ pytest.importorskip("fastapi")
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
-import compare_fts as cf  # noqa: E402
-import main  # noqa: E402
+import compare_fts as cf
+import main
 
 
 def _ast(q):

@@ -16,9 +16,8 @@ So these tests pin one expression, used everywhere, treating every such marker a
 absence on both sides.
 """
 import main
-from conftest import ensure_document_columns  # noqa: E402
 
-from api.study_design import classify, grade_level, raw_design_sql
+from api.study_design import grade_level, raw_design_sql
 
 SID = "usr-design-test"
 
@@ -38,7 +37,6 @@ def test_a_marker_of_absence_is_not_a_design():
 def _seed(db_conn, rows):
     """rows: (id, study_design_column, pico_study_design)"""
     import json
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8900 AND 8999")

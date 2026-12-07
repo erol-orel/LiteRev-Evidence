@@ -26,19 +26,18 @@ def _pipeline_src() -> str:
 
 
 def test_the_extraction_is_a_step_between_the_metadata_and_the_clustering():
-    src = _pipeline_src()
-    order = src[src.index("STEP_ORDER = ["):src.index("]", src.index("STEP_ORDER = ["))]
-    assert '"extraction"' in order, "the extraction is not a step of the pipeline"
-    assert order.index('"metadata"') < order.index('"extraction"') < order.index('"clustering"')
+    order = list(P.STEP_ORDER)
+    assert "extraction" in order, "the extraction is not a step of the pipeline"
+    assert order.index("metadata") < order.index("extraction") < order.index("clustering")
     # And before everything that READS it, so those steps see what it wrote.
-    assert order.index('"extraction"') < order.index('"evidence"')
-    assert order.index('"extraction"') < order.index('"variables"')
+    assert order.index("extraction") < order.index("evidence")
+    assert order.index("extraction") < order.index("variables")
 
 
 def test_the_step_extracts_every_relevant_article_with_no_cap_and_waits_for_it():
     src = _pipeline_src()
     step = src[src.index('update_step("extraction", "running")'):src.index('update_step("clustering"')]
-    assert "start_extraction(scenario_id, _ex_hint, 0)" in step, "the step caps the articles"
+    assert 'start_extraction(scenario_id, _ex_hint, 0, persist="pipeline")' in step, "the step caps the articles"
     # The same disease hint the button passes, so both read the papers the same way.
     assert "_get_user_scenario_or_404(scenario_id) or {}).get(\"name\")" in step
     assert "extraction_status(scenario_id)" in step, "the step does not follow the run"
@@ -75,17 +74,20 @@ def test_the_wait_budget_reads_the_environment_and_keeps_its_default(monkeypatch
 def test_every_seeded_step_list_carries_the_extraction(module, name):
     """Three places seed the step map (the launcher, the restart after a deploy, which
     `_relaunch_orphans` does at startup, the documented list). A step missing from one of
-    them shows as a blank row in the interface while it runs."""
+    them shows as a blank row in the interface while it runs. Each seeds it from STEP_ORDER
+    now (`pending_steps`), the pipeline's own list (WP-30)."""
     import importlib
+
+    from api.scenario_store import pending_steps
 
     mod = importlib.import_module(module)
     src = inspect.getsource(getattr(mod, name))
-    assert '"extraction"' in src, f"{module}.{name} does not seed the extraction step"
+    assert "pending_steps()" in src, f"{module}.{name} does not seed the steps from STEP_ORDER"
+    assert "extraction" in pending_steps()
 
 
 def test_the_documented_step_list_matches_the_pipeline():
     from api import scenarios as S
 
-    documented = inspect.getsource(S)
-    assert ('"extraction", "clustering", "knowledge_graph", "evidence", "variables", "actions"]'
-            in documented), "the documented list no longer matches STEP_ORDER"
+    documented = inspect.getsource(S.start_user_scenario_pipeline)
+    assert '"steps": list(STEP_ORDER)' in documented, "the documented list is not STEP_ORDER"

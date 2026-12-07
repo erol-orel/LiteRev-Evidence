@@ -7,6 +7,8 @@ uncertainty ensemble (band ordering + reproducibility).
 """
 import math
 
+import pytest
+
 import seir_model as sm
 
 
@@ -272,7 +274,9 @@ def test_normalize_drops_nulls_clamps_cfr_and_bad_ci():
     norm = sm.normalize_extracted_parameters(_raw_block(), valid_ids={11, 22, 33})
     p = norm["params"]
     assert "immunity_duration_days" not in p                 # value null → dropped entirely
-    assert p["cfr"]["value"] == 1.0                          # proportion clamped to [0,1]
+    # 1.4 is no proportion: read as a percentage (audit A6-16), never clamped to 1.0,
+    # which meant certain death.
+    assert p["cfr"]["value"] == pytest.approx(0.014)
     # incoherent CI (low 3 > high 1) → CI discarded, value kept as a point estimate
     assert "incubation_period_days" in p
     assert p["incubation_period_days"]["ci_low"] is None and p["incubation_period_days"]["ci_high"] is None
@@ -712,7 +716,9 @@ def test_cfr_given_in_percent_is_converted_not_clamped_to_total_lethality():
     assert cfr_of(40.0, "%") == 0.4
     assert cfr_of(40.0, "percent") == 0.4
     assert cfr_of(0.4, "") == 0.4              # already a proportion, untouched
-    assert cfr_of(1.4, "proportion") == 1.0    # out-of-range proportion still clamped
+    # Above 1 it is no proportion whatever the unit says: a percentage (audit A6-16).
+    assert cfr_of(1.4, "proportion") == pytest.approx(0.014)
+    assert cfr_of(2.5, "") == pytest.approx(0.025)
 
 
 def test_pooled_ci_never_goes_negative():

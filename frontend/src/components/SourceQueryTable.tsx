@@ -52,7 +52,7 @@ export function SourceQueryTable({ plan, onRerun, running, className }: {
       data-testid="source-query-table">
       <div className="px-3 py-2 border-b border-white/5">
         <p className="text-[10px] font-semibold text-white/60 uppercase tracking-wider">{T("Title")}</p>
-        <p className="text-[11px] text-white/45 leading-5">{T("Intro")}</p>
+        <p className="text-[11px] text-muted leading-5">{T("Intro")}</p>
         {plan.planned_from === "query" && (
           <p className="mt-1 text-[11px] text-gold-300/90 leading-5">{T("FromQuery")}</p>
         )}
@@ -76,7 +76,7 @@ export function SourceQueryTable({ plan, onRerun, running, className }: {
                 </button>
                 <span className={`text-[10px] ${tone}`}>{label}</span>
                 {typeof row.encoded === "number" && typeof row.limit_value === "number" && (
-                  <span className="text-[10px] text-white/30">
+                  <span className="text-[10px] text-faint">
                     {T("Measured").replace("{encoded}", row.encoded.toLocaleString())
                       .replace("{limit}", row.limit_value.toLocaleString())}
                   </span>
@@ -99,17 +99,17 @@ export function SourceQueryTable({ plan, onRerun, running, className }: {
                 )}
               </div>
               {row.note && (
-                <p className="mt-1 text-[10px] text-white/40 leading-4">{row.note}</p>
+                <p className="mt-1 text-[10px] text-muted leading-4">{row.note}</p>
               )}
               {!isOpen && first && (
-                <code className="mt-1 block truncate font-mono text-[10px] text-white/40">{first}</code>
+                <code className="mt-1 block truncate font-mono text-[10px] text-muted">{first}</code>
               )}
               {isOpen && (
                 <div className="mt-2 space-y-2">
                   {row.sent.map((q, i) => (
                     <div key={i} className="rounded-lg border border-white/10 bg-white/[0.02] p-2">
                       <div className="mb-1 flex items-center gap-2">
-                        <span className="text-[9px] uppercase tracking-wider text-white/35">
+                        <span className="text-[9px] uppercase tracking-wider text-faint">
                           {row.sent.length > 1
                             ? T("Part").replace("{i}", String(i + 1)).replace("{n}", String(row.sent.length))
                             : T("Sent")}

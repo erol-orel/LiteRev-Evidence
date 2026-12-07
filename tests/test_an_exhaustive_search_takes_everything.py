@@ -31,10 +31,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (DOAJ_MAX_QUERY_CHARS, _clean_boolean, _parse_boolean_ast,  # noqa: E402
+import main
+from api.search import (DOAJ_MAX_QUERY_CHARS, _clean_boolean, _parse_boolean_ast,
                         _prisma_identification_figures, _split_boolean, _tokenize_boolean)
 
 EXPOSED = ["occupational exposure", "occupational diseases", "occupational", "veterinarians",
@@ -183,26 +183,6 @@ class _Resp:
 _ABSTRACT = "Exposure of poultry workers to avian influenza viruses, long enough to keep. " * 2
 
 
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-exhaustive-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the exhaustive search test",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 class _FakeSources:
     """Every source of the federation, answered from memory. Records carry `tag` in their
     titles so the test can delete exactly what it inserted."""
@@ -293,16 +273,13 @@ SID = "usr-exhaustive01"
 
 
 @pytest.fixture
-def federation(monkeypatch):
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: nothing to measure here")
+def federation(monkeypatch, engine):
     import requests as _real_requests
 
     from api import pipeline as P
     from api import relevance as R
     from api import sources as S
 
-    main._ensure_user_scenarios_table()
     tag = str(int(time.time() * 1000))[-8:]
     fake = _FakeSources(tag)
     monkeypatch.setattr(_real_requests, "get", fake.get)
@@ -363,8 +340,14 @@ def test_an_exhaustive_search_takes_every_record_the_strategy_matches(federation
     assert any(p.get("search") and p.get("page") == 1 and p.get("sort") == "relevance_score:desc"
                for _, p in oa), oa
     assert by.get("openalex") == 3, by
-    # Its total is the title and abstract pass's: the full-text pass is an addition.
-    assert (fig.get("source_totals") or {}).get("openalex") == 2
+    # Its total is the title and abstract pass's: the full-text pass is an addition. A
+    # boolean that OpenAlex receives in parts (too many operators for one request) has no
+    # total: the parts overlap, so their sum is not the search's, and none is announced.
+    oa_total = (fig.get("source_totals") or {}).get("openalex")
+    if (fig.get("split_queries") or {}).get("openalex"):
+        assert oa_total is None, oa_total
+    else:
+        assert oa_total == 2, oa_total
     assert "openalex" not in (fig.get("sources_capped") or [])
     # DOAJ: the whole strategy in several queries, a record found by two of them counted once.
     doaj_queries = {u for u, p in fake.urls("doaj.org")}

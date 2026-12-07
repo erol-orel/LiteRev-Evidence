@@ -1,8 +1,26 @@
 # Guide de l'Utilisateur - Module Prédictif & Décisionnel GESICA (v8.0)
 
+> **Document historique (7 novembre 2026).** Les scénarios intégrés que ce document décrit
+> (le catalogue GESICA : `user_scenarios.is_system`, le dossier `fld-gesica-main`, les routes
+> `/gesica/...` et les préréglages de la revue vivante) ont été retirés du code le 7 novembre
+> 2026 ; la production n'en avait plus aucun. Tout scénario est désormais un scénario
+> utilisateur. Le document est conservé comme trace ; l'application telle qu'elle est se lit
+> dans `docs/ARCHITECTURE.md`.
+
 Ce guide décrit le fonctionnement, la base scientifique, les données requises et l'interprétation des **11 scénarios prédictifs et décisionnels** intégrés dans la plateforme **LiteRev-Evidence** pour le projet **GESICA**.
 
 Chaque scénario est conçu comme une boucle fermée : il s'appuie sur la littérature scientifique la plus récente (mise à jour en continu via le module **Living Review**), collecte des données opérationnelles réelles (météo, flux de patients, temps de parcours) et exécute des modèles d'intelligence artificielle de pointe pour guider les décisions des Services d'Aide Médicale Urgente (SAMU / EMS).
+
+> **Ce que décrit ce guide, et ce qui existe (vérifié contre le code le 4 novembre 2026).** Les
+> fiches des scénarios ci-dessous (modèles cibles, données, « widgets ») sont la **conception** du
+> module GESICA (version 8.0, mai 2026), pas l'interface telle qu'elle est : aucun de ces widgets
+> n'existe dans l'application, et aucun modèle n'est entraîné d'office sur des données
+> opérationnelles. Ce qui existe : chaque scénario intégré est un scénario de l'application
+> (`user_scenarios`, `is_system`), avec son corpus, sa revue, ses synthèses et ses cartes ;
+> l'onglet Variables d'un scénario prédictif propose une spécification de modèle tirée de la
+> littérature et entraîne un modèle sur les données qu'on lui charge (`model_trainer.py`) ;
+> l'onglet Terrain montre sept flux en direct (`api/terrain.py`). La section 1 et la section 13
+> décrivent le fonctionnement réel ; l'architecture à jour est dans `docs/ARCHITECTURE.md`.
 
 ---
 
@@ -46,11 +64,11 @@ La plateforme **LiteRev-Evidence** unifie la recherche bibliographique et la sim
 ```
 
 ### Le Cycle Living Review
-Le script `living_review_scheduler.py` s'exécute automatiquement (par tâche planifiée cron ou daemon persistant). Pour chaque scénario, il formule des requêtes complexes combinant mots-clés cliniques et opérationnels.
-1. **Extraction** : Recherche des publications des 30 derniers jours sur PubMed (via eutils XML), bioRxiv et medRxiv.
-2. **Ingestion** : Les articles non encore présents en base sont insérés avec leurs métadonnées complètes (**Auteurs**, **DOI**, **Journal**, **Année**, **Lien Open Access**).
-3. **Vectorisation** : Le script `embed_corpus.py` détecte les nouveaux documents, les découpe en paragraphes cohérents et génère des embeddings sémantiques via l'API OpenAI (`text-embedding-3-small`).
-4. **Activation Hybride** : Dès que les embeddings sont générés, le moteur de recherche bascule automatiquement en mode **Hybrid Search** (combinaison du score vectoriel cosinus et de la recherche lexicale BM25), garantissant que les décisions cliniques s'appuient sur l'évidence la plus récente.
+Le worker de fond de l'API exécute la revue de `living_review_scheduler.py` chaque nuit à minuit, heure de Genève (`LIVING_REVIEW_SCHEDULE_AT`, `api/scheduled_jobs.py`, section 13), dans un fil à part du processus de l'API ; on la lance aussi à la demande (`POST /living-review/run`). Il traite les 10 scénarios préréglés qu'il connaît (`--all-scenarios` ; `--list-scenarios` les liste) et les scénarios utilisateur qui ont l'adresse d'un propriétaire (`--user-scenarios`), sur les 7 derniers jours (`LIVING_REVIEW_SCHEDULE_DAYS`). Aucune tâche cron n'est plus nécessaire.
+1. **Recherche** : les publications de la fenêtre du scénario (celle du préréglage, 30 jours, ou `--days`) sur PubMed (eutils) et, avec les mêmes requêtes, les préprints d'Europe PMC (`SRC:PPR`, qui couvre bioRxiv et medRxiv).
+2. **Ingestion** : les articles absents de la bibliothèque y entrent avec leurs métadonnées (auteurs, DOI, revue, année, lien), et chaque nouvel article est **lié** au scénario (`article_scenarios`), sans score encore.
+3. **Vectorisation** : le worker de fond de l'API calcule toutes les 30 s l'embedding des morceaux qui n'ont pas de vecteur (`text-embedding-3-small`, 1536 dimensions). `embed_corpus.py` fait le même travail en un passage, à la main seulement : la ligne de cron qui le lançait après la revue est à retirer (section 13).
+4. **Score** : le passage de score suivant du scénario calcule la similarité des nouveaux liens, et ceux qui franchissent le seuil entrent dans le sous-ensemble pertinent. La recherche lexicale est la recherche plein texte de PostgreSQL (`document_search`), pas BM25.
 
 ---
 
@@ -282,75 +300,38 @@ L'exposition à court terme aux polluants atmosphériques (notamment l'ozone en 
 
 ## 13. Procédures de Déploiement & Maintenance
 
-### Déploiement Initial sur le Serveur de Production (`app-01`)
-Pour déployer la version 8.0 de la plateforme et activer l'intégralité des 11 modèles prédictifs :
+### Déploiement sur le Serveur de Production (`app-01`)
+Chaque fusion sur `main` déploie d'elle-même (`.github/workflows/deploy.yml`) : la CI teste le commit et construit le frontend, puis `deploy.sh` l'installe sur le serveur (dépendances aux versions de `constraints.txt`, frontend, migrations, nginx, redémarrage et contrôle de santé, retour à la version d'avant en cas d'échec). Rien n'est à faire à la main. Pour redéployer la tête de `main` depuis le serveur :
 
 ```bash
-# 1. Accéder au répertoire de l'application
-cd /opt/literev-api
-
-# 2. Récupérer la dernière version du code
-git pull origin main
-
-# 3. Configurer de manière sécurisée la clé API OpenAI (requise pour les embeddings RAG et le triage LLM)
-# Remplacez sk-proj-... par votre clé OpenAI valide
-sudo bash -c 'echo "OPENAI_API_KEY=sk-proj-VOTRE_CLE_ICI" > /opt/literev-api/secrets.env'
-sudo chmod 600 /opt/literev-api/secrets.env
-
-# 4. Installer les dépendances système et Python nécessaires
-pip install -r requirements.txt
-# S'assurer que les packages clés sont installés
-pip install statsmodels prophet lightgbm scikit-learn tiktoken xgboost
-
-# 5. Exécuter la migration de base de données pour ajouter les colonnes bibliographiques
-PGPASSWORD='<votre-mot-de-passe>' psql \
-  -h 10.10.1.10 -U literev -d literev \
-  -f /opt/literev-api/migrate_add_bibliographic_columns.sql
-
-# 6. Recompiler le frontend React/Vite
-cd frontend
-npm install
-npm run build
-cd ..
-
-# 7. Redémarrer le service de l'API
-sudo systemctl restart literev-api
-sudo systemctl status literev-api
+cd /opt/literev-api && sudo bash deploy.sh
+curl -fsS http://localhost:8000/health
 ```
 
-### Initialisation du Corpus & Génération des Embeddings
-Pour remplir la base de données avec les articles scientifiques, récupérer les full-texts et générer les représentations vectorielles :
+Les clés (OpenAI, Anthropic, sources) ne s'écrivent pas à la main dans un fichier du dépôt : le fichier que lit le service, et le chemin de chaque clé jusqu'à lui, sont dans `docs/ops-runbook.md`, section 10. Les colonnes et les tables sont créées par l'API à son démarrage (`api/schema_boot.py`) : aucune migration SQL n'est à lancer à la main.
+
+### Construire le corpus d'un scénario
+Un corpus se construit par la recherche d'un scénario, dans l'interface ou par l'API (`POST /user-scenarios/{id}/populate`, `docs/ADMIN_API.md`) ; le pipeline du scénario télécharge ensuite les textes intégraux de ses articles pertinents, et le worker de fond de l'API calcule les embeddings. Pour relancer le téléchargement des textes intégraux d'un scénario à la main :
 
 ```bash
-cd /opt/literev-api
-
-# 1. Lancer l'ingestion initiale des articles PubMed/OpenAlex
-python3 scripts/ingest_pipeline.py --project gesica
-
-# 2. Récupérer massivement les full-texts (Unpaywall + PMC)
-python3 fetch_fulltext_bulk.py --project gesica --workers 4 --email erol.orel@unige.ch
-
-# 3. Générer les embeddings vectoriels (active le mode Hybrid Search)
-python3 embed_corpus.py --project gesica
+KEY=$(sudo sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'")
+curl -fsS -X POST -H "X-API-Key: $KEY" "http://localhost:8000/fulltext/fetch?scenario_id=<id>&scope=relevant&limit=500"
 ```
+
+Les anciens scripts d'ingestion (`scripts/ingest_pipeline.py`, `scripts/ingest_gesica.py`), qui visaient la route `POST /search`, retirée, et créaient des doublons, sont supprimés (audit A10-26) ; `fetch_fulltext_bulk.py` n'existe plus.
 
 ### Automatisation de la Living Review (Tâche Planifiée)
-Pour que la plateforme reçoive automatiquement les nouveaux articles scientifiques et mette à jour ses évidences chaque jour à minuit, ajoutez la tâche suivante dans le crontab du serveur :
+La plateforme reçoit chaque jour les nouveaux articles scientifiques sans aucune tâche à installer sur le serveur : le worker de fond de l'API lance la living review à minuit (heure de Genève, `LIVING_REVIEW_SCHEDULE_AT`), le moniteur des modèles entraînés à 06:00 et les digests d'alerte à 07:10 (`api/scheduled_jobs.py`). Chaque exécution est inscrite dans la table `scheduled_job_run` (début, fin, nouveaux articles, erreur) sous un verrou du jour : deux processus, un redémarrage ou un ancien crontab ne lancent jamais deux fois la même journée. L'onglet Alertes d'un scénario montre sa dernière exécution, la prochaine et les nouveaux articles trouvés ; le moniteur d'administration (`#admin`) montre celles de tout le serveur.
 
-```bash
-# Ouvrir le crontab en édition
-sudo crontab -e
-```
+Cette tâche quotidienne :
+1. Recherche les articles publiés les 7 derniers jours (`LIVING_REVIEW_SCHEDULE_DAYS`) pour les 10 scénarios préréglés et pour les scénarios utilisateur qui ont un propriétaire (abonner une adresse à leurs alertes le leur donne).
+2. Ingère les nouveaux résumés et métadonnées (auteurs, DOI, etc.) et les lie à leur scénario.
+3. Laisse l'embedding des nouveaux morceaux au worker de l'API, qui le fait toutes les 30 s.
 
-Ajouter la ligne suivante à la fin du fichier :
+Elle tournait jusqu'ici depuis le crontab de root, avec la ligne ci-dessous, qui est à **retirer juste après le déploiement** (`docs/ops-runbook.md`, section 30, qui donne aussi la ligne des digests d'alerte à retirer). Tant qu'elle reste, le crontab et le worker peuvent lancer chacun une revue la même nuit : les verrous du jour empêchent qu'un scénario soit lu deux fois, mais les deux processus interrogent PubMed en même temps, chacun avec son propre espacement des requêtes, et NCBI répond alors 429 :
 ```cron
-0 0 * * * cd /opt/literev-api && python3 living_review_scheduler.py --all-scenarios --days 7 && python3 embed_corpus.py --project gesica >> /var/log/literev-living-review.log 2>&1
+0 0 * * * cd /opt/literev-api && /opt/literev-api/.venv/bin/python living_review_scheduler.py --all-scenarios --user-scenarios --days 7 >> /var/log/literev-living-review.log 2>&1 && /opt/literev-api/.venv/bin/python embed_corpus.py --project gesica >> /var/log/literev-living-review.log 2>&1
 ```
-
-Cette tâche planifiée :
-1. Recherche chaque nuit les articles publiés les 7 derniers jours pour les 11 scénarios.
-2. Télécharge et ingère les nouveaux résumés et métadonnées (Auteurs, DOI, etc.).
-3. Génère les embeddings pour les nouveaux articles, les rendant immédiatement cherchables en mode **Hybrid Search**.
 
 ---
 

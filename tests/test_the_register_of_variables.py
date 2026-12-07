@@ -25,19 +25,17 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.variables_of_interest import (  # noqa: E402
+import main
+from api.variables_of_interest import (
     COST_FREE,
     crosstab,
     FAMILIES,
     OF_EXTRACTED,
-    OF_RELEVANT,
     STANDARD,
     STANDARD_KEYS,
     _cut,
     variables_of_interest,
 )
-from conftest import ensure_document_columns  # noqa: E402
 
 SID = "usr-register-test"
 OTHER = "usr-register-other"
@@ -73,14 +71,6 @@ def test_a_value_list_is_cut_but_its_count_is_not():
 
 
 # ── Over the database ───────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 def _extraction(location: str, sheet: str, group: str, covariate: str) -> str:
     return json.dumps({
         "source": "fulltext", "version": 1,
@@ -93,29 +83,8 @@ def _extraction(location: str, sheet: str, group: str, covariate: str) -> str:
 
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("year", "INTEGER"),
-                         ("journal", "TEXT"), ("language", "TEXT"), ("publication_type", "TEXT"),
-                         ("open_access", "BOOLEAN"), ("citation_count", "INTEGER"),
-                         ("doi", "TEXT"), ("has_fulltext", "BOOLEAN"),
-                         ("pico_json", "JSONB"), ("extraction_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP"),
-                         ("kappa_final_status", "VARCHAR(20)")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         for sid in (SID, OTHER):
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
@@ -179,8 +148,6 @@ def seeded(db_conn):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _by_key(out: dict) -> dict:
@@ -396,8 +363,10 @@ def test_a_crosstab_refuses_a_variable_it_cannot_cross_and_says_which_it_can(see
     r = client.get(base, params={"rows": "language", "cols": "language"})
     assert r.status_code == 422, "crossing a variable with itself says nothing"
     r = client.get(base, params={"rows": "scope", "cols": "language"})
-    assert r.status_code == 404 and "ne se croise pas" in r.json()["detail"]
+    assert r.status_code == 404 and "cannot be crossed" in r.json()["detail"]
     assert "design" in r.json()["detail"]
+    r = client.get(base, params={"rows": "scope", "cols": "language"}, headers={"X-LiteRev-Lang": "fr"})
+    assert r.status_code == 404 and "ne se croise pas" in r.json()["detail"]
 
 
 def test_a_crosstab_whose_source_is_missing_is_empty_with_its_reason(seeded):

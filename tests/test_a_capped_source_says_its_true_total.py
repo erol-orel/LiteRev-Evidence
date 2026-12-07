@@ -26,12 +26,17 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.pipeline import _run_user_scenario_populate  # noqa: E402
-from api.search import _prisma_identification_figures  # noqa: E402
+from api import sources
+from api.search import _prisma_identification_figures
+from conftest import populate_source
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = inspect.getsource(_run_user_scenario_populate)
+SRC = populate_source()
 TREE = ast.parse(textwrap.dedent(SRC))
+#: The sources whose page the populate reads through the fetcher it shares with the live
+#: panel (`api/sources.py`, WP-32), and the reader that takes the total out of the answer.
+SHARED_PAGE_READERS = {"openalex": "openalex_page", "europepmc": "europepmc_page", "crossref": "crossref_page"}
 
 
 # ── Les chiffres ─────────────────────────────────────────────────────────────
@@ -112,12 +117,13 @@ def test_totals_are_keyed_by_source_label_like_everything_else():
 # ── Les fetchers relèvent le total de leur API ──────────────────────────────
 
 def test_the_helper_keeps_the_largest_total_and_rejects_junk():
-    """`_note_total` est une fermeture ; on la lit sur l'arbre et on en vérifie le contrat."""
-    fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == "_note_total")
+    """`FederationRun.note_total` (une fermeture de la recherche jusqu'à WP-38) ; on la lit sur
+    l'arbre et on en vérifie le contrat."""
+    fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == "note_total")
     src = ast.unparse(fn)
     assert "int(total)" in src and "except (TypeError, ValueError)" in src
     assert "max(" in src, "deux pages du même fetcher ne doivent pas écraser le total par un plus petit"
-    assert "_counter_lock" in src, "écrit depuis les fils des fetchers : sous le verrou"
+    assert "with self.lock:" in src, "écrit depuis les fils des fetchers : sous le verrou"
 
 
 @pytest.mark.parametrize("source,field", [
@@ -130,9 +136,18 @@ def test_the_helper_keeps_the_largest_total_and_rejects_junk():
 ])
 def test_each_api_total_is_noted(source, field):
     calls = [n for n in ast.walk(TREE) if isinstance(n, ast.Call)
-             and isinstance(n.func, ast.Name) and n.func.id == "_note_total"
+             and isinstance(n.func, ast.Attribute) and n.func.attr == "note_total"
              and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == source]
     assert calls, f"le fetcher {source} ne relève pas le total annoncé par son API"
+    if source in SHARED_PAGE_READERS:
+        # Lue par le lecteur de page que le panneau en direct partage (WP-32) : le populate
+        # relève son `.total`, que ce lecteur prend dans le champ de l'API. Le chiffre
+        # lui-même est épinglé sur des réponses enregistrées, pour les deux appelants
+        # (`tests/test_fetchers_are_written_once.py`).
+        assert all(ast.unparse(c.args[1]).endswith(".total") for c in calls), [ast.unparse(c) for c in calls]
+        reader = inspect.getsource(getattr(sources, SHARED_PAGE_READERS[source]))
+        assert f'"{field}"' in reader, f"{source} : le total doit être lu dans le champ {field!r}"
+        return
     assert any(field in ast.unparse(c.args[1]) for c in calls), (
         f"{source} : le total doit être lu dans le champ {field!r}")
 
@@ -162,7 +177,7 @@ def test_the_totals_snapshot_is_taken_beside_the_records_snapshot():
 # ── La carte le dit, dans les deux langues ───────────────────────────────────
 
 def test_the_card_shows_n_of_total_and_the_cap_note():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "source_totals" in page and "sources_capped" in page
     assert "prisma.cappedNote" in page and "prisma.capped" in page
     for loc in ("fr", "en"):
@@ -186,18 +201,25 @@ def test_the_three_capped_sources_are_asked_by_relevance_and_the_note_says_so():
     (`sort=relevance`, le « Best Match »), comme OpenAlex et Europe PMC. Trié par date, il
     gardait les 2 000 plus récents et perdait la littérature H5N1 de 2004 à 2012. Si l'un
     des trois change d'ordre, la note de la carte devient fausse et doit changer ici."""
-    assert '"sort": "relevance"' in SRC, "l'esearch du populate ne trie plus par pertinence"
-    assert '"sort": "pub_date"' not in SRC, "PubMed est de nouveau trié par date"
-    assert "relevance_score:desc" in SRC, "OpenAlex ne trie plus par pertinence"
-    import inspect
+    # L'esearch du populate et celle du panneau en direct sont la même (`pubmed_esearch`,
+    # api/sources.py, WP-32) : triée par pertinence, elle montre au panneau la liste du corpus.
     from api import sources as S
-    assert '"sort": "relevance"' in inspect.getsource(S._live_fetch_pubmed), (
-        "le panneau de recherche en direct montre une autre liste que le corpus")
+    assert "pubmed_esearch(" in SRC and "fetch_pubmed(" in inspect.getsource(S._live_fetch_pubmed)
+    assert "pubmed_esearch(" in inspect.getsource(S.fetch_pubmed)
+    esearch = inspect.getsource(S.pubmed_esearch)
+    assert '"sort": "relevance"' in esearch, "l'esearch ne trie plus par pertinence"
+    assert '"sort": "pub_date"' not in esearch + SRC, "PubMed est de nouveau trié par date"
+    # OpenAlex : le passage en texte intégral, plafonné, passe par le mode `relevance` du
+    # fetcher partagé avec le panneau, qui trie par score de pertinence.
+    assert '"fulltext_top": "relevance"' in SRC and "fetch_openalex(" in SRC
+    assert "relevance_score:desc" in inspect.getsource(S.fetch_openalex), "OpenAlex ne trie plus par pertinence"
     # Europe PMC : pas de paramètre `sort`, son défaut est la pertinence (commentaire du
     # fetcher) ; on vérifie qu'aucun tri par date n'y a été ajouté.
     _i = SRC.index("def _fetch_europepmc")
     assert '"sort"' not in SRC[_i:SRC.index("def _fetch_preprints")], (
         "un tri a été ajouté à Europe PMC : la note doit le dire")
+    assert "fetch_europepmc(" in SRC[_i:SRC.index("def _fetch_preprints")]
+    assert '"sort"' not in inspect.getsource(S.fetch_europepmc), "un tri a été ajouté à Europe PMC"
     for loc in ("fr", "en"):
         line = next(l for l in (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts")
                     .read_text(encoding="utf-8").splitlines() if "cappedNote:" in l)

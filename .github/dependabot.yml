@@ -1,0 +1,59 @@
+# Dependabot opens pull requests that move a dependency; CI tests each one like any other, and
+# nothing merges on its own: every merge to main deploys to production (CLAUDE.md), so a person
+# merges, outside a presentation. Once a month, grouped: one pull request per ecosystem for
+# every minor and patch move, so CI and the deploy run once; a major version still comes alone
+# (npm and actions; Python majors are ignored, see below).
+# Security updates are not held by this schedule.
+#
+# Python: production installs requirements.txt under the exact pins of constraints.txt, frozen
+# from the server. A version moves when its pin in constraints.txt moves (and its floor in
+# requirements.txt, if the floor is passed): a pull request that moves only a floor changes
+# nothing the server runs until the pin follows.
+#
+# The server runs Python 3.10, and `.python-version` says so: Dependabot resolves under the
+# Python it names, so it only proposes versions that install there. Without it, its first
+# grouped run (5 November 2026) proposed scipy, scikit-learn and others that need 3.11, and CI's
+# "Validate the requirements resolve to the frozen versions" refused all three pull requests.
+# A major version of a Python package (openai 3, pandas 3) is a migration done on purpose, not a
+# monthly pull request: majors are ignored here.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-and-patch:
+        update-types: ["minor", "patch"]
+    # The server runs Python 3.10. These versions publish no build for it, so a pin there
+    # cannot install (pip finds no distribution). Lift each once the server moves on.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "httpx2"
+        versions: [">=2.16"]
+      - dependency-name: "httpcore2"
+        versions: [">=2.16"]
+      - dependency-name: "numpy"
+        versions: [">=2.3"]
+      - dependency-name: "starlette"
+        versions: [">=1.8"]
+
+  - package-ecosystem: npm
+    directory: "/frontend"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      frontend-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]

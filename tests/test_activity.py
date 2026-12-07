@@ -11,29 +11,16 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
+import main
 
 RUN_SEARCH = "activity-search-running"
 RUN_PIPE = "activity-pipeline-running"
 IDLE = "activity-idle"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id IN (%s, %s, %s)", (RUN_SEARCH, RUN_PIPE, IDLE))
         cur.execute(
             "INSERT INTO user_scenarios (id, name, query, mode, filters, pinned, article_count, populate_status, pipeline_status, pipeline_step) VALUES "

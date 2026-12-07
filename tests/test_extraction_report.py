@@ -11,15 +11,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction_report as R  # noqa: E402
-from test_extraction import HDR, SID, extracted, seeded  # noqa: E402,F401
-from test_pooling import composition_corpus, pool_corpus, spelt_split_corpus  # noqa: E402,F401
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
+from api import extraction_report as R
+from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
+from test_pooling import composition_corpus, pool_corpus, spelt_split_corpus  # noqa: F401
+from conftest import app_client as _client
 
 
 def _get(fmt="md", lang="en"):
@@ -118,7 +113,7 @@ def test_the_workbook_counts_the_split_samples_beside_each_pool_and_comparison(p
 
     def table(sheet):
         head = [c.value for c in wb[sheet][1]]
-        return head, [dict(zip(head, (c.value for c in r))) for r in wb[sheet].iter_rows(min_row=2)]
+        return head, [dict(zip(head, (c.value for c in r), strict=True)) for r in wb[sheet].iter_rows(min_row=2)]
 
     head, pooled = table("POOLED")
     assert head[-2:] == ["Studies giving the composition of the sample", "Disease as written (studies)"]

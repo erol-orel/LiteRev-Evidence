@@ -7,17 +7,22 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import threading
+import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, require_api_key_if_forced
+from .core import (_msg, _norm_lang, app, engine, logger, may_spend, require_api_key_if_forced,
+                   register_job_registry)
 from .documents import _llm_lang_directive
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql)
-from .gesica import _gesica_title, _get_db_gesica_scenario_or_404, _get_scenario_name
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -54,6 +59,81 @@ def _hdbscan_min_cluster_size(n_docs: int) -> int:
     return max(5, int(n_docs) // 50)
 
 
+#: Seconds UMAP's process is given before it is terminated and the map falls back to PCA.
+UMAP_TIMEOUT_S = max(10, int(os.getenv("UMAP_TIMEOUT_S", "60") or 60))
+#: Articles above which UMAP is not started: it would be terminated at the timeout anyway.
+#: Measured on 1,536-dimension vectors, 4 cores, a process of its own (WP-19): about 12 s to
+#: start (imports and numba's compilation) then 5.5 s per thousand articles, 30 s for 3,000
+#: (CLUSTER_MAX_DOCS), 44 s for 6,000; 8,000 is the last size under the 60 s timeout there.
+UMAP_MAX_DOCS = max(100, int(os.getenv("UMAP_MAX_DOCS", "8000") or 8000))
+#: The share of the documents that must carry a stored vector for the map to be drawn from
+#: the vectors (the others are left out, and counted); under it, from TF-IDF, for all.
+VECTOR_MIN_SHARE = 0.5
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _umap_2d(matrix, n_neighbors: int, timeout: float | None = None) -> tuple[Any, dict]:
+    """UMAP's 2D projection of `matrix`, computed in a process of its own
+    (`api.umap_projection`) that is terminated at `timeout` seconds. Returns (projection or
+    None, what happened): `status` is `done`, `timeout`, `skipped` (more rows than
+    UMAP_MAX_DOCS), `unavailable` (umap is not installed) or `error`.
+
+    It ran in a daemon thread joined with a 60 s timeout: past it, the clustering fell back
+    while UMAP went on beside it, holding a core and its memory, and nothing could stop it
+    (audit A7-13)."""
+    import numpy as np
+    timeout = UMAP_TIMEOUT_S if timeout is None else float(timeout)
+    info: dict[str, Any] = {"timeout_s": timeout, "max_docs": UMAP_MAX_DOCS}
+    n = int(matrix.shape[0])
+    if n > UMAP_MAX_DOCS:
+        return None, {**info, "status": "skipped"}
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="literev-umap-") as tmp:
+        src, dst = os.path.join(tmp, "in.npy"), os.path.join(tmp, "out.npy")
+        np.save(src, np.asarray(matrix, dtype=np.float32))
+        try:
+            # `run` kills the process when the timeout expires, then reaps it.
+            res = subprocess.run([sys.executable, "-m", "api.umap_projection", src, dst, str(int(n_neighbors))],
+                                 cwd=str(_REPO_ROOT), capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning(f"UMAP terminated after {timeout:.0f} s on {n} documents")
+            return None, {**info, "status": "timeout", "seconds": round(time.monotonic() - t0, 1)}
+        except Exception as e:                               # noqa: BLE001 - no process at all
+            logger.warning(f"UMAP process: {e}")
+            return None, {**info, "status": "error"}
+        seconds = round(time.monotonic() - t0, 1)
+        if res.returncode != 0 or not os.path.exists(dst):
+            tail = (res.stderr or "").strip().splitlines()[-1:] or [""]
+            status = "unavailable" if "No module named 'umap'" in (res.stderr or "") else "error"
+            logger.warning(f"UMAP process ended with {res.returncode} on {n} documents: {tail[0][:200]}")
+            return None, {**info, "status": status, "seconds": seconds}
+        out = np.load(dst)
+    if out.shape != (n, 2):
+        return None, {**info, "status": "error", "seconds": seconds}
+    return out, {**info, "status": "done", "seconds": seconds}
+
+
+def _stored_vectors(docs: list) -> tuple[list[int], Any]:
+    """The positions of the documents whose stored vector is usable, and their matrix
+    (float32), or ([], None). A vector of another dimension than most is not usable."""
+    import numpy as np
+    from collections import Counter
+    vecs = []
+    for i, d in enumerate(docs):
+        es = d.get("embedding_str")
+        if es:
+            # Parsing numpy en float32 (4 octets/valeur) : la liste de floats Python
+            # (~24 octets/valeur, 1536 par doc) pesait ~900 Mo pour 25 000 docs.
+            v = np.fromstring(es.strip("[]"), sep=",", dtype=np.float32)
+            if v.size:
+                vecs.append((i, v))
+    if not vecs:
+        return [], None
+    dim = Counter(v.size for _, v in vecs).most_common(1)[0][0]
+    kept = [(i, v) for i, v in vecs if v.size == dim]
+    return [i for i, _ in kept], np.stack([v for _, v in kept]).astype(np.float32, copy=False)
+
+
 def _cluster_core(
     docs: list,
     texts: list[str],
@@ -64,41 +144,44 @@ def _cluster_core(
 ) -> dict:
     """Cœur partagé du clustering (utilisé par l'endpoint à la demande ET le pipeline).
 
-    Chaîne : embeddings (pgvector DB → OpenAI optionnel → repli TF-IDF) → UMAP 2D
-    (thread, timeout 60 s) → HDBSCAN, avec repli K-Means+SVD si UMAP/HDBSCAN échoue.
-    Retourne labels, projection 2D, méthode, et les artefacts TF-IDF nécessaires à la
-    construction des clusters (feature_names, matrice dense).
+    Chaîne : embeddings (pgvector DB → OpenAI optionnel → repli TF-IDF) → UMAP 2D (dans
+    un processus à part, arrêté à UMAP_TIMEOUT_S, `_umap_2d`) → HDBSCAN, avec repli
+    K-Means+SVD si UMAP/HDBSCAN échoue. Retourne labels, projection 2D, méthode, les
+    artefacts TF-IDF nécessaires à la construction des clusters (feature_names, matrice),
+    et `docs` : les documents PROJETÉS, auxquels labels et projection correspondent.
+
+    Un document sans vecteur stocké était placé au CENTROÏDE du corpus (audit A7-14) : un
+    amas de points au milieu de la carte, rangés dans le groupe qui l'entoure. Quand la
+    carte se dessine sur les vecteurs, il en est laissé dehors, et compté
+    (`n_docs_no_vector`) ; quand moins de VECTOR_MIN_SHARE des documents en ont un, la carte
+    se dessine sur le TF-IDF de tous, et personne n'est laissé dehors.
     """
     import numpy as np
-    import threading
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.cluster import KMeans
     from sklearn.decomposition import TruncatedSVD, PCA
+
+    # 1) Embeddings pgvector stockés en DB (privilégiés)
+    embeddings_matrix = None
+    embedding_source = "tfidf"
+    n_no_vector = 0
+    if any(d.get("embedding_str") for d in docs):
+        try:
+            keep, matrix = _stored_vectors(docs)
+            if len(keep) >= 5 and len(keep) >= VECTOR_MIN_SHARE * len(docs):
+                n_no_vector = len(docs) - len(keep)
+                if n_no_vector:
+                    docs = [docs[i] for i in keep]
+                    texts = [texts[i] for i in keep]
+                embeddings_matrix = matrix
+                embedding_source = "db_pgvector"
+        except Exception as e:
+            logger.warning(f"_cluster_core: embeddings DB inutilisables: {e}")
 
     vectorizer = TfidfVectorizer(max_features=800, stop_words="english",
                                  min_df=tfidf_min_df, max_df=0.9, ngram_range=(1, 2))
     X_tfidf = vectorizer.fit_transform(texts)
     feature_names = vectorizer.get_feature_names_out()
-
-    # 1) Embeddings pgvector stockés en DB (privilégiés)
-    embeddings_matrix = None
-    embedding_source = "tfidf"
-    if any(d.get("embedding_str") for d in docs):
-        try:
-            # Parsing numpy en float32 (4 octets/valeur) : la liste de floats Python
-            # (~24 octets/valeur, 1536 par doc) pesait ~900 Mo pour 25 000 docs.
-            vecs = []
-            for d in docs:
-                es = d.get("embedding_str")
-                vecs.append(np.fromstring(es.strip("[]"), sep=",", dtype=np.float32) if es else None)
-            valid = [v for v in vecs if v is not None and v.size]
-            if valid:
-                mean_vec = np.mean(np.stack(valid), axis=0)
-                vecs = [v if (v is not None and v.size == mean_vec.size) else mean_vec for v in vecs]
-                embeddings_matrix = np.stack(vecs).astype(np.float32, copy=False)
-                embedding_source = "db_pgvector"
-        except Exception as e:
-            logger.warning(f"_cluster_core: embeddings DB inutilisables: {e}")
 
     # 2) Sinon, génération OpenAI (optionnelle)
     if embeddings_matrix is None and allow_openai_embeddings and openai_key:
@@ -118,23 +201,9 @@ def _cluster_core(
 
     umap_input = embeddings_matrix if embeddings_matrix is not None else X_tfidf.toarray()
 
-    # 3) UMAP 2D dans un thread avec timeout 60 s
-    umap_result: dict = {"embedding": None}
-    def _run_umap():
-        try:
-            import umap as umap_lib
-            reducer = umap_lib.UMAP(
-                n_neighbors=min(10, len(docs) - 1), n_components=2,
-                metric="cosine", random_state=42, low_memory=True, n_epochs=200,
-            )
-            umap_result["embedding"] = reducer.fit_transform(umap_input)
-        except Exception as e:
-            logger.warning(f"_cluster_core UMAP: {e}")
-    _t = threading.Thread(target=_run_umap, daemon=True)
-    _t.start()
-    _t.join(timeout=60)
-
-    embedding_2d = umap_result["embedding"]
+    # 3) UMAP 2D dans un processus à part, arrêté à UMAP_TIMEOUT_S
+    embedding_2d, umap_info = _umap_2d(umap_input, min(10, len(docs) - 1))
+    del umap_input
     labels = None
     method_used = "kmeans_fallback"
 
@@ -152,6 +221,7 @@ def _cluster_core(
             logger.warning(f"_cluster_core HDBSCAN: {e}")
 
     # 5) Repli K-Means + SVD (si UMAP a expiré ou HDBSCAN a échoué)
+    projection = "umap"
     if labels is None:
         n_clusters = max(3, min(8, len(docs) // 15))
         svd = TruncatedSVD(n_components=min(50, X_tfidf.shape[1] - 1, len(docs) - 1), random_state=42)
@@ -159,6 +229,7 @@ def _cluster_core(
         labels = KMeans(n_clusters=n_clusters, random_state=42, n_init=5, max_iter=100).fit_predict(X_reduced)
         if embedding_2d is None:
             embedding_2d = PCA(n_components=2, random_state=42).fit_transform(X_reduced)
+            projection = "pca"
         method_used = "kmeans_fallback"
 
     return {
@@ -170,6 +241,11 @@ def _cluster_core(
         # 25 000 docs × 800 termes) ; les moyennes par cluster se font dessus.
         "X_dense": X_tfidf,
         "embedding_source": embedding_source,
+        # Les documents projetés (sans ceux qui n'ont pas de vecteur), et ce que la carte
+        # dit d'elle-même : combien sont laissés dehors, et si UMAP l'a dessinée.
+        "docs": docs,
+        "n_no_vector": n_no_vector,
+        "projection": {"method": projection, "umap": umap_info},
     }
 
 
@@ -501,7 +577,7 @@ def _summarize_clusters_in_lang(scenario_id: str, payload: dict, lang: str) -> d
     # synthèse de groupe restait vide définitivement, sans un mot. On ne POSE la clé que
     # si le résumé existe, et on compte les échecs.
     _failed = 0
-    for c, s in zip(dense, texts):
+    for c, s in zip(dense, texts, strict=True):
         summaries = dict(c.get("summaries") or {})
         if s:
             summaries[want] = s
@@ -586,7 +662,7 @@ def _served_from_memory(job: dict | None) -> dict | None:
 
 def _relocalize_clustering_background(scenario_id: str, payload: dict, lang: str) -> None:
     """Thread : résumés des clusters dans la langue demandée (structure conservée),
-    puis mise en cache - la page interroge /clustering/status jusqu'à « done »."""
+    puis mise en cache - la page interroge /clustering?poll=true jusqu'à « done »."""
     try:
         result = _summarize_clusters_in_lang(scenario_id, payload, lang)
         _persisted = _persist_clustering_result(scenario_id, result)
@@ -613,6 +689,7 @@ def _build_clusters_payload(scenario_id: str, docs: list, cc: dict, *,
     sans résumé (`n_docs_no_abstract`) et ceux que le plafond CLUSTER_MAX_DOCS a laissés
     (`n_docs_capped`). C'est ce qui rend juste le « N sur M » de l'interface."""
     import numpy as np
+    docs = cc.get("docs", docs)                          # the projected documents
     labels = cc["labels"]; embedding_2d = cc["embedding_2d"]; method_used = cc["method"]
     feature_names = cc["feature_names"]; X_dense = cc["X_dense"]; embedding_source = cc["embedding_source"]
     want = _norm_lang(lang) or "fr"
@@ -665,12 +742,16 @@ def _build_clusters_payload(scenario_id: str, docs: list, cc: dict, *,
             },
             "points": points,
         })
-    _total = int(n_docs_total) if n_docs_total is not None else len(docs)
+    _total = int(n_docs_total) if n_docs_total is not None else len(docs) + int(cc.get("n_no_vector") or 0)
     _left_out = max(0, _total - len(docs))
-    _left = {"n_docs_left_out": _left_out, "cluster_max_docs": CLUSTER_MAX_DOCS}
+    # Sans vecteur stocké, un document n'est plus posé au centroïde : il est hors de la
+    # carte, et compté avec les autres absents (audit A7-14).
+    _no_vector = int(cc.get("n_no_vector") or 0)
+    _left = {"n_docs_left_out": _left_out, "cluster_max_docs": CLUSTER_MAX_DOCS,
+             "n_docs_no_vector": _no_vector}
     if n_docs_no_abstract is not None:
         _left["n_docs_no_abstract"] = int(n_docs_no_abstract)
-        _left["n_docs_capped"] = max(0, _left_out - int(n_docs_no_abstract))
+        _left["n_docs_capped"] = max(0, _left_out - int(n_docs_no_abstract) - _no_vector)
     return {
         "scenario_id": scenario_id,
         "n_docs": len(docs),
@@ -682,26 +763,20 @@ def _build_clusters_payload(scenario_id: str, docs: list, cc: dict, *,
         "n_clusters": len([c for c in clusters if not c["is_noise"]]),
         "method": method_used,
         "embedding_source": embedding_source,
+        # How the map was drawn: UMAP, or PCA when UMAP was terminated at its timeout,
+        # skipped above UMAP_MAX_DOCS or unavailable. The interface says which.
+        "projection": cc.get("projection") or {"method": "umap"},
         "clusters": sorted(clusters, key=lambda x: (x["is_noise"], -x["n_docs"])),
         "lang": want if with_summaries else None,
         "from_cache": False,
     }
 
 
-def _run_clustering_background(scenario_id: str, force_refresh: bool = False, lang: str | None = None) -> None:
+def _run_clustering_background(scenario_id: str, lang: str | None = None) -> None:
     """Calcule le clustering dans un thread séparé et stocke le résultat en cache DB."""
     want = _norm_lang(lang) or "fr"
 
     try:
-        meta_for_cluster = {}
-        try:
-            meta_for_cluster = _get_db_gesica_scenario_or_404(scenario_id)
-        except Exception:
-            pass  # Scénario utilisateur ou non trouvé - on continue sans métadonnées
-    except Exception:
-        meta_for_cluster = {}
-    try:
-
         # Clustering sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique OU inclus
         # manuellement ; jamais les exclus) - comme le knowledge graph et l'Assistant
         # RAG. Sinon les topics étaient dilués par les centaines d'articles hors-sujet
@@ -724,21 +799,22 @@ def _run_clustering_background(scenario_id: str, force_refresh: bool = False, la
         texts = [f"{d['title']} {d['abstract'] or ''}" for d in docs]
 
         # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ────────
+        # Les vecteurs stockés, sinon TF-IDF : jamais un plongement OpenAI de chaque
+        # article ici. Ce chemin est celui de la reconstruction, déclarée ONE_CALL (les
+        # résumés des groupes) ; il pouvait plonger tout le sous-ensemble pertinent quand
+        # aucun vecteur n'était en base (audit A3-19). Le pipeline appelait déjà le cœur
+        # sans clé.
+        _cc = _cluster_core(docs, texts, openai_key=None,
+                            allow_openai_embeddings=False, tfidf_min_df=2)
+        # La clé ne sert qu'aux résumés des groupes, un appel par groupe.
         openai_key = os.getenv("OPENAI_API_KEY")
-        _cc = _cluster_core(docs, texts, openai_key=openai_key,
-                            allow_openai_embeddings=True, tfidf_min_df=2)
-        labels = _cc["labels"]
-        embedding_2d = _cc["embedding_2d"]
-        method_used = _cc["method"]
-        feature_names = _cc["feature_names"]
-        X_dense = _cc["X_dense"]
-        embedding_source = _cc["embedding_source"]
-        logger.info(f"Clustering {scenario_id}: {len(docs)} docs, source={embedding_source}, method={method_used}")
+        logger.info(f"Clustering {scenario_id}: {len(_cc['docs'])} docs projected "
+                    f"({_cc['n_no_vector']} without a vector left out), source={_cc['embedding_source']}, "
+                    f"method={_cc['method']}, projection={_cc['projection']}")
 
         # Construction du payload (helper PARTAGÉ avec le pipeline - plus de copie).
         result = _build_clusters_payload(
             scenario_id, docs, _cc, with_summaries=True, openai_key=openai_key,
-            title=(_gesica_title(meta_for_cluster) if meta_for_cluster else None),
             lang=want, n_docs_total=_n_total, n_docs_no_abstract=_counts.get("no_abstract"),
         )
         # Cache DB (durable) + mémoire. La copie en mémoire sait qu'elle est en base :
@@ -756,11 +832,13 @@ def _run_clustering_background(scenario_id: str, force_refresh: bool = False, la
 #: avait pas : le test et l'écriture du job étaient deux instructions séparées, et
 #: `force_refresh` sautait le test.
 _clustering_start_lock = threading.Lock()
+register_job_registry("clustering", _clustering_jobs, lock=_clustering_start_lock)
 
 
 @app.get("/user-scenarios/{scenario_id}/clustering")
 def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
                                  lang: str | None = Query(None),
+                                 poll: bool = False,
                                  # Un rafraîchissement FORCÉ recalcule et paie les
                                  # résumés : il demande la clé, comme toute écriture.
                                  # Le GET simple reste une lecture de cache.
@@ -770,8 +848,17 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
     Le cache (DB, puis job en mémoire) n'est servi tel quel que s'il porte les résumés
     dans CETTE langue. Sinon la structure (embeddings/UMAP/HDBSCAN) est conservée et
     seuls les résumés sont régénérés en arrière-plan → réponse « running », la page
-    interroge /clustering/status. Auparavant le cache était renvoyé quelle que soit la
-    langue : résumés en français sous le toggle anglais."""
+    interroge alors `?poll=true`. Auparavant le cache était renvoyé quelle que soit la
+    langue : résumés en français sous le toggle anglais.
+
+    `poll=true` est le sondage de la page pendant un calcul : il LIT seulement, ne lance
+    ni ne relance rien (un calcul en erreur le reste jusqu'à la prochaine ouverture), et
+    dit lequel des quatre états il décrit (`get_user_scenario_clustering_status`). C'était
+    une seconde route, `/clustering/status`, qui servait à l'octet près le même résultat
+    une fois le calcul fini (audit A0-13) : elle répond 307 vers celle-ci le temps d'une
+    version, puis disparaît."""
+    if poll:
+        return get_user_scenario_clustering_status(scenario_id, lang)
     import threading
     _get_user_scenario_or_404(scenario_id)
     want = _norm_lang(lang) or "fr"
@@ -781,7 +868,8 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
             cached = _served_from_memory(_clustering_jobs.get(scenario_id))
         if cached:
             if (_clusters_have_lang(cached, want) or not cached.get("clusters")
-                    or not os.getenv("OPENAI_API_KEY") or _summaries_given_up(cached, want)):
+                    or not os.getenv("OPENAI_API_KEY") or _summaries_given_up(cached, want)
+                    or not may_spend()):
                 # Servi tel quel, y compris quand les résumés ont manqué trois passes de
                 # suite : l'affichage ne relance plus une passe payante (audit A7-15) ; le
                 # payload le dit, et un rafraîchissement forcé repart de zéro.
@@ -797,6 +885,10 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
                     threading.Thread(target=_relocalize_clustering_background,
                                      args=(scenario_id, cached, want), daemon=True).start()
             return _clustering_running_payload(scenario_id, want)
+    if not may_spend():
+        # Nothing stored, and a read-only key starts no computation (UMAP, HDBSCAN and the
+        # paid cluster summaries): it reads the status, "not started" or the one running.
+        return get_user_scenario_clustering_status(scenario_id, lang)
     # ── UN seul calcul à la fois, `force_refresh` compris ───────────────────
     # `or force_refresh` passait OUTRE le verrou : chaque appel avec
     # force_refresh=true démarrait un fil de plus, sans borne, chacun refaisant
@@ -809,13 +901,13 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
             return _clustering_running_payload(scenario_id, want)
         _clustering_jobs[scenario_id] = {"status": "running"}
     threading.Thread(target=_run_clustering_background,
-                     args=(scenario_id, force_refresh, want), daemon=True).start()
+                     args=(scenario_id, want), daemon=True).start()
     return _clustering_running_payload(scenario_id, want)
 
 
-@app.get("/user-scenarios/{scenario_id}/clustering/status")
-def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = Query(None)) -> dict:
-    """Statut du clustering pour un scénario utilisateur (résultat dans la langue demandée)."""
+def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = None) -> dict:
+    """Statut du clustering pour un scénario utilisateur (résultat dans la langue demandée) :
+    la réponse de `GET /clustering?poll=true`. Une lecture, jamais un lancement."""
     _get_user_scenario_or_404(scenario_id)
     want = _norm_lang(lang) or "fr"
     # Le statut DIT toujours lequel des quatre états il décrit. Un résultat terminé ne
@@ -829,20 +921,59 @@ def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = Que
         if _db:
             return {**_localize_clusters_payload(_db, want), "status": "done"}
         return {"scenario_id": scenario_id, "status": "not_started",
-                "message": "Aucun calcul lancé." if want == "fr" else "No computation started."}
+                "message": _msg(want, "Aucun calcul lancé.", "No computation started.")}
     if job["status"] == "running":
         return {"scenario_id": scenario_id, "status": "running",
                 "message": _CLUSTER_MESSAGES["running"][want]}
     if job["status"] == "error":
-        return {"scenario_id": scenario_id, "status": "error", "error": job.get("error", "Erreur inconnue")}
+        return {"scenario_id": scenario_id, "status": "error",
+                "error": job.get("error") or _msg(want, "Erreur inconnue", "Unknown error")}
     if job.get("persisted"):
         # La base fait foi : vidée depuis, ce résultat décrit un corpus qui n'existe plus.
         _db = _load_viz_cache(scenario_id, "clustering")
         if _db:
             return {**_localize_clusters_payload(_db, want), "status": "done"}
         return {"scenario_id": scenario_id, "status": "not_started",
-                "message": "Aucun calcul lancé." if want == "fr" else "No computation started."}
+                "message": _msg(want, "Aucun calcul lancé.", "No computation started.")}
     return {**_localize_clusters_payload(job["result"], want), "status": "done"}
+
+
+def _load_cluster_names(scenario_id: str) -> dict | None:
+    """The clusters of the cached clustering, by name, size and summary only, with when it
+    was built and whether the corpus has moved since: {"clusters", "built_at", "stale",
+    "corpus_moved_at"}, or None when nothing fresh is cached. Never raises.
+
+    `_load_viz_cache` hands over the whole cache, every point of every cluster (megabytes on
+    a large corpus), for a prompt that reads four fields of each cluster: the database now
+    builds those four and nothing else (audit A7-05). Same freshness rule."""
+    _jc, _at = _VIZ_COLS["clustering"]
+    try:
+        with engine.connect() as _c:
+            row = _c.execute(text(f"""
+                SELECT CASE WHEN jsonb_typeof({_jc}->'clusters') = 'array' THEN (
+                           SELECT jsonb_agg(jsonb_build_object(
+                                      'cluster_id', c->'cluster_id', 'cluster_name', c->'cluster_name',
+                                      'n_docs', c->'n_docs', 'summary', c->'summary') ORDER BY k)
+                           FROM jsonb_array_elements({_jc}->'clusters') WITH ORDINALITY AS t(c, k))
+                       END AS clusters,
+                       {_at} AS at, corpus_moved_at AS moved
+                FROM scenario_settings WHERE scenario_id = :sid AND {_jc} IS NOT NULL
+            """), {"sid": scenario_id}).mappings().first()
+    except Exception as _e:                                  # noqa: BLE001 - never blocks an answer
+        logger.warning(f"_load_cluster_names {scenario_id}: {_e}")
+        return None
+    if not row:
+        return None
+    if row["at"]:
+        from datetime import datetime as _dt, timezone as _tz
+        _ts = row["at"] if row["at"].tzinfo else row["at"].replace(tzinfo=_tz.utc)
+        if (_dt.now(_tz.utc) - _ts).total_seconds() >= VIZ_CACHE_TTL_S:
+            return None
+    from .scenario_store import is_stale
+    return {"clusters": [c for c in (row["clusters"] or []) if isinstance(c, dict)],
+            "built_at": row["at"].isoformat() if row["at"] else None,
+            "stale": is_stale(row["at"], row["moved"]),
+            "corpus_moved_at": row["moved"].isoformat() if row["moved"] else None}
 
 
 def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
@@ -855,8 +986,11 @@ def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
     naming them here costs a cache read and no model call.
 
     Only what identifies a cluster is sent: its name, its size and the first lines of its
-    summary. The points are not, being coordinates no answer needs."""
-    cached = _load_viz_cache(scenario_id, "clustering")
+    summary, and only that is read (`_load_cluster_names`). A clustering computed before the
+    last move of the corpus describes the corpus of before: it is refused for narrowing
+    (`subsets._cluster_membership`), and here it is labelled as such in the block, with both
+    dates, so the answer can say so (audit A7-17)."""
+    cached = _load_cluster_names(scenario_id)
     clusters = (cached or {}).get("clusters") or []
     if not clusters:
         return ""
@@ -865,9 +999,15 @@ def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
         name = str(c.get("cluster_name") or f"Cluster {c.get('cluster_id')}")
         summary = " ".join(str(c.get("summary") or "").split())[:240]
         lines.append(f"- {name} ({c.get('n_docs')} articles) : {summary}")
+    stale = ""
+    if cached.get("stale"):
+        stale = (f"ATTENTION : ce clustering a ete calcule le {str(cached.get('built_at'))[:10]}, AVANT le "
+                 f"dernier mouvement du corpus ({str(cached.get('corpus_moved_at'))[:10]}) : ses groupes et "
+                 "leurs tailles decrivent le corpus d'avant, pas le sous-ensemble pertinent actuel. Le "
+                 "dire dans toute reponse qui s'appuie sur eux.\n")
     block = ("GROUPES THEMATIQUES (clustering de la projection, calcule sur le sous-ensemble "
              f"pertinent ; {len(clusters)} groupes). Un groupe nomme \"Unclassified\" ou "
              "\"Background noise\" rassemble les articles que l'algorithme n'a pas groupes, ce "
              "n'est pas un theme. Les groupes sont numerotes par l'algorithme et affiches par "
-             "taille : citer le NOM, jamais une position dans une liste.\n" + "\n".join(lines))
+             "taille : citer le NOM, jamais une position dans une liste.\n" + stale + "\n".join(lines))
     return block[:max_chars]

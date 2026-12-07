@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- the fixtures are partial payloads, cast on purpose */
 import { describe, expect, it } from "vitest";
 
 import { BRIEF_PDF_CSP, buildBriefHtml, esc } from "./briefPdf";

@@ -7,7 +7,6 @@ which is exactly the kind of thing that silently rots between two commits.
 """
 import pytest
 
-import main
 from conftest import patch_app
 
 
@@ -132,7 +131,7 @@ def test_search_is_not_on_the_expensive_rate_limit():
     assert not any(rx.match("/search") for rx in _EXPENSIVE_PATTERNS)
     # The ones that ARE expensive still match, sub-paths included.
     for path in ("/ask", "/ask/stream/filtered", "/user-scenarios/usr-1/rag",
-                 "/scenarios/usr-1/full-pipeline"):
+                 "/scenarios/usr-1/seir/projection"):
         assert any(rx.match(path) for rx in _EXPENSIVE_PATTERNS), path
     # ... and a parameterised expensive route never swallows its sibling routes.
     for sibling in ("/user-scenarios/usr-1/prisma", "/user-scenarios/usr-1/clustering",
@@ -150,8 +149,9 @@ def test_a_corpus_that_moves_drops_what_is_free_and_dates_what_was_paid_for():
     their own tab recomputes them on finding them absent, so dropping them IS refreshing
     them.
 
-    DATE what was paid for (the clustering's written summaries, the concept map's
-    annotation pass, the recommended actions): measured in production, one article
+    DATE what was paid for (the clustering's written summaries, the recommended actions;
+    the concept map's annotation pass is stored on each article and never dropped, the map
+    itself is a free count of it): measured in production, one article
     receiving its similarity score destroyed a dozen model calls' worth of them, twice in
     four days, on two of the partners' reviews.
 
@@ -164,9 +164,10 @@ def test_a_corpus_that_moves_drops_what_is_free_and_dates_what_was_paid_for():
     from api import actions, clustering, relevance
     from api.scenario_store import FREE_CACHE_RESET, mark_corpus_moved
 
-    for column in ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json"):
+    for column in ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json",
+                   "concept_graph_json"):
         assert f"{column} = NULL" in FREE_CACHE_RESET, f"{column} costs nothing: drop it"
-    for column in ("clustering_json", "concept_graph_json", "recommended_actions_json"):
+    for column in ("clustering_json", "recommended_actions_json"):
         assert column not in FREE_CACHE_RESET, f"{column} is paid for: date it, never drop it"
 
     # The date is written by the ONE function every path goes through: the two SQL
@@ -178,10 +179,12 @@ def test_a_corpus_that_moves_drops_what_is_free_and_dates_what_was_paid_for():
     assert "mark_corpus_moved" in threshold_path
 
     # The living review invalidates where it creates the links, in the scheduler, so that
-    # a run started by cron invalidates too; the API trigger only launches it.
+    # a run started by cron invalidates too; the API trigger only launches it. It dates the
+    # corpus only when a link it created is inside the gate (audit A3-18).
     import living_review_scheduler
 
-    assert "mark_corpus_moved" in inspect.getsource(living_review_scheduler._corpus_changed)
+    link = inspect.getsource(living_review_scheduler._link_documents)
+    assert "mark_corpus_moved" in link and "in_gate_sql" in link
 
     # And both serving paths of a kept artefact carry the two dates.
     for served in (inspect.getsource(clustering._load_viz_cache),
@@ -210,13 +213,17 @@ def test_an_unranked_corpus_is_its_own_status_not_done_and_not_error():
     warning that their order is not a relevance order."""
     import inspect
 
-    from api import pipeline
+    from api import pipeline, relevance
 
     src = inspect.getsource(pipeline._run_user_scenario_populate)
     assert '"status": "done" if _auto_ok[0] else "unranked"' in src
     assert '"st": "done" if _ok else "unranked"' in src
-    # The reason travels with the status, so the interface does not have to guess it.
-    assert '"reason_code": "no_scores"' in src
+    # The reason travels with the status, so the interface does not have to guess it, and it
+    # is the cause the scoring pass knows (tests/test_an_unranked_search_says_why.py), with
+    # "no_scores" for the one no known fact names.
+    assert '"scoring": _unranked_scoring' in src
+    assert "empty_scoring_reason(_cos_rep, _scorable, lang)" in src
+    assert relevance.EMPTY_SCORING_CAUSES[-1] == "no_scores"
 
 
 def test_the_interface_shows_an_unranked_corpus_instead_of_discarding_it():
@@ -228,7 +235,8 @@ def test_the_interface_shows_an_unranked_corpus_instead_of_discarding_it():
     root = pathlib.Path(__file__).resolve().parent.parent
     app_src = (root / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
     assert "status === 'unranked'" in app_src
-    assert "setSearchUnranked(t(\"search.corpusUnranked\"))" in app_src
+    # The warning carries the cause the server names (frontend/src/lib/unranked.ts).
+    assert "setSearchUnranked(unrankedWarning(scoring, t, lang))" in app_src
     for loc in ("en", "fr"):
         text_loc = (root / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")
         assert "corpusUnranked:" in text_loc, f"{loc} is missing the warning string"

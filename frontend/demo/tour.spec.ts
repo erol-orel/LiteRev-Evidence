@@ -18,6 +18,8 @@
 //   DEMO_BASE_URL     a deployment to film, read-only (default: the local preview)
 //   DEMO_API_KEY      admin key put in the browser, so write controls are shown (local demo
 //                     only: never on a deployment)
+//   DEMO_READ_ONLY_KEY the only key the browser gets on a deployment: a read-only user key,
+//                     refused every write by the server, checked by scripts/demo_video.py
 //   DEMO_SYNTHETIC    1 when the corpus is the synthetic demo corpus (badge on every frame)
 //   DEMO_STRICT       1 to fail on a scene that breaks instead of skipping it
 //   DEMO_SCENES       comma-separated scene ids to record only those (while editing)
@@ -57,8 +59,9 @@ const SCENE_ORDER = BOARD.order;
 const OUT = path.resolve(process.env.DEMO_OUT ?? "demo-out");
 const SCENARIO_ID = process.env.DEMO_SCENARIO_ID ?? "usr-deadbeef0001";
 const REMOTE = Boolean(process.env.DEMO_BASE_URL);
-/** Never a key in the browser of a deployment: the tour only reads there. */
-const API_KEY = REMOTE ? "" : process.env.DEMO_API_KEY ?? "";
+/** On a deployment, a read-only key only (every route needs a key since 31 October 2026, and
+ *  the server refuses this one every write): the tour only reads there. */
+const API_KEY = REMOTE ? process.env.DEMO_READ_ONLY_KEY ?? "" : process.env.DEMO_API_KEY ?? "";
 const SYNTHETIC = process.env.DEMO_SYNTHETIC === "1";
 const STRICT = process.env.DEMO_STRICT === "1";
 const ONLY = (process.env.DEMO_SCENES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -124,7 +127,8 @@ let FACTS: Facts = { records: null, sources: null, total: null, relevant: null, 
 /** A GET of the API, as the page makes it (same origin, /api). Null when it fails. */
 async function getJson(page: Page, p: string): Promise<unknown> {
   try {
-    const r = await page.request.get(`/api${p}`, { timeout: 90_000 });
+    const headers: Record<string, string> = API_KEY ? { "X-API-Key": API_KEY } : {};
+    const r = await page.request.get(`/api${p}`, { timeout: 90_000, headers });
     return r.ok() ? await r.json() : null;
   } catch {
     return null;
@@ -487,7 +491,7 @@ async function shows(loc: Locator, ms = 15_000): Promise<boolean> {
  *  scenario's sections and sub-tabs in <main>. The scope matters: "Corpus" names both the
  *  corpus statistics tab of the header and the corpus sub-tab of a scenario. */
 const tabButton = (page: Page, label: string, where: "header" | "main" = "main") =>
-  page.locator(where).getByRole("button", { name: label, exact: true }).first();
+  page.locator(where).getByRole("tab", { name: label, exact: true }).first();
 
 async function openTab(page: Page, label: string, where: "header" | "main" = "main"): Promise<void> {
   const b = tabButton(page, label, where);
@@ -1138,6 +1142,9 @@ const FILMS: Record<SceneId, Film> = {
   async concepts({ page, rec }) {
     await openSub(page, SECTION.viz, T.scenarioDetail.vizTab.subKnowledgeGraph);
     const k = T.scenarioDetail.knowledgeGraph;
+    // The evidence gap map is the knowledge graph's default mode since 6 November 2026 (#507):
+    // the concept map is its "Map" mode, as the smoke test opens it.
+    await page.getByRole("button", { name: k.modeConcepts, exact: true }).click();
     const title = page.getByText(k.conceptTitle).first();
     await expect(title).toBeVisible({ timeout: 120_000 });
     await settle(page, 1500);
@@ -1275,6 +1282,9 @@ test("records the main pipeline", async ({ page, browser }) => {
   await page.addInitScript(({ lang, key }) => {
     localStorage.setItem("literev-lang", lang);
     if (key) localStorage.setItem("api_key", key);
+    // The tour films the review page's tabs. The local demo's key is the master key, which
+    // tries the seven-step review (lib/preview.ts): the tour asks for the classic view.
+    localStorage.setItem("literev.preview.review_steps", "classic");
   }, { lang: LANG, key: API_KEY });
   if (REMOTE) {
     CACHES = await readCaches(page);

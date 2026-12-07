@@ -26,7 +26,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import seir_model as sm  # noqa: E402
+import seir_model as sm
 
 
 # ── 1. La période infectieuse ────────────────────────────────────────────────
@@ -115,6 +115,8 @@ def test_a_count_that_was_never_measured_is_not_zero():
     from api import seir as S
     src = inspect.getsource(S._seir_projection_payload)
     assert "values_never_extracted" in src
-    assert "_parameter_candidate_articles" in src, (
+    # `parameter_candidates` : le même balayage, servi depuis son cache tant que
+    # l'empreinte du corpus n'a pas bougé (WP-18), donc toujours posé maintenant.
+    assert "parameter_candidates(" in src, (
         "le nombre d'articles qui mentionnent un paramètre est une question sur le "
         "corpus, sans LLM : elle doit être posée maintenant, pas lue dans un spec")

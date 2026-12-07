@@ -11,8 +11,8 @@ export function yearSliderBounds(yearOpts?: Array<{ value: string | number }> | 
 
 // Les bornes d'années qui partent avec la recherche, dans les filtres du scénario : celles
 // que le curseur a resserrées, et elles seules. Le curseur était affiché sans être envoyé
-// nulle part. Une borne écarte aussi les articles SANS année (`d.year >= x` est faux sur
-// NULL) : le curseur laissé à ses extrémités ne doit donc rien borner.
+// nulle part. Le curseur laissé à ses extrémités ne borne rien. (Une borne garde les
+// articles sans année depuis #347 : `d.year IS NULL OR d.year >= x`, api/search.py.)
 export function yearBoundsFilter(
   range: [number, number],
   yearOpts?: Array<{ value: string | number }> | null,
@@ -38,10 +38,6 @@ export function yearRangeOf(
   const lo = at(filters?.year_min, b.min);
   const hi = at(filters?.year_max, b.max);
   return lo <= hi ? [lo, hi] : [hi, lo];
-}
-
-export function csvEscape(value: unknown): string {
-  return JSON.stringify(value ?? "");
 }
 
 // Libellé court et lisible pour un scénario créé depuis une requête. Une requête
@@ -70,6 +66,80 @@ export function combinedQueryText(sub: SubQuery[], combinator: "union" | "inters
     expr = `(${expr}) ${(f.op ?? defaultOp).toUpperCase()} (${f.text})`;
   }
   return expr;
+}
+
+// Le texte d'une recherche enregistrée tel que la carte le montre : l'expression complète
+// d'une recherche multi-facettes, sinon sa requête. La liste des scénarios l'envoyait tout
+// fait (`combined_query`, puis encore dans `description`), en plus de `query` : la même
+// stratégie booléenne de plusieurs milliers de caractères voyageait trois fois par ligne
+// (audit A0-04). Il est composé ici, depuis `query`, `sub_queries` et `combinator`, que
+// chaque ligne porte déjà, comme le serveur le compose (api/search.py:_combined_query_text).
+export function scenarioQueryText(s: {
+  query?: string | null;
+  sub_queries?: SubQuery[] | null;
+  combinator?: string | null;
+}): string {
+  const sub = Array.isArray(s.sub_queries) ? s.sub_queries : null;
+  if (sub && sub.filter((q) => (q?.text ?? "").trim()).length >= 2) {
+    return combinedQueryText(sub, s.combinator === "intersection" ? "intersection" : "union");
+  }
+  return (s.query ?? "").trim();
+}
+
+// One facet cut to `max` characters for a compact expression: whitespace folded, and, once
+// it has to be cut, its opening parentheses (and as many closing ones at its end) dropped,
+// so the characters go to its words rather than to "((((((((".
+function shortFacet(text: string, max: number): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  const lead = t.match(/^[(\s]*/)?.[0] ?? "";
+  let body = t.slice(lead.length);
+  for (let i = (lead.match(/\(/g) ?? []).length; i > 0 && body.endsWith(")"); i--) {
+    body = body.slice(0, -1).trimEnd();
+  }
+  return scenarioDisplayName(body, Math.max(8, max - 1));
+}
+
+// The full expression of a multi-facet search in about `limit` characters, every facet cut
+// alike so that each facet and each AND/OR between them stays in view: the card's "Saved
+// search" line and the default name of a scenario. Both used the whole expression and let
+// the line clamp or the name cut it, and a pasted first facet of thousands of characters
+// filled them: the ISS team's MPOX search, four facets joined by AND, read "Saved search:
+// ((((((((("risk perception"..." with no MPOX in sight. A single query is cut as before.
+export function compactQueryText(s: {
+  query?: string | null;
+  sub_queries?: SubQuery[] | null;
+  combinator?: string | null;
+}, limit = 140): string {
+  const facets = (Array.isArray(s.sub_queries) ? s.sub_queries : [])
+    .map((q) => ({ ...q, text: (q?.text ?? "").replace(/\s+/g, " ").trim() }))
+    .filter((q) => q.text);
+  const combinator = s.combinator === "intersection" ? "intersection" : "union";
+  if (facets.length < 2) return scenarioDisplayName(scenarioQueryText(s), limit);
+  const defaultOp = combinator === "intersection" ? "AND" : "OR";
+  // What the fold adds per facet after the first: "(", ") ", the operator, " (", ")".
+  const overhead = facets.slice(1).reduce((n, f) => n + 6 + (f.op ?? defaultOp).length, 0);
+  let budget = Math.max(16, Math.floor((limit - overhead) / facets.length));
+  // A facet shorter than its share hands the rest to the long ones.
+  const long = facets.filter((f) => f.text.length > budget);
+  if (long.length) {
+    const spare = facets.reduce((n, f) => n + Math.max(0, budget - f.text.length), 0);
+    budget += Math.floor(spare / long.length);
+  }
+  return combinedQueryText(facets.map((f) => ({ ...f, text: shortFacet(f.text, budget) })), combinator);
+}
+
+// The text whose scoring question the search page asks: the full expression of the facets
+// on screen, else the query. The question used to be asked of the first facet alone, and a
+// review in four facets joined by AND was ranked on its first one.
+export function searchQuestionText(
+  main: string,
+  extra: SubQuery[],
+  combinator: "union" | "intersection",
+): string {
+  const facets = extra.filter((q) => (q?.text ?? "").trim());
+  if (!facets.length || !main.trim()) return main.trim();
+  return combinedQueryText([{ kind: "auto", text: main }, ...facets], combinator);
 }
 
 // Miroir CLIENT de main.py:_looks_boolean - détecte une SYNTAXE booléenne (opérateurs

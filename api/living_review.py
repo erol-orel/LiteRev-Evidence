@@ -10,16 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, Query
 
-from .core import _msg, app, engine, logger, require_api_key
+from .core import _msg, app, logger, require_api_key, say
 from .scenario_store import _get_user_scenario_or_404
-from .gesica import (
-    SCENARIO_LIVING_REVIEW_IDS,
-    _gesica_title,
-    _get_db_gesica_scenario_or_404,
-    _list_db_gesica_scenarios,
-)
 
 # ─── Living Review Endpoints ──────────────────────────────────────────────────
 
@@ -60,6 +54,30 @@ _RUN_LOCK = threading.Lock()
 _LAUNCHED: dict[str, Any] = {}
 
 
+def _worker_run_alive(lrs, state: dict) -> bool:
+    """Is a run of the API's background worker (api/scheduled_jobs.py) still under way? It has
+    no scheduler command line to find: it runs inside an API process.
+
+    Its pid alone said so, and lied twice. A state naming THIS process, left by a run that
+    could not write its end, read alive while the scheduled-jobs thread ran, and that thread's
+    next living review waited for itself, every day. And a pid is given again to another
+    process: a dead run's could read alive for good. So in this process, the run is alive
+    while its token (`run_token`) is held by the run under way; in another, while a process
+    with its pid AND its start time (`process_start`) exists."""
+    import os as _os
+    from .scheduled_jobs import pid_alive
+    pid = state.get("pid")
+    if pid == _os.getpid():
+        return lrs.run_in_progress_here(state.get("run_token"))
+    if not pid_alive(pid):
+        return False
+    started = state.get("process_start")
+    if not started:
+        return True                                          # written without /proc: the pid alone
+    now = lrs.process_start(pid)
+    return now is None or now == started
+
+
 def _current_run() -> dict | None:
     """L'exécution en cours, ou la dernière, telle que le planificateur l'a écrite.
 
@@ -79,8 +97,11 @@ def _current_run() -> dict | None:
         return {k: v for k, v in _LAUNCHED.items() if k != "proc"} | {
             "state": "starting", "pid": proc.pid}
     if state and state.get("state") in ("running", "starting"):
-        alive = ((ours_alive and state.get("pid") == proc.pid)
-                 or lrs.scheduler_alive(state.get("pid")))
+        if state.get("triggered_by") == "worker":
+            alive = _worker_run_alive(lrs, state)
+        else:
+            alive = ((ours_alive and state.get("pid") == proc.pid)
+                     or lrs.scheduler_alive(state.get("pid")))
         if not alive:
             state = {**state, "state": "interrupted"}
     if state and proc is not None and state.get("pid") == proc.pid and not state.get("log"):
@@ -91,11 +112,16 @@ def _current_run() -> dict | None:
 @app.get("/living-review/status")
 def living_review_status(lang: str | None = Query(None)):
     """Retourne le statut de la dernière exécution de la living review, et sous `run`
-    l'état de l'exécution en cours ou de la dernière (running, done, error, interrupted)."""
+    l'état de l'exécution en cours ou de la dernière (running, done, error, interrupted).
+    Sous `schedule`, l'heure à laquelle le worker de l'API la lance chaque jour ; chaque
+    exécution, scénario par scénario, est inscrite dans `scheduled_job_run`, que lisent
+    GET /user-scenarios/{id}/living-review/status et le moniteur d'administration."""
+    from .scheduled_jobs import JOB_LIVING_REVIEW, job_schedule, living_review_days
+    schedule = {**job_schedule(JOB_LIVING_REVIEW), "days": living_review_days()}
     run = _current_run()
     report = _read_report()
     if report is not None:
-        return {**report, "run": run}
+        return {**report, "run": run, "schedule": schedule}
     running = bool(run and run.get("state") in ("starting", "running"))
     return {
         "status": "running" if running else "no_run_yet",
@@ -103,27 +129,27 @@ def living_review_status(lang: str | None = Query(None)):
                          "A living review is running; its report is written when it ends.")
                     if running else
                     _msg(lang, "Aucune living review n'a encore été exécutée.", "No living review has run yet.")),
-        "command": "python3 living_review_scheduler.py --all-scenarios",
-        # Ce que la veille peut RÉELLEMENT faire, pas une seconde liste tenue à la main.
-        # `SCENARIO_LIVING_REVIEW_IDS` en annonçait 27 ; le planificateur n'a de requêtes
-        # que pour 6 d'entre eux, et les 21 autres répondaient « scénario inconnu ».
+        "command": "python3 living_review_scheduler.py --user-scenarios",
+        # Ce que la veille lit RÉELLEMENT : les scénarios qu'elle couvre, lus par la requête
+        # du planificateur, et non une seconde liste tenue à la main.
         "scenarios_available": _scenarios_the_scheduler_can_run(),
-        "scenarios_listed_but_unsupported": sorted(
-            set(SCENARIO_LIVING_REVIEW_IDS) - set(_scenarios_the_scheduler_can_run())),
         "run": run,
+        "schedule": schedule,
     }
 
 
-def _scenarios_the_scheduler_can_run() -> list[str]:
-    """Les scénarios pour lesquels le PLANIFICATEUR a des requêtes.
+def _watched_scenarios() -> list[dict[str, Any]]:
+    """Les scénarios que la veille quotidienne lit : ceux qui ont une requête et l'adresse
+    d'un propriétaire (`living_review_scheduler._user_scenario_rows`, la requête même du
+    planificateur). Lève sur une erreur de base."""
+    return _scheduler()._user_scenario_rows()
 
-    Le statut annonçait `SCENARIO_LIVING_REVIEW_IDS`, une liste tenue à la main dans
-    api/gesica.py, qui comptait 27 identifiants là où `living_review_scheduler.
-    SCENARIO_QUERIES` en couvre 6 : les 21 autres étaient proposés à l'interface et
-    répondaient « scénario inconnu » au lancement. La capacité est lue à sa source."""
+
+def _scenarios_the_scheduler_can_run() -> list[str]:
+    """Les identifiants des scénarios que la veille lit (`_watched_scenarios`). Jamais
+    bloquant : une base illisible donne une liste vide, dite dans le journal."""
     try:
-        import living_review_scheduler as _lrs
-        return sorted(_lrs.SCENARIO_QUERIES)
+        return sorted(str(r["id"]) for r in _watched_scenarios())
     except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
         logger.warning(f"living review capability: {_e}")
         return []
@@ -159,8 +185,9 @@ def _launch_scheduler(args: list[str], *, scenario: str, days: int | None, dry_r
     /living-review/status. Refuse une seconde exécution tant que la première vit, qu'elle
     vienne de l'API ou du cron : deux veilles en parallèle écriraient le même état.
 
-    `days` n'est transmis que s'il est donné : sans lui, chaque préréglage garde sa propre
-    fenêtre (30 ou 60 jours) ; avec lui, il s'applique à tous."""
+    `days` n'est transmis que s'il est donné : sans lui, la veille lit sa fenêtre par défaut
+    (30 jours, `living_review_scheduler.DEFAULT_LOOKBACK_DAYS`) ; avec lui, il s'applique à
+    tous les scénarios lancés."""
     import subprocess as _subprocess
     import sys as _sys
     # Racine du dépôt, pas api/ : ce module a été extrait de main.py et le chemin l'a
@@ -168,7 +195,7 @@ def _launch_scheduler(args: list[str], *, scenario: str, days: int | None, dry_r
     script = Path(__file__).resolve().parent.parent / "living_review_scheduler.py"
     if not script.exists():
         return {"status": "error",
-                "error": f"Scheduler introuvable : {script}",
+                "error": say(f"Scheduler not found: {script}", f"Scheduler introuvable : {script}"),
                 "message": _msg(lang, "Le script de living review est introuvable sur le serveur.",
                                 "The living review script is missing on the server.")}
     with _RUN_LOCK:
@@ -183,6 +210,10 @@ def _launch_scheduler(args: list[str], *, scenario: str, days: int | None, dry_r
             cmd += ["--days", str(int(days))]
         if dry_run:
             cmd.append("--dry-run")
+        else:
+            # Asked for by hand: recorded in scheduled_job_run, and never held by (nor holding)
+            # the day's lock of the schedule, which the worker and the crontab take.
+            cmd += ["--trigger", "manual"]
         try:
             lrs = _scheduler()
             log_path = lrs.report_dir() / "living_review_last_run.log"
@@ -225,25 +256,25 @@ def _launch_scheduler(args: list[str], *, scenario: str, days: int | None, dry_r
 def living_review_run(scenario_id: str = "all", days: int | None = Query(None, ge=1, le=3650),
                       dry_run: bool = False,
                       lang: str | None = Query(None), _: None = Depends(require_api_key)):
-    """Lance la living review pour un scénario (préréglé ou utilisateur) ou tous les
-    scénarios préréglés, détachée : l'état se lit sur /living-review/status.
+    """Lance la living review pour un scénario, ou (`all`, le défaut) pour tous ceux que la
+    veille quotidienne lit (une requête et l'adresse d'un propriétaire), détachée : l'état se
+    lit sur /living-review/status.
 
-    `days` absent : chaque préréglage garde sa fenêtre. Le défaut était 30, transmis à un
-    planificateur qui le remplaçait aussitôt par celle du préréglage : le paramètre
-    n'avait aucun effet. Il s'applique maintenant à tous les scénarios lancés.
+    `days` absent : la fenêtre par défaut de la veille. Il s'applique à tous les scénarios
+    lancés.
 
     Deux défauts corrigés avant : le script était cherché dans `api/` (il est à la racine
     du dépôt, ce module ayant été extrait de main.py), donc l'enfant mourait aussitôt sur
     « can't open file » ; et `lang` n'était pas un paramètre, donc la construction de la
     réponse levait un NameError avalé par le `except` : l'endpoint renvoyait toujours
     `error`, jamais `started`, et rien n'était jamais récupéré."""
-    args = ["--all-scenarios"] if scenario_id == "all" else ["--scenario", scenario_id]
+    args = ["--user-scenarios"] if scenario_id == "all" else ["--scenario", scenario_id]
     return _launch_scheduler(args, scenario=scenario_id, days=days, dry_run=dry_run, lang=lang)
 
 
 # ─── PIPELINE LIVING REVIEW AUTOMATISÉ ───────────────────────────────────────
 
-@app.post("/gesica/living-review/trigger")
+@app.post("/living-review/trigger")
 def trigger_living_review(
     scenario_id: str | None = None,
     dry_run: bool = True,
@@ -252,61 +283,53 @@ def trigger_living_review(
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
-    Déclenche le pipeline Living Review :
-    1. Interroge PubMed (et, pour un préréglage, les préprints via Europe PMC) avec les
-       requêtes du scénario, sur toute sa fenêtre
+    Déclenche le pipeline Living Review, pour un scénario ou (sans `scenario_id`) pour tous
+    ceux que la veille quotidienne lit :
+    1. Interroge PubMed avec la requête du scénario, sur toute sa fenêtre
     2. Ingère les articles dans la bibliothèque et les lie au scénario
     3. Invalide les caches de visualisation des scénarios dont le corpus a gagné un lien
        (clustering, graphe de similarité, carte des concepts) : c'est le planificateur qui
        le fait, là où il crée les liens, pour qu'une veille lancée par cron le fasse aussi
     Les EMBEDDINGS ne sont pas produits ici : le worker d'arrière-plan les calcule ensuite
-    (cf. schema_boot), la docstring annonçait à tort une étape synchrone.
+    (cf. schema_boot).
     L'exécution est détachée : son état et son rapport se lisent sur /living-review/status.
     Retourne ce qui est lancé (ou ce qui le serait, en dry_run).
+
+    Elle s'appelait `/gesica/living-review/trigger` tant que le catalogue des scénarios
+    intégrés existait (retiré le 7 novembre 2026).
     """
-    # ── Un scénario UTILISATEUR est un scénario ──────────────────────────────
-    # La résolution passait par `_get_db_gesica_scenario_or_404`, qui exige
-    # `is_system = TRUE` ET le dossier GESICA : tout scénario réel recevait donc 404, et
-    # le bouton « Simuler (à blanc) » du panneau ne pouvait fonctionner pour aucun d'eux.
-    scenarios_to_update = []
-    with engine.connect() as conn:
-        if scenario_id:
-            try:
-                meta = _get_db_gesica_scenario_or_404(scenario_id, conn)
-            except HTTPException:
-                meta = _get_user_scenario_or_404(scenario_id)
-            scenarios_to_update = [(scenario_id, meta)]
-        else:
-            scenarios_to_update = [(row["id"], row) for row in _list_db_gesica_scenarios(conn)]
+    if scenario_id:
+        scenarios_to_update = [(scenario_id, _get_user_scenario_or_404(scenario_id))]
+    else:
+        scenarios_to_update = [(str(row["id"]), row) for row in _watched_scenarios()]
 
     report = {
         "dry_run": dry_run,
-        "triggered_at": __import__("datetime").datetime.now().isoformat(),
+        "triggered_at": datetime.now().isoformat(),
         "scenarios": [],
         "status": "triggered" if not dry_run else "dry_run",
     }
 
     for sid, smeta in scenarios_to_update:
-        scenario_report = {
+        report["scenarios"].append({
             "scenario_id": sid,
-            "title": _gesica_title(smeta),
-            "query": ((smeta.get("boolean_queries") or ["N/A"])[0] if isinstance(smeta.get("boolean_queries"), list) else (smeta.get("boolean_queries") or smeta.get("query") or "N/A")),
+            "title": str(smeta.get("name") or sid),
+            "query": smeta.get("query") or "N/A",
             "action": "would_fetch" if dry_run else "fetching",
-        }
-        report["scenarios"].append(scenario_report)
+        })
 
     if not dry_run:
-        # `--scenario` accepte aussi un scénario utilisateur, et ne traite que lui :
-        # `--user-scenarios`, passé jusqu'ici, traitait TOUS les scénarios possédés, et
-        # pas celui qu'on demandait s'il n'avait pas de propriétaire.
+        # `--scenario` ne traite que le scénario demandé, possédé ou non ; sans lui,
+        # `--user-scenarios` traite tous ceux que la veille lit.
         launched = _launch_scheduler(
-            ["--scenario", scenario_id] if scenario_id else ["--all-scenarios"],
+            ["--scenario", scenario_id] if scenario_id else ["--user-scenarios"],
             scenario=scenario_id or "all", days=days, dry_run=False, lang=lang)
         if launched["status"] != "started":
             report["status"] = launched["status"]
         report["run"] = launched.get("run") or {k: launched.get(k) for k in ("pid", "scenario", "days")}
         report["message"] = launched.get("message") or launched.get("error") or ""
     else:
-        report["message"] = f"Dry run : {len(scenarios_to_update)} scénario(s) seraient mis à jour."
+        report["message"] = say(f"Dry run: {len(scenarios_to_update)} scenario(s) would be updated.",
+                                f"Dry run : {len(scenarios_to_update)} scénario(s) seraient mis à jour.")
 
     return report

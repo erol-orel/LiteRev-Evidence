@@ -13,7 +13,6 @@ ré-appariées en local contre le booléen entier, et la carte dit ce qu'elle a 
 de ce que les autres sources en repli ont reçu.
 """
 import ast
-import inspect
 import pathlib
 import textwrap
 
@@ -21,13 +20,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.search import (  # noqa: E402
+from api.search import (
     OPENAIRE_MAX_OPERATORS,
     _count_operators,
     _prisma_identification_figures,
     _shorten_boolean,
     _strip_field_tags,
 )
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -97,8 +97,8 @@ def test_counting_operators_ignores_the_words_inside_terms():
 
 
 def test_the_populate_gives_openaire_its_own_query_and_never_trusts_it_as_native():
-    from api import pipeline as P
-    tree = ast.parse(textwrap.dedent(inspect.getsource(P._run_user_scenario_populate)))
+    from conftest import populate_source
+    tree = ast.parse(textwrap.dedent(populate_source()))
     assigned: dict[str, list[str]] = {}
     for n in ast.walk(tree):
         if isinstance(n, ast.Assign):
@@ -111,14 +111,14 @@ def test_the_populate_gives_openaire_its_own_query_and_never_trusts_it_as_native
                         assigned.setdefault(e.id, []).append(ast.unparse(value))
     assert any("_shorten_boolean(" in v and "max_operators=OPENAIRE_MAX_OPERATORS" in v
                for v in assigned.get("_openaire_q", [])), assigned.get("_openaire_q")
-    assert any(v == "_openaire_q" for v in assigned.get("_oa_q", [])), assigned.get("_oa_q")
+    assert any(v == "q.openaire_q" for v in assigned.get("_oa_q", [])), assigned.get("_oa_q")
     assert "False" in assigned.get("_oa_native", []), assigned.get("_oa_native")
     # Une requête RÉDUITE n'est jamais « native » : ses notices doivent être ré-appariées.
     # Seul le booléen ENTIER découpé en morceaux de quatre opérateurs (recherche
     # exhaustive), dont l'union est le booléen, l'est : sous `if _openaire_parts`, et là
     # seulement.
     guarded = {id(s) for n in ast.walk(tree)
-               if isinstance(n, ast.If) and ast.unparse(n.test) == "_openaire_parts"
+               if isinstance(n, ast.If) and ast.unparse(n.test) == "q.openaire_parts"
                for s in ast.walk(n) if isinstance(s, ast.Assign)}
     for n in ast.walk(tree):
         if isinstance(n, ast.Assign) and any(
@@ -152,7 +152,7 @@ def test_the_figures_carry_each_sources_query():
 
 
 def test_the_card_groups_the_sources_by_the_query_they_received():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "keyword_fallback_queries" in page
     for loc in ("fr", "en"):
         txt = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")

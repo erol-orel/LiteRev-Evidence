@@ -3,7 +3,7 @@
 Pure: `_build_concept_graph` works on rows already read from the database. The endpoint
 test stubs the row reader and the cache."""
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 def _row(i, year=2024, concepts=None, country=None, design=None, keywords=None, pico=None, meta=None, q=0.5):
@@ -49,8 +49,10 @@ def test_the_graph_links_concepts_cited_by_the_same_articles():
         _row(4, 2024, [chik, death]),
         _row(5, 2023, [chik, death]),
         _row(6, 2023, [aedes]),
+        # A third paper on mortality: the gap rule asks three papers of each concept.
+        _row(7, 2023, [death]),
     ]
-    g = main._build_concept_graph(rows, n_total=6)
+    g = main._build_concept_graph(rows, n_total=7)
     by = {(n["type"], n["label"]["en"]): n for n in g["nodes"]}
     assert by[("pathogen", "chikungunya virus")]["count"] == 5
     assert by[("pathogen", "chikungunya virus")]["label"]["fr"] == "virus du chikungunya"
@@ -62,6 +64,10 @@ def test_the_graph_links_concepts_cited_by_the_same_articles():
     assert all(g["nodes"][e["source"]]["type"] != g["nodes"][e["target"]]["type"] for e in g["edges"])
     # chain pathogen › vector › outcome, and a gap: Aedes albopictus was never studied with mortality
     assert g["triples"][0]["count"] == 2
+    # A chain carries its papers, and they are in the articles the payload describes: it was
+    # plain text that led nowhere (audit of 5 November 2026).
+    assert sorted(g["triples"][0]["articles"]) == [1, 2] and g["triples"][0]["articles_listed"] == 2
+    assert all(str(a) in g["articles"] for tr in g["triples"] for a in tr["articles"])
     gap_pairs = {tuple(sorted(x["nodes"])) for x in g["gaps"]}
     assert tuple(sorted((aedes_id, by[("outcome", "mortality")]["id"]))) in gap_pairs
     assert str(1) in g["articles"] and g["articles"]["1"]["doi"] == "10.1/1"
@@ -119,7 +125,7 @@ def test_the_endpoint_serves_the_cache_and_recomputes_without_it(monkeypatch):
     cached = dict(saved["concepts"], n_missing_concepts=0)
     patch_app(monkeypatch, "_load_viz_cache", lambda sid, col, ttl=None: cached)
     patch_app(monkeypatch, "_concept_rows", lambda sid: (_ for _ in ()).throw(AssertionError("must not recompute")))
-    r = client.get("/gesica/scenarios/influenza-surveillance/concept-graph")
+    r = client.get("/user-scenarios/usr-flu/concept-graph")
     assert r.status_code == 200 and r.json()["nodes"][0]["label"]["en"] == "dengue virus"
 
 

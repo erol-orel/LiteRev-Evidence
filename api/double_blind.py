@@ -7,14 +7,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, mark_corpus_moved,
-                             screening_status_sql)
+from .core import actor_name_sql, actor_of, app, caller_may_review, caller_of, engine, require_api_key, say
+from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
+                             corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
+                             relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 def _learning():
     """api.learning, later in the import order (it reads the link table this module
@@ -24,11 +24,11 @@ def _learning():
 
 
 class DoubleBlindDecisionIn(BaseModel):
+    """A vote. No `reviewer` field: the role is derived from the reviewer's code, server
+    side (`_reviewer_index_for_code`); letting the client choose it was the cause of the
+    one-reviewer double blind. The field stayed for compatibility, ignored, after the
+    interface stopped sending it; a body that still carries one is read without it."""
     article_id: int
-    # Conservé pour compatibilité ascendante, mais IGNORÉ : le rôle est déduit du code
-    # du relecteur, côté serveur. Le laisser décider par le client était la cause du
-    # « double aveugle à un seul relecteur » (cf. _reviewer_index_for_code).
-    reviewer: int | None = None
     status: str    # 'included' | 'excluded' | 'pending'
     reason: str | None = None
     reviewer_code: str | None = None  # Code reviewer (ex: R-2847)
@@ -59,13 +59,25 @@ def _ensure_reviewer_registry() -> None:
         """))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_scenario_reviewer_index "
                           "ON scenario_reviewer (scenario_id, reviewer_index)"))
-        # Les articles jugés comme ÉCHANTILLON D'AUDIT (sous le seuil), notés au premier
-        # vote. C'est ce qui permet au kappa de séparer les deux populations même après
+        # Les articles servis comme ÉCHANTILLON D'AUDIT (sous le seuil), notés quand la
+        # file les sert. C'est ce qui permet au kappa de séparer les populations même après
         # coup : un article de l'échantillon que les deux relecteurs incluent passe dans
         # le sous-ensemble pertinent, et ne doit pas pour autant changer de strate. Une
         # table à part, comme le registre : rien à ajouter à `article_scenarios`.
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS double_blind_audit (
+                scenario_id  TEXT      NOT NULL,
+                document_id  BIGINT    NOT NULL,
+                recorded_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (scenario_id, document_id)
+            )
+        """))
+        # Les SUGGESTIONS du modèle (sous le seuil, choisies par `learned_score`), notées
+        # elles aussi quand la file les sert : leur kappa est une strate à part. Sans
+        # elles, leurs votes tombaient dans le sous-ensemble pertinent, dont le libellé dit
+        # « au-dessus du seuil, ou inclus à la main » (audit A3-24, suite).
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS double_blind_suggested (
                 scenario_id  TEXT      NOT NULL,
                 document_id  BIGINT    NOT NULL,
                 recorded_at  TIMESTAMP NOT NULL DEFAULT NOW(),
@@ -85,36 +97,16 @@ def _normalise_reviewer_code(code: str | None) -> str:
     c = (code or "").strip().upper()
     if not c:
         raise HTTPException(status_code=422,
-                            detail="Code relecteur requis : le rôle (1 ou 2) en dépend.")
+                            detail=say("A reviewer code is required: the role (1 or 2) depends on it.",
+                                       "Code relecteur requis : le rôle (1 ou 2) en dépend."))
     if not c.startswith("R-"):
         c = f"R-{c}"
     return c[:32]
 
 
-def _ensure_decision_columns() -> None:
-    """Les colonnes d'horodatage et de compte de changements existent-elles ?
-
-    Elles sont posées au démarrage (api/schema_boot.py), mais pas sur une base montée
-    après coup ni sur une table que des tests reconstruisent. Le catalogue est interrogé
-    à chaque fois plutôt que mémorisé : une réponse gardée en mémoire survivait à la
-    reconstruction de la table, et la requête suivante tombait sur une colonne absente.
-    Jamais bloquant : sans elles, le vote s'écrit quand même."""
-    try:
-        with engine.begin() as _c:
-            have = {r[0] for r in _c.execute(text(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_name = 'article_scenarios' "
-                "AND column_name IN ('reviewer_1_decided_at', 'reviewer_2_decided_at',"
-                " 'reviewer_1_changes', 'reviewer_2_changes')"))}
-            for n in (1, 2):
-                if f"reviewer_{n}_decided_at" not in have:
-                    _c.execute(text(f"ALTER TABLE article_scenarios "
-                                    f"ADD COLUMN IF NOT EXISTS reviewer_{n}_decided_at TIMESTAMP"))
-                if f"reviewer_{n}_changes" not in have:
-                    _c.execute(text(f"ALTER TABLE article_scenarios "
-                                    f"ADD COLUMN IF NOT EXISTS reviewer_{n}_changes INTEGER DEFAULT 0"))
-    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
-        logger.warning(f"_ensure_decision_columns: {_e}")
+# Les colonnes d'horodatage et de compte de changements des votes (reviewer_N_decided_at,
+# reviewer_N_changes) naissent au démarrage (schema_boot._ensure_double_blind_columns) :
+# le vote, la correction et l'historique les cherchaient au catalogue à chaque appel.
 
 
 def _reviewer_index_for_code(conn, scenario_id: str, code: str) -> int:
@@ -131,11 +123,13 @@ def _reviewer_index_for_code(conn, scenario_id: str, code: str) -> int:
         if row["reviewer_code"] == code:
             return int(row["reviewer_index"])
     if len(existing) >= 2:
+        codes = ", ".join(r["reviewer_code"] for r in existing)
         raise HTTPException(
             status_code=409,
-            detail=("Deux relecteurs sont déjà enregistrés sur ce scénario "
-                    f"({', '.join(r['reviewer_code'] for r in existing)}). "
-                    "Un double aveugle en compte deux."))
+            detail=say(f"Two reviewers are already registered on this scenario ({codes}). "
+                       "A double blind has two.",
+                       f"Deux relecteurs sont déjà enregistrés sur ce scénario ({codes}). "
+                       "Un double aveugle en compte deux."))
     index = 2 if existing else 1
     conn.execute(text("""
         INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)
@@ -160,9 +154,15 @@ def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
     if row is None:
         raise HTTPException(
             status_code=404,
-            detail=(f"Le code {code} n'est pas enregistré sur ce scénario : enregistrez-le "
-                    "d'abord (POST .../double-blind/register, avec la clé)."))
+            detail=say(f"The code {code} is not registered on this scenario: register it "
+                       "first (POST .../double-blind/register, with the key).",
+                       f"Le code {code} n'est pas enregistré sur ce scénario : enregistrez-le "
+                       "d'abord (POST .../double-blind/register, avec la clé)."))
     return int(row[0])
+
+
+#: `screened_at` par défaut : maintenant pour une décision, NULL pour un statut effacé.
+_STAMP = object()
 
 
 def _write_ars_screening(
@@ -172,39 +172,114 @@ def _write_ars_screening(
     status: str | None,
     reason: str | None = None,
     notes: str | None = None,
-) -> None:
-    """Migration 2 (per-scenario screening) dual-write: record the screening
-    decision on the (scenario_id, document_id) article_scenarios row. Callers
-    also keep the global literature_document.screening_status updated, which
-    remains authoritative until the Phase 5 cutover. No-op for rows that are not
-    members of the scenario (UPDATE matches nothing).
+    *,
+    mark_moved: bool = True,
+    screened_at: Any = _STAMP,
+    by: str | None = None,
+) -> int:
+    """La décision de screening de CETTE revue, écrite sur son lien (scenario_id,
+    document_id) et nulle part ailleurs. Sans effet sur un article qui n'est pas dans le
+    scénario (l'UPDATE ne touche rien).
 
     Toutes les décisions de screening passent par ici (le bouton d'un article, l'accord
-    de deux relecteurs, un arbitrage). Quand le statut CHANGE, le sous-ensemble pertinent
-    a bougé : les cartes calculées dessus sont périmées dans la même transaction
-    (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la main
-    restait absente des thèmes, du graphe et de la carte des concepts pendant 30 jours."""
-    before = conn.execute(text("""
-        SELECT screening_status FROM article_scenarios
-        WHERE scenario_id = :sid AND document_id = :doc_id
+    de deux relecteurs, un arbitrage, un import). Quand l'article CHANGE de côté de la
+    porte (`in_gate_sql`, lu avant et après l'écriture), le sous-ensemble pertinent a
+    bougé : les cartes calculées dessus sont périmées dans la même transaction
+    (`mark_corpus_moved`). Elles ne l'étaient pas, et une inclusion à la main restait
+    absente des thèmes, du graphe et de la carte des concepts pendant 30 jours. Le côté
+    est celui de la PORTE, et non du seul statut : l'exclusion d'un article sous le seuil,
+    ou l'inclusion d'un article déjà au-dessus, ne déplace aucun article et ne date rien
+    (audit A3-18). Mais l'inclusion d'un article déjà au-dessus, ou son retour à « en
+    attente », le déplace dans l'ORDRE de pertinence, où le graphe de similarité tire ses
+    400 nœuds : les caches gratuits sont alors effacés, sans rien dater
+    (`mark_corpus_reordered`, revue de WP-13).
+
+    `mark_moved=False` : l'appelant écrit plusieurs décisions dans une boucle et marque le
+    mouvement UNE fois après elle, s'il y en a eu un ; un import de N décisions faisait N
+    écritures de `scenario_settings` dans sa transaction (audit A4-34). `screened_at` : la
+    date à écrire telle quelle (un retour en arrière remet celle d'avant) ; par défaut
+    maintenant, et NULL quand le statut est effacé, au lieu de dater « jugé » un article
+    qu'un retour en arrière rend à « jamais jugé ». Renvoie ce que l'écriture a fait au
+    sous-ensemble pertinent (`corpus_change`), pour la marque d'après la boucle.
+
+    `by` : qui écrit (WP-39), comme `core.actor_of` le dit, posé sur `screened_by` avec la
+    décision ; None quand personne ne l'a demandé (un travail de fond), ou quand un retour
+    en arrière remet un statut d'avant qui n'avait pas d'auteur."""
+    before = conn.execute(text(f"""
+        SELECT ars.screening_status, {in_gate_sql('ars')} AS inside
+        FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
         FOR UPDATE
     """), {"sid": scenario_id, "doc_id": document_id}).first()
-    conn.execute(text("""
-        UPDATE article_scenarios
+    if screened_at is _STAMP:
+        when_sql, when = "CASE WHEN CAST(:status AS text) IS NULL THEN NULL ELSE NOW() END", {}
+    else:
+        when_sql, when = ":screened_at", {"screened_at": screened_at}
+    after = conn.execute(text(f"""
+        UPDATE article_scenarios ars
         SET screening_status = :status,
             screening_reason = :reason,
             screening_notes  = :notes,
-            screened_at      = NOW()
-        WHERE scenario_id = :sid AND document_id = :doc_id
-    """), {"status": status, "reason": reason, "notes": notes,
-           "sid": scenario_id, "doc_id": document_id})
-    # « En attente » et « jamais jugé » se lisent pareil à la porte : passer de l'un à
-    # l'autre ne change aucun article de côté.
-    def _side(s):
-        return s if s in ("included", "excluded") else None
+            screened_at      = {when_sql},
+            screened_by      = :by,
+            -- A decision written here is a reviewer's, no longer a bulk rule's: the undo of
+            -- that rule (api/bulk_screening.py) leaves this link as it now is.
+            screening_batch_id = NULL
+        WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
+        RETURNING {in_gate_sql('ars')} AS inside
+    """), {"status": status, "reason": reason, "notes": notes, "by": by,
+           "sid": scenario_id, "doc_id": document_id, **when}).first()
+    # Le côté de la PORTE avant et après : « en attente » et « jamais jugé » s'y lisent
+    # pareil, et un statut qui change sans faire entrer ni sortir l'article ne déplace
+    # rien. Resté dedans, il change de place quand son inclusion change : l'ordre de
+    # pertinence met les inclusions en tête (`relevance_order_sql`).
+    change = CORPUS_KEPT
+    if before is not None and after is not None:
+        inside_before, inside_after = bool(before[1]), bool(after[0])
+        change = corpus_change(inside_before != inside_after,
+                               inside_before and inside_after
+                               and (before[0] == "included") != (status == "included"))
+    if mark_moved:
+        mark_corpus_change(conn, scenario_id, change)
+    return change
 
-    if before is not None and _side(before[0]) != _side(status):
-        mark_corpus_moved(conn, scenario_id)
+
+def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: str | None,
+                 was_settled: bool = False, by: str | None = None) -> tuple[bool | None, str | None]:
+    """Ce que les deux votes d'un article décident, écrit dans la transaction de l'appelant.
+
+    Deux votes : leur accord (le statut commun) ou leur désaccord (`conflict`), et le
+    statut de screening de la revue, le statut commun ou `pending` tant qu'un arbitre n'a
+    pas tranché. Un vote ou aucun : rien n'est décidé, et une décision que la paire avait
+    prise (`was_settled`) ne tient plus, l'article revient `pending`.
+
+    Le vote l'écrivait, le changement de vote non : après « inclus, inclus », un relecteur
+    qui passait à « exclu » laissait la revue sur « inclus », sans conflit à arbitrer (audit
+    A3-21). Les deux routes passent par ici. Renvoie (accord, statut final). `by` : le
+    relecteur dont le vote règle (ou dérègle) la paire, auteur du statut de la revue."""
+    params = {"sid": scenario_id, "article_id": article_id}
+    if r1 and r2:
+        agreement = r1 == r2
+        final_status = r1 if agreement else "conflict"
+        conn.execute(text("""
+            UPDATE article_scenarios
+            SET kappa_resolved = :resolved,
+                kappa_final_status = :final
+            WHERE scenario_id = :sid AND document_id = :article_id
+        """), {**params, "resolved": agreement, "final": final_status})
+        # Le statut final d'un désaccord arbitré dans CETTE revue n'a pas à décider du sort
+        # de l'article dans les autres : il s'écrit sur le lien, par scénario.
+        _write_ars_screening(conn, scenario_id, article_id, final_status if agreement else "pending",
+                             by=by)
+        return agreement, final_status
+    conn.execute(text("""
+        UPDATE article_scenarios
+        SET kappa_resolved = FALSE, kappa_final_status = NULL
+        WHERE scenario_id = :sid AND document_id = :article_id
+    """), params)
+    if was_settled:
+        _write_ars_screening(conn, scenario_id, article_id, "pending", by=by)
+    return None, None
 
 
 # ── L'échantillon d'audit : ce que la machine a écarté, jugé lui aussi ───────
@@ -216,9 +291,13 @@ def _write_ars_screening(
 # relecteurs : l'ordre est un hachage de (scénario, article), stable d'un appel à l'autre.
 #
 # Le tirage ne bouge pas sous les votes. Un article de l'échantillon reste dans le vivier
-# une fois jugé (`double_blind_audit`, noté au premier vote), même quand l'accord des deux
-# relecteurs l'a inclus ou exclu : sans cela, chaque article tranché sortait du vivier et
-# le hachage en faisait entrer un autre, et l'échantillon ne finissait jamais.
+# une fois servi (`double_blind_audit`, noté quand la file le sert), même quand l'accord
+# des deux relecteurs l'a inclus ou exclu : sans cela, chaque article tranché sortait du
+# vivier et le hachage en faisait entrer un autre, et l'échantillon ne finissait jamais.
+#
+# Trois strates de kappa, une par façon dont l'article a été présenté : l'échantillon
+# d'audit, les suggestions du modèle (`double_blind_suggested`), et le reste, ce que la
+# porte de pertinence a retenu. L'échantillon d'audit l'emporte sur la suggestion.
 
 #: La taille proposée quand on allume l'option, et le plafond accepté.
 AUDIT_SAMPLE_DEFAULT = 100
@@ -230,6 +309,9 @@ _STRATUM_COVERS = {
     "relevant": ("Articles retenus par la revue (au-dessus du seuil, ou inclus à la main), "
                  "tels que présentés aux relecteurs : ce kappa mesure l'accord sur la "
                  "sélection de la machine, pas sur ce qu'elle a écarté."),
+    "suggested": ("Articles SOUS le seuil que le modèle appris des décisions a suggérés, "
+                  "présentés aux relecteurs comme tels : ce kappa mesure l'accord sur les "
+                  "choix du modèle, ni sur la sélection au seuil ni sur un tirage au hasard."),
     "audit_sample": ("Échantillon aléatoire d'articles SOUS le seuil (au plus {n}), "
                      "présentés aux relecteurs pour contrôler l'exclusion automatique."),
 }
@@ -249,18 +331,28 @@ def _audit_sample_size(scenario_id: str) -> int:
 
 
 def _audit_recorded_sql(link: str = "ars") -> str:
-    """L'article a été jugé comme échantillon d'audit dans ce scénario."""
+    """L'article fait partie de l'échantillon d'audit de ce scénario : la file l'a servi
+    comme tel (ou, avant cette règle, il a été jugé comme tel)."""
     return (f"EXISTS (SELECT 1 FROM double_blind_audit dba"
             f" WHERE dba.scenario_id = {link}.scenario_id AND dba.document_id = {link}.document_id)")
+
+
+def _suggested_recorded_sql(link: str = "ars") -> str:
+    """L'article a été servi par la file comme suggestion du modèle, sous le seuil."""
+    return (f"EXISTS (SELECT 1 FROM double_blind_suggested dbs"
+            f" WHERE dbs.scenario_id = {link}.scenario_id AND dbs.document_id = {link}.document_id)")
 
 
 def _audit_pool_sql() -> str:
     """Les `:n_audit` articles de l'échantillon d'audit de `:sid`, au seuil `:thr`.
 
-    Le vivier : les articles avec un résumé que la machine a écartés et que personne n'a
-    encore tranchés ni jugés, plus ceux déjà jugés comme échantillon tant qu'ils portent
-    un vote. C'est la règle du vote (un premier vote sur un article non retenu l'inscrit
-    à l'audit), lue dans l'autre sens. `IS NOT TRUE`, et non `NOT` : la porte vaut NULL
+    Le vivier : les articles déjà servis comme échantillon d'abord (`double_blind_audit`),
+    puis, tirés au hasard (un hachage stable de scénario et article), ceux avec un résumé
+    (`has_abstract_sql`, la règle de la porte et du compte des suggestions) que la machine a
+    écartés et que personne n'a encore tranchés ni jugés. Un article servi
+    reste dans l'échantillon quoi que les votes ou un relecteur en fassent ensuite : sans
+    cela, chaque article tranché sortait du vivier, le hachage en faisait entrer un autre,
+    et l'échantillon ne finissait jamais. `IS NOT TRUE`, et non `NOT` : la porte vaut NULL
     pour un article sous le seuil jamais jugé (`NULL = 'included' OR faux`), et `NOT NULL`
     l'aurait laissé dehors."""
     status = screening_status_sql("d", "ars")
@@ -270,35 +362,34 @@ def _audit_pool_sql() -> str:
         JOIN literature_document d ON d.id = ars.document_id
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
-          AND d.abstract IS NOT NULL AND length(d.abstract) > 30
-          AND (({_audit_recorded_sql('ars')}
-                AND (ars.reviewer_1_status IS NOT NULL OR ars.reviewer_2_status IS NOT NULL))
+          AND {has_abstract_sql('d')}
+          AND ({_audit_recorded_sql('ars')}
                OR (({status} IS NULL OR {status} = 'pending')
                    AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL
                    AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE))
-        -- Ceux qu'un relecteur a déjà jugés d'abord : un article lié plus tard ne doit
-        -- pas chasser de l'échantillon un article qui attend son second vote.
+        -- Ceux déjà servis d'abord : un article lié plus tard ne doit pas chasser de
+        -- l'échantillon un article qu'un relecteur a déjà sous les yeux.
         ORDER BY {_audit_recorded_sql('ars')} DESC,
                  md5(ars.scenario_id || ':' || ars.document_id::text)
         LIMIT :n_audit
     """
 
 
-@app.post("/gesica/scenarios/{scenario_id}/double-blind/decision")
 def submit_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
     Soumet la décision d'un reviewer (1 ou 2) pour le screening double-aveugle.
     Si les deux reviewers ont statué, calcule automatiquement la concordance.
+    Le vote garde la clé qui l'a rendu (`reviewer_N_by`, WP-39), derrière le code.
     """
     if payload.status not in ("included", "excluded", "pending"):
-        raise HTTPException(status_code=422, detail="status invalide")
-    _ensure_decision_columns()
+        raise HTTPException(status_code=422, detail=say("Invalid status", "status invalide"))
     code = _normalise_reviewer_code(payload.reviewer_code)
-    thr = _get_scenario_threshold(scenario_id)
+    by = actor_of(request)
 
     with engine.begin() as conn:
         # Vérifier que l'article appartient bien au scénario (via article_scenarios)
@@ -308,29 +399,21 @@ def submit_double_blind_decision(
         """), {"article_id": payload.article_id, "scenario_id": scenario_id}).first()
 
         if not exists:
-            raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+            raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                            "Article non trouvé dans ce scénario"))
 
-        # Le rôle vient du REGISTRE du serveur, jamais du client : `payload.reviewer`
-        # est ignoré. Un client qui se donne son propre rôle finit par se le donner deux
-        # fois, et le deuxième relecteur écrase le premier.
+        # Le rôle vient du REGISTRE du serveur, jamais du client. Un client qui se donne
+        # son propre rôle finit par se le donner deux fois, et le deuxième relecteur
+        # écrase le premier.
         reviewer = _reviewer_index_for_code(conn, scenario_id, code)
         col_status = f"reviewer_{reviewer}_status"
         col_reason = f"reviewer_{reviewer}_reason"
 
-        # PREMIER vote sur un article que la revue ne retient pas : il est jugé comme
-        # échantillon d'audit, et le reste pour le kappa, quoi que l'accord en fasse
-        # ensuite. Décidé par le serveur au moment du vote, jamais par le client. Annulé
-        # avec le reste si ce relecteur avait déjà voté (409 plus bas).
-        conn.execute(text(f"""
-            INSERT INTO double_blind_audit (scenario_id, document_id)
-            SELECT ars.scenario_id, ars.document_id
-            FROM article_scenarios ars
-            JOIN literature_document d ON d.id = ars.document_id
-            WHERE ars.scenario_id = :sid AND ars.document_id = :article_id
-              AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL
-              AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE
-            ON CONFLICT DO NOTHING
-        """), {"sid": scenario_id, "article_id": payload.article_id, "thr": thr})
+        # L'appartenance à l'échantillon d'audit n'est PLUS décidée ici. Tout premier vote
+        # sous la porte l'y inscrivait, une suggestion du modèle comprise, si bien que la
+        # strate « tirée au hasard » mêlait ce que le modèle avait choisi de montrer (audit
+        # A3-24). Elle est notée quand la file SERT l'article comme échantillon d'audit
+        # (cf. la file), c'est-à-dire tel que les relecteurs l'ont vu.
 
         # Décision reviewer PAR SCÉNARIO (article_scenarios) - autoritative pour le
         # kappa : un document partagé entre scénarios porte des votes distincts. On
@@ -345,13 +428,15 @@ def submit_double_blind_decision(
             UPDATE article_scenarios
             SET {col_status} = :status,
                 {col_reason} = :reason,
-                {col_status.replace('_status', '_decided_at')} = NOW()
+                {col_status.replace('_status', '_decided_at')} = NOW(),
+                {col_status.replace('_status', '_by')} = :by
             WHERE scenario_id = :sid AND document_id = :article_id
               AND {col_status} IS NULL
             RETURNING reviewer_1_status, reviewer_2_status
         """), {
             "status": payload.status,
             "reason": payload.reason,
+            "by": by,
             "sid": scenario_id,
             "article_id": payload.article_id,
         # `.mappings()` : la ligne était lue par son NOM sur un Row de SQLAlchemy 2, qui
@@ -372,40 +457,19 @@ def submit_double_blind_decision(
             # mis à jour, c'est que ce relecteur avait déjà voté.
             raise HTTPException(
                 status_code=409,
-                detail=(f"Le relecteur {reviewer} ({code}) a déjà statué sur cet article. "
-                        "Un vote de double aveugle ne se réécrit pas ; un désaccord se "
-                        "tranche par l'arbitrage."))
+                detail=say(f"Reviewer {reviewer} ({code}) has already decided on this article. "
+                           "A double-blind vote is not rewritten; a disagreement is settled "
+                           "by the arbitration.",
+                           f"Le relecteur {reviewer} ({code}) a déjà statué sur cet article. "
+                           "Un vote de double aveugle ne se réécrit pas ; un désaccord se "
+                           "tranche par l'arbitrage."))
 
         r1 = ars_row["reviewer_1_status"]
         r2 = ars_row["reviewer_2_status"]
-        agreement = None
-        final_status = None
-
-        # Si les deux reviewers ont statué DANS CE SCÉNARIO → concordance + résolution
-        if r1 and r2:
-            agreement = r1 == r2
-            if agreement:
-                final_status = r1
-            else:
-                # Désaccord → statut "conflict" (à résoudre manuellement)
-                final_status = "conflict"
-
-            conn.execute(text("""
-                UPDATE article_scenarios
-                SET kappa_resolved = :resolved,
-                    kappa_final_status = :final
-                WHERE scenario_id = :sid AND document_id = :article_id
-            """), {
-                "resolved": agreement,
-                "final": final_status,
-                "sid": scenario_id,
-                "article_id": payload.article_id,
-            })
-            # Même raison : le statut final d'un désaccord arbitré dans CETTE revue
-            # n'a pas à décider du sort de l'article dans les autres.
-            # Statut de screening final, par scénario
-            _write_ars_screening(conn, scenario_id, payload.article_id,
-                                 final_status if agreement else "pending")
+        # Les deux relecteurs ont statué DANS CE SCÉNARIO : concordance et statut de la
+        # revue, par la règle que le changement de vote partage (`_settle_pair`).
+        agreement, final_status = (_settle_pair(conn, scenario_id, payload.article_id, r1, r2, by=by)
+                                   if (r1 and r2) else (None, None))
 
     # Every decision teaches the queue (api/learning.py), once it is committed.
     _learning().schedule_retrain(scenario_id)
@@ -421,17 +485,19 @@ def submit_double_blind_decision(
     }
 
 
-@app.post("/gesica/scenarios/{scenario_id}/double-blind/resolve")
 def resolve_conflict(
     scenario_id: str,
     article_id: int,
     final_status: str,
     arbitrator_notes: str | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
-    """Résout un conflit entre reviewers (arbitrage par un tiers)."""
+    """Résout un conflit entre reviewers (arbitrage par un tiers). L'arbitre est l'auteur du
+    statut de la revue (`screened_by`, WP-39)."""
     if final_status not in ("included", "excluded"):
-        raise HTTPException(status_code=422, detail="final_status doit être 'included' ou 'excluded'")
+        raise HTTPException(status_code=422, detail=say("final_status must be 'included' or 'excluded'",
+                                                        "final_status doit être 'included' ou 'excluded'"))
 
     with engine.begin() as conn:
         # Résolution PAR SCÉNARIO (autoritative) - l'UPDATE scopé sert aussi de
@@ -449,11 +515,12 @@ def resolve_conflict(
             "article_id": article_id,
         }).first()
         if not row:
-            raise HTTPException(status_code=404, detail="Article non trouvé")
+            raise HTTPException(status_code=404, detail=say("Article not found", "Article non trouvé"))
         # Le dual-write global a été retiré ici aussi : un arbitrage rendu dans CETTE
         # revue décidait du sort de l'article dans toutes les autres.
         # Statut de screening de cette revue
-        _write_ars_screening(conn, scenario_id, article_id, final_status, notes=arbitrator_notes)
+        _write_ars_screening(conn, scenario_id, article_id, final_status, notes=arbitrator_notes,
+                             by=actor_of(request))
     _learning().schedule_retrain(scenario_id)
     return {"id": article_id, "final_status": final_status, "resolved": True}
 
@@ -462,31 +529,74 @@ def resolve_conflict(
 def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
     """Kappa de Cohen pour un scénario utilisateur, PAR STRATE.
 
-    Deux populations que les relecteurs jugent pour deux raisons différentes, et qu'un
-    seul kappa mélangeait : le sous-ensemble pertinent (la sélection de la machine, plus
-    les inclusions à la main) et l'échantillon d'audit pris sous le seuil. Les champs de
-    tête restent ceux du sous-ensemble pertinent, la seule strate qui existait ; `strata`
-    porte les deux, chacune avec ce qu'elle couvre (`covers`)."""
+    Des populations que les relecteurs jugent pour des raisons différentes, et qu'un seul
+    kappa mélangeait : le sous-ensemble pertinent (la sélection de la machine, plus les
+    inclusions à la main), les suggestions du modèle prises sous le seuil, et l'échantillon
+    d'audit tiré au hasard sous le seuil. Chaque paire va à la strate sous laquelle la file
+    l'a servie (`double_blind_audit`, puis `double_blind_suggested`, sinon pertinent). Les
+    champs de tête restent ceux du sous-ensemble pertinent, la seule strate qui existait ;
+    `strata` les porte toutes, chacune avec ce qu'elle couvre (`covers`)."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
-        rows = conn.execute(text(f"""
-            SELECT ars.reviewer_1_status, ars.reviewer_2_status,
-                   {_audit_recorded_sql('ars')} AS audit
-            FROM article_scenarios ars
-            WHERE ars.scenario_id = :sid
-              AND ars.reviewer_1_status IS NOT NULL
-              AND ars.reviewer_2_status IS NOT NULL
-        """), {"sid": scenario_id}).mappings().all()
+        rows = kappa_pairs(conn, scenario_id)
     size = _audit_sample_size(scenario_id)
-    strata = {
-        "relevant": {**_kappa_stats([r for r in rows if not r["audit"]]),
-                     "covers": _STRATUM_COVERS["relevant"]},
-        "audit_sample": {**_kappa_stats([r for r in rows if r["audit"]]),
-                         "covers": _STRATUM_COVERS["audit_sample"].format(
-                             n=size or AUDIT_SAMPLE_DEFAULT)},
-    }
+    strata = kappa_strata(rows, size)
     return {"scenario_id": scenario_id, **strata["relevant"], "stratum": "relevant",
             "strata": strata, "audit_sample_size": size}
+
+
+def kappa_pairs(conn, scenario_id: str) -> list:
+    """Every pair of votes of the scenario (both reviewers voted), with the two flags that
+    place it in a stratum (`kappa_stratum`). Read on the caller's connection: the export of
+    the reviewers' decisions (api/screening_export.py) reads it in its own snapshot, so that
+    its agreement sheet counts the pairs its other sheets list."""
+    return conn.execute(text(f"""
+        SELECT ars.reviewer_1_status, ars.reviewer_2_status,
+               {_audit_recorded_sql('ars')} AS audit,
+               {_suggested_recorded_sql('ars')} AS suggested
+        FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid
+          AND ars.reviewer_1_status IS NOT NULL
+          AND ars.reviewer_2_status IS NOT NULL
+    """), {"sid": scenario_id}).mappings().all()
+
+
+def kappa_stratum(row) -> str:
+    """The stratum a pair of votes counts in, from its two flags: the audit sample wins over
+    the model's suggestions, and the rest is the relevant subset. PUR."""
+    if row["audit"]:
+        return "audit_sample"
+    return "suggested" if row["suggested"] else "relevant"
+
+
+def kappa_strata(rows, audit_size: int) -> dict[str, dict[str, Any]]:
+    """The kappa of each stratum over the pairs `rows` (`kappa_pairs`), with what each one
+    covers. `covers_code` nomme la strate pour l'interface, qui dit ce qu'elle couvre dans sa
+    langue ; `covers` garde la phrase française une version (WP-25, audit A3-31). PUR."""
+    covers = {**_STRATUM_COVERS,
+              "audit_sample": _STRATUM_COVERS["audit_sample"].format(n=audit_size or AUDIT_SAMPLE_DEFAULT)}
+    return {name: {**_kappa_stats([r for r in rows if kappa_stratum(r) == name]),
+                   "covers_code": name, "covers": covers[name]}
+            for name in ("relevant", "suggested", "audit_sample")}
+
+
+#: Les bandes de Landis et Koch, en code pour l'interface (`interpretation_code`, traduit dans
+#: les fichiers de langue) ; la phrase française reste dans `interpretation` une version, pour
+#: un onglet resté ouvert sur l'ancienne interface (WP-25, audit A3-31).
+KAPPA_BANDS = (
+    (0.81, "almost_perfect", "Quasi-parfait (≥ 0.81)"),
+    (0.61, "substantial", "Substantiel (0.61–0.80)"),
+    (0.41, "moderate", "Modéré (0.41–0.60)"),
+    (0.21, "fair", "Faible (0.21–0.40)"),
+)
+
+
+def kappa_band(kappa: float) -> tuple[str, str]:
+    """Le code et la phrase française de la bande d'un kappa. PUR."""
+    for floor, code, sentence in KAPPA_BANDS:
+        if kappa >= floor:
+            return code, sentence
+    return "slight", "Médiocre (< 0.21)"
 
 
 def _kappa_stats(rows) -> dict[str, Any]:
@@ -494,6 +604,7 @@ def _kappa_stats(rows) -> dict[str, Any]:
     if not rows:
         return {
             "n_evaluated": 0, "kappa": None,
+            "interpretation_code": "none",
             "interpretation": "Aucune évaluation double-aveugle disponible",
             "agreements": {}, "conflicts": 0,
         }
@@ -507,15 +618,12 @@ def _kappa_stats(rows) -> dict[str, Any]:
     po = sum(matrix[c][c] for c in categories) / n
     pe = sum((sum(matrix[c][c2] for c2 in categories) / n) * (sum(matrix[c1][c] for c1 in categories) / n) for c in categories)
     kappa = (po - pe) / (1 - pe) if pe < 1.0 else 1.0
-    if kappa >= 0.81: interpretation = "Quasi-parfait (≥ 0.81)"
-    elif kappa >= 0.61: interpretation = "Substantiel (0.61–0.80)"
-    elif kappa >= 0.41: interpretation = "Modéré (0.41–0.60)"
-    elif kappa >= 0.21: interpretation = "Faible (0.21–0.40)"
-    else: interpretation = "Médiocre (< 0.21)"
+    band, interpretation = kappa_band(kappa)
     conflicts = sum(matrix[r1][r2] for r1 in categories for r2 in categories if r1 != r2)
     return {
         "n_evaluated": n, "kappa": round(kappa, 4),
         "po_observed": round(po, 4), "pe_expected": round(pe, 4),
+        "interpretation_code": band,
         "interpretation": interpretation, "conflicts": conflicts,
         "agreements": {c: matrix[c][c] for c in categories}, "matrix": matrix,
     }
@@ -540,7 +648,11 @@ def get_user_scenario_conflicts(scenario_id: str) -> list[dict[str, Any]]:
                        AS reviewer_1_code,
                    (SELECT reviewer_code FROM scenario_reviewer sr
                      WHERE sr.scenario_id = ars.scenario_id AND sr.reviewer_index = 2)
-                       AS reviewer_2_code
+                       AS reviewer_2_code,
+                   -- Et la clé derrière chaque vote (WP-39) : le nom de l'utilisateur, ou
+                   -- 'master' ; NULL pour un vote rendu avant que la clé soit notée.
+                   {actor_name_sql('ars.reviewer_1_by')} AS reviewer_1_by_name,
+                   {actor_name_sql('ars.reviewer_2_by')} AS reviewer_2_by_name
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
@@ -557,6 +669,7 @@ def get_user_scenario_double_blind_queue(
     scenario_id: str,
     reviewer_code: str,
     limit: int = 25,
+    request: Request = None,
 ) -> dict[str, Any]:
     """Les articles sur lesquels CE relecteur n'a pas encore voté.
 
@@ -574,9 +687,20 @@ def get_user_scenario_double_blind_queue(
     d'audit est allumé, ses articles s'y ajoutent, marqués `audit_sample`, et sont
     intercalés à proportion (chaque partie avance au même rythme : un article d'audit
     tous les dix, pour mille pertinents et cent d'audit), pour que les deux kappas se
-    remplissent ensemble au lieu que l'audit attende la fin du sous-ensemble pertinent."""
+    remplissent ensemble au lieu que l'audit attende la fin du sous-ensemble pertinent.
+
+    Only a caller that may change the scenario records what the queue served (below): for the
+    read-only key, this GET writes nothing."""
     _get_user_scenario_or_404(scenario_id)
     code = _normalise_reviewer_code(reviewer_code)
+    # Served, not recorded, to a caller that may not change the scenario: the read-only key, and
+    # a viewer of the review (`caller_may_review`: its owner or one of its reviewers records). The recording below only freezes the stratum each served article
+    # was seen under, so that the vote cast on it is ranked there in the kappa; such a caller
+    # cannot vote here (its POSTs are refused, 403), so there is nothing to freeze, and its read
+    # must not write into a scenario it may not change. The page is the same either way: the
+    # pool is read before anything is recorded.
+    caller = caller_of(request)
+    records_what_it_serves = caller_may_review(caller, scenario_id)
     thr = _get_scenario_threshold(scenario_id)
     n_audit = _audit_sample_size(scenario_id)
     with engine.begin() as conn:
@@ -596,9 +720,10 @@ def get_user_scenario_double_blind_queue(
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
               AND d.is_duplicate IS NOT TRUE
-              AND d.abstract IS NOT NULL AND length(d.abstract) > 30
+              AND {has_abstract_sql('d')}
               AND ars.learned_score >= :smin
               AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE
+              AND ars.screening_batch_id IS NULL
               AND ars.document_id NOT IN (SELECT document_id FROM audit)
             ORDER BY ars.learned_score DESC, ars.document_id
             LIMIT :n_suggest
@@ -612,6 +737,10 @@ def get_user_scenario_double_blind_queue(
                        ars.reviewer_1_status, ars.reviewer_2_status,
                        (au.document_id IS NOT NULL) AS audit_sample,
                        (sg.document_id IS NOT NULL) AS below_threshold,
+                       -- L'ordre de pertinence de l'application, porté jusqu'à la
+                       -- fenêtre : elle triait par son propre COALESCE (audit A5-15).
+                       ROW_NUMBER() OVER (ORDER BY {relevance_order_sql('d', 'ars', ':thr')})
+                           AS relevance_rank,
                        CASE WHEN au.document_id IS NOT NULL
                             THEN md5(ars.scenario_id || ':' || ars.document_id::text) END AS audit_key
                 FROM article_scenarios ars
@@ -620,37 +749,60 @@ def get_user_scenario_double_blind_queue(
                 LEFT JOIN sugg sg ON sg.document_id = ars.document_id
                 WHERE ars.scenario_id = :sid
                   AND ars.{col} IS NULL
+                  -- Excluded by a bulk rule before screening (api/bulk_screening.py): out
+                  -- of both reviewers' queues at once, never voted on, never in a kappa.
+                  AND ars.screening_batch_id IS NULL
                   AND (au.document_id IS NOT NULL OR sg.document_id IS NOT NULL
                        OR {relevant_gate_sql('d', 'ars', ':thr')})
             )
         """
         params = {"sid": scenario_id, "thr": thr, "n_audit": n_audit,
                   "smin": _learning().SUGGEST_MIN_SCORE, "n_suggest": _learning().SUGGESTED_IN_QUEUE}
-        rows = conn.execute(text(f"""
+        # The counts of what is left come with the rows, as window counts over the same
+        # `q`: they were a second statement recomputing the audit pool, the suggestions and
+        # `q` from scratch (audit A3-23). On every row of the page, and none when nothing is
+        # left, which is what they are then.
+        page = conn.execute(text(f"""
             {pending}
             SELECT id, title, abstract, year, journal, doi, similarity_score, rerank_score,
                    learned_score, reviewer_1_status, reviewer_2_status, audit_sample,
-                   below_threshold
+                   below_threshold, n_relevant_left, n_audit_left, n_suggested_left
             FROM (
                 SELECT q.*,
                        ROW_NUMBER() OVER (PARTITION BY audit_sample
                            ORDER BY audit_key,
                                     learned_score DESC NULLS LAST,
-                                    COALESCE(rerank_score, similarity_score, 0) DESC NULLS LAST,
-                                    id) AS rn,
-                       COUNT(*) OVER (PARTITION BY audit_sample) AS n_part
+                                    relevance_rank) AS rn,
+                       COUNT(*) OVER (PARTITION BY audit_sample) AS n_part,
+                       COUNT(*) FILTER (WHERE NOT audit_sample AND NOT below_threshold) OVER () AS n_relevant_left,
+                       COUNT(*) FILTER (WHERE audit_sample) OVER () AS n_audit_left,
+                       COUNT(*) FILTER (WHERE below_threshold) OVER () AS n_suggested_left
                 FROM q
             ) ranked
             ORDER BY (rn - 0.5) / n_part, audit_sample, id
             LIMIT :lim
         """), {**params, "lim": max(1, min(int(limit), 200))}).mappings().all()
-        counts = conn.execute(text(f"""
-            {pending}
-            SELECT COUNT(*) FILTER (WHERE NOT audit_sample AND NOT below_threshold) AS relevant,
-                   COUNT(*) FILTER (WHERE audit_sample) AS audit,
-                   COUNT(*) FILTER (WHERE below_threshold) AS suggested
-            FROM q
-        """), params).mappings().first() or {}
+        _counts = ("n_relevant_left", "n_audit_left", "n_suggested_left")
+        counts = ({"relevant": page[0]["n_relevant_left"], "audit": page[0]["n_audit_left"],
+                   "suggested": page[0]["n_suggested_left"]} if page else {})
+        rows = [{k: v for k, v in r.items() if k not in _counts} for r in page]
+        # L'échantillon d'audit est ce que la file SERT comme tel : les articles d'audit de
+        # cette page y sont notés, une fois (idempotent), et les suggestions du modèle de
+        # cette page dans leur propre table, pour que le kappa range chaque paire sous la
+        # strate où les relecteurs l'ont vue. Ce sont les seules écritures de cette
+        # lecture, et elles ne font que figer ce qui a été servi ; elles ne valent que pour
+        # un code enregistré (un code inconnu a reçu 404 plus haut). Le vote, lui,
+        # n'inscrit plus personne : il faisait entrer les suggestions du modèle dans
+        # l'échantillon d'audit (audit A3-24).
+        for _table, _flag in (("double_blind_audit", "audit_sample"),
+                              ("double_blind_suggested", "below_threshold")):
+            _served = [int(r["id"]) for r in rows if r[_flag]]
+            if _served and records_what_it_serves:
+                conn.execute(text(f"""
+                    INSERT INTO {_table} (scenario_id, document_id)
+                    SELECT :sid, unnest(CAST(:ids AS bigint[]))
+                    ON CONFLICT DO NOTHING
+                """), {"sid": scenario_id, "ids": _served})
     n_rel, n_aud = int(counts.get("relevant") or 0), int(counts.get("audit") or 0)
     n_sug = int(counts.get("suggested") or 0)
     learning = _learning().learning_summary(scenario_id)
@@ -699,6 +851,7 @@ def register_user_scenario_reviewer(
 def change_user_scenario_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Revenir sur SA propre décision, et dire ce que cela annule.
@@ -707,17 +860,21 @@ def change_user_scenario_double_blind_decision(
     cette garde, un arbitrage réécrivait le vote d'un relecteur et le kappa comptait une
     concordance que personne n'avait exprimée. Mais un relecteur doit pouvoir se
     corriger, sinon la première erreur est définitive. Le changement passe donc par ici,
-    explicitement, et il remet en cause ce qui avait été déduit de l'ancien vote :
-    l'accord entre les deux relecteurs est recalculé au prochain passage, et un arbitrage
-    rendu sur l'ancienne paire est annulé, puisqu'il portait sur des votes qui n'existent
-    plus. Le compteur de changements reste sur la ligne : un historique de screening doit
-    dire qu'une décision a bougé."""
+    explicitement, et il remet en cause ce qui avait été déduit de l'ancien vote : un
+    arbitrage rendu sur l'ancienne paire est annulé, puisqu'il portait sur des votes qui
+    n'existent plus, et l'accord est recalculé AUSSITÔT, par la règle du vote
+    (`_settle_pair`) : après « inclus, inclus », un relecteur qui passe à « exclu » met la
+    revue en `pending` et ouvre un conflit à arbitrer. La revue restait sur « inclus », sans
+    conflit, et le modèle de la file n'était pas réentraîné (audit A3-21). Le compteur de
+    changements reste sur la ligne : un historique de screening doit dire qu'une décision a
+    bougé."""
     _get_user_scenario_or_404(scenario_id)
-    _ensure_decision_columns()
     if payload.status not in ("included", "excluded", "pending", "undecided"):
         raise HTTPException(status_code=422,
-                            detail="status must be included, excluded, pending or undecided")
+                            detail=say("status must be included, excluded, pending or undecided",
+                                       "status doit être included, excluded, pending ou undecided"))
     code = _normalise_reviewer_code(payload.reviewer_code or "")
+    by = actor_of(request)
     with engine.begin() as conn:
         reviewer = _reviewer_index_for_code(conn, scenario_id, code)
         col = f"reviewer_{reviewer}"
@@ -727,10 +884,21 @@ def change_user_scenario_double_blind_decision(
             WHERE scenario_id = :sid AND document_id = :article_id
         """), {"sid": scenario_id, "article_id": payload.article_id}).mappings().first()
         if before is None:
-            raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+            raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                            "Article non trouvé dans ce scénario"))
         if before["my_status"] is None:
             raise HTTPException(status_code=409,
-                                detail="Aucune décision de ce relecteur sur cet article : votez d'abord.")
+                                detail=say("No decision of this reviewer on this article: vote first.",
+                                           "Aucune décision de ce relecteur sur cet article : votez d'abord."))
+        # Read in full since (api/fulltext_stage.py): the title-and-abstract pair it was
+        # retained on can no longer be settled again, or it would write over the full-text
+        # decision on the link.
+        from .fulltext_stage import has_fulltext_votes
+        if has_fulltext_votes(conn, scenario_id, payload.article_id):
+            raise HTTPException(status_code=409, detail=say(
+                "This record has full-text votes: its title-and-abstract votes no longer change.",
+                "Cet article a des votes en texte intégral : ses votes sur titre et résumé ne "
+                "changent plus."))
         # `undecided` efface le vote : l'article revient dans la file de ce relecteur.
         # `pending` est un vote à part entière (le « peut-être » d'un screening), qui sort
         # l'article de la file sans le trancher.
@@ -741,23 +909,33 @@ def change_user_scenario_double_blind_decision(
                 {col}_reason = :reason,
                 {col}_decided_at = NOW(),
                 {col}_changes = COALESCE({col}_changes, 0) + 1,
+                {col}_by = :by,
                 kappa_resolved = FALSE,
                 kappa_final_status = NULL
             WHERE scenario_id = :sid AND document_id = :article_id
             RETURNING reviewer_1_status, reviewer_2_status, {col}_changes AS changes
-        """), {"status": new_status, "reason": payload.reason,
+        """), {"status": new_status, "reason": payload.reason, "by": by,
                "sid": scenario_id, "article_id": payload.article_id}).mappings().first()
-        # Dans la MÊME transaction : ce que le sous-ensemble pertinent avait produit sur
-        # l'ancienne décision est périmé (une inclusion à la main entre et sort du corpus
-        # pertinent, donc les cartes et le clustering avec).
-        mark_corpus_moved(conn, scenario_id)
+        # Dans la MÊME transaction : la paire est réglée de nouveau, et le statut de la revue
+        # avec elle ; quand il change de côté, `_write_ars_screening` périme ce que le
+        # sous-ensemble pertinent avait produit (cartes, clustering).
+        agreement, final_status = _settle_pair(
+            conn, scenario_id, payload.article_id, row["reviewer_1_status"], row["reviewer_2_status"],
+            was_settled=bool(before["kappa_final_status"]), by=by)
+        status_now = conn.execute(text(
+            "SELECT screening_status FROM article_scenarios WHERE scenario_id = :sid AND document_id = :aid"),
+            {"sid": scenario_id, "aid": payload.article_id}).scalar()
+    # Un vote changé enseigne la file comme un vote nouveau (api/learning.py).
+    _learning().schedule_retrain(scenario_id)
     return {
         "scenario_id": scenario_id, "article_id": payload.article_id, "reviewer": reviewer,
         "was": before["my_status"], "now": row["reviewer_1_status"] if reviewer == 1 else row["reviewer_2_status"],
         "changes": int(row["changes"] or 0),
         # Ce que ce changement a annulé, dit plutôt que fait en silence.
         "arbitration_cleared": bool(before["kappa_final_status"]),
-        "agreement_recomputed": bool(before["kappa_resolved"]),
+        "agreement_recomputed": bool(before["kappa_resolved"]) or agreement is not None,
+        # Et ce que la paire décide maintenant.
+        "agreement": agreement, "final_status": final_status, "screening_status": status_now,
     }
 
 
@@ -777,7 +955,6 @@ def get_user_scenario_my_decisions(
     pas un confort. Le changement passe par l'endpoint de décision habituel, qui réécrit
     la colonne de ce relecteur."""
     _get_user_scenario_or_404(scenario_id)
-    _ensure_decision_columns()
     code = _normalise_reviewer_code(reviewer_code)
     thr = _get_scenario_threshold(scenario_id)
     gate = relevant_gate_sql("d", "ars", ":thr")
@@ -821,23 +998,25 @@ def resolve_user_scenario_conflict(
     article_id: int,
     final_status: str,
     arbitrator_notes: str | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Arbitrage d'un désaccord, pour un scénario utilisateur.
 
-    La route n'existait que sous `/gesica/scenarios/...`, donc inatteignable pour tout
-    scénario réel. Les boutons d'arbitrage du panneau appelaient faute de mieux
+    La route n'existait que sous l'ancien préfixe des scénarios intégrés, donc inatteignable
+    pour tout scénario réel. Les boutons d'arbitrage du panneau appelaient faute de mieux
     l'endpoint de DÉCISION, qui réécrivait le vote d'un relecteur : `r1 == r2` devenait
     alors vrai, `kappa_resolved` passait à vrai, et le kappa comptait une concordance
     que personne n'avait exprimée."""
     _get_user_scenario_or_404(scenario_id)
-    return resolve_conflict(scenario_id, article_id, final_status, arbitrator_notes)
+    return resolve_conflict(scenario_id, article_id, final_status, arbitrator_notes, request)
 
 
 @app.post("/user-scenarios/{scenario_id}/double-blind/decision")
 def submit_user_scenario_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Décision double-aveugle pour un article d'un scénario utilisateur."""
@@ -848,6 +1027,7 @@ def submit_user_scenario_double_blind_decision(
             SELECT 1 FROM article_scenarios WHERE document_id = :doc_id AND scenario_id = :sid
         """), {"doc_id": payload.article_id, "sid": scenario_id}).first()
     if not exists:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario utilisateur")
+        raise HTTPException(status_code=404, detail=say("Article not found in this user scenario",
+                                                        "Article non trouvé dans ce scénario utilisateur"))
     # Déléguer à l'implémentation existante
-    return submit_double_blind_decision(scenario_id, payload)
+    return submit_double_blind_decision(scenario_id, payload, request)

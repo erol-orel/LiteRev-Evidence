@@ -19,10 +19,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (  # noqa: E402
+import main
+from api.search import (
     FACET_WIDEN_MAX_CHARS,
     OPENAIRE_MAX_OPERATORS,
     URL_QUERY_MAX_ENCODED,
@@ -32,10 +32,10 @@ from api.search import (  # noqa: E402
     _shorten_boolean,
     _split_boolean,
     _url_encoded_len,
-    _widen_boolean_for_or_facets,
+    _fold_facets_for_federation,
 )
+from frontend_sources import scenario_page_source
 
-from search_tables import ensure_search_tables  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -80,7 +80,7 @@ def test_an_or_facet_that_cannot_be_federated_is_listed():
     long_facet = " OR ".join(f'"facet term number {i:03d}"' for i in range(200))
     assert len(long_facet) > FACET_WIDEN_MAX_CHARS
     skipped: list = []
-    boolean, pubmed, n_or = _widen_boolean_for_or_facets(
+    boolean, pubmed, n_or = _fold_facets_for_federation(
         "h5n1", "h5n1[tiab]", [{"kind": "boolean", "text": "h5n1"},
                                {"kind": "boolean", "text": "ferrets", "op": "or"},
                                {"kind": "boolean", "text": long_facet, "op": "or"}],
@@ -91,7 +91,7 @@ def test_an_or_facet_that_cannot_be_federated_is_listed():
 
 
 def test_the_card_names_the_facets_left_out_in_both_languages():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "ident.facets_skipped" in page and "prisma.facetsSkipped" in page
     for loc in ("fr", "en"):
         txt = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")
@@ -167,7 +167,6 @@ def federation(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     fake = _EmptySources()
     monkeypatch.setattr(_real_requests, "get", fake.get)
     monkeypatch.setattr(_real_requests, "post", fake.post)
@@ -200,9 +199,6 @@ def federation(db_conn, monkeypatch):
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": SID})
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
         c.execute(text("DELETE FROM source_query_cache"))
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_an_exhaustive_search_splits_the_strategy_for_every_url_limited_database(federation):
@@ -219,19 +215,84 @@ def test_an_exhaustive_search_splits_the_strategy_for_every_url_limited_database
     assert set(fake.params("arxiv", "search_query")) == set(split["arxiv"])
     # Leurs notices sont natives : la carte ne les range plus parmi les stratégies dégradées.
     fallback = set(fig.get("keyword_fallback_sources") or [])
-    assert not fallback & {"openalex", "clinicaltrials", "arxiv", "doaj", "core"}, fallback
+    assert not fallback & {"openalex", "clinicaltrials", "arxiv", "doaj"}, fallback
     # OpenAIRE : quatre opérateurs par morceau en demanderaient trop, elle garde sa réduction.
     assert "openaire" in fallback and "openaire" not in split
     assert all(_count_operators(q) <= OPENAIRE_MAX_OPERATORS for q in fake.params("openaire", "search"))
 
 
-def test_core_gets_the_whole_strategy(federation):
+def test_core_gets_the_whole_strategy_as_flat_groups(federation):
+    """The whole positive strategy in one query, whatever its length, as flat groups with
+    its phrases in quotes (`core_source_query`): CORE reads a group nested in another as its
+    last element only. The card names the form it received, and its records are re-matched
+    against the real strategy."""
+    from api.search import core_source_parts, core_source_query
     run, fake = federation
-    whole = _clean_boolean(LONG_Q)
+    whole = core_source_query(LONG_Q)
+    assert core_source_parts(LONG_Q) == []
     fig = run()
     core = [p for u, p in fake.posts if "core.ac.uk" in u]
     assert core and all(p.get("q") == whole for p in core), core[:1]
-    assert "core" not in (fig.get("keyword_fallback_sources") or [])
+    assert '"poultry worker exposure cohort number 01"' in whole
+    assert "core" in (fig.get("keyword_fallback_sources") or [])
+    assert (fig.get("keyword_fallback_queries") or {}).get("core") == whole
+
+
+def test_a_cached_core_answer_to_the_query_of_before_is_not_replayed(federation):
+    """The cache key describes the strategy, not what each database receives: a CORE answer
+    cached before CORE got the positive strategy as flat groups (0 records, for the strategies
+    it could not read) would be replayed for hours. Its entry carries the form of the query,
+    and an entry of another form is not replayed."""
+    from api import pipeline as P
+    run, fake = federation
+    run()
+    assert any("crossref" in u for u, _p in fake.gets) and any("core.ac.uk" in u for u, _p in fake.posts)
+    with main.engine.connect() as c:
+        meta = c.execute(text("SELECT meta FROM source_query_cache WHERE fetcher = '_fetch_core'")).scalar()
+    assert (meta or {}).get("core_form") == P.CORE_QUERY_FORM, meta
+
+    def again():
+        fake.gets.clear()
+        fake.posts.clear()
+        P._run_user_scenario_populate(SID, "avian influenza in poultry workers", {}, max_results=50,
+                                      include_live=True, auto_pipeline=False, force_live=False)
+        return [p for u, p in fake.posts if "core.ac.uk" in u], [u for u, _p in fake.gets if "crossref" in u]
+
+    core, crossref = again()
+    assert core == [] and crossref == [], "a fresh entry of the current form is replayed"
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE source_query_cache SET meta = '{}'::jsonb WHERE fetcher = '_fetch_core'"))
+    core, crossref = again()
+    assert core, "an entry of the form of before is not replayed: CORE is asked again"
+    assert crossref == [], "the other sources keep their cache"
+
+
+def test_a_cached_openalex_answer_to_the_query_of_before_is_not_replayed(federation):
+    """OpenAlex read the shortened strategy in full text until 7 November 2026 (62,627
+    records for a strategy PubMed answers with 2,026). Its cache entry carries the form of
+    the query, and an entry of another form is not replayed."""
+    from api import pipeline as P
+    run, fake = federation
+    run()
+    assert any("openalex.org" in u for u, _p in fake.gets)
+    with main.engine.connect() as c:
+        meta = c.execute(text("SELECT meta FROM source_query_cache WHERE fetcher = '_fetch_openalex'")).scalar()
+    assert (meta or {}).get("oa_form") == P.OPENALEX_QUERY_FORM, meta
+
+    def again():
+        fake.gets.clear()
+        fake.posts.clear()
+        P._run_user_scenario_populate(SID, "avian influenza in poultry workers", {}, max_results=50,
+                                      include_live=True, auto_pipeline=False, force_live=False)
+        return [u for u, _p in fake.gets if "openalex.org" in u], [u for u, _p in fake.gets if "crossref" in u]
+
+    openalex, crossref = again()
+    assert openalex == [] and crossref == [], "a fresh entry of the current form is replayed"
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE source_query_cache SET meta = '{}'::jsonb WHERE fetcher = '_fetch_openalex'"))
+    openalex, crossref = again()
+    assert openalex, "an entry of the form of before is not replayed: OpenAlex is asked again"
+    assert crossref == [], "the other sources keep their cache"
 
 
 def test_pubmed_always_gets_the_union_and_a_long_one_goes_out_as_post(federation):

@@ -1,5 +1,6 @@
 import React from "react";
 import { Download, Loader2 } from "lucide-react";
+import { errorText, downloadUrl } from "../lib/api";
 
 /** Le bouton d'export, LE MÊME PARTOUT.
  *
@@ -13,7 +14,8 @@ import { Download, Loader2 } from "lucide-react";
  *  tient dans une URL (un GET), `onClick` pour celui dont les conditions partent dans un
  *  corps (un POST, donc un blob). Le libellé et la place ne changent pas pour autant. */
 export function ExportButton({ href, onClick, label, title, disabled, className = "" }: {
-  /** Un GET : le navigateur télécharge lui-même. */
+  /** Un GET, téléchargé avec la clé d'accès : un simple lien ne la porte pas, et les
+   *  exports la demandent comme toute route depuis le 31 octobre 2026. */
   href?: string;
   /** Un POST : la fonction télécharge, et le bouton montre son attente. */
   onClick?: () => Promise<void> | void;
@@ -28,16 +30,17 @@ export function ExportButton({ href, onClick, label, title, disabled, className 
     + " text-[11px] transition-colors";
   const live = "border-brand-400/30 bg-brand-400/[0.07] text-brand-200"
     + " hover:border-brand-400/60 hover:bg-brand-400/15";
-  const off = "border-white/10 text-white/30 cursor-not-allowed";
+  const off = "border-white/10 text-faint cursor-not-allowed";
 
+  const action = onClick ?? (href ? () => downloadUrl(href) : undefined);
   const run = async () => {
-    if (!onClick || busy) return;
+    if (!action || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await onClick();
+      await action();
     } catch (e) {
-      setError((e as Error).message);
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -52,11 +55,6 @@ export function ExportButton({ href, onClick, label, title, disabled, className 
 
   if (disabled) {
     return <span title={title} className={`${base} ${off} ${className}`}>{inner}</span>;
-  }
-  if (href) {
-    return (
-      <a href={href} title={title} className={`${base} ${live} ${className}`}>{inner}</a>
-    );
   }
   return (
     <span className="inline-flex flex-col items-end gap-0.5">

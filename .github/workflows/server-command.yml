@@ -18,20 +18,24 @@ on:
         # le journal se lit sur le serveur, par SSH (docs/ops-runbook.md).
         options:
           - diagnose            # bash diagnose_502.sh, en mode public (état et comptes, sans journal)
-          - migrate             # alembic upgrade head
+          - migrate             # alembic upgrade head, avec l'interpréteur du venv de l'API
           - restart             # systemctl restart literev-api + health
-          - deploy              # bash deploy.sh (déploiement complet)
-          - set-s2-key          # écrit SEMANTIC_SCHOLAR_API_KEY s'il est visible ici (normalement installé par deploy.yml)
+          - deploy              # bash deploy.sh (déploiement complet, tête de main)
           - custom              # commande libre (champ custom_command)
       custom_command:
         description: "Commande libre (utilisée seulement si command = custom)"
         required: false
         type: string
 
+# The job reads the repository and nothing more: no write token reaches a step.
+permissions:
+  contents: read
+
 jobs:
   run:
     name: Run on production
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     # Environnement DÉDIÉ aux commandes manuelles, distinct de « production »
     # (utilisé par le déploiement automatique dans deploy.yml). Ce découplage
     # permet d'exiger une revue humaine (« required reviewers ») sur cette
@@ -53,6 +57,18 @@ jobs:
       group: production-deploy
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v7
+
+      # The deploy workflow's SSH setup (scripts/ssh_to_server.sh): the host key pinned from
+      # DEPLOY_HOST_KEY when this environment holds it, as a secret or a variable.
+      - name: Prepare SSH to the server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY || vars.DEPLOY_HOST_KEY }}
+        run: bash scripts/ssh_to_server.sh
+
       - name: Resolve command
         id: resolve
         env:
@@ -62,16 +78,9 @@ jobs:
             # LITEREV_DIAG_PUBLIC=1 : le script n'affiche ni le journal du service ni les
             # lignes de commande des processus, cette sortie étant publique.
             diagnose) echo 'cmd=LITEREV_DIAG_PUBLIC=1 bash /opt/literev-api/diagnose_502.sh' >> "$GITHUB_OUTPUT" ;;
-            migrate)  echo 'cmd=cd /opt/literev-api && python3 -m alembic upgrade head' >> "$GITHUB_OUTPUT" ;;
+            migrate)  echo 'cmd=cd /opt/literev-api && .venv/bin/python -m alembic upgrade head' >> "$GITHUB_OUTPUT" ;;
             restart)  echo 'cmd=systemctl restart literev-api && sleep 3 && curl -fsS http://localhost:8000/health' >> "$GITHUB_OUTPUT" ;;
             deploy)   echo 'cmd=cd /opt/literev-api && bash deploy.sh' >> "$GITHUB_OUTPUT" ;;
-            # La clé Semantic Scholar arrive par STDIN depuis le secret du dépôt (comme la
-            # clé NCBI), jamais dans la commande ni dans les journaux : la commande ne
-            # manipule que le NOM de la variable, la valeur est développée sur le serveur.
-            # Écrite dans le fichier canonique (env_files.CANONICAL), puis redémarrage :
-            # le processus lit l'environnement au démarrage. ATTENTION : un redémarrage
-            # coupe les recherches en cours (relancées au démarrage).
-            set-s2-key) echo 'cmd=set -e; if [ -z "${SEMANTIC_SCHOLAR_API_KEY:-}" ]; then echo "SEMANTIC_SCHOLAR_API_KEY est vide ici : ce workflow tourne dans l'"'"'environnement production-admin, et la clé est un secret de l'"'"'environnement production, que chaque déploiement installe (deploy.yml)"; exit 1; fi; f=/etc/literev-api.env; if grep -q "^SEMANTIC_SCHOLAR_API_KEY=" "$f"; then sed -i "s|^SEMANTIC_SCHOLAR_API_KEY=.*|SEMANTIC_SCHOLAR_API_KEY=$SEMANTIC_SCHOLAR_API_KEY|" "$f"; else printf "SEMANTIC_SCHOLAR_API_KEY=%s\n" "$SEMANTIC_SCHOLAR_API_KEY" >> "$f"; fi; systemctl restart literev-api; sleep 3; curl -fsS http://localhost:8000/health >/dev/null; echo "SEMANTIC_SCHOLAR_API_KEY écrite dans $f, service redémarré"' >> "$GITHUB_OUTPUT" ;;
             custom)
               if [ -z "$CUSTOM_CMD" ]; then
                 echo "custom_command est vide" >&2; exit 1
@@ -84,29 +93,14 @@ jobs:
 
       - name: Execute over SSH
         env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           REMOTE_CMD: ${{ steps.resolve.outputs.cmd }}
           # Secret OPTIONNEL transmis au shell distant via STDIN - JAMAIS via
-          # REMOTE_CMD (qui apparaît en clair dans les logs Actions publics).
-          # GitHub masque la valeur (***) car c'est un secret. Permet d'écrire la
-          # clé NCBI côté serveur sans jamais l'exposer. Vide si le secret n'existe
-          # pas (alors l'export est omis).
+          # REMOTE_CMD (qui apparaît en clair dans les logs Actions). GitHub masque la
+          # valeur (***) car c'est un secret. Permet d'écrire la clé NCBI côté serveur sans
+          # jamais l'exposer. Vide si le secret n'existe pas (alors l'export est omis).
           NCBI_API_KEY: ${{ secrets.NCBI_API_KEY }}
-          # Même mécanisme pour la clé Semantic Scholar : par STDIN, masquée par GitHub,
-          # vide si le secret n'existe pas (alors l'export est omis et `set-s2-key` le dit).
-          SEMANTIC_SCHOLAR_API_KEY: ${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
           {
             if [ -n "${NCBI_API_KEY:-}" ]; then printf 'export NCBI_API_KEY=%q\n' "$NCBI_API_KEY"; fi
-            if [ -n "${SEMANTIC_SCHOLAR_API_KEY:-}" ]; then printf 'export SEMANTIC_SCHOLAR_API_KEY=%q\n' "$SEMANTIC_SCHOLAR_API_KEY"; fi
             echo "$REMOTE_CMD"
-          } | ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              bash
+          } | ssh literev bash

@@ -1,8 +1,12 @@
 # LiteRev - Admin / Operations API
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
-enrichment, scoring, digests). Frontend-only read endpoints are omitted - see the route
-table in `main.py` for the full 136-route surface.
+enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
+315 routes (one per method and path), in the modules of the `api` package
+(docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
+schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
+**Auth** column matches the route's own dependency:
+`tests/test_the_docs_count_what_the_code_holds.py` checks both, and the count.
 
 ## Base URL
 
@@ -13,28 +17,63 @@ Below, `$BASE` = the API base and `$KEY` = the admin key.
 
 ## Authentication
 
-Mutating endpoints require the **`X-API-Key`** header, compared (constant-time) against the
-running service's `WRITE_API_KEY`. `GET` stats/status endpoints are open.
+**Every route needs a key since 31 October 2026**, reads included: `/health` and the signed
+unsubscribe link of the alert digests (`GET`/`POST /alerts/unsubscribe?token=`, whose token is
+its credential) and an invitation to a review (`POST /invitations/preview`, `/invitations/accept`,
+whose token is its credential too) alone answer without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
 
-Read the key from the **running process** - this is authoritative. systemd may inject
-`WRITE_API_KEY` via a drop-in `Environment=` **or a separate `EnvironmentFile=`** (find it with
-`systemctl show literev-api -p Environment -p EnvironmentFiles`), which can differ from
-`secrets.env`, and `main.py` does not override an env var that is already set. (Reading
-`secrets.env` directly can therefore give a stale key → `Invalid API key`.)
+- the **master key**, the running service's `WRITE_API_KEY` (compared in constant time): it
+  sees and does everything, as before;
+- a **user key** (`lrk_...`), issued from the admin panel (`#admin`, "Users and keys") or by
+  `POST /admin/users`: it sees the shared library and the scenarios its user owns, nothing
+  else. A scenario of another user, or one created before the keys (no owner), answers 404
+  to it, by path, by query string (`scenario_id=`) and by request body (`scenario_refusal`
+  in `api/core.py`). (The built-in scenarios of the GESICA catalogue, which every key read and
+  only the master key changed, were removed on 7 November 2026, with their `/gesica` routes.)
+  A route that acts on the whole server (`/admin/*`, `/llm-usage`, `/living-review/trigger`,
+  `/alerts/subscriptions`, ingest, living review) answers 403. The lists and counts over
+  several scenarios (the home page, the Stats tab's matrices, the folders, `/activity`) keep
+  its own. Since 13 November 2026 a review also has **members**, who join by invitation
+  (`/user-scenarios/{id}/invitations`): a **reviewer** reads it and does its work (screening,
+  the double blind, the review of extracted data, the duplicates, the assistant), a **viewer**
+  reads it as a read-only key would; the rest stays the owner's, 403 (`scenario_role`,
+  `scenario_refusal`). A key made by accepting an invitation without one (`guest`) starts no
+  review of its own. A **read-only** user key
+  (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
+  that asks a recomputation. A plain GET that would produce on a cache miss what it shows
+  (the recommended actions, the variables or the cluster summaries in the other language, the
+  clustering, a corpus page's scoring pass) serves what is stored to it and starts nothing
+  (`may_spend`, `api/core.py`). Only the key's SHA-256 is stored (`api_users`).
+
+In the tables below, **open** therefore means *any valid key*, and **key** means *the master
+key, or a user key on its own scenario*. Without a key, or with a wrong or revoked one: `401`.
+
+| Method | Path | Auth | Purpose |
+|--------|------|------|---------|
+| GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned, reviews joined (`member_of`), and for a key made by an invitation (`guest`) who invited it |
+| POST | `/admin/users` | admin | `{name, email?, read_only?}`: issues a key, returned **once**; a read-only key is refused 403 on every request but a read |
+| POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
+| PUT | `/admin/users/{user_id}/previews` | admin | `{previews: [...]}`: the parts of the interface this key tries before everyone (`review_steps`: the review page as seven steps); `[]` switches them off; an unknown preview answers 422, an unknown user 404. The master key sees every preview; `GET /access/me` names a key's previews. Nothing the key may do on the server changes |
+| GET | `/admin/scenario-owners` | admin | every user scenario and its owner (null: the master key's) |
+| PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back to the master key alone; an unknown scenario or user answers 404 or 422 |
+
+*admin* = the `X-Admin-Key` header (`ADMIN_API_KEY`), as for `/admin/monitor`.
+
+Read the key from the **running process** - this is authoritative. Where each key lives
+(the canonical env file `/etc/literev-api.env`, the GitHub environments that write into it)
+and how to check one without seeing it are in docs/ops-runbook.md, section 10 ("Keys: where
+each one lives"); on the server, `sudo python3 scripts/env_audit.py --live` says which file
+each setting comes from, by fingerprint only.
 
 ```bash
 BASE=http://localhost:8000
 PID=$(systemctl show -p MainPID --value literev-api)
-KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')
+KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')   # as root
 [ -n "$KEY" ] && echo "key loaded (${#KEY} chars)"   # never echo the value itself into logs
+auth=(-H "X-API-Key: $KEY")                          # used by the examples below
 ```
 
 - `401 Invalid API key` - missing/wrong/stale key. `503 Server not configured…` - `WRITE_API_KEY` unset.
-
-> **Drift check.** If `grep '^WRITE_API_KEY=' /opt/literev-api/secrets.env` differs from the process
-> value above, `secrets.env` is stale. Pick one source of truth - either put the real key in
-> `secrets.env` and remove the systemd `Environment=` line (`systemctl edit literev-api`), or update
-> `secrets.env` to match - then `systemctl restart literev-api`. Rotate the key if it has leaked.
 
 ---
 
@@ -50,7 +89,7 @@ KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')
 | GET | `/enrichment/status` | open | PICO / metadata / full-text backfill progress |
 
 ```bash
-curl -s -H "X-API-Key: $KEY" "$BASE/sources/health" | jq .
+curl -s "${auth[@]}" "$BASE/sources/health" | jq .
 ```
 
 ---
@@ -62,7 +101,8 @@ is exhaustive: each database returns every record it matches, up to the larger o
 `EXHAUSTIVE_MAX_PER_SOURCE` (20000) and `LIVE_MAX_PER_SOURCE` per database (Crossref, which only
 ranks keywords, keeps its `RANKED_PASS_MAX` most relevant), within the larger of
 `EXHAUSTIVE_FEDERATION_BUDGET` (2700 s) and `POPULATE_FEDERATION_BUDGET`. `GET /search/limits`
-returns these caps and the budget. This is the full federation (12 fetchers / 13 sources).
+returns these caps and the budget. This is the full federation: every database of
+`api.search.FEDERATION_SOURCES` (their limits: docs/SOURCE_LIMITS.md).
 
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
@@ -81,7 +121,7 @@ returns these caps and the budget. This is the full federation (12 fetchers / 13
 ```bash
 # Build the full corpus, then watch it fill live:
 curl -s "${auth[@]}" -X POST "$BASE/user-scenarios/usr-XXXX/populate?max_results=2000&include_live=true"
-watch -n3 "curl -s $BASE/user-scenarios/usr-XXXX/populate/status | jq '{status,phase,ingested,sources}'"
+watch -n3 "curl -s -H 'X-API-Key: $KEY' $BASE/user-scenarios/usr-XXXX/populate/status | jq '{status,phase,ingested,sources}'"
 ```
 
 ---
@@ -121,8 +161,8 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| POST | `/scenarios/{id}/rerank` | ✅ | Cohere cross-encoder rerank of the relevant subset |
-| GET | `/scenarios/{id}/rerank/status` | ✅ | rerank progress |
+| POST | `/scenarios/{id}/rerank` | ✅ | the Cohere cross-encoder rerank of the relevant subset, **off by default**: with `COHERE_RERANK_ENABLED` unset it spends nothing and says `skipped_disabled` (docs/ops-runbook.md, section 16) |
+| GET | `/scenarios/{id}/rerank/status` | open | the rerank job, the coverage counted in the database (`scorable`, `missing`, `disabled`, `unscorable`) and the articles still waiting for a similarity score |
 | GET | `/user-scenarios/{id}/learned-ranking` | open | the model trained on this scenario's own screening decisions (`api/learning.py`): decisions counted, representation, cross-validated AUC, how many relevant articles it still expects among the undecided, and the below-threshold articles it would include |
 | POST | `/user-scenarios/{id}/learned-ranking/retrain` | ✅ | train now and score every article (`learned_score`); every decision endpoint already does it in the background, this is for decisions made before the feature existed or imported |
 
@@ -132,11 +172,16 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
-| GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted |
-| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review (detached; `days` optional, applies to every scenario run, otherwise each preset keeps its own window) |
-| POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests |
+| GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted; `schedule`: the hour the API's worker runs it every day |
+| GET | `/user-scenarios/{id}/living-review/status?lang=` | open | one scenario's daily watch, as its Alerts tab shows it: `covered` (or `reason`: `no_owner`, `no_query`), the schedule (hour in Geneva, window in days), `last_run` (start, end, `new_papers`, `linked`, `error`, `triggered_by`), `next_run_at`, the runs before, and the alert digests' last run |
+| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review by hand (detached; `all`, the default: every scenario the watch reads, a query and an owner's address; `days` optional, otherwise the watch's 30 days); recorded in `scheduled_job_run`, never locked |
+| POST | `/living-review/trigger?scenario_id=&dry_run=true` | ✅ | the scenario page's living review (its Alerts tab): lists what a run would fetch (`dry_run=true`) or launches it, for one scenario or, without `scenario_id`, for every scenario the watch reads |
+| POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests, once a day: a call that is not a dry run takes the day's lock that the API's worker also takes (07:10 in Geneva), and answers `already_ran_today` after it; `force=true` sends the due ones again |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
-| GET | `/alerts/subscriptions` | open | list subscriptions |
+| GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
+| DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab) |
+| GET | `/alerts/unsubscribe?token=` | open (signed token) | the digest's unsubscribe link: a page (or JSON) that asks; 400 for a token that does not verify, 404 without `ALERT_UNSUBSCRIBE_SECRET` |
+| POST | `/alerts/unsubscribe?token=` | open (signed token) | the unsubscription itself: the page's button, or a mail client's one-click POST (WP-33) |
 
 ---
 
@@ -144,25 +189,47 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| GET | `/user-scenarios` · `/user-scenarios/by-owner?owner=<email>` | open | list |
+| GET | `/user-scenarios` | open | list |
+| GET | `/costs/per-call` | open | the price of one call of each paid action on the models in force (`extraction`, `brief`, `cluster_summary`...): `usd`, `basis` (`measured`, the average over 30 days of at least 20 calls on that model, or `typical`), `calls_measured`, `model`; no model call, kept 10 minutes. The interface shows calls times this beside each paid button |
+| GET | `/access/me` | open | what the key in hand may do: `role` (`master`, `user` or `read_only`), the same as `kind` (master or user) with `read_only`, the user's name; read once at start-up (`frontend/src/lib/access.ts`), the interface shows the master's actions on the whole server to the master key only and no write to a read-only key |
+| GET | `/user-scenarios/by-owner?owner=<email>` | ✅ | the scenarios of one owner's address |
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |
-| PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder |
+| PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder (an empty name is refused 422) |
+| POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
+| GET | `/user-scenarios/{id}/members` | open | who works on the review: its owner, its members and their role (`reviewer`, `viewer`), `my_role`, and for the owner the invitations still waiting (never their token); any member reads it |
+| PUT | `/user-scenarios/{id}/members/{user_id}` | ✅ | `{role}`: the owner gives a member another role (422 for a role not `reviewer` or `viewer`, 404 for someone who is not a member) |
+| DELETE | `/user-scenarios/{id}/members/{user_id}` | ✅ | the owner removes a member: the review no longer exists for that key (404) |
+| DELETE | `/user-scenarios/{id}/members/me` | ✅ | a member leaves the review (409 for its owner) |
+| POST | `/user-scenarios/{id}/invitations` | ✅ | `{role, label?, days?}`: the owner invites for a role; the answer carries the token **once** (`lri_...`, kept as its SHA-256), valid `days` (14 by default, 60 at most), used once; 409 past 50 waiting |
+| DELETE | `/user-scenarios/{id}/invitations/{invitation_id}` | ✅ | the owner withdraws an invitation not yet used |
+| POST | `/invitations/preview` | open (invitation token) | `{token}`: the review's name, the role and who invited, before accepting; a used, expired or withdrawn one says only that; a wrong token is a 404 counted against the address like a wrong key |
+| POST | `/invitations/accept` | open (invitation token) | `{token, name?}`: with a user key in `X-API-Key`, the review joins that key's list; without one, `name` is required and the answer carries a new key, **once**, that works only in the reviews it is invited to (`guest`); 409 for the master key and the review's owner, 410 for an invitation used, expired or withdrawn |
+| POST | `/scenarios/{id}/model/monitor/run?lang=` | ✅ | compute the monitor of the scenario's active model now and store it (`model_monitor_runs`; the worker does it once a day at `MODEL_MONITOR_SCHEDULE_AT`); the model tab's read serves the latest stored one with its `computed_at` and the last 30 as `history` |
 | GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
+| GET | `/user-scenarios/{id}/prisma/export?format=svg\|png\|docx&lang=en\|fr` | open | the PRISMA 2020 flow diagram as a file, drawn from this scenario's `/prisma` answer at the same `threshold`: SVG (each number names its field, `data-field`), PNG (matplotlib; 501 `png_unavailable` without it), Word (the picture and the table of its figures) |
+| GET | `/scenarios/{id}/model/data/template?format=csv\|xlsx&lang=en\|fr` | key | the blank data template: the exact headers of the spec's `data_template`, and each column's role, type, unit and meaning (a block of `#` lines above the CSV header, which the upload reads past; a second Excel sheet) |
 
 ---
 
-## Environment knobs (`/opt/literev-api/secrets.env`, then `systemctl restart literev-api`)
+## Environment knobs (`/etc/literev-api.env`, then `systemctl restart literev-api`)
+
+The canonical file, and where each key comes from: docs/ops-runbook.md, section 10. Every
+name the code reads, with its default, is in `.env.example`.
 
 | Var | Default | Effect |
 |-----|---------|--------|
-| `WRITE_API_KEY` | - | admin key (required) |
+| `WRITE_API_KEY` | - | the master key (required) |
+| `ADMIN_API_KEY` | - | the owner's monitor and `/admin/*` (`X-Admin-Key`), at least 32 characters |
 | `LIVE_MAX_PER_SOURCE` | 2000 | floor of the per-source cap of a search (the larger of it and `EXHAUSTIVE_MAX_PER_SOURCE`), and ceiling of the ranked passes |
 | `EXHAUSTIVE_MAX_PER_SOURCE` | 20000 | the per-source guard rail of a search |
 | `POPULATE_FEDERATION_BUDGET` / `EXHAUSTIVE_FEDERATION_BUDGET` | 600 / 2700 | seconds the live federation runs (the larger of the two) before slow sources are cut off |
 | `NCBI_API_KEY` / `SEMANTIC_SCHOLAR_API_KEY` / `CORE_API_KEY` | - | raise per-source rate limits / enable CORE |
 | `OPENAI_API_KEY` | - | embeddings + LLM extraction |
+| `COHERE_RERANK_ENABLED` / `COHERE_API_KEY` | off / - | the cross-encoder rerank: both are needed for it to spend anything |
 | `RAG_MIN_SIMILARITY` | 0.18 | RAG passage-match floor |
+| `LIVING_REVIEW_SCHEDULE_AT` / `MODEL_MONITOR_SCHEDULE_AT` / `ALERT_DIGESTS_SCHEDULE_AT` | 00:00 / 06:00 / 07:10 | the hour, in Geneva, at which the API's worker runs each daily job ("off" stops one); `SCHEDULED_JOBS_ENABLED=0` stops all three |
+| `LIVING_REVIEW_SCHEDULE_DAYS` | 7 | the window, in days, of the scheduled living review |
 
 > The **Server command (manual)** GitHub Action (`Actions → Server command`) runs `diagnose`
 > (in its public mode: states and counts, no journal), `migrate`, `restart`, `deploy`, or a

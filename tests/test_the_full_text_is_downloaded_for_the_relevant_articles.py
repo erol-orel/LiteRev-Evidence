@@ -11,8 +11,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402,F401
-from api import pipeline as P  # noqa: E402
+import main  # noqa: F401
+from api import pipeline as P
 
 
 def test_an_article_without_a_text_is_one_without_a_full_text_chunk():
@@ -20,7 +20,10 @@ def test_an_article_without_a_text_is_one_without_a_full_text_chunk():
     # The batch's predicate (`fulltext_todo_sql`), which the panel's `todo` reads too.
     assert "fulltext_todo_sql(" in src and "has_fulltext" not in src
     assert "NO_FULLTEXT_CHUNK_SQL" in inspect.getsource(P.fulltext_todo_sql)
-    assert "document_chunk" in P.NO_FULLTEXT_CHUNK_SQL and "fulltext_section" in P.NO_FULLTEXT_CHUNK_SQL
+    # A stored full-text chunk, read on the column the database keeps right through its
+    # triggers on `document_chunk`, never the link flag `has_fulltext` (Cost PR C, B).
+    assert P.NO_FULLTEXT_CHUNK_SQL == "NOT (ld.has_fulltext_chunk IS TRUE)"
+    assert "document_chunk" not in P.NO_FULLTEXT_CHUNK_SQL
     assert "scenario_scope_sql(scope" in src
 
 
@@ -37,8 +40,8 @@ def test_the_download_counts_texts_and_reports_progress(monkeypatch):
 
 def test_the_pipeline_downloads_after_the_scores_and_waits_for_a_chosen_threshold():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
-    order = src[src.index("STEP_ORDER = ["):src.index("]", src.index("STEP_ORDER = ["))]
-    assert order.index('"cross_encoder"') < order.index('"fulltext"') < order.index('"pico"')
+    order = list(P.STEP_ORDER)
+    assert order.index("cross_encoder") < order.index("fulltext") < order.index("pico")
     # The step itself sits after the cross-encoder, and reads the shared download.
     assert src.index('update_step("cross_encoder", "running")') < src.index("download_fulltext(")
     assert "rows_without_fulltext(scenario_id, _enrich_scope)" in src

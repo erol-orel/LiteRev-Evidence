@@ -33,9 +33,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import scenario_store as S  # noqa: E402
+import main
+from api import relevance as R
+from api import scenario_store as S
 
 
 def test_it_is_off_unless_someone_turns_it_on():
@@ -199,7 +199,8 @@ def rescoring(monkeypatch):
     monkeypatch.setattr(R, "_get_user_scenario_or_404", lambda sid: {"id": sid, "query": "a question"})
     monkeypatch.setattr(R, "_backfill_title_abstract_chunks", lambda sid=None: 0)
     monkeypatch.setattr(R, "forget_score_passes", lambda sid: calls.append("forget"))
-    monkeypatch.setattr(R, "note_full_score_pass", lambda sid, q, kind: calls.append(("note", kind)))
+    monkeypatch.setattr(R, "note_full_score_pass",
+                        lambda sid, q, kind, scored_sha=None: calls.append(("note", kind)))
     monkeypatch.setattr(R, "_run_semantic_rerank_inline",
                         lambda sid, q, report=None, missing_only=False, progress=None:
                         calls.append(("cosine", missing_only)) or 3)
@@ -274,3 +275,5 @@ def test_the_question_change_warning_names_the_cross_encoder_only_when_it_is_on(
     src = inspect.getsource(SE.put_scoring_question)
     assert "cross_encoder_enabled()" in src
     assert '", cross-encoder payant compris" if cross_encoder_enabled() else ""' in src
+    # The same warning in English (api/messages.py, `say`), with the same condition.
+    assert '", the paid cross-encoder included" if cross_encoder_enabled() else ""' in src

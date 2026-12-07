@@ -43,7 +43,9 @@ class _Recorder:
 def _clean_env(monkeypatch):
     """Every control off/default, and no engine, so nothing here touches a database."""
     for var in ("OPENAI_ENABLED", "LLM_DAILY_TOKEN_BUDGET", "LLM_USAGE_LOGGING",
-                "LLM_REASONING_EFFORT", "LLM_MODEL_BULK", "LLM_MODEL_WRITE",
+                "LLM_REASONING_EFFORT", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION",
+                "LLM_FLEX_BACKGROUND",
+                "LLM_MODEL_BULK", "LLM_MODEL_WRITE",
                 "LLM_MODEL_CHAT", "EMBEDDING_MODEL",
                 # The cost ceiling at its real default (10 dollars), at the default prices,
                 # over the Geneva day: nothing spent, so nothing here is refused.
@@ -294,7 +296,7 @@ def test_the_purpose_names_the_function_that_built_the_client(monkeypatch):
     monkeypatch.setitem(sys.modules, "openai", fake)
 
     seen = {}
-    monkeypatch.setattr(llm_usage, "instrument", lambda c, p: seen.setdefault("purpose", p) or c)
+    monkeypatch.setattr(llm_usage, "instrument", lambda c, p, *a: seen.setdefault("purpose", p) or c)
 
     def _pretend_background_worker():
         return llm_usage.MeteredOpenAI(api_key="x")
@@ -308,7 +310,7 @@ def test_an_explicit_purpose_wins_over_the_stack(monkeypatch):
     fake.OpenAI = lambda **kw: types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "openai", fake)
     seen = {}
-    monkeypatch.setattr(llm_usage, "instrument", lambda c, p: seen.setdefault("purpose", p) or c)
+    monkeypatch.setattr(llm_usage, "instrument", lambda c, p, *a: seen.setdefault("purpose", p) or c)
     llm_usage.MeteredOpenAI(api_key="x", purpose="embed_corpus")
     assert seen["purpose"] == "embed_corpus"
 
@@ -320,7 +322,7 @@ def test_the_real_sdk_can_actually_be_instrumented(monkeypatch):
     only symptom would be an empty table next to a real invoice. Skipped where the SDK
     is not installed - CI does not install it - so it guards the machines that matter.
     """
-    openai = pytest.importorskip("openai")
+    pytest.importorskip("openai")
     monkeypatch.setenv("OPENAI_ENABLED", "0")
     client = llm_usage.MeteredOpenAI(api_key="sk-not-a-real-key")
     assert client.chat.completions.create.__name__ == "metered"
@@ -375,6 +377,31 @@ def test_asking_the_model_to_reason_drops_the_sampling_parameters_it_would_refus
         {"model": "gpt-5.6-luna", "temperature": 0.2, "top_p": 0.9,
          "presence_penalty": 0.1, "frequency_penalty": 0.1})
     assert sent == {"model": "gpt-5.6-luna", "reasoning_effort": effort}
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "default"])
+def test_a_model_asked_to_reason_gets_room_to_think_on_top_of_the_answer_s_ceiling(
+        monkeypatch, effort):
+    """13 November 2026: with the effort "high" (set from the panel while Claude answered),
+    OpenAI spent the 300 tokens of an article's metadata thinking, and the answer was cut:
+    112 articles given up in four hours. The call site's ceiling is its answer's; the
+    reasoning gets its own room on top."""
+    monkeypatch.setenv("LLM_REASONING_EFFORT", effort)
+    sent = llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "max_tokens": 300})
+    room = llm_usage.REASONING_HEADROOM_TOKENS["" if effort == "default" else effort]
+    assert sent["max_completion_tokens"] == 300 + room and "max_tokens" not in sent
+    # Never less room the more the model is asked to think.
+    rooms = [llm_usage.REASONING_HEADROOM_TOKENS[e] for e in ("low", "medium", "high", "xhigh", "max")]
+    assert rooms == sorted(rooms)
+
+
+def test_without_reasoning_or_on_an_older_model_the_ceiling_is_the_call_site_s(monkeypatch):
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
+    assert llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "max_tokens": 300})["max_completion_tokens"] == 300
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "high")
+    assert llm_usage.shape_chat_kwargs({"model": "gpt-4.1-mini", "max_tokens": 300})["max_tokens"] == 300
+    # A call with no ceiling gets none.
+    assert "max_completion_tokens" not in llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna"})
 
 
 def test_the_api_default_can_be_asked_for_explicitly_and_sends_nothing(monkeypatch):

@@ -10,22 +10,26 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, require_api_key)
+                   engine, logger, may_spend, require_api_key, register_job_registry, asked_lang, TwoLanguageError)
 from .documents import _llm_lang_directive
-from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
-from .gesica import _get_scenario_name
+from .scenario_store import (_get_scenario_name, _get_scenario_threshold, relevant_gate_sql,
+                             relevant_gate_tail_sql)
+from .param_terms import (_PARAM_PHRASES, _PARAM_TOKENS, PARAM_RX, _param_regex,  # noqa: F401 - re-exported
+                          param_terms_join_sql, reports_param_ta_sql)
 from .pico_map import CutAnswer, json_completion
-from .relevance import _evidence_fingerprint, _get_above_threshold_articles
+from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _has_above_threshold_articles
 from llm_usage import LLMTruncated, json_content
 from llm_usage import model_for as _model
+from llm_usage import writing_effort as _writing_effort
 
 # ─── VARIABLES & MODÈLE AUTO-REMPLI DEPUIS PICO ──────────────────────────────
 
 _VARIABLES_GENERATION_JOBS: dict[str, dict] = {}
+register_job_registry("variables", _VARIABLES_GENERATION_JOBS)
 
 
 # ─── EXTRACTION CIBLÉE DES PARAMÈTRES ÉPIDÉMIOLOGIQUES (famille SEIR) ─────────
@@ -38,32 +42,17 @@ _VARIABLES_GENERATION_JOBS: dict[str, dict] = {}
 #
 # On CHERCHE donc, dans tout le sous-ensemble pertinent, les articles qui MESURENT un
 # paramètre (termes de mesure dans le titre ou le résumé), et on n'extrait que sur
-# ceux-là, une observation par étude. Le regroupement pondéré par la qualité
-# (seir_model.pool_weighted, déjà en place) fait le reste : la valeur servie au modèle
-# reste une moyenne d'études réelles, chacune cliquable.
+# ceux-là, une observation par étude, avec ce qu'elle dit de son incertitude (intervalle
+# et sa nature, écart-type, effectif). La mise en commun fait le reste : une méta-analyse
+# à effets aléatoires dès que trois études disent leur incertitude
+# (seir_model.random_effects_pool), la moyenne pondérée par la qualité sinon
+# (seir_model.pool_weighted) ; la valeur servie au modèle reste tirée d'études réelles,
+# chacune cliquable, et dit comment elle a été mise en commun.
 
-# Termes de MESURE par paramètre (EN + FR). Une même source pour le pré-filtre SQL et
-# le filtre Python : pas de divergence possible entre les deux.
-_PARAM_PHRASES: dict[str, tuple[str, ...]] = {
-    "r0": ("basic reproduction number", "reproduction number", "reproductive number",
-           "reproduction ratio", "nombre de reproduction", "taux de reproduction"),
-    "serial_interval_days": ("serial interval", "generation interval", "generation time",
-                             "intervalle sériel", "intervalle de génération"),
-    "incubation_period_days": ("incubation period", "période d'incubation", "periode d'incubation",
-                               "latent period", "période de latence"),
-    "infectious_period_days": ("infectious period", "infectiousness duration", "duration of infectiousness",
-                               "shedding duration", "duration of viremia", "période infectieuse",
-                               "durée d'infectiosité"),
-    "cfr": ("case fatality", "case-fatality", "fatality rate", "fatality ratio",
-            "létalité", "letalite", "taux de décès", "death rate among cases"),
-    "immunity_duration_days": ("duration of immunity", "immunity duration", "waning immunity",
-                               "duration of protection", "durée de l'immunité", "durée de protection",
-                               "seroprotection duration"),
-}
-# Sigles courts : exigent des frontières de mot, sinon « R0 » matche « macro0 ».
-_PARAM_TOKENS: dict[str, tuple[str, ...]] = {
-    "r0": ("R0", "R-0", "R_0", "Rzero"),
-}
+# Les termes de MESURE par paramètre (EN + FR) et leur regex vivent dans api/param_terms.py,
+# avec le drapeau rangé par article qui en dit la présence dans le titre ou le résumé : une
+# même source pour le pré-filtre SQL, le filtre Python et ce drapeau.
+
 # Paramètres qui PILOTENT la dynamique : un seul d'entre eux, mesuré dans le corpus,
 # suffit à démontrer que le scénario est transmissible (cf. _merge_epidemic_observations).
 _TRANSMISSION_PARAMS = ("r0", "serial_interval_days", "incubation_period_days")
@@ -80,17 +69,6 @@ _EPI_PARAM_WORKERS = 4
 _EPI_WINDOW_BEFORE = 300
 _EPI_WINDOW_AFTER = 600
 _EPI_PASSAGES_CHARS = 3000
-
-
-def _param_regex(params=None, boundary: str = r"\b") -> str:
-    """Alternation regex des termes de mesure (paramètres demandés, ou tous). `boundary`
-    vaut r'\\b' pour Python et r'\\y' pour Postgres. Pur."""
-    names = tuple(params or _PARAM_PHRASES)
-    parts: list[str] = []
-    for name in names:
-        parts.extend(re.escape(p) for p in _PARAM_PHRASES.get(name, ()))
-        parts.extend(f"{boundary}{re.escape(t)}{boundary}" for t in _PARAM_TOKENS.get(name, ()))
-    return "|".join(parts)
 
 
 _PARAM_SCAN_RE = re.compile(_param_regex(), re.IGNORECASE)
@@ -135,6 +113,7 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
                ft.in_fulltext
         FROM literature_document d
         JOIN article_scenarios ars ON ars.document_id = d.id
+        {param_terms_join_sql('d', 'pt')}
         CROSS JOIN LATERAL (
             SELECT EXISTS (SELECT 1 FROM document_chunk c
                            WHERE c.document_id = d.id
@@ -144,7 +123,10 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
           AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-          AND ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx OR ft.in_fulltext)
+          -- Le terme dans le titre ou le résumé : le drapeau rangé par article
+          -- (api/param_terms.py), l'expression régulière pour un article qu'il n'a pas
+          -- encore atteint. La même réponse, sans relire chaque résumé à chaque appel.
+          AND ({reports_param_ta_sql('d', 'pt', ':rx')} OR ft.in_fulltext)
         ORDER BY
           CASE WHEN COALESCE(d.study_design, '') ~* 'systematic|meta-analy|méta-analy' THEN 0 ELSE 1 END,
           d.quality_score DESC NULLS LAST,
@@ -155,7 +137,7 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
     """)
     # NULL en LIMIT = pas de limite en SQL : le défaut lit tout le corpus pertinent.
     _cap = int(limit) if int(limit or 0) > 0 else None
-    rx = _param_regex(boundary=r"\y")
+    rx = PARAM_RX
     with engine.connect() as conn:
         rows = [dict(r) for r in conn.execute(
             sql, {"sid": scenario_id, "thr": threshold, "rx": rx, "cap": _cap}).mappings().all()]
@@ -167,6 +149,78 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
         r["params_mentioned"] = params_mentioned(
             f"{r.get('title') or ''} {r.get('abstract') or ''} {r['fulltext_passages']}")
     return [r for r in rows if r["params_mentioned"]]
+
+
+# ── Le balayage des candidats, mis en cache par empreinte du corpus (audit A6-08) ──
+# Le panneau des paramètres et le compteur de l'onglet SEIR posent la même question à chaque
+# ouverture : quels articles pertinents rapportent un paramètre, et lesquels. La réponse est
+# décidée en Python, sur le titre, le résumé et les PASSAGES du texte intégral autour de
+# chaque terme de mesure (fenêtres fusionnées, 3 000 caractères au plus) : un trigger ne la
+# reproduit pas, et un drapeau écrit à l'ingestion changerait `by_parameter` aux marges (un
+# terme au-delà de la fenêtre, un terme coupé par un saut de ligne). Elle est donc gardée
+# telle que la fonction la rend, contre une EMPREINTE du corpus qui la décide : l'ensemble
+# pertinent (la porte, seuil et rerank compris), le texte et les colonnes que la liste
+# affiche ou trie de chacun de ses articles, les morceaux de texte intégral qu'ils portent
+# (leur nombre et la somme de leurs id : un texte ajouté, retiré ou remplacé la change), la
+# version de l'expression régulière. L'empreinte est UNE requête sans expression régulière ;
+# le balayage, lui, en lance une sur chaque morceau de texte intégral (5 s sur le scénario
+# COVID le 28 octobre). Un texte réécrit sur place sans changer de ligne ne la change pas :
+# la durée de vie le rattrape.
+PARAM_CANDIDATES_TTL_S = _env_int("PARAM_CANDIDATES_TTL_S", 3600, 0)
+_PARAM_CANDIDATES_MAX = 64
+_PARAM_CANDIDATES_CACHE: dict[str, tuple[str, float, list[dict]]] = {}
+_param_candidates_lock = threading.Lock()
+#: Ce que la liste des candidats garde de chaque article : ce que l'API sert, rien de plus.
+_CANDIDATE_FIELDS = ("id", "title", "year", "doi", "study_design", "quality_score", "params_mentioned")
+
+
+def _parameter_candidates_fingerprint(scenario_id: str, threshold: float) -> str:
+    """L'empreinte de ce qui décide la liste des candidats. Une requête, sans regex."""
+    with engine.connect() as conn:
+        row = conn.execute(text(f"""
+            WITH rel AS (
+                SELECT d.id,
+                       hashtext(concat_ws('|', d.id, d.title, d.abstract, d.year, d.doi, d.study_design,
+                                          d.quality_score, d.citation_count)) AS h
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+            )
+            SELECT (SELECT COUNT(*) FROM rel) AS n,
+                   (SELECT COALESCE(SUM(h::bigint), 0) FROM rel) AS h,
+                   (SELECT COUNT(*) FROM document_chunk c
+                     WHERE c.document_id IN (SELECT id FROM rel)
+                       AND c.chunk_type IN ('fulltext_section', 'full_text')) AS n_chunks,
+                   (SELECT COALESCE(SUM(c.id), 0) FROM document_chunk c
+                     WHERE c.document_id IN (SELECT id FROM rel)
+                       AND c.chunk_type IN ('fulltext_section', 'full_text')) AS chunk_ids
+        """), {"sid": scenario_id, "thr": threshold}).mappings().first()
+    from .param_terms import PARAM_RX_VERSION
+    return f"{threshold}|{PARAM_RX_VERSION}|{row['n']}|{row['h']}|{row['n_chunks']}|{row['chunk_ids']}"
+
+
+def parameter_candidates(scenario_id: str) -> list[dict]:
+    """Les articles pertinents qui rapportent un paramètre, avec ceux qu'ils mesurent : la
+    sortie de `_parameter_candidate_articles` sur TOUT le corpus (jamais d'échantillon),
+    réduite aux champs que l'API sert, et servie depuis le cache tant que l'empreinte du
+    corpus n'a pas bougé. L'extraction payante, elle, relit tout (`_parameter_candidate_articles`)."""
+    import time as _time
+    threshold = _get_scenario_threshold(scenario_id)
+    fp = _parameter_candidates_fingerprint(scenario_id, threshold)
+    now = _time.time()
+    with _param_candidates_lock:
+        hit = _PARAM_CANDIDATES_CACHE.get(scenario_id)
+    if hit and hit[0] == fp and now - hit[1] < PARAM_CANDIDATES_TTL_S:
+        return [dict(a) for a in hit[2]]
+    arts = [{k: a.get(k) for k in _CANDIDATE_FIELDS}
+            for a in _parameter_candidate_articles(scenario_id, threshold, 0)]
+    with _param_candidates_lock:
+        _PARAM_CANDIDATES_CACHE[scenario_id] = (fp, now, arts)
+        while len(_PARAM_CANDIDATES_CACHE) > _PARAM_CANDIDATES_MAX:
+            _PARAM_CANDIDATES_CACHE.pop(min(_PARAM_CANDIDATES_CACHE, key=lambda k: _PARAM_CANDIDATES_CACHE[k][1]))
+    return [dict(a) for a in arts]
 
 
 def _fulltext_passages(conn, ids: list[int], rx: str) -> dict[int, str]:
@@ -235,12 +289,51 @@ _EPI_EXTRACT_SYSTEM = (
     "infectious_period_days and immunity_duration_days are in DAYS; cfr is a PROPORTION "
     "between 0 and 1 (a case fatality of 1.5 percent is 0.015). When a study gives a "
     "range or an interval, put its central value in value and the bounds in ci_low and "
-    "ci_high. Return ONLY JSON: {\"articles\": [{\"id\": <id>, \"disease\": <name or null>, "
-    "\"parameters\": [{\"name\": <one of r0, serial_interval_days, incubation_period_days, "
-    "infectious_period_days, cfr, immunity_duration_days>, \"value\": <number>, "
-    "\"ci_low\": <number or null>, \"ci_high\": <number or null>}]}]}. An article that "
-    "reports no usable value gets an empty parameters list."
+    "ci_high, and say what the bounds are in interval: \"ci\" for a confidence or credible "
+    "interval (its level in percent in level, 95 when the text does not say), \"iqr\" for "
+    "an interquartile range, \"range\" for a minimum and a maximum, null when the text does "
+    "not say. Give sd when the text reports a standard deviation (in the unit of value), "
+    "and n, the number of cases, patients or transmission pairs the estimate rests on, "
+    "when the text states it; never guess them. Return ONLY JSON: {\"articles\": [{\"id\": "
+    "<id>, \"disease\": <name or null>, \"parameters\": [{\"name\": <one of r0, "
+    "serial_interval_days, incubation_period_days, infectious_period_days, cfr, "
+    "immunity_duration_days>, \"value\": <number>, \"ci_low\": <number or null>, "
+    "\"ci_high\": <number or null>, \"interval\": <\"ci\", \"iqr\", \"range\" or null>, "
+    "\"level\": <number or null>, \"sd\": <number or null>, \"n\": <integer or null>}]}]}. "
+    "An article that reports no usable value gets an empty parameters list."
 )
+
+#: What the extraction may say of an observation's bounds, and the fields that let the
+#: random-effects pool derive its standard error (seir_model.observation_effect). Each is
+#: kept only when it is readable; a result cached before they were asked has none, and its
+#: bounds are read as a 95 percent interval, named so in the pool.
+_EPI_INTERVAL_KINDS = ("ci", "iqr", "range")
+
+
+def _epi_uncertainty_fields(p: dict, lo: float | None, hi: float | None) -> dict[str, Any]:
+    """The uncertainty an extracted parameter carries beyond its bounds, cleaned: the kind
+    of its bounds (only with bounds), the level of a confidence interval in percent (one
+    written as a fraction, 0.9, is 90 percent), a positive standard deviation, a whole
+    sample size of at least 1. Pure."""
+    import seir_model as _seir
+    out: dict[str, Any] = {}
+    kind = str(p.get("interval") or "").strip().lower()
+    if lo is not None and hi is not None and kind in _EPI_INTERVAL_KINDS:
+        out["interval"] = kind
+        level = _seir._num_or_none(p.get("level"))
+        if level is not None and 0 < level < 1:
+            # A level written as a fraction (0.9) was dropped, and the interval then read
+            # as a 95 percent one: as seir_model.z_for_level reads it, it is 90 percent.
+            level *= 100.0
+        if kind == "ci" and level is not None and 50 <= level < 100:
+            out["level"] = level
+    sd = _seir._num_or_none(p.get("sd"))
+    if sd is not None and sd > 0:
+        out["sd"] = sd
+    n = _seir._num_or_none(p.get("n"))
+    if n is not None and n >= 1 and float(n).is_integer():
+        out["n"] = int(n)
+    return out
 
 
 def _epi_llm_client():
@@ -248,7 +341,7 @@ def _epi_llm_client():
     le nom de la passe : construit par un helper, il l'était sous le nom du helper (audit
     A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=120.0, purpose="epidemic_parameters")
+    return _OAI(timeout=120.0, purpose="epidemic_parameters", background=True)
 
 
 def _epi_extract_batch(client, batch: list[dict], disease_hint: str | None) -> list[dict]:
@@ -312,6 +405,8 @@ def _epi_extract_resilient(client, batch: list[dict], disease_hint: str | None) 
 
 
 #: Version du format mis en cache. L'incrémenter invalide les lignes déjà extraites.
+#: Not bumped for the per-parameter standard errors, the fractional level or the prediction
+#: draw: the cache keeps the raw answer, and each is applied when it is read.
 EPI_PARAM_VERSION = 1
 
 
@@ -347,6 +442,19 @@ def _epi_cache_hit(row: dict, disease_hint: str | None) -> dict | None:
         return None
     return {"id": int(row["id"]), "disease": cached.get("disease"),
             "parameters": cached.get("parameters") or []}
+
+
+def epi_has_value_sql(doc: str = "d") -> str:
+    """L'article a DONNÉ au moins un paramètre épidémiologique : son extraction en cache
+    porte une liste `parameters` non vide. VRAI ou FAUX, jamais NULL. Pur.
+
+    `jsonb_typeof(epi_params_json) = 'object'` comptait aussi le résultat VIDE qu'on garde
+    en cache (« cet article mentionne un paramètre et n'en donne aucune valeur »), si bien
+    que le registre et le contrat des sorties annonçaient comme « avec une valeur » des
+    articles qui n'en ont aucune (audit A6-17)."""
+    return (f"COALESCE(jsonb_typeof({doc}.epi_params_json->'parameters') = 'array'"
+            f" AND jsonb_array_length(CASE WHEN jsonb_typeof({doc}.epi_params_json->'parameters')"
+            f" = 'array' THEN {doc}.epi_params_json->'parameters' ELSE '[]'::jsonb END) > 0, FALSE)")
 
 
 def _epi_cache_write(results: list[dict], sources: dict[int, str],
@@ -542,6 +650,11 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                 lo, hi = _seir._num_or_none(p.get("ci_low")), _seir._num_or_none(p.get("ci_high"))
                 if lo is not None and hi is not None and lo < hi:
                     obs["ci_low"], obs["ci_high"] = lo, hi
+                else:
+                    lo = hi = None
+                # What the bounds are, and the sample size and standard deviation: what the
+                # random-effects pool needs to weigh the study (seir_model.observation_effect).
+                obs.update(_epi_uncertainty_fields(p, lo, hi))
                 out["params"].setdefault(name, {"observations": []})["observations"].append(obs)
                 got = True
             if got:
@@ -583,6 +696,12 @@ def _epi_meta(targeted: dict) -> dict[str, Any]:
     }
 
 
+def _uncertainty_size(o: dict) -> int:
+    """How much of its uncertainty an observation states: its bounds, their kind, a
+    standard deviation, a sample size. Pure."""
+    return sum(1 for k in ("ci_low", "interval", "sd", "n") if o.get(k) is not None)
+
+
 def merge_epidemic_observations(block, targeted) -> dict:
     """Fusionne les observations CIBLÉES dans le bloc `epidemic_parameters` du LLM
     narratif (PUR, testé hors ligne).
@@ -597,11 +716,17 @@ def merge_epidemic_observations(block, targeted) -> dict:
     for name, blk in tparams.items():
         cur = dict(merged.get(name)) if isinstance(merged.get(name), dict) else {}
         obs = [o for o in (cur.get("observations") or []) if isinstance(o, dict)]
-        seen = {(o.get("article_id"), o.get("value")) for o in obs}
+        seen = {(o.get("article_id"), o.get("value")): i for i, o in enumerate(obs)}
         for o in blk.get("observations") or []:
-            if (o.get("article_id"), o.get("value")) not in seen:
+            key = (o.get("article_id"), o.get("value"))
+            if key not in seen:
+                seen[key] = len(obs)
                 obs.append(o)
-                seen.add((o.get("article_id"), o.get("value")))
+            elif _uncertainty_size(o) > _uncertainty_size(obs[seen[key]]):
+                # The same value of the same paper, read by both passes: the targeted one
+                # keeps it when it says how sure the paper is (the narrative pass gives the
+                # value alone), or the random-effects pool would lose that study's weight.
+                obs[seen[key]] = o
         cur["observations"] = obs
         # Provenance = les articles réellement mesurés (l'UI les rend cliquables).
         prov = list(dict.fromkeys([o["article_id"] for o in obs if o.get("article_id") is not None]))
@@ -638,7 +763,7 @@ _ALGO_FAMILIES = {
 # Familles de PRÉVISION de série temporelle (routées hors du flux tabulaire par
 # model_trainer). Une cible numérique s'impose → task_type ramené à 'regression'.
 _TS_ALGO_FAMILIES = {"prophet", "sarimax"}
-_METRICS = {"roc_auc", "average_precision", "rmse", "mae", "r2", "c_index"}
+_METRICS = {"roc_auc", "average_precision", "rmse", "mae", "r2", "c_index", "pinball"}
 _CV_STRATEGIES = {"stratified_kfold", "kfold", "timeseries"}
 
 
@@ -780,6 +905,63 @@ def _coerce_family_for_task(family: Any, task_type: str) -> str:
     return fam
 
 
+#: Clé de passage, retirée par l'appelant : ce que la lecture des paramètres a converti.
+EPI_NORMALISATION_KEY = "_epidemic_normalisation"
+#: La source d'un paramètre adopté à la main (une réponse de l'assistant acceptée) : une
+#: ré-extraction ne le remplace pas.
+_MANUAL_PARAM_SOURCES = {"assistant_answer", "user"}
+
+
+def _epi_normalisation_meta(variables: dict) -> dict[str, Any]:
+    """Retire la clé de passage et la rend sous les noms que `_meta` garde."""
+    n = variables.pop(EPI_NORMALISATION_KEY, None) or {}
+    return {"cfr_values_read_as_percent": int(n.get("cfr_read_as_percent") or 0),
+            "cfr_values_dropped": int(n.get("cfr_dropped") or 0)}
+
+
+def recompute_epidemic_block(variables: dict, prov_articles: list[dict]) -> dict:
+    """Recalcule le SEUL bloc `model_spec.epidemic_parameters` (et la provenance de ses
+    articles) à partir de `variables["epidemic_parameters"]`. Le reste du spec ne bouge
+    pas : outcome, variables, algorithme, data_template, version. Un paramètre adopté à
+    la main (`source` dans _MANUAL_PARAM_SOURCES) reste celui qui a été adopté.
+
+    La ré-extraction appelait `_attach_model_spec`, qui reconstruit le spec entier depuis
+    la sortie du modèle : une variable ajoutée, un algorithme choisi, un modèle d'outcome
+    appliqué disparaissaient, et la version revenait à 1 (audit A6-05). PUR (sauf
+    l'import du module SEIR)."""
+    import seir_model as _seir
+    spec = dict(variables.get("model_spec") or {})
+    valid_ids = {a["id"] for a in prov_articles if a.get("id") is not None}
+    prov_meta = {
+        a["id"]: {"title": (a.get("title") or "")[:160], "year": a.get("year"), "doi": a.get("doi")}
+        for a in prov_articles if a.get("id") is not None
+    }
+    quality_by_id = {a["id"]: a.get("quality_score") for a in prov_articles if a.get("id") is not None}
+    _epi = _seir.normalize_extracted_parameters(
+        variables.get("epidemic_parameters"), valid_ids, quality_by_id)
+    old_params = ((spec.get("epidemic_parameters") or {}).get("params") or {})
+    params = dict(_epi["params"])
+    kept = []
+    for name, blk in old_params.items():
+        if isinstance(blk, dict) and str(blk.get("source") or "") in _MANUAL_PARAM_SOURCES:
+            params[name] = blk
+            kept.append(name)
+    block = dict(spec.get("epidemic_parameters") or {})
+    block.update({"applicable": bool(_epi["applicable"] or kept), "disease": _epi["disease"]
+                  or block.get("disease"), "params": params})
+    spec["epidemic_parameters"] = block
+    variables["model_spec"] = spec
+    index = dict(variables.get("_provenance_index") or {})
+    for i in _epi["cited"]:
+        if i in prov_meta:
+            index[str(i)] = prov_meta[i]
+    variables["_provenance_index"] = index
+    variables[EPI_NORMALISATION_KEY] = dict(_epi.get("normalisation") or {})
+    if kept:
+        variables[EPI_NORMALISATION_KEY]["kept_manual"] = sorted(kept)
+    return variables
+
+
 def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
     """
     Construit un `model_spec` déterministe (outcome, features, algorithme,
@@ -893,6 +1075,9 @@ def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
         variables.get("epidemic_parameters"), valid_ids, quality_by_id
     )
     cited.update(_epi["cited"])
+    # Les létalités lues en pour-cent ou écartées (audit A6-16) : l'appelant les range
+    # dans `_meta`, qu'il réécrit après cette fonction.
+    variables[EPI_NORMALISATION_KEY] = dict(_epi.get("normalisation") or {})
 
     # ── Le SEIR comme SOUS-MODÈLE : reclasser les variables qu'il DÉRIVE ─────────
     # Scénario épidémique (paramètres SEIR extraits) → une variable qui EST un paramètre
@@ -1039,7 +1224,7 @@ def variable_evidence_counts(scenario_id: str, threshold: float,
             ) t
         """), {"sid": scenario_id, "thr": threshold, **rxs}).mappings().first()
     denominator = int(row["n_relevant"] or 0) if row else 0
-    for i, (pv, ts) in enumerate(zip(pvs, terms)):
+    for i, (pv, ts) in enumerate(zip(pvs, terms, strict=True)):
         n = int(row[f"rx{i}"] or 0) if (row and ts) else None
         pv["evidence_count"] = n
         pv["evidence_level"] = f"{n}/{denominator}" if n is not None else None
@@ -1361,6 +1546,7 @@ Retourne UNIQUEMENT le JSON valide."""
             def _ask(messages):
                 return client.chat.completions.create(
                     model=_model("write"),
+                    reasoning_effort=_writing_effort(),
                     messages=messages,
                     temperature=0,
                     seed=42,
@@ -1379,7 +1565,8 @@ Retourne UNIQUEMENT le JSON valide."""
                 _raw, _cut = _c.content, True
             variables = _loads_lenient(_raw, report=_parse)
             if not variables:
-                raise ValueError("Réponse LLM (variables) vide ou illisible même après réparation.")
+                raise TwoLanguageError("The model's answer (variables) is empty or unreadable, even repaired.",
+                                       "Réponse LLM (variables) vide ou illisible même après réparation.")
 
             # Paramètres épidémiologiques : extraction CIBLÉE sur les articles du corpus
             # qui les MESURENT (les 25 plus pertinents n'en rapportent presque jamais).
@@ -1410,6 +1597,7 @@ Retourne UNIQUEMENT le JSON valide."""
                 variables = _attach_model_spec(variables, _prov_pool)
             except Exception as spec_err:  # le spec machine ne doit jamais bloquer la génération
                 logger.error(f"model_spec build {scenario_id}: {spec_err}", exc_info=True)
+            _carried.update(_epi_normalisation_meta(variables))
 
             # Le compte de preuves de chaque variable, sur TOUT le corpus pertinent, en SQL :
             # il était demandé au modèle, qui comptait parmi ses 25 articles.
@@ -1505,7 +1693,8 @@ Retourne UNIQUEMENT le JSON valide."""
 
     except Exception as e:
         logger.error(f"Variables generation {scenario_id}: {e}", exc_info=True)
-        return {"error": str(e)}
+        # A job has no request: the language is the one the generation was asked in.
+        return {"error": _msg(lang, e.fr, e.en) if isinstance(e, TwoLanguageError) else str(e)}
 
 
 def _detect_variables_lang(variables: dict) -> str:
@@ -1730,6 +1919,9 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
         # la même réponse. L'original est servi, sans appel, jusqu'à un prompt nouveau ou
         # une régénération (qui remet variables_i18n à NULL).
         return base_variables
+    if not may_spend():
+        # A read-only key reads the stored language: a translation is a paid call and a write.
+        return base_variables
     translated, ok = _translate_variables(base_variables, req)
     if not ok:
         # Un échec n'est pas une traduction : servi tel quel, NON mis en cache, pour que le
@@ -1773,7 +1965,8 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
 @app.post("/scenarios/{scenario_id}/variables/generate")
 def generate_scenario_variables(scenario_id: str, lang: str | None = Query(None), _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Déclenche la génération asynchrone des Variables & Modèle depuis les articles pertinents."""
-    import threading, time
+    import threading
+    import time
 
     # Une revue de littérature ne fabrique pas de variables prédictives : on le dit
     # dans la forme que l'API parle déjà, plutôt que par une erreur.
@@ -1824,7 +2017,7 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
     répondait « 40 » pour n'importe quel corpus au-delà de 40, donc un chiffre différent
     de celui annoncé par l'extraction pour le même scénario. `limit > 0` ne tronque que la
     LISTE renvoyée (`articles`), jamais les compteurs."""
-    arts = _parameter_candidate_articles(scenario_id, None, 0)      # jamais d'échantillon
+    arts = parameter_candidates(scenario_id)        # tout le corpus, jamais d'échantillon ; en cache
     by_param: dict[str, int] = {}
     for a in arts:
         for p in a["params_mentioned"]:
@@ -1847,6 +2040,7 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
 #: en parallèle, et un délai HTTP qui tuait la lecture sans arrêter la dépense (audit A6-02).
 _EPI_EXTRACT_JOBS: dict[str, dict] = {}
 _epi_extract_lock = threading.Lock()
+register_job_registry("epi_parameters", _EPI_EXTRACT_JOBS, lock=_epi_extract_lock)
 #: Silence au-delà duquel une extraction « en cours » est tenue pour morte. Un lot donne
 #: signe de vie à chaque réponse ; dix minutes couvrent un lot scindé et repris.
 EPI_EXTRACT_STALE_S = 600.0
@@ -1859,15 +2053,6 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
     par la qualité. Le corps de l'endpoint, synchrone : le job l'héberge."""
     import json as _json
 
-    with engine.connect() as conn:
-        row = conn.execute(text(
-            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
-        ), {"sid": scenario_id}).mappings().first()
-    # Une revue de littérature n'aura JAMAIS de spécification : l'étape qui en écrit
-    # une lui est retirée. Exiger une spécification ici revenait à lui demander de
-    # faire d'abord une chose qu'elle ne peut pas faire, pour obtenir une mise en
-    # commun qui est pourtant un produit de revue à part entière.
-    variables = dict(row["variables_json"]) if (row and row["variables_json"]) else {}
     name = _get_scenario_name(scenario_id)
     targeted = extract_epidemic_observations(scenario_id, disease_hint=name, max_articles=max_articles,
                                              progress=progress)
@@ -1882,20 +2067,20 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         _nb = int(targeted.get("n_batches") or 0)
         _unexamined = int(targeted.get("n_not_examined") or 0)
         if _st == "no_key":
-            _msg = ("Aucune clé de modèle n'est configurée : l'extraction n'a pas eu "
+            _message = ("Aucune clé de modèle n'est configurée : l'extraction n'a pas eu "
                     "lieu. Ce n'est pas un constat sur les articles.")
         elif _st == "llm_unavailable":
-            _msg = (f"L'extraction n'a pas pu être faite : les {_nb} lots ont tous "
+            _message = (f"L'extraction n'a pas pu être faite : les {_nb} lots ont tous "
                     f"échoué et {_unexamined} articles n'ont pas été examinés. "
                     "Ce n'est pas un constat sur les articles.")
         elif _st == "llm_partial":
-            _msg = (f"Extraction partielle : {_failed} lots sur {_nb} ont échoué et "
+            _message = (f"Extraction partielle : {_failed} lots sur {_nb} ont échoué et "
                     f"{_unexamined} articles n'ont pas été examinés. Aucune valeur "
                     "exploitable dans ceux qui l'ont été.")
         elif targeted.get("n_candidates"):
-            _msg = "Aucune valeur exploitable dans les articles qui mentionnent un paramètre."
+            _message = "Aucune valeur exploitable dans les articles qui mentionnent un paramètre."
         else:
-            _msg = "Aucun article du corpus ne rapporte de paramètre épidémiologique."
+            _message = "Aucun article du corpus ne rapporte de paramètre épidémiologique."
         return {"status": ("llm_unavailable" if _st in ("llm_unavailable", "no_key")
                            else "partial" if _st == "llm_partial" else "no_parameters"),
                 "scenario_id": scenario_id,
@@ -1903,45 +2088,71 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
                 "n_articles_examined": targeted.get("n_articles_used", 0),
                 "n_batches": _nb, "n_batches_failed": _failed,
                 "n_not_examined": _unexamined,
-                "message": _msg}
+                "message": _message}
 
-    variables["epidemic_parameters"] = merge_epidemic_observations(
-        variables.get("epidemic_parameters"), targeted)
     # Pool de provenance : les articles du contexte UNION ceux qui ont fourni une mesure.
     thr = _get_scenario_threshold(scenario_id)
-    pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25)[:25]
+    pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25, limit=25)
     seen = {a.get("id") for a in pool}
     for a in (targeted.get("articles") or []):
         if a.get("id") not in seen:
             pool.append(a)
             seen.add(a.get("id"))
     from .scenario_store import CAP_MODEL, scenario_can
-    if scenario_can(scenario_id, CAP_MODEL):
-        variables = _attach_model_spec(variables, pool)
-    else:
-        # Le regroupement pondéré par la qualité vit dans un module PUR : on l'appelle
-        # seul. Une revue obtient ses paramètres mis en commun, avec leurs intervalles
-        # et la provenance de chaque étude, sans qu'on lui fabrique un outcome, des
-        # variables explicatives et un algorithme dont elle n'a que faire.
-        import seir_model as _seir
-        _ids = {a["id"] for a in pool if a.get("id") is not None}
-        _q = {a["id"]: a.get("quality_score") for a in pool if a.get("id") is not None}
-        _pooled = _seir.normalize_extracted_parameters(
-            variables.get("epidemic_parameters"), _ids, _q)
-        variables["epidemic_parameters_pooled"] = {
-            k: v for k, v in _pooled.items() if k != "cited"}
-    meta = dict(variables.get("_meta") or {})
-    meta.update(_epi_meta(targeted))
-    variables["_meta"] = meta
+    can_model = scenario_can(scenario_id, CAP_MODEL)
 
+    # ── Le spec est lu sous verrou APRÈS la passe, pas avant ─────────────────
+    # Il était lu avant la passe (des minutes de lots payants) puis réécrit en entier :
+    # un paramètre adopté ou un spec modifié entre les deux était effacé sans un mot, le
+    # symptôme d'A7-33 avec les rôles inversés. La ligne est relue verrouillée
+    # (`FOR UPDATE`) dans la transaction qui l'écrit, et tout est reconstruit sur ce
+    # blob-là : son spec, sa version et ses paramètres adoptés restent, et la passe n'y
+    # change que ce qui est à elle (les observations, le bloc épidémiologique, la
+    # provenance de ses articles, ses compteurs). Sous le verrou, du calcul pur seulement.
     with engine.begin() as conn:
+        # Un FOR UPDATE sur une ligne absente ne verrouille rien : elle est posée d'abord.
+        conn.execute(text(
+            "INSERT INTO scenario_settings (scenario_id, updated_at) VALUES (:sid, NOW())"
+            " ON CONFLICT (scenario_id) DO NOTHING"), {"sid": scenario_id})
+        row = conn.execute(text(
+            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid FOR UPDATE"
+        ), {"sid": scenario_id}).mappings().first()
+        # Une revue de littérature n'aura JAMAIS de spécification : l'étape qui en écrit
+        # une lui est retirée. Exiger une spécification ici revenait à lui demander de
+        # faire d'abord une chose qu'elle ne peut pas faire, pour obtenir une mise en
+        # commun qui est pourtant un produit de revue à part entière.
+        variables = dict(row["variables_json"]) if (row and row["variables_json"]) else {}
+        variables["epidemic_parameters"] = merge_epidemic_observations(
+            variables.get("epidemic_parameters"), targeted)
+        if can_model and isinstance(variables.get("model_spec"), dict) and variables["model_spec"]:
+            # Le bloc épidémiologique SEUL : les modifications du spec (variables,
+            # algorithme, modèle d'outcome, version) restent (audit A6-05).
+            variables = recompute_epidemic_block(variables, pool)
+        elif can_model:
+            variables = _attach_model_spec(variables, pool)
+        else:
+            # Le regroupement pondéré par la qualité vit dans un module PUR : on l'appelle
+            # seul. Une revue obtient ses paramètres mis en commun, avec leurs intervalles
+            # et la provenance de chaque étude, sans qu'on lui fabrique un outcome, des
+            # variables explicatives et un algorithme dont elle n'a que faire.
+            import seir_model as _seir
+            _ids = {a["id"] for a in pool if a.get("id") is not None}
+            _q = {a["id"]: a.get("quality_score") for a in pool if a.get("id") is not None}
+            _pooled = _seir.normalize_extracted_parameters(
+                variables.get("epidemic_parameters"), _ids, _q)
+            variables["epidemic_parameters_pooled"] = {
+                k: v for k, v in _pooled.items() if k not in ("cited", "normalisation")}
+            variables[EPI_NORMALISATION_KEY] = dict(_pooled.get("normalisation") or {})
+        meta = dict(variables.get("_meta") or {})
+        meta.update(_epi_meta(targeted))
+        meta.update(_epi_normalisation_meta(variables))
+        variables["_meta"] = meta
         conn.execute(text("""
-            INSERT INTO scenario_settings (scenario_id, variables_json, updated_at)
-            VALUES (:sid, CAST(:v AS jsonb), NOW())
-            ON CONFLICT (scenario_id) DO UPDATE
+            UPDATE scenario_settings
             SET variables_json = CAST(:v AS jsonb), variables_i18n = NULL,
                 seir_projection_json = NULL, seir_projection_generated_at = NULL,
                 updated_at = NOW()
+            WHERE scenario_id = :sid
         """), {"v": _json.dumps(variables, default=str), "sid": scenario_id})
 
     _epi = ((variables.get("model_spec") or {}).get("epidemic_parameters")
@@ -1962,8 +2173,12 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         "failed_article_ids": targeted.get("failed_article_ids") or [],
         "disease": _epi.get("disease") or targeted.get("disease"),
         "applicable": bool(_epi.get("applicable")),
+        # With how each was pooled (`method`, `pooling`: random effects, quality-weighted
+        # mean, one study or the narrative estimate), which the panel says beside the value.
         "parameters": {k: {"value": v.get("value"), "ci_low": v.get("ci_low"), "ci_high": v.get("ci_high"),
-                           "n_studies": v.get("n_studies"), "unit": v.get("unit")}
+                           "n_studies": v.get("n_studies"), "unit": v.get("unit"),
+                           "method": v.get("method"), "pi_low": v.get("pi_low"),
+                           "pi_high": v.get("pi_high"), "pooling": v.get("pooling")}
                        for k, v in (_epi.get("params") or {}).items()},
     }
 
@@ -2042,17 +2257,19 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
     if row and row["variables_json"]:
         # Affichage localisé (traduction non destructive mise en cache par langue) :
         # le contenu fonctionnel (machine_name, model_spec) reste celui de variables_json.
-        result = dict(_get_localized_variables(
+        # The bands of an outcome template carry their two labels: shown in the language asked.
+        import outcome_templates
+        result = dict(outcome_templates.localize_bands(_get_localized_variables(
             scenario_id, lang, base_variables=dict(row["variables_json"]),
-            variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")))
+            variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")),
+            lang or asked_lang()))
         result["_validated"] = row["variables_validated"]
         result["_generated_at"] = row["variables_generated_at"].isoformat() if row["variables_generated_at"] else None
         return result
 
     # Vérifier qu'il y a des articles avant de déclencher la génération
     threshold = _get_scenario_threshold(scenario_id)
-    articles = _get_above_threshold_articles(scenario_id, threshold, full_rows=0)   # existence seulement
-    if not articles:
+    if not _has_above_threshold_articles(scenario_id, threshold):                   # existence seulement
         return {"status": "empty", "message": _msg(lang,
                 "Aucun article au-dessus du seuil. Ajoutez des articles ou abaissez le seuil de similarité.",
                 "No article above the threshold. Add articles or lower the similarity threshold.")}
@@ -2067,7 +2284,8 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
     # une boucle de regénération quand la génération échoue de façon persistante).
     _vj = _VARIABLES_GENERATION_JOBS.get(scenario_id, {})
     if _vj.get("status") == "error":
-        return {"status": "error", "message": _vj.get("error", "Échec de la génération des variables.")}
+        return {"status": "error", "message": _vj.get("error") or _msg(
+            lang, "Échec de la génération des variables.", "The variables could not be generated.")}
 
     # ── Un GET ne DÉPENSE pas ───────────────────────────────────────────────
     # Cette lecture appelait `generate_scenario_variables`, pourtant déclaré avec
@@ -2088,11 +2306,14 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
 
 
 @app.post("/scenarios/{scenario_id}/variables/validate")
-def validate_scenario_variables(scenario_id: str, payload: dict[str, Any], _: None = Depends(require_api_key)) -> dict[str, Any]:
+def validate_scenario_variables(scenario_id: str, payload: dict[str, Any], request: Request = None,
+                                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Valide (ou modifie) les variables & modèle générés par LLM.
-    payload peut contenir les variables modifiées.
+    payload peut contenir les variables modifiées. La validation garde qui l'a faite
+    (`spec_decided_by`, WP-39).
     """
+    from .core import actor_of
     import json as _json
     from datetime import datetime, timezone
 
@@ -2111,15 +2332,17 @@ def validate_scenario_variables(scenario_id: str, payload: dict[str, Any], _: No
                     variables_i18n = NULL,
                     seir_projection_json = NULL,
                     seir_projection_generated_at = NULL,
-                    updated_at = NOW()
+                    updated_at = NOW(),
+                    spec_decided_by = :by, spec_decision = 'validated', spec_decided_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"sid": scenario_id, "vars": _json.dumps(variables_json)})
+            """), {"sid": scenario_id, "vars": _json.dumps(variables_json), "by": actor_of(request)})
         else:
             conn.execute(text("""
                 UPDATE scenario_settings
-                SET variables_validated = TRUE, updated_at = NOW()
+                SET variables_validated = TRUE, updated_at = NOW(),
+                    spec_decided_by = :by, spec_decision = 'validated', spec_decided_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"sid": scenario_id})
+            """), {"sid": scenario_id, "by": actor_of(request)})
 
     return {"status": "validated", "scenario_id": scenario_id, "validated_at": datetime.now(timezone.utc).isoformat()}
 

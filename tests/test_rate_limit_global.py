@@ -13,16 +13,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import core  # noqa: E402
-
-KEY = {"X-API-Key": "test-write-key"}
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
+from api import core
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 @pytest.fixture()
 def small_global_ceiling(monkeypatch):
@@ -39,7 +31,7 @@ def small_global_ceiling(monkeypatch):
 
 def _ask(c, ip: str, headers: dict | None = None):
     """An expensive route, refused by validation (422) before any work: cheap to count."""
-    return c.post("/ask", json={}, headers={"X-Forwarded-For": ip, **(headers or {})})
+    return c.post("/ask/stream/filtered", json={}, headers={"X-Forwarded-For": ip, **(headers or {})})
 
 
 def test_the_global_ceiling_holds_across_client_addresses(small_global_ceiling):

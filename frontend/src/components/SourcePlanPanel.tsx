@@ -45,7 +45,7 @@ export function SourcePlanPanel({ plan, className }: {
         </p>
       )}
       {plan.keywords.length > 0 && (
-        <p className="text-[11px] text-white/40">
+        <p className="text-[11px] text-muted">
           {T("Keywords").replace("{sources}", plan.keywords.join(", "))}
         </p>
       )}

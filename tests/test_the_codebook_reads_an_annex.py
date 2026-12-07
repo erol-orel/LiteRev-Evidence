@@ -30,10 +30,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api.codebook import codebook_template, merge_nodes, validate_nodes  # noqa: E402
-from api.codebook_reader import (  # noqa: E402
+import llm_usage
+from api.codebook import codebook_template, merge_nodes, validate_nodes
+from api.codebook_reader import (
     ANNEX_MAX_CHARS,
     _EXISTING_MAX_CHARS,
     _READ_SYSTEM,
@@ -44,6 +43,7 @@ from api.codebook_reader import (  # noqa: E402
     existing_vocabulary,
     read_annex,
 )
+from conftest import app_client as _client, WRITE_HEADERS as HDR
 
 
 # ── Pure: turning a file into text ──────────────────────────────────────────
@@ -82,7 +82,7 @@ def test_a_word_annex_arrives_as_lines_not_as_one_run_on_string():
     assert all(ln.strip() for ln in lines), "blank lines are dropped, not kept as noise"
 
 
-def test_a_doc_renamed_to_docx_says_what_to_do_instead_of_failing_as_a_server_error():
+def test_a_doc_renamed_to_docx_says_what_to_do_instead_of_failing_as_a_server_error(as_a_script):
     """The commonest upload mistake. It must read as a sentence a reviewer can act on,
     which is a 422, not a 502 holding 'File is not a zip file'."""
     with pytest.raises(ValueError, match="not a .docx"):
@@ -117,7 +117,7 @@ def test_a_spreadsheet_keeps_its_sheet_names_because_they_are_half_the_codebook(
     assert "\n\n" not in text, "an empty row is not sent as an empty line"
 
 
-def test_every_format_a_partner_sends_has_a_door_and_the_others_say_which_ones_do():
+def test_every_format_a_partner_sends_has_a_door_and_the_others_say_which_ones_do(as_a_script):
     assert annex_text("codebook.csv", b"sheet,level1\nenv,setting\n")[1] == "csv"
     assert annex_text("notes.TXT", "occupation: poultry worker".encode())[1] == "txt"
     assert annex_text("a.docx", _docx(["occupation"]))[1] == "docx"
@@ -154,7 +154,7 @@ def test_a_row_that_had_to_be_dropped_is_counted_and_named():
     assert len(warnings) == 1 and "row 1" in warnings[0] and "dropped" in warnings[0]
 
 
-def test_an_answer_with_no_node_is_a_refusal_not_an_empty_codebook():
+def test_an_answer_with_no_node_is_a_refusal_not_an_empty_codebook(as_a_script):
     for payload in ({}, {"nodes": []}, {"nodes": "occupation"}, None):
         with pytest.raises(ValueError, match="no node"):
             _rows_to_nodes(payload)
@@ -287,7 +287,7 @@ def test_a_document_too_long_is_cut_and_the_cut_is_said_in_both_directions(fake_
     assert len(payload["codebook_document"]) == ANNEX_MAX_CHARS
 
 
-def test_a_model_that_invents_a_sheet_is_refused_at_the_same_gate_as_a_csv(monkeypatch):
+def test_a_model_that_invents_a_sheet_is_refused_at_the_same_gate_as_a_csv(monkeypatch, as_a_script):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setattr(llm_usage, "MeteredOpenAI", _FakeLLM(lambda kw: json.dumps(
         {"nodes": [{"sheet": "socioeconomic", "level1": "income"}]})))
@@ -295,7 +295,7 @@ def test_a_model_that_invents_a_sheet_is_refused_at_the_same_gate_as_a_csv(monke
         read_annex("annex.csv", b"income\tlow\n")
 
 
-def test_without_a_model_key_the_strict_import_is_named_instead_of_a_blank_failure(monkeypatch):
+def test_without_a_model_key_the_strict_import_is_named_instead_of_a_blank_failure(monkeypatch, as_a_script):
     from fastapi import HTTPException
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -304,7 +304,7 @@ def test_without_a_model_key_the_strict_import_is_named_instead_of_a_blank_failu
     assert e.value.status_code == 503 and "strict CSV" in e.value.detail
 
 
-def test_a_file_with_nothing_in_it_is_refused_before_a_single_token_is_spent(monkeypatch):
+def test_a_file_with_nothing_in_it_is_refused_before_a_single_token_is_spent(monkeypatch, as_a_script):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     fake = _FakeLLM(lambda kw: json.dumps(_ANSWER))
     monkeypatch.setattr(llm_usage, "MeteredOpenAI", fake)
@@ -360,31 +360,12 @@ def test_a_merge_that_would_pass_the_synonym_ceiling_is_refused_with_the_node_na
 
 
 # ── Over the database: the endpoint stores nothing ──────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 SID = "usr-annex-test"
-HDR = {"X-API-Key": "test-write-key"}
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
-def scenario(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def scenario(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "

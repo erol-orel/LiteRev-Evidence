@@ -7,8 +7,9 @@ the expensive rate limit:
 
 - the two streaming routes took a bare dict: the question went whole into the chat prompt
   and `top_k` was clamped by hand (A11-15, A7-01); they called the embedding before
-  checking the scenario (A7-06); `/ask` answered 500 to a non-numeric year (A11-25);
-- the four assistant routes echoed the provider's error text (A11-24, A7-04);
+  checking the scenario (A7-06); `/ask` answered 500 to a non-numeric year (A11-25), and
+  is gone with `/ask/stream` since WP-31 (no screen called them);
+- the assistant routes echoed the provider's error text (A11-24, A7-04);
 - `/sources/health` fired seven outbound requests under the server's keys for anyone, with
   an unbounded timeout (A2-07, A11-08);
 - the exports sat on the general limit while the concept-graph read, now a cache read,
@@ -21,19 +22,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-import llm_usage  # noqa: E402
-from api import assistant  # noqa: E402
-from api.core import EXPENSIVE_PATHS, _EXPENSIVE_PATTERNS  # noqa: E402
+import main
+import llm_usage
+from api import assistant
+from api.core import EXPENSIVE_PATHS, _EXPENSIVE_PATTERNS
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-paid-route-test"
-KEY = {"X-API-Key": "test-write-key"}
 LONG_QUESTION = "avian influenza " * 200          # 3,200 characters
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 class _NeverBuilt:
@@ -51,15 +47,7 @@ def no_model(monkeypatch):
 
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters) "
                     "VALUES (%s, 'Paid route', 'avian influenza', 'boolean', '{}')", (SID,))
@@ -72,7 +60,7 @@ def scenario(db_conn):
 
 # ── The streaming routes state their contract, and refuse before spending ────
 
-@pytest.mark.parametrize("path", ["/ask/stream", "/ask/stream/filtered"])
+@pytest.mark.parametrize("path", ["/ask/stream/filtered"])
 def test_an_over_long_question_is_refused_before_any_model_call(no_model, path):
     c = _client()
     assert c.post(path, json={"question": LONG_QUESTION}).status_code == 422
@@ -82,25 +70,19 @@ def test_an_over_long_question_is_refused_before_any_model_call(no_model, path):
         assert c.post(path, json={"question": "avian influenza in cats", "top_k": bad}).status_code == 422, bad
 
 
-@pytest.mark.parametrize("path", ["/ask/stream", "/ask/stream/filtered"])
+@pytest.mark.parametrize("path", ["/ask/stream/filtered", "/user-scenarios/usr-nobody-here/rag"])
 def test_an_unknown_scenario_is_a_404_before_the_embedding(no_model, path):
     r = _client().post(path, json={"question": "avian influenza in cats", "scenario_id": "usr-nobody-here"})
     assert r.status_code == 404, (r.status_code, r.text[:200])
 
 
-def test_a_non_numeric_year_in_the_filters_is_a_422_not_a_500(no_model):
-    r = _client().post("/ask", json={"question": "avian influenza in cats", "filters": {"year_min": "abc"}})
-    assert r.status_code == 422, (r.status_code, r.text[:200])
-    assert "year_min" in r.json()["detail"]
-
-
-def test_the_four_assistant_routes_share_one_body_contract():
-    """`AskIn` bounds the question; the streaming routes take a model derived from it,
+def test_the_assistant_routes_share_one_body_contract():
+    """`AskIn` bounds the question; the streaming route takes a model derived from it,
     not a bare dict with its own hand-written clamps."""
     import typing
-    for fn in (assistant.ask_stream, assistant.ask_stream_filtered):
-        # `from __future__ import annotations`: the hint is a string until resolved.
-        assert typing.get_type_hints(fn)["payload"] is assistant.StreamAskIn, fn.__name__
+    # `from __future__ import annotations`: the hint is a string until resolved.
+    assert typing.get_type_hints(assistant.ask_stream_filtered)["payload"] is assistant.StreamAskIn
+    assert typing.get_type_hints(assistant.user_scenario_rag_assistant)["payload"] is assistant.AskIn
     assert issubclass(assistant.StreamAskIn, assistant.AskIn)
 
 
@@ -122,8 +104,7 @@ def test_the_error_payload_is_a_fixed_code_without_the_provider_text():
 
 
 def test_no_assistant_route_puts_the_exception_text_in_its_answer():
-    for fn in (assistant.ask_assistant, assistant.ask_stream, assistant.ask_stream_filtered,
-               assistant.user_scenario_rag_assistant):
+    for fn in (assistant.ask_stream_filtered, assistant.user_scenario_rag_assistant):
         src = inspect.getsource(fn)
         assert "{str(e)}" not in src, fn.__name__
         assert "'error': str(e)" not in src and '"error": str(e)' not in src, fn.__name__
@@ -131,8 +112,8 @@ def test_no_assistant_route_puts_the_exception_text_in_its_answer():
 
 
 def test_a_streamed_model_failure_is_the_fixed_code(scenario, monkeypatch):
-    """End to end on `/ask/stream`: the embedding answers, the chat call fails with a
-    message carrying a marker, and the client reads the code, not the marker."""
+    """End to end on `/ask/stream/filtered`: the embedding answers, the chat call fails with
+    a message carrying a marker, and the client reads the code, not the marker."""
     marker = "org-SECRET-7"
 
     class _Embeddings:
@@ -172,9 +153,10 @@ def test_a_streamed_model_failure_is_the_fixed_code(scenario, monkeypatch):
 
         def all(self):
             return [{"content": "an excerpt", "title": "A paper", "year": 2024, "doi": None,
-                     "authors": None, "doc_id": 1, "similarity": 0.9, "distance": 0.1}]
+                     "authors": None, "doc_id": 1, "screening_status": None,
+                     "similarity": 0.9, "distance": 0.1}]
     monkeypatch.setattr(assistant, "engine", type("E", (), {"connect": lambda self: _Conn()})())
-    body = _client().post("/ask/stream", json={"question": "avian influenza in cats"}).text
+    body = _client().post("/ask/stream/filtered", json={"question": "avian influenza in cats"}).text
     assert "event: error" in body
     assert '"error": "model_unavailable"' in body.replace("\\", "")
     assert marker not in body
@@ -214,8 +196,7 @@ def _is_expensive(path: str) -> bool:
 
 
 def test_the_exports_are_expensive_and_the_concept_graph_read_is_not():
-    for path in ("/user-scenarios/usr-1/articles/export", "/gesica/scenarios/usr-1/articles/export",
-                 "/user-scenarios/usr-1/subset/export"):
+    for path in ("/user-scenarios/usr-1/articles/export", "/user-scenarios/usr-1/subset/export"):
         assert _is_expensive(path), path
     assert not _is_expensive("/user-scenarios/usr-1/concept-graph"), "a cache read on the paid limit"
     assert "/user-scenarios/{scenario_id}/concept-graph" not in EXPENSIVE_PATHS
@@ -254,7 +235,8 @@ def test_every_open_post_that_calls_the_model_is_on_the_expensive_limit():
         seen += 1
         if not _is_expensive(r.path):
             off_the_list.append(f"POST {r.path}")
-    assert seen >= 5, "the walk found fewer paid open POST routes than the audit did"
+    # The audit counted six; `/ask` and `/ask/stream` are gone since WP-31.
+    assert seen >= 4, "the walk found fewer paid open POST routes than the audit did"
     assert not off_the_list, off_the_list
 
 

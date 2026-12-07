@@ -1,6 +1,9 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 import type { SearchResult } from "../types/search";
 import { currentLang, tStandalone } from "../i18n/LanguageProvider";
 import { pollJob } from "./poll";
+import { scenarioQueryText } from "./searchText";
+import { noteApiWrite } from "./scenarioResource";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
@@ -90,17 +93,111 @@ function _backoffMs(resp: Response, attempt: number): number {
 export async function safeFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
-  opts: { retries?: number; retryOn5xx?: boolean } = {},
+  opts: { retries?: number; retryOn5xx?: boolean; timeoutMs?: number } = {},
 ): Promise<Response> {
   const retries = opts.retries ?? 2;
   const allow5xx = opts.retryOn5xx ?? _isGet(init);
+  const keyed = _withAccessKey(input, init);
+  // A read that hangs (an API that never answers, a connection the network dropped without
+  // saying) left its spinner turning for ever. It now gives up after READ_TIMEOUT_MS and says
+  // so. A caller with its own signal (the assistant's stream, a cancellable read) keeps it;
+  // a write never times out here: cut on the client, it would still run on the server, and
+  // the screen would only lose its outcome. A file download passes `timeoutMs: 0`.
+  const timeoutMs = opts.timeoutMs ?? (_isGet(init) && !init?.signal ? READ_TIMEOUT_MS : 0);
   for (let attempt = 0; ; attempt++) {
-    const resp = await globalThis.fetch(input, init);
+    let resp: Response;
+    try {
+      resp = await globalThis.fetch(input, _withTimeout(keyed, timeoutMs));
+    } catch (e) {
+      if (_isTimeout(e)) throw new ApiError(tStandalone("errors.timeout"), 0);
+      throw e;
+    }
     const retryable =
       resp.status === 429 || (allow5xx && _RETRYABLE_5XX.has(resp.status));
-    if (!retryable || attempt >= retries) return resp;
+    if (!retryable || attempt >= retries) {
+      if (resp.status === 401 && _isOwnApi(input) && !_urlOf(input).includes("/admin/")) {
+        // Every API route needs a key since 31 October 2026 (api/core.py, `access_refusal`):
+        // a 401 means the key is missing, wrong or revoked, and the app asks for one.
+        globalThis.dispatchEvent?.(new CustomEvent(ACCESS_KEY_REFUSED_EVENT));
+      }
+      // A write the API accepted: the scenario page forgets what it kept for the scenario
+      // it names, so that no copy from before the write is shown again (WP-26).
+      if (resp.ok && !_isGet(init) && _isOwnApi(input)) noteApiWrite(_urlOf(input));
+      return resp;
+    }
     await _sleep(_backoffMs(resp, attempt));
   }
+}
+
+/** Raised on a 401 from the API: `App` shows the access key screen. */
+export const ACCESS_KEY_REFUSED_EVENT = "literev:access-key-refused";
+
+/** How long a read waits for the API before the screen says it did not answer. Two minutes:
+ * the heavy reads of a 41,000-article scenario (the corpus overview, PRISMA, the clustering)
+ * have taken tens of seconds and still answered, and the point is to tell a hung read from a
+ * slow one, not to cut the slow ones. A timed-out read is not retried. */
+export const READ_TIMEOUT_MS = 120_000;
+
+/** The request with a timeout of its own, one per attempt: a retry gets its full time. */
+function _withTimeout(init: RequestInit | undefined, ms: number): RequestInit | undefined {
+  if (ms <= 0 || init?.signal || typeof AbortSignal?.timeout !== "function") return init;
+  return { ...(init ?? {}), signal: AbortSignal.timeout(ms) };
+}
+
+function _isTimeout(e: unknown): boolean {
+  return (e as { name?: string } | null)?.name === "TimeoutError";
+}
+
+function _urlOf(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return (input as Request).url ?? "";
+}
+
+/** A call to this application's API (never a third-party URL, which must not see the key). */
+function _isOwnApi(input: RequestInfo | URL): boolean {
+  const url = _urlOf(input);
+  if (url.startsWith(API_BASE_URL)) return true;
+  try {
+    const parsed = new URL(url, globalThis.location?.href);
+    return parsed.origin === globalThis.location?.origin && parsed.pathname.startsWith(API_BASE_URL);
+  } catch {
+    return false;
+  }
+}
+
+/** The header that tells the API the interface's language (api/messages.py): its refusals
+ *  and status messages come back in it. */
+const LANG_HEADER = "X-LiteRev-Lang";
+
+/** Two headers on every call to the API. The stored key: reads need it too since 31 October
+ *  2026, and each user has its own (one key per user, scenarios not shared). The interface's
+ *  language: the API wrote its refusals in French whatever the toggle said. A call that
+ *  already sets a header keeps its own. */
+function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+  if (!_isOwnApi(input)) return init;
+  const added: Record<string, string> = { [LANG_HEADER]: currentLang() };
+  const key = getApiKey();
+  if (key) added["X-API-Key"] = key;
+  const given = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+  // The headers keep the shape the caller gave them (a plain object stays one).
+  if (given instanceof Headers) {
+    const headers = new Headers(given);
+    for (const [name, value] of Object.entries(added)) if (!headers.has(name)) headers.set(name, value);
+    return { ...(init ?? {}), headers };
+  }
+  const entries: Record<string, string> = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
+  const present = new Set(Object.keys(entries).map((k) => k.toLowerCase()));
+  const missing = Object.fromEntries(Object.entries(added).filter(([name]) => !present.has(name.toLowerCase())));
+  return { ...(init ?? {}), headers: { ...entries, ...missing } };
+}
+
+/** A GET export, downloaded with the key: a plain link cannot send it, and the export routes
+ *  need it like every other. The file keeps the name the server gives it. */
+export async function downloadUrl(url: string, fallback = "export"): Promise<void> {
+  const r = await safeFetch(url, undefined, { timeoutMs: 0 });   // a file takes the time it takes
+  if (!r.ok) throw await fail(r);
+  await downloadResponse(r, fallback);
 }
 
 /** Traduit un statut HTTP en message utilisateur (langue courante). */
@@ -119,7 +216,7 @@ export function httpMessage(status: number): string {
 
 /** A failed model call reaches the assistant's stream as a fixed code, never as the
  *  provider's text (it carried request ids and the budget line): the sentence is ours. */
-export function assistantErrorMessage(code: string): string {
+function assistantErrorMessage(code: string): string {
   switch (code) {
     case "embedding_unavailable": return tStandalone("errors.assistantEmbedding");
     case "budget_exhausted": return tStandalone("errors.assistantBudget");
@@ -130,13 +227,80 @@ export function assistantErrorMessage(code: string): string {
   }
 }
 
-/** Why a call failed, in one readable sentence. The API answers JSON with a `detail`; a
- *  proxy that refuses the request answers its own HTML page, which carries nothing worth
- *  showing, so the status speaks instead. */
-export async function apiError(response: Response): Promise<string> {
-  let detail = "";
-  try { detail = (await response.clone().json()).detail ?? ""; } catch { /* not JSON */ }
-  return detail || httpMessage(response.status);
+/** A call the API refused, with its status: the message is the API's own reason, or our
+ *  sentence for the status. */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** A refusal the API names by a code (`api/core.py`, `coded`): our sentence for it from
+ *  `errors.api.<code>`, its `{placeholders}` filled from `params`, or "" for a code this
+ *  interface does not know yet (the API's own `message` then speaks). The predictive routes
+ *  answered French sentences to the English interface (audit A6-26). */
+export function codedReason(detail: unknown): string {
+  const d = detail as { code?: unknown; params?: unknown } | null;
+  if (!d || typeof d !== "object" || typeof d.code !== "string") return "";
+  const key = `errors.api.${d.code}`;
+  let text = tStandalone(key);
+  if (text === key) return "";
+  const params = (d.params && typeof d.params === "object" ? d.params : {}) as Record<string, unknown>;
+  for (const [name, value] of Object.entries(params)) {
+    text = text.split(`{${name}}`).join(String(value));
+  }
+  return text;
+}
+
+/** The API's own reason, or "" when it gave none worth showing. FastAPI answers JSON with a
+ *  `detail`: a sentence, a validation list (its first message says enough), or an object
+ *  with a `code` (translated here) or a `message`. A proxy that refuses the request answers
+ *  its own HTML page, and a body that is not JSON carries nothing worth showing: the status
+ *  speaks instead. */
+async function _apiReason(response: Response): Promise<string> {
+  let body: unknown;
+  try {
+    // The body stays readable for a caller that wants it after the reason.
+    const source = typeof response.clone === "function" ? response.clone() : response;
+    body = await source.json();
+  } catch {
+    return "";
+  }
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string") return detail.trim();
+  if (Array.isArray(detail)) {
+    const first = detail[0] as { msg?: unknown } | undefined;
+    return typeof first?.msg === "string" ? first.msg : "";
+  }
+  const ours = codedReason(detail);
+  if (ours) return ours;
+  const message = (detail as { message?: unknown } | null)?.message;
+  return typeof message === "string" ? message : "";
+}
+
+/** Why a call failed, in one readable sentence: the API's own reason, or the status in
+ *  words. Never a raw body. */
+async function apiError(response: Response): Promise<string> {
+  return (await _apiReason(response)) || httpMessage(response.status);
+}
+
+/** The error every failed call of this file throws, as `throw await fail(r)`: the screen
+ *  reads the API's own reason or a sentence for the status, never a raw body (a proxy's
+ *  HTML page, a stack trace, a status in English). One helper, so no call can forget it. */
+export async function fail(response: Response): Promise<ApiError> {
+  return new ApiError(await apiError(response), response.status);
+}
+
+/** What an error caught on the screen says: its message, or a sentence of ours when it has
+ *  none worth showing (`fallback`, the screen's own, else "unknown error"). The one way a
+ *  screen reads a caught error: `catch (e)` keeps `e` as `unknown`, never `any`. */
+export function errorText(e: unknown, fallback?: string): string {
+  if (e instanceof Error && e.message) return e.message;
+  if (typeof e === "string" && e) return e;
+  return fallback || tStandalone("common.unknownError");
 }
 
 export interface FilterOption {
@@ -144,24 +308,18 @@ export interface FilterOption {
   label: string;
 }
 
+/** What the search page reads to frame its year slider: the years of the library, as
+ *  the oldest and the newest one (`/corpus/year-bounds`). The six other lists of the old
+ *  `/filters-options` (sources, types, diseases, scenarios, places, categories) were
+ *  computed by seven scans of the library on every page open, and no screen read them. */
 export interface FilterOptions {
-  source?: FilterOption[];
-  sourceType?: FilterOption[];
-  diseaseOrCondition?: FilterOption[];
-  scenarioType?: FilterOption[];
-  geographicScope?: FilterOption[];
-  evidenceCategory?: FilterOption[];
   year?: FilterOption[];
 }
 
-export interface ApiFilterOptions {
-  source?: FilterOption[];
-  source_type?: FilterOption[];
-  disease_or_condition?: FilterOption[];
-  scenario_type?: FilterOption[];
-  geographic_scope?: FilterOption[];
-  evidence_category?: FilterOption[];
-  year?: FilterOption[];
+/** `GET /corpus/year-bounds`: null on an empty library. */
+export interface ApiYearBounds {
+  year_min: number | null;
+  year_max: number | null;
 }
 
 export interface DocumentChunk {
@@ -247,16 +405,10 @@ export interface ApiDocumentDetailResponse {
 
 // --- MAPPER FUNCTIONS ---
 
-function mapFilterOptionsFromApi(apiOpts: ApiFilterOptions): FilterOptions {
-  return {
-    source: apiOpts.source,
-    sourceType: apiOpts.source_type,
-    diseaseOrCondition: apiOpts.disease_or_condition,
-    scenarioType: apiOpts.scenario_type,
-    geographicScope: apiOpts.geographic_scope,
-    evidenceCategory: apiOpts.evidence_category,
-    year: apiOpts.year,
-  };
+function mapYearBoundsFromApi(bounds: ApiYearBounds): FilterOptions {
+  const years = [bounds.year_min, bounds.year_max]
+    .filter((y): y is number => typeof y === "number" && Number.isFinite(y));
+  return { year: Array.from(new Set(years)).map((y) => ({ value: y, label: String(y) })) };
 }
 
 function mapDocumentDetailFromApi(apiDoc: ApiDocumentDetail): DocumentDetail {
@@ -300,18 +452,11 @@ function mapDocumentChunkFromApi(apiChunk: ApiDocumentChunk): DocumentChunk {
 
 // --- API FUNCTIONS ---
 
-export async function getFilterOptions(): Promise<FilterOptions> {
-  const response = await safeFetch(`${API_BASE_URL}/filters-options`);
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(
-      text || `Filter options failed with status ${response.status}`,
-    );
-  }
-
-  const apiData: ApiFilterOptions = await response.json();
-  return mapFilterOptionsFromApi(apiData);
+export async function getYearBounds(): Promise<FilterOptions> {
+  const response = await safeFetch(`${API_BASE_URL}/corpus/year-bounds`);
+  if (!response.ok) throw await fail(response);
+  const apiData: ApiYearBounds = await response.json();
+  return mapYearBoundsFromApi(apiData);
 }
 
 export async function fetchDocumentDetail(
@@ -320,10 +465,7 @@ export async function fetchDocumentDetail(
   const response = await safeFetch(`${API_BASE_URL}/documents/${documentId}`);
 
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(
-      text || `Document detail failed with status ${response.status}`,
-    );
+    throw await fail(response);
   }
 
   const apiData: ApiDocumentDetailResponse = await response.json();
@@ -333,63 +475,7 @@ export async function fetchDocumentDetail(
   };
 }
 
-// --- SIGNALS / STATS TYPES ---
-
-export interface GesicaSignals {
-  demandSignals: string[];
-  resourceTypes: string[];
-  interventionTypes: string[];
-  operationalSettings: string[];
-  scenarioTags: string[];
-  forecastHorizon: string | null;
-  crossBorder: boolean;
-  crossBorderSignals: string[];
-  crisisSignals: string[];
-  evidenceStrength: "weak" | "moderate" | "strong";
-  uncertaintyHandling: string[];
-  reportedMetrics: string[];
-  isEmsOrCrisisRelevant: boolean;
-}
-
-export interface EvidenceSummaryResponse {
-  document: DocumentDetail;
-  summary: {
-    projectContext: string | null;
-    scenarioType: string | null;
-    evidenceCategory: string | null;
-    geographicScope: string | null;
-    diseaseOrCondition: string | null;
-  };
-  gesicaSignals: GesicaSignals;
-  chunkCount: number;
-}
-
-export interface ApiEvidenceSummaryResponse {
-  document: ApiDocumentDetail;
-  summary: {
-    project_context: string | null;
-    scenario_type: string | null;
-    evidence_category: string | null;
-    geographic_scope: string | null;
-    disease_or_condition: string | null;
-  };
-  gesica_signals: {
-    demand_signals: string[];
-    resource_types: string[];
-    intervention_types: string[];
-    operational_settings: string[];
-    scenario_tags: string[];
-    forecast_horizon: string | null;
-    cross_border: boolean;
-    cross_border_signals: string[];
-    crisis_signals: string[];
-    evidence_strength: "weak" | "moderate" | "strong";
-    uncertainty_handling: string[];
-    reported_metrics: string[];
-    is_ems_or_crisis_relevant: boolean;
-  };
-  chunk_count: number;
-}
+// --- STATS TYPES ---
 
 export interface CorpusStats {
   totalDocuments: number;
@@ -399,47 +485,21 @@ export interface CorpusStats {
   byYear: Record<string, number>;
 }
 
-export interface GesicaStats {
-  totalDocuments: number;
-  evidenceStrengthDistribution: Record<string, number>;
-  uncertaintyMethods: Record<string, number>;
-  forecastHorizons: Record<string, number>;
-}
-
-export interface GesicaScenario {
+/** The fields of a scenario's card on the dashboard that every card has (`UserScenario` adds
+ *  the rest). It was `GesicaScenario`, the card of a built-in scenario of the GESICA
+ *  catalogue, whose fields the user scenario's card copied; the built-in scenarios were
+ *  removed on 7 November 2026, and with them the catalogue's own fields (the short label, the
+ *  living-evidence note, the cached actions, the article list, the hidden flag, the kappa). */
+export interface ScenarioCard {
   id: string;
   title: string;
-  labelShort?: string | null;
   description: string;
-  query?: string;   // requête d'origine (user scenarios) - pour un libellé localisé
+  query?: string;   // requête d'origine - pour un libellé localisé
   cluster: string;
   articleCount: number;
-  livingEvidenceNote: string;
-  recommendedActions: string[];
   model?: { has_model: boolean; family?: string; metric?: string; metric_value?: number | null };
-  hidden?: boolean;
   included_count?: number;
   excluded_count?: number;
-  kappa_score?: number | null;
-  relevantArticles: Array<{
-    id: number;
-    title: string;
-    abstract: string | null;
-    year: number | null;
-    source: string;
-    url: string | null;
-    authors: string | null;
-    doi: string | null;
-    journal: string | null;
-    keywords: string | null;
-    language: string | null;
-    study_design: string | null;
-    sample_size: number | null;
-    country: string | null;
-    citation_count: number | null;
-    open_access: boolean | null;
-    has_fulltext?: boolean;
-  }>;
 }
 
 // ─── Fulltext Stats ───────────────────────────────────────────────────────────
@@ -478,19 +538,14 @@ export interface FulltextStats {
     abstract_only: number;
     fulltext_pct: number;
   }>;
-  sample_fulltext_docs: Array<{
-    id: number;
-    title: string;
-    source: string;
-    year: number | null;
-    url: string | null;
-    authors: string | null;
-    doi: string | null;
-  }>;
+  // No per-document list any more: the sample of up to 100,000 documents (29 MB, read by
+  // no screen) left the payload (WP-16). When the server computed it: it keeps it ten
+  // minutes.
+  computed_at?: string;
 }
 export async function fetchFulltextStats(): Promise<FulltextStats> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/fulltext-stats`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -520,7 +575,7 @@ export async function corpusMaintenance(dryRun: boolean): Promise<CorpusMaintena
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ dry_run: dryRun }),
   });
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -529,6 +584,9 @@ export interface EmbedPendingResult {
   embedded: number;
   remaining: number | null;
   cooldown?: boolean;
+  // Quelle pause : un quota, une clé refusée, un modèle d'embedding refusé (404)...
+  reason?: string;
+  // La cause d'un arrêt en cours de route (rien n'est compté aux chunks).
   error?: string;
 }
 export async function embedPending(limit = 200): Promise<EmbedPendingResult> {
@@ -536,69 +594,13 @@ export async function embedPending(limit = 200): Promise<EmbedPendingResult> {
     method: "POST",
     headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
-}
-
-export interface AskRequest {
-  question: string;
-  projectContext?: string;
-  filters?: Record<string, any>;
-}
-
-export interface AskResponse {
-  answer: string;
-  sources: {
-    documentId: number;
-    title: string;
-    year: number | null;
-    url: string | null;
-    source: string;
-    projectContext: string;
-    evidenceStrength: string;
-  }[];
-}
-
-export async function fetchEvidenceSummary(
-  documentId: number,
-): Promise<EvidenceSummaryResponse> {
-  const response = await safeFetch(`${API_BASE_URL}/evidence-summary/${documentId}`);
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Evidence summary failed with status ${response.status}`);
-  }
-  const apiData: ApiEvidenceSummaryResponse = await response.json();
-  return {
-    document: mapDocumentDetailFromApi(apiData.document),
-    summary: {
-      projectContext: apiData.summary.project_context,
-      scenarioType: apiData.summary.scenario_type,
-      evidenceCategory: apiData.summary.evidence_category,
-      geographicScope: apiData.summary.geographic_scope,
-      diseaseOrCondition: apiData.summary.disease_or_condition,
-    },
-    gesicaSignals: {
-      demandSignals: apiData.gesica_signals.demand_signals,
-      resourceTypes: apiData.gesica_signals.resource_types,
-      interventionTypes: apiData.gesica_signals.intervention_types,
-      operationalSettings: apiData.gesica_signals.operational_settings,
-      scenarioTags: apiData.gesica_signals.scenario_tags,
-      forecastHorizon: apiData.gesica_signals.forecast_horizon,
-      crossBorder: apiData.gesica_signals.cross_border,
-      crossBorderSignals: apiData.gesica_signals.cross_border_signals,
-      crisisSignals: apiData.gesica_signals.crisis_signals,
-      evidenceStrength: apiData.gesica_signals.evidence_strength,
-      uncertaintyHandling: apiData.gesica_signals.uncertainty_handling,
-      reportedMetrics: apiData.gesica_signals.reported_metrics,
-      isEmsOrCrisisRelevant: apiData.gesica_signals.is_ems_or_crisis_relevant,
-    },
-    chunkCount: apiData.chunk_count,
-  };
 }
 
 export async function fetchCorpusStats(): Promise<CorpusStats> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/stats`);
-  if (!response.ok) throw new Error(`Corpus stats failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   const data = await response.json();
   return {
     totalDocuments: data.total_documents,
@@ -621,115 +623,14 @@ export interface CorpusStatsByYear {
   heatmapScenarioSource: Record<string, HeatmapScenarioEntry>;
 }
 
-export async function fetchCorpusStatsByYear(): Promise<CorpusStatsByYear> {
-  const response = await safeFetch(`${API_BASE_URL}/corpus/stats/by-year`);
-  if (!response.ok) throw new Error(`Corpus stats by-year failed with status ${response.status}`);
-  const data = await response.json();
-  return {
-    byYear: data.by_year,
-    scenarioByYear: data.scenario_by_year,
-    heatmapScenarioSource: data.heatmap_scenario_source,
-  };
-}
-
-export async function fetchGesicaStats(): Promise<GesicaStats> {
-  const response = await safeFetch(`${API_BASE_URL}/gesica/stats`);
-  if (!response.ok) throw new Error(`LiteRev stats failed with status ${response.status}`);
-  const data = await response.json();
-  return {
-    totalDocuments: data.total_documents,
-    evidenceStrengthDistribution: data.evidence_strength_distribution,
-    uncertaintyMethods: data.uncertainty_methods,
-    forecastHorizons: data.forecast_horizons,
-  };
-}
-
-export async function fetchGesicaScenarios(): Promise<GesicaScenario[]> {
-  // The built-in catalogue is stored in French; the server renders it in the UI language.
-  const response = await safeFetch(`${API_BASE_URL}/gesica/scenarios?lang=${currentLang()}`);
-  if (!response.ok) throw new Error(`LiteRev scenarios failed with status ${response.status}`);
-  const data: Array<{
-    id: string;
-    title: string;
-    label_short?: string | null;
-    description: string;
-    cluster: string;
-    article_count: number;
-    living_evidence_note: string;
-    recommended_actions: string[];
-    relevant_articles: Array<{
-      id: number;
-      title: string;
-      abstract: string | null;
-      year: number | null;
-      source: string;
-      url: string | null;
-      authors: string | null;
-      doi: string | null;
-      journal: string | null;
-      keywords: string | null;
-      language: string | null;
-      study_design: string | null;
-      sample_size: number | null;
-      country: string | null;
-      citation_count: number | null;
-      open_access: boolean | null;
-      has_fulltext?: boolean;
-    }>;
-  }> = await response.json();
-  return data.map((s) => ({
-    id: s.id,
-    title: s.title,
-    labelShort: s.label_short ?? null,
-    description: s.description,
-    cluster: s.cluster,
-    articleCount: s.article_count,
-    livingEvidenceNote: s.living_evidence_note,
-    recommendedActions: s.recommended_actions,
-    relevantArticles: s.relevant_articles,
-  }));
-}
-
 // Actions recommandées (génération LLM paresseuse + cache côté serveur).
 export async function getRecommendedActions(
   scenarioId: string,
 ): Promise<{ status: string; actions: string[]; generated_at?: string;
             stale?: boolean; corpus_moved_at?: string | null }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/recommended-actions?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
-}
-
-export async function askAssistant(req: AskRequest): Promise<AskResponse> {
-  const response = await safeFetch(`${API_BASE_URL}/ask`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      question: req.question,
-      project_context: req.projectContext || null,
-      filters: req.filters || null,
-      lang: currentLang(),
-    }),
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Ask failed with status ${response.status}`);
-  }
-
-  const data = await response.json();
-  return {
-    answer: data.answer,
-    sources: (data.sources || []).map((s: any) => ({
-      documentId: s.document_id,
-      title: s.title,
-      year: s.year,
-      url: s.url,
-      source: s.source,
-      projectContext: s.project_context,
-      evidenceStrength: s.evidence_strength,
-    })),
-  };
 }
 
 export function getReadableExcerpt(
@@ -744,17 +645,26 @@ export function getReadableExcerpt(
 }
 
 // ─── P5 TERRAIN DATA TYPES ───────────────────────────────────────────────────
+// A demonstration connected to no operational feed (api/terrain.py): a source that did not
+// answer gives null fields and `data_status: "unavailable"`, never example values, and the
+// screen reads codes, not the API's French sentences (kept beside them for one release).
+
+/** live, live_fr, live_partial, unavailable, not_connected, illustrative, static_reference */
+export type TerrainDataStatus = string;
 
 export interface TerrainMeteo {
   source: string;
+  data_status?: TerrainDataStatus;
   coordinates: { latitude: number; longitude: number };
   station: string;
-  temperature: number;
-  apparent_temperature: number;
-  humidity: number;
-  wind_speed: number;
-  precipitation: number;
-  alert_level: "none" | "warning" | "danger";
+  temperature: number | null;
+  apparent_temperature: number | null;
+  humidity: number | null;
+  wind_speed: number | null;
+  precipitation: number | null;
+  alert_level: "none" | "warning" | "danger" | "unknown";
+  /** heat_extreme, heat, frost, wind: what the measure triggers. */
+  alert_codes?: string[];
   alert_description: string;
   impact_on_ems: string;
   architecture_note: string;
@@ -762,33 +672,44 @@ export interface TerrainMeteo {
 
 export interface TerrainGeo {
   source: string;
+  data_status?: TerrainDataStatus;
   origin: { latitude: number; longitude: number; label: string };
   destination: { latitude: number; longitude: number; label: string };
-  distance_km: number;
-  base_duration_min: number;
-  traffic_congestion_factor: number;
-  cross_border_delay_min: number;
-  total_estimated_response_time_min: number;
+  distance_km: number | null;
+  base_duration_min: number | null;
+  /** Assumed constants, not measured (`assumed` names them). */
+  traffic_congestion_factor: number | null;
+  cross_border_delay_min: number | null;
+  total_estimated_response_time_min: number | null;
+  assumed?: string[];
   routing_status: string;
+  /** estimate_only or unavailable: nothing is ever sent to anyone. */
+  coordination_action_code?: string;
   coordination_action: string;
   architecture_note: string;
 }
 
 export interface TerrainEpidemicDisease {
   name: string;
-  incidence_per_100k_france: number;
-  incidence_per_100k_switzerland: number;
+  incidence_per_100k_france: number | null;
+  incidence_per_100k_switzerland: number | null;
   epidemic_threshold: number;
+  /** The demonstration's own threshold, not the Sentinelles network's. */
+  threshold_status?: "illustrative";
   status: "under_threshold" | "warning" | "epidemic";
-  trend: "increasing" | "stable" | "decreasing";
-  last_update: string;
+  /** From the last two published weeks; null without them. */
+  trend: "increasing" | "stable" | "decreasing" | null;
+  data_status?: TerrainDataStatus;
 }
 
 export interface TerrainEpidemic {
   source: string;
+  data_status?: TerrainDataStatus;
   region: string;
   diseases: TerrainEpidemicDisease[];
-  global_ems_impact_risk: "low" | "moderate" | "high";
+  global_ems_impact_risk: "low" | "moderate" | "high" | "unknown";
+  /** joint_watch, heightened_watch, routine, no_data */
+  recommended_action_code?: string;
   recommended_action: string;
   architecture_note: string;
 }
@@ -797,7 +718,7 @@ export interface TerrainEpidemic {
 
 export async function fetchTerrainMeteo(lat = 46.2044, lon = 6.1432): Promise<TerrainMeteo> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/meteo?lat=${lat}&lon=${lon}`);
-  if (!response.ok) throw new Error(`Terrain meteo failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -807,19 +728,20 @@ export async function fetchTerrainGeo(
 ): Promise<TerrainGeo> {
   const url = `${API_BASE_URL}/terrain/geo?orig_lat=${origLat}&orig_lon=${origLon}&dest_lat=${destLat}&dest_lon=${destLon}`;
   const response = await safeFetch(url);
-  if (!response.ok) throw new Error(`Terrain geo failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchTerrainEpidemic(region = "transborder"): Promise<TerrainEpidemic> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/epidemic?region=${region}`);
-  if (!response.ok) throw new Error(`Terrain epidemic failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 // ─── P5 TERRAIN EXTENDED TYPES ────────────────────────────────────────────────
 
 export interface TerrainDemographics {
+  data_status?: TerrainDataStatus;
   postal_code: string;
   commune: string;
   country: string;
@@ -850,8 +772,11 @@ export interface TerrainMedicationAlert {
 
 export interface TerrainPharmacies {
   source: string;
+  data_status?: TerrainDataStatus;
   pharmacies_nearby: TerrainPharmacy[];
+  /** Empty: no shortage feed is connected (`medication_alerts_status`). */
   critical_medication_alerts: TerrainMedicationAlert[];
+  medication_alerts_status?: TerrainDataStatus;
   architecture_note: string;
 }
 
@@ -872,6 +797,8 @@ export interface TerrainSignal {
 
 export interface TerrainInformalSignals {
   source: string;
+  /** not_connected: no ProMED or GDELT feed, so no signal. */
+  data_status?: TerrainDataStatus;
   active_signals: TerrainSignal[];
   architecture_note: string;
 }
@@ -880,19 +807,19 @@ export interface TerrainInformalSignals {
 
 export async function fetchTerrainDemographics(postalCode = "74100"): Promise<TerrainDemographics> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/demographics?postal_code=${postalCode}`);
-  if (!response.ok) throw new Error(`Terrain demographics failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchTerrainPharmacies(lat = 46.2044, lon = 6.1432): Promise<TerrainPharmacies> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/pharmacies?lat=${lat}&lon=${lon}`);
-  if (!response.ok) throw new Error(`Terrain pharmacies failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchTerrainInformalSignals(): Promise<TerrainInformalSignals> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/informal-signals`);
-  if (!response.ok) throw new Error(`Terrain informal signals failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -900,6 +827,7 @@ export async function fetchTerrainInformalSignals(): Promise<TerrainInformalSign
 
 export interface TerrainClimate {
   source: string;
+  data_status?: TerrainDataStatus;
   region: string;
   coordinates: { latitude: number; longitude: number };
   climatology: {
@@ -920,7 +848,7 @@ export interface TerrainClimate {
 
 export async function fetchTerrainClimate(lat = 46.2044, lon = 6.1432): Promise<TerrainClimate> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/climate?lat=${lat}&lon=${lon}`);
-  if (!response.ok) throw new Error(`Terrain climate failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -961,6 +889,9 @@ export interface ScenarioDetail {
   title: string;
   kind?: ScenarioKind;
   capabilities?: ScenarioCapability[];
+  /** This key's role in the review (api/core.py, `scenario_role`); absent from an older
+   *  server: the owner. */
+  my_role?: ScenarioRole;
   description: string;
   cluster: string;
   query?: string;   // requête d'origine (user scenarios) - pour un libellé localisé
@@ -995,6 +926,9 @@ export interface ScenarioDetail {
   };
   /** Le jeu de compteurs commun, d'un seul instantané (cf. CorpusCounts). */
   counts?: CorpusCounts;
+  /** The server's cross-encoder switch, read when the detail is served. The scenario page
+   *  shows nothing of a rerank while it is off (lib/crossEncoder.ts). */
+  cross_encoder_enabled?: boolean;
 }
 
 export interface CorpusArticle {
@@ -1009,6 +943,11 @@ export interface CorpusArticle {
   journal: string | null;
   keywords: string | null;
   language: string | null;
+  /** The language as ISO 639-1 (api/languages.py), null when unknown. */
+  language_iso?: string | null;
+  /** How it is known: "source" (given by the source), "detected" (read in the title and
+   *  abstract), "none" (neither says), null (not classified yet). */
+  language_source?: "source" | "detected" | "none" | null;
   study_design: string | null;
   sample_size: number | null;
   country: string | null;
@@ -1063,6 +1002,21 @@ export interface ScenarioCorpus {
   source_distribution: Array<{ source: string; count: number }>;
   is_user_scenario?: boolean;
   scenario_title?: string;
+  /** A later page asked with `pageOnly` ("load more", `offset > 0`): it carries its
+   *  articles only. The counters, the filtered total and the distributions are the first
+   *  page's, absent here, and kept by `appendCorpusPage`. */
+  page_only?: boolean;
+  /** With a concept filter: the corpus's records whose concepts the background worker has
+   *  still to index (never a relevant one: those are indexed before the list is read). */
+  concepts_pending?: number;
+}
+
+/** "Load more": the next page's articles after those shown. A later page omits what it
+ *  shares with the first (counters, filtered total, distributions: `page_only`), so the
+ *  first page's values stay; what it does carry (the scoring flag, the page bounds)
+ *  replaces the old. */
+export function appendCorpusPage(prev: ScenarioCorpus, next: ScenarioCorpus): ScenarioCorpus {
+  return { ...prev, ...next, articles: [...prev.articles, ...next.articles] };
 }
 
 export interface ClusterTopic {
@@ -1131,6 +1085,26 @@ export interface ScenarioClustering {
   // keeps them all. points_shown < points_total ⇒ the plot is a sample.
   points_total?: number;
   points_shown?: number;
+  /** Relevant articles without a stored vector, left out of a map drawn from the vectors. */
+  n_docs_no_vector?: number;
+  /** How the map was drawn: UMAP, or PCA when UMAP was stopped at its timeout, not started
+   *  above `max_docs` articles, or unavailable. */
+  projection?: ClusterProjection;
+}
+
+export interface ClusterProjection {
+  method: "umap" | "pca";
+  umap?: { status: "done" | "timeout" | "skipped" | "unavailable" | "error"; timeout_s?: number; max_docs?: number; seconds?: number };
+}
+
+/** What the map's caption says of how it was drawn, as a locale key and its values, or null for
+ *  a UMAP map. Pure. */
+export function projectionNote(p: ClusterProjection | undefined): { key: string; vars: Record<string, number> } | null {
+  if (!p || p.method !== "pca") return null;
+  const u = p.umap;
+  if (u?.status === "timeout") return { key: "umapTimedOut", vars: { s: Math.round(u.timeout_s ?? 60) } };
+  if (u?.status === "skipped") return { key: "umapSkipped", vars: { max: u.max_docs ?? 0 } };
+  return { key: "umapUnavailable", vars: {} };
 }
 
 export interface ScenarioRagResponse {
@@ -1236,13 +1210,21 @@ export interface ScenarioPrisma {
       records_identified_databases: number;
       records_identified_library: number;
       by_source: Record<string, number>;
+      /** The sources this search replayed from the source cache (no call, the answer of
+       *  an earlier search), and among them what the sum below did not count again,
+       *  per source: an earlier search of the same query had counted it. */
+      replayed_sources?: string[];
+      replayed_not_counted?: Record<string, number>;
     }>;
     rounds_count?: number;
-    /** The exact sums over every stored search. Served only past one known search: with a
-     *  single one they would repeat the figures above and read as a total they are not. */
+    /** The sums over every stored search. Served only past one known search: with a
+     *  single one they would repeat the figures above and read as a total they are not.
+     *  A source replayed from the cache counts once per query, so the searches can add up
+     *  to more than the sum: `records_replayed_not_counted` is the difference. */
     by_source_all?: Record<string, number>;
     records_identified_databases_all?: number;
     records_identified_library_all?: number;
+    records_replayed_not_counted?: number;
     /** A review searched before the searches were kept has no recoverable history. What
      *  remains of its earlier searches is the records kept from them, so this is a FLOOR
      *  for what the databases returned, never a total. */
@@ -1293,6 +1275,12 @@ export interface ScenarioPrisma {
     /** Among those slices, the single years still over 10,000, with what they announced:
      *  only their 10,000 most relevant could be read. */
     year_slices_capped?: Record<string, Record<string, number>>;
+    /** The sources searched with the general strategy because the one the model wrote for
+     *  them found fewer records (PubMed): what that one found (`first_found`), what PubMed
+     *  said of it (`detail`), and what was sent instead (`sent`, `found`). */
+    query_fallbacks?: Record<string, {
+      why: string; detail?: string; first?: string; first_found?: number; sent: string; found: number;
+    }>;
     /** "populate" = sources were searched; "rebuild" = the boolean query was replayed
      *  over the local library and nothing was searched. The panel called both a search. */
     method?: string;
@@ -1344,6 +1332,10 @@ export interface ScenarioPrisma {
     to_screen?: number;
     manually_rescued: number;
     manually_vetoed: number;
+    /** Of `excluded`, those a bulk rule excluded before screening (no abstract, a language:
+     *  api/bulk_screening.py); their reasons are among `excluded_by_reason`. Absent from
+     *  older answers. */
+    excluded_by_rule?: number;
     /** Why the excluded were excluded. One scope narrowing can account for most of the
      *  total, and a total alone cannot be written into a methods section. The twelve most
      *  frequent reasons, then, when more exist, one `other` row grouping `reasons` reasons,
@@ -1375,6 +1367,14 @@ export interface ScenarioPrisma {
     fulltext_retrieved: number;
     fulltext_not_retrieved: number;
     fulltext_excluded: number;
+    /** The double blind's full-text stage has a vote: the figures below are its own
+     *  (assessed = excluded + included + awaiting), and `fulltext_assessed` and
+     *  `fulltext_excluded` above count it. False: the figures of before the stage. */
+    fulltext_stage?: boolean;
+    fulltext_included?: number;
+    fulltext_awaiting?: number;
+    fulltext_conflicts_open?: number;
+    fulltext_excluded_by_reason?: { reason: string; articles: number }[];
   };
   included?: {
     total_included: number;
@@ -1382,19 +1382,6 @@ export interface ScenarioPrisma {
     screening_complete: boolean;
     note: string;
   };
-}
-
-export interface ScreeningProgress {
-  scenario_id: string;
-  total_in_db: number;
-  duplicates: number;
-  unique_articles: number;
-  screened: number;
-  included: number;
-  excluded: number;
-  awaiting: number;
-  progress_pct: number;
-  screening_complete: boolean;
 }
 
 export interface PicoData {
@@ -1410,7 +1397,7 @@ export interface PicoData {
 export async function fetchScenarioDetail(scenarioId: string): Promise<ScenarioDetail> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/detail?lang=${currentLang()}`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1433,16 +1420,41 @@ export async function fetchScenarioCorpus(
     relevantOnly?: boolean;
     /** Ne lister que les notices sans résumé, à juger sur leur titre. */
     noAbstract?: boolean;
+    /** Only the records with an abstract. */
+    withAbstract?: boolean;
+    /** Only the records in English, in another language, or of an unknown language. */
+    language?: CorpusLanguageFilter;
+    /** Only the records whose full text is NOT held (`fulltextOnly` for the others). */
+    noFulltext?: boolean;
     abstractChars?: number;   // truncate abstracts server-side (excerpt-only views)
     /** Order of the WHOLE corpus, on the server: a page sorted by year in the browser
      *  only re-sorted the rows it had downloaded. */
     sort?: "relevance" | "year_desc" | "year_asc";
+    /** A later page (`offset > 0`) without what it shares with the first: counters,
+     *  filtered total, distributions. Asked for, never assumed, so that a screen loaded
+     *  before the server learned it still gets whole pages. Merge the answer over the
+     *  first page with `appendCorpusPage`. */
+    pageOnly?: boolean;
+    /** Only the records carrying these concepts (`type:label`, the label the map's
+     *  canonical English one), any of them or all (`conceptMode`): api/concept_table.py. */
+    concepts?: string[];
+    conceptMode?: ConceptMode;
   }
 ): Promise<ScenarioCorpus> {
+  const base = scenarioBase(scenarioId);
+  const url = `${base}/${scenarioId}/corpus?${corpusParams(options)}`;
+  const response = await safeFetch(url);
+  if (!response.ok) throw await fail(response);
+  return response.json();
+}
+
+/** The query string of a corpus view: the list's, and the ids' of the whole view. */
+function corpusParams(options?: Parameters<typeof fetchScenarioCorpus>[1]): URLSearchParams {
   const params = new URLSearchParams();
   if (options?.limit) params.set('limit', String(options.limit));
   if (options?.sort && options.sort !== "relevance") params.set('sort', options.sort);
   if (options?.offset) params.set('offset', String(options.offset));
+  if (options?.pageOnly && options?.offset) params.set('page_only', 'true');
   if (options?.yearFrom) params.set('year_from', String(options.yearFrom));
   if (options?.yearTo) params.set('year_to', String(options.yearTo));
   if (options?.fulltextOnly) params.set('fulltext_only', 'true');
@@ -1451,72 +1463,308 @@ export async function fetchScenarioCorpus(
   if (options?.q && options.q.trim()) params.set('q', options.q.trim());
   if (options?.relevantOnly) params.set('relevant_only', 'true');
   if (options?.noAbstract) params.set('no_abstract', 'true');
+  if (options?.withAbstract) params.set('with_abstract', 'true');
+  if (options?.language) params.set('language', options.language);
+  if (options?.noFulltext) params.set('no_fulltext', 'true');
   // Truncate abstracts server-side when only an excerpt is displayed (search results
   // page): 10,000 full abstracts weighed tens of MB for a 600-character snippet.
   if (options?.abstractChars != null) params.set('abstract_chars', String(options.abstractChars));
-  const base = scenarioBase(scenarioId);
-  const url = `${base}/${scenarioId}/corpus?${params}`;
-  const response = await safeFetch(url);
-  if (!response.ok) throw new Error(httpMessage(response.status));
-  return response.json();
+  if (options?.concepts?.length) params.set('concepts', options.concepts.join('|'));
+  if (options?.concepts?.length && options.conceptMode === 'all') params.set('concept_mode', 'all');
+  return params;
 }
 
+/** The ids of the WHOLE corpus view these options describe, in its order: the records the
+ *  list shows, every page of them, for an export of exactly that set. At most `max`
+ *  (the export by ids' own bound), `truncated` beyond. */
+export async function fetchCorpusIds(
+  scenarioId: string, options: Omit<NonNullable<Parameters<typeof fetchScenarioCorpus>[1]>,
+                                     "limit" | "offset" | "pageOnly" | "abstractChars">,
+): Promise<{ ids: number[]; truncated: boolean; max: number }> {
+  const params = corpusParams(options);
+  params.set('ids_only', 'true');
+  const response = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/corpus?${params}`);
+  if (!response.ok) throw await fail(response);
+  const body = await response.json();
+  return { ids: Array.isArray(body?.ids) ? body.ids : [], truncated: body?.truncated === true,
+           max: Number(body?.max) || 0 };
+}
+
+// ─── The concepts of a scenario's relevant papers (api/concept_table.py) ─────
+
+/** How a concept filter combines its concepts: the papers carrying any of them, or all. */
+export type ConceptMode = "any" | "all";
+
+/** A concept as a filter names it: its type and its canonical labels; the server reads the
+ *  English one (`type:label`), a place being its ISO2 code. */
+export interface ConceptRef {
+  type: string;
+  label: { en: string; fr: string };
+}
+
+/** The concept filter of the corpus list: the concepts picked and how they combine. */
+export interface CorpusConceptFilter {
+  concepts: ConceptRef[];
+  mode: ConceptMode;
+}
+
+/** One concept of the relevant papers, with the number of relevant papers carrying it. */
+export interface ScenarioConcept extends ConceptRef {
+  key: string;
+  n: number;
+  /** The keys a reviewer merged into this concept, for this scenario (api/concept_table.py). */
+  merged?: string[];
+  /** Its relevant papers per year ({year: n}), when asked (`years`). */
+  years?: Record<string, number>;
+}
+
+export interface ScenarioConcepts {
+  scenario_id: string;
+  threshold: number;
+  /** The relevant papers the counts are over. */
+  n_relevant: number;
+  /** How many concepts match the search (the list stops at `limit`). */
+  total: number;
+  /** The concepts before this page. */
+  offset?: number;
+  concepts: ScenarioConcept[];
+  /** The relevant papers per year, the trend's denominator, when asked (`years`). */
+  relevant_by_year?: Record<string, number>;
+  /** The corpus's other records the background worker has still to index. */
+  pending: number;
+  pending_relevant: number;
+}
+
+/** The concepts of the scenario's relevant papers, most frequent first, searched by `q`
+ *  (a label, or a country's English name), of one `type` or all; `offset` pages through
+ *  every concept, `years` adds each one's papers per year. */
+export async function fetchScenarioConcepts(
+  scenarioId: string,
+  opts: { q?: string; type?: string; limit?: number; threshold?: number; offset?: number; years?: boolean } = {},
+): Promise<ScenarioConcepts> {
+  const params = new URLSearchParams();
+  if (opts.q && opts.q.trim()) params.set("q", opts.q.trim());
+  if (opts.type) params.set("type", opts.type);
+  if (opts.limit) params.set("limit", String(opts.limit));
+  if (opts.offset) params.set("offset", String(opts.offset));
+  if (opts.years) params.set("years", "true");
+  if (opts.threshold != null) params.set("threshold", String(opts.threshold));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concepts?${params}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  if (!Array.isArray(body?.concepts)) throw new ApiError(httpMessage(502), 502);
+  return body as ScenarioConcepts;
+}
+
+// ─── The evidence gap map, the company of a concept, the synonyms (api/concept_gaps.py) ──
+
+/** A concept on an axis of the gap map: its key, labels, and the relevant papers carrying it. */
+export interface GapAxisConcept {
+  key: string;
+  label: { en: string; fr: string };
+  n: number;
+}
+
+/** A cell with papers: `r` and `c` index the axes; its study designs by design key ("" for
+ *  papers without a known design). */
+export interface GapCell {
+  r: number;
+  c: number;
+  n: number;
+  designs: { key: string; n: number }[];
+}
+
+export interface GapMapData {
+  scenario_id: string;
+  threshold: number;
+  n_relevant: number;
+  row_type: string;
+  col_type: string;
+  /** The concept types the relevant papers carry: the axes on offer. */
+  types: { type: string; concepts: number; papers: number }[];
+  /** The one gap rule: both concepts carried by `min_support` relevant papers at least, at
+   *  most `max_shared` carrying both, and no title or abstract naming both. */
+  rule: { min_support: number; max_shared: number };
+  rows: GapAxisConcept[];
+  cols: GapAxisConcept[];
+  rows_total: number;
+  cols_total: number;
+  rows_supported: number;
+  cols_supported: number;
+  /** The cells with papers; every other cell of the grid is empty. */
+  cells: GapCell[];
+  /** The gaps of the grid shown, the most surprising first (`expected`: the papers
+   *  independence would put in the cell). */
+  gaps: { r: number; c: number; expected: number | null }[];
+  /** Empty cells whose two concepts a relevant title or abstract names together. */
+  index_artefacts: { r: number; c: number; mentioned: number }[];
+  /** Gaps by the rule (before its text check) beyond the axes drawn. */
+  gaps_beyond: number;
+  text_checked: boolean;
+  /** The designs of the cells drawn, most papers first. */
+  designs: { key: string; label: { en: string; fr: string }; n: number }[];
+  pending: number;
+  pending_relevant: number;
+}
+
+/** The evidence gap map: `rows` x `cols` concept types (intervention x outcome by default),
+ *  `rowsLimit` / `colsLimit` concepts drawn per axis. */
+export async function fetchGapMap(
+  scenarioId: string,
+  opts: { rows?: string; cols?: string; rowsLimit?: number; colsLimit?: number; minSupport?: number } = {},
+): Promise<GapMapData> {
+  const params = new URLSearchParams();
+  if (opts.rows) params.set("rows", opts.rows);
+  if (opts.cols) params.set("cols", opts.cols);
+  if (opts.rowsLimit) params.set("rows_limit", String(opts.rowsLimit));
+  if (opts.colsLimit) params.set("cols_limit", String(opts.colsLimit));
+  if (opts.minSupport) params.set("min_support", String(opts.minSupport));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/gap-map?${params}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  if (!Array.isArray(body?.cells)) throw new ApiError(httpMessage(502), 502);
+  return body as GapMapData;
+}
+
+export interface GapCellPaper {
+  id: number;
+  title: string;
+  year: number | null;
+  doi: string | null;
+  pmid: string | null;
+  design: { en: string; fr: string } | null;
+}
+
+export interface GapCellPapers {
+  /** Every relevant paper carrying both concepts; `papers` is one page of them. */
+  n: number;
+  offset: number;
+  papers: GapCellPaper[];
+}
+
+/** The relevant papers behind a cell of the gap map. */
+export async function fetchGapCellPapers(
+  scenarioId: string, row: ConceptRef, col: ConceptRef, opts: { limit?: number; offset?: number } = {},
+): Promise<GapCellPapers> {
+  const params = new URLSearchParams({ row: `${row.type}:${row.label.en}`, col: `${col.type}:${col.label.en}` });
+  if (opts.limit) params.set("limit", String(opts.limit));
+  if (opts.offset) params.set("offset", String(opts.offset));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/gap-map/papers?${params}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export interface ConceptNeighbour {
+  type: string;
+  key: string;
+  label: { en: string; fr: string };
+  /** Relevant papers carrying the neighbour, and carrying both. */
+  n: number;
+  n_ab: number;
+  /** P(A and B) / (P(A) P(B)) over the relevant papers. */
+  lift: number | null;
+}
+
+export interface ConceptCooccurrence {
+  n_relevant: number;
+  concept: { type: string; key: string; n: number; label: { en: string; fr: string } };
+  min_support: number;
+  n_neighbours: number;
+  /** Neighbours left out because they share fewer than `min_support` papers. */
+  below_support: number;
+  neighbours: ConceptNeighbour[];
+}
+
+/** The concepts keeping company with one concept, by lift, with a minimum support. */
+export async function fetchConceptCooccurring(
+  scenarioId: string, concept: ConceptRef, opts: { minSupport?: number; limit?: number } = {},
+): Promise<ConceptCooccurrence> {
+  const params = new URLSearchParams({ concept: `${concept.type}:${concept.label.en}` });
+  if (opts.minSupport) params.set("min_support", String(opts.minSupport));
+  if (opts.limit) params.set("limit", String(opts.limit));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concepts/cooccurring?${params}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A synonym merge of one scenario: `from_key` is read as `to_key`. */
+export interface ConceptSynonym {
+  type: string;
+  from_key: string;
+  to_key: string;
+  from_label: string;
+  to_label: string;
+  created_at: string | null;
+  created_by: string | null;
+}
+
+export interface ConceptSynonyms {
+  scenario_id: string;
+  synonyms: ConceptSynonym[];
+}
+
+/** Merges `source` into `target`, two concepts of `type`, for this scenario only (a key needed). */
+export async function mergeConcepts(
+  scenarioId: string, type: string, source: string, target: string,
+): Promise<ConceptSynonyms> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-synonyms`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ type, source, target }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Undoes the merge of `source`: it is read as itself again. */
+export async function unmergeConcept(scenarioId: string, type: string, source: string): Promise<ConceptSynonyms> {
+  const params = new URLSearchParams({ type, source });
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-synonyms?${params}`, {
+    method: "DELETE", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The scenario's clustering, from the cache when there is one. `forceRefresh` computes it
+ *  again (UMAP, HDBSCAN and the paid summaries): the server asks the key for it
+ *  (`require_api_key_if_forced`). The "Recompute" button sent nothing, and only read the
+ *  cache again. */
 export async function fetchScenarioClustering(
   scenarioId: string,
-  nClusters?: number
+  nClusters?: number,
+  opts: { forceRefresh?: boolean } = {},
 ): Promise<ScenarioClustering> {
-  const params = nClusters ? `?n_clusters=${nClusters}` : '';
-  const langParam = `${params ? '&' : '?'}lang=${currentLang()}`;
+  const params = new URLSearchParams();
+  if (nClusters) params.set("n_clusters", String(nClusters));
+  if (opts.forceRefresh) params.set("force_refresh", "true");
+  params.set("lang", currentLang());
   const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/clustering${params}${langParam}`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  const response = await safeFetch(`${base}/${scenarioId}/clustering?${params}`,
+    opts.forceRefresh ? { headers: authHeaders() } : undefined);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
-/** Poll a background clustering job; the result comes back in the current UI language. */
+/** Poll a background clustering job; the result comes back in the current UI language.
+ *  `poll=true` only reads: it never starts or restarts a computation. It was a second
+ *  route, the status one, which served the same bytes once done (audit A0-13). */
 export async function fetchScenarioClusteringStatus(scenarioId: string): Promise<ScenarioClustering & { error?: string }> {
   const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/clustering/status?lang=${currentLang()}`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  const response = await safeFetch(`${base}/${scenarioId}/clustering?poll=true&lang=${currentLang()}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
+}
+
+/** The PRISMA 2020 diagram as a file, drawn from the same answer as the card. Its route lives
+ *  with the PRISMA route of every scenario (api/review.py). */
+export function prismaExportUrl(scenarioId: string, format: "svg" | "png" | "docx", lang: string): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/prisma/export?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
 }
 
 export async function fetchScenarioPrisma(scenarioId: string): Promise<ScenarioPrisma> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/prisma`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
-  return response.json();
-}
-
-export interface UploadDatasetResponse {
-  message: string;
-  filename: string;
-  size_bytes: number;
-  detected_rows: number;
-  detected_columns: string[];
-  status: string;
-  instructions: string;
-}
-
-export async function uploadScenarioDataset(
-  scenarioId: string,
-  file: File
-): Promise<UploadDatasetResponse> {
-  const formData = new FormData();
-  formData.append('file', file);
-  
-  const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/upload-dataset`, {
-    method: 'POST',
-    headers: authHeaders(),
-    body: formData,
-  });
-  
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Upload failed with status ${response.status}`);
-  }
-
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1571,7 +1819,7 @@ export async function uploadScenarioPapers(
     headers: authHeaders(),
     body: formData,
   });
-  if (!response.ok) throw new Error(await apiError(response));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1630,7 +1878,7 @@ export async function previewDecisions(
   const r = await safeFetch(`${base}/${scenarioId}/decisions/preview`, {
     method: "POST", headers: authHeaders(), body,
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1650,7 +1898,7 @@ export async function importDecisions(
   const r = await safeFetch(`${base}/${scenarioId}/decisions/import?${q}`, {
     method: "POST", headers: authHeaders(), body,
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1662,31 +1910,172 @@ export async function undoDecisionImport(
   const r = await safeFetch(`${base}/${scenarioId}/decisions/undo`, {
     method: "POST", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-/** The sources of the last search that did not answer, and what a retry would do
- *  (api/scenarios.py). The ones that answered are replayed from the cache, so a retry
- *  queries only the failing ones. */
-export interface FailedSourcesState {
+// ─── Corpus filters and bulk exclusion by a rule (api/bulk_screening.py) ──────
+
+/** A value of the language filter: English, another language, or unknown. */
+export type CorpusLanguageFilter = "en" | "other" | "unknown";
+
+/** The corpus filters on a record's own properties; null leaves a property free. */
+export interface CorpusFilterState {
+  /** true: with an abstract; false: without one. */
+  abstract: boolean | null;
+  language: CorpusLanguageFilter | null;
+  /** true: a full text is held; false: none is. */
+  fulltext: boolean | null;
+}
+
+export const NO_CORPUS_FILTER: CorpusFilterState = { abstract: null, language: null, fulltext: null };
+
+/** The counts beside each filter value, and what the relevant subset is made of, at the
+ *  threshold they were counted at (`GET .../corpus/facets`). */
+export interface CorpusFacets {
   scenario_id: string;
-  failed: string[];
-  reasons: Record<string, string>;
-  replayed_from_cache: string[];
-  cache_ttl_hours: number;
-  retryable: boolean;
-  search_running: boolean;
+  threshold: number;
+  total: number;
+  abstract: { yes: number; no: number };
+  language: {
+    en: number; other: number; unknown: number;
+    /** Of `unknown`, the records not classified yet, and whether a pass classifies them. */
+    unclassified: number; classifying: boolean;
+    /** Of `en` and `other`, those read in the title and abstract, not given by the source. */
+    detected: number;
+  };
+  fulltext: { yes: number; no: number };
+  /** The relevant subset: above the threshold or included by hand, never an excluded
+   *  record; read from the full text, else the abstract, else the title. */
+  relevant: { total: number; by_hand: number; by_threshold: number; fulltext: number;
+              abstract_only: number; title_only: number };
+  excluded: number;
+  excluded_by_rule: number;
+  double_blind: boolean;
 }
 
-export async function fetchFailedSources(scenarioId: string): Promise<FailedSourcesState> {
-  const base = scenarioBase(scenarioId);
-  const r = await safeFetch(`${base}/${scenarioId}/sources/failed`);
-  if (!r.ok) throw new Error(await apiError(r));
+export async function fetchCorpusFacets(scenarioId: string, threshold?: number): Promise<CorpusFacets> {
+  const q = threshold != null ? `?threshold=${encodeURIComponent(String(threshold))}` : "";
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/corpus/facets${q}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  // An answer without its three filters is no count (an older server, a proxy's page).
+  if (!body?.abstract || !body?.language || !body?.fulltext || !body?.relevant) {
+    throw new ApiError(httpMessage(502), 502);
+  }
+  return body as CorpusFacets;
+}
+
+/** What excluding the records the filters hold would do (writes nothing). */
+export interface BulkExclusionPreview {
+  /** `concept` when the concepts picked are the criterion (no other filter makes one). */
+  criteria: string[];
+  /** The PRISMA reason recorded, in English as PRISMA reports it. */
+  reason: string;
+  matching: number;
+  /** The number the exclusion writes: matching records no reviewer has decided. */
+  excludable: number;
+  kept_included: number;
+  already_excluded: number;
+  /** A double-blind vote or an arbitration without a final decision: left alone. */
+  kept_votes: number;
+  relevant_now: number;
+  language_detected: number;
+  double_blind: boolean;
+  languages_pending: number;
+  ready: boolean;
+  blocked: "no_criterion" | "languages_pending" | null;
+  /** The concepts the preview is scoped to, by their English labels. */
+  concept_labels?: string[];
+}
+
+export interface BulkExclusionResult {
+  batch_id: number;
+  excluded: number;
+  was_relevant: number;
+  reason: string;
+  criteria: string[];
+  double_blind: boolean;
+}
+
+export interface BulkExclusionAction {
+  id: number;
+  criteria: string[];
+  reason: string;
+  excluded: number;
+  created_at: string | null;
+  created_by: string | null;
+  created_by_name: string | null;
+  undone_at: string | null;
+  restored: number | null;
+  still_excluded: number;
+  /** The concepts the exclusion was scoped to, or excluded by, by their English labels. */
+  concept_labels?: string[];
+}
+
+/** The `type:label` items a concept filter sends. */
+export function conceptRefs(f: CorpusConceptFilter | null | undefined): string[] {
+  return (f?.concepts ?? []).map(c => `${c.type}:${c.label.en}`);
+}
+
+function bulkParams(f: CorpusFilterState, concepts?: CorpusConceptFilter | null): URLSearchParams {
+  const p = new URLSearchParams();
+  if (f.abstract != null) p.set("abstract", String(f.abstract));
+  if (f.language) p.set("language", f.language);
+  if (f.fulltext != null) p.set("fulltext", String(f.fulltext));
+  const refs = conceptRefs(concepts);
+  if (refs.length) {
+    p.set("concepts", refs.join("|"));
+    if (concepts?.mode === "all") p.set("concept_mode", "all");
+  }
+  return p;
+}
+
+/** What excluding the records the filters hold would do (writes nothing). `concepts`: only
+ *  the records carrying them; alone, they are the criterion. */
+export async function previewBulkExclusion(
+  scenarioId: string, filters: CorpusFilterState, concepts?: CorpusConceptFilter | null,
+): Promise<BulkExclusionPreview> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/preview?${bulkParams(filters, concepts)}`);
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-/** Query the failing sources again, and only those. */
+/** Exclude the records the filters hold. `expected` is the number the confirmation stated:
+ *  when the corpus moved meanwhile, nothing is written and the API answers 409. */
+export async function applyBulkExclusion(
+  scenarioId: string, filters: CorpusFilterState, expected: number, concepts?: CorpusConceptFilter | null,
+): Promise<BulkExclusionResult> {
+  const refs = conceptRefs(concepts);
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...filters, expected,
+                           ...(refs.length ? { concepts: refs, concept_mode: concepts?.mode ?? "any" } : {}) }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function listBulkExclusions(scenarioId: string): Promise<BulkExclusionAction[]> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`);
+  if (!r.ok) throw await fail(r);
+  const actions = (await r.json())?.actions;
+  return Array.isArray(actions) ? actions : [];
+}
+
+/** Put back exactly the records a bulk exclusion excluded; a decision made since is kept. */
+export async function undoBulkExclusion(
+  scenarioId: string, batchId: number,
+): Promise<{ restored: number; kept: number }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/${batchId}/undo`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Query the failing sources of the last search again, and only those: the ones that
+ *  answered are replayed from the cache (api/scenarios.py). */
 export async function retryFailedSources(
   scenarioId: string,
 ): Promise<{ status: string; retrying: string[]; replayed_from_cache: string[]; message: string }> {
@@ -1695,7 +2084,7 @@ export async function retryFailedSources(
     method: "POST",
     headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1708,19 +2097,26 @@ export interface ModelDataUploadResponse {
   training_started?: boolean;
 }
 
+/** The blank data template of the scenario's model, to fill and upload: the exact headers the
+ *  upload expects, and what each column is (api/model_data.py). */
+export function modelDataTemplateUrl(scenarioId: string, format: "csv" | "xlsx", lang: string): string {
+  return `${API_BASE_URL}/scenarios/${scenarioId}/model/data/template?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
+}
+
 // Branche les données sur le pipeline modèle (valide vs data_template, stocke,
 // et déclenche l'entraînement automatiquement si les données suffisent).
 export async function uploadModelData(scenarioId: string, file: File): Promise<ModelDataUploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
-  const response = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data`, {
+  // The server's own sentence, in the interface's language: the raw JSON body used to be
+  // thrown as the message, in French whatever the interface said.
+  const response = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data?lang=${currentLang()}`, {
     method: 'POST',
     headers: authHeaders(),
     body: formData,
   });
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Upload failed with status ${response.status}`);
+    throw await fail(response);
   }
   return response.json();
 }
@@ -1740,14 +2136,7 @@ export async function screenArticle(
     `${base}/${scenarioId}/articles/${articleId}/screen?${params}`,
     { method: 'POST', headers: authHeaders() }
   );
-  if (!response.ok) throw new Error(httpMessage(response.status));
-  return response.json();
-}
-
-export async function fetchScreeningProgress(scenarioId: string): Promise<ScreeningProgress> {
-  const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/screening-progress`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1759,7 +2148,7 @@ export async function fetchArticlePico(
   const response = await safeFetch(
     `${base}/${scenarioId}/articles/${articleId}/pico`
   );
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1832,7 +2221,7 @@ export async function fetchAllScenarioPico(
            truncated: next !== null, next_offset: next };
 }
 
-export async function fetchScenarioPicoBulk(
+async function fetchScenarioPicoBulk(
   scenarioId: string,
   limit = 100000,
   offset = 0,
@@ -1840,7 +2229,7 @@ export async function fetchScenarioPicoBulk(
 ): Promise<PicoBulkResponse> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/pico-bulk?limit=${limit}&offset=${offset}&scope=${scope}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1860,23 +2249,78 @@ export interface ExtractionStatus {
   n_given_up_reread?: number;
   /** Read through the condensed retry: the answer was cut off, so fewer rows were kept. */
   n_condensed?: number;
+  /** Answer cut at the model's ceiling, its complete rows kept from that one call. */
+  n_salvaged?: number;
   /** Read from a text cut at `max_chars` characters: the end of the paper was not read. */
   n_truncated?: number;
   max_chars?: number;
-  /** Of `n_pending`, the extracted ones the next run reads again (cut under a smaller limit, or full text arrived). */
+  /** Of `n_pending`, the extracted ones the next run reads again (cut under a smaller limit, or a new extraction version). */
   n_to_reread?: number;
+  /** Read once: relevant articles whose full text is not settled yet, waiting for it instead of being read twice. */
+  n_waiting_fulltext?: number;
+  /** Of the waiting, those whose last full-text attempt ended in an error (a source that did not
+   *  answer): asked again by the background worker after `fulltext_retry_hours`, then read once. */
+  n_waiting_fulltext_error?: number;
+  fulltext_retry_hours?: number;
+  /** Read from their abstract, a full text stored since: read again only on demand, at about `upgrade_estimate_usd`. */
+  n_upgradable?: number;
+  upgrade_estimate_usd?: number;
+  /** Given up because their calls timed out twice in a row (a timed-out answer is paid). */
+  n_given_up_timeout?: number;
+  /** Of `n_pending`, those whose last call failed: the next run tries them again (three attempts in all). */
+  n_failing?: number;
+  /** Every failed paper, given up or not, by the kind of its last failure (api/extraction.FAILURE_KINDS). */
+  failure_kinds?: Partial<Record<ExtractionFailureKind, number>>;
+  /** Given up before the reason of a failure was recorded. */
+  n_given_up_unrecorded?: number;
+  /** The request someone made and that is not finished: carried to its end by the server,
+   *  which resumes it by itself when its cause lifts. Null when there is none. */
+  request?: ExtractionRequest | null;
+  /** The scoring question changed at this time and the corpus is not scored on it yet: nothing is paid. */
+  scores_stale_since?: string | null;
   /** Rows of the answers that named no sheet of the template, or no covariate. */
   n_rows_dropped?: number;
   running: boolean;
   /** `transient`: failures that cost no attempt (an outage); `skipped`: not tried once the run paused;
    *  `paused`: why the run stopped early (the provider looked down), or null. */
-  job: { total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null } | null;
+  job: {
+    total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null;
+    /** Answers paid: divided by `done`, the calls per article. */
+    calls?: number;
+    /** No call paid: left the relevant subset or no longer needed a read (`stale`), read by another run (`busy`). */
+    stale?: number; busy?: number;
+    /** The relevant subset moved during the run: each move starts a generation over the new one. */
+    generation?: number; stopped?: string | null;
+    /** `fulltext` while a run started by hand fetches the full texts it waits for. */
+    phase?: string | null; fulltext_done?: number; fulltext_total?: number;
+  } | null;
   /** A run whose start is recorded and whose end never was, with no job in memory: an API
    *  restart cut it. */
   interrupted?: boolean;
   started_at?: string | null;
   finished_at?: string | null;
   version: number;
+}
+
+/** Why an article's last extraction call failed (api/extraction.failure_kind). */
+export type ExtractionFailureKind =
+  "timeout" | "cut_off" | "unavailable" | "declined" | "cut_twice" | "unreadable" | "error";
+
+/** An extraction someone asked for, carried to its end (api/extraction.request_view). `stop`:
+ *  why its last run stopped with articles left (null while a run goes, or after a restart cut
+ *  it); `resume_at`: when the server starts it again by itself (null: at its next look, every
+ *  minute); `gave_up`: it stopped resuming after `max_resumes` resumes that extracted nothing. */
+export interface ExtractionRequest {
+  requested_at: string | null;
+  stop: "ceiling" | "brake" | "provider" | "scores_stale" | "error" | "corpus_moved" | "failures" | null;
+  reason: string | null;
+  resume_at: string | null;
+  remaining: number | null;
+  resumes: number;
+  max_resumes: number;
+  gave_up: boolean;
+  reread_fulltext?: boolean;
+  new_variables?: boolean;
 }
 
 export interface ExtractionDigest {
@@ -1914,6 +2358,9 @@ export interface ExtractionArticle {
   n_observations: number;
   n_quote_found: number;
   attempts: number;
+  /** Why its last call failed, when it did (the kind, and the provider's words). */
+  error_kind?: ExtractionFailureKind | string | null;
+  error?: string | null;
   n_reviewed: number;
   n_rejected: number;
   n_conflict: number;
@@ -1955,7 +2402,9 @@ export interface ExtractionObservation {
   /** The review state over all reviewers, and the fields after their corrections. */
   obs_key?: string;
   review_status?: ReviewStatus;
-  reviews?: { reviewer: string; status: string; edits: Record<string, unknown> | null; note: string | null }[];
+  /** `by_name`: the user whose key wrote the decision, or "master" (WP-39); null before. */
+  reviews?: { reviewer: string; status: string; edits: Record<string, unknown> | null; note: string | null;
+              by_name?: string | null }[];
   effective?: Partial<ExtractionObservation>;
 }
 
@@ -1981,13 +2430,13 @@ export interface ArticleExtraction {
 
 export async function fetchExtractionStatus(scenarioId: string): Promise<ExtractionStatus> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchExtractionDigest(scenarioId: string): Promise<ExtractionDigest> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/coverage`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1999,7 +2448,7 @@ export async function fetchAllExtractionArticles(scenarioId: string, maxPages = 
   const all: ExtractionArticle[] = [];
   for (let page = 0; offset !== null && page < maxPages; page++) {
     const r = await safeFetch(`${base}?limit=5000&offset=${offset}`);
-    if (!r.ok) throw new Error(httpMessage(r.status));
+    if (!r.ok) throw await fail(r);
     const chunk: ExtractionArticlesResponse = await r.json();
     first = first ?? chunk;
     all.push(...chunk.articles);
@@ -2011,19 +2460,34 @@ export async function fetchAllExtractionArticles(scenarioId: string, maxPages = 
 
 export async function fetchArticleExtraction(scenarioId: string, articleId: number): Promise<ArticleExtraction> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/articles/${articleId}/extraction`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-/** Starts the background extraction (needs the admin key). `status` is started, running, no_llm, or
- *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which).
+/** Starts the background extraction (needs the admin key). `status` is started, running, no_llm,
+ *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which),
+ *  or scores_stale (the scoring question changed and the corpus is not scored on it yet; `since`).
  *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
-export async function startExtraction(scenarioId: string, retryGivenUp = false): Promise<{ status: string; n_reset?: number; reason?: string }> {
-  const q = retryGivenUp ? "?retry_given_up=true" : "";
+export async function startExtraction(scenarioId: string, retryGivenUp = false, rereadFulltext = false): Promise<{
+  status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number; since?: string;
+  /** Set when the request is kept and carried to its end although nothing could start now. */
+  request?: ExtractionRequest | null;
+}> {
+  const q = rereadFulltext ? "?reread_fulltext=true" : retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {
     method: "POST", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Stops the scenario's extraction (needs the admin key): it is no longer resumed by itself, and
+ *  a running job claims no further article. `status` is stopping (calls in flight end) or stopped. */
+export async function stopExtraction(scenarioId: string): Promise<{ status: string }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/stop`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2043,9 +2507,7 @@ export async function reverifyExtractionQuotes(scenarioId: string): Promise<Quot
     method: "POST", headers: authHeaders(),
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2056,8 +2518,28 @@ export function learnedSuggestionsExportUrl(scenarioId: string): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/learned-ranking/export`;
 }
 
+/** Each reviewer's screening decisions, side by side (every double-blind vote, the final
+ *  decision and who made it, the kappa), reviewers coded "Reviewer 1, 2..." for a public
+ *  deposit, no abstracts. Under /user-scenarios only, the one prefix the route has. */
+export function screeningDecisionsExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/screening-decisions/export?format=${format}`;
+}
+
 export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`;
+}
+
+/** Which papers of an item a file lists: those that report it, those that do not, or every
+ *  extracted paper with a Y/N column. */
+export type ItemExportWhich = "reports" | "missing" | "both";
+
+/** The papers behind a card of "What the papers report" (`item`: a coverage key, or `all` for
+ *  one sheet per item), over every relevant extracted paper, never the page on screen. */
+export function extractionItemExportUrl(
+  scenarioId: string, item: string, which: ItemExportWhich, format: "xlsx" | "csv",
+): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/coverage/export`
+    + `?item=${encodeURIComponent(item)}&which=${which}&format=${format}`;
 }
 
 export interface ReviewSummary {
@@ -2073,7 +2555,7 @@ export interface ReviewSummary {
 
 export async function fetchReviewSummary(scenarioId: string): Promise<ReviewSummary> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/review/summary`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2087,9 +2569,7 @@ export async function reviewObservation(
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2101,7 +2581,7 @@ export async function reviewBulk(
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ reviewer, status, verified_only: true }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2134,7 +2614,7 @@ export interface TextWindow {
 export async function fetchTextWindow(scenarioId: string, articleId: number, quote: string, context = 700): Promise<TextWindow> {
   const q = `quote=${encodeURIComponent(quote.slice(0, 600))}&context=${context}`;
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/articles/${articleId}/text?${q}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2167,13 +2647,13 @@ export interface GeographyResponse {
 
 export async function fetchGeography(scenarioId: string): Promise<GeographyResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/geography`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchNutsStatus(): Promise<{ source: "builtin" | "loaded"; n_regions: number; note: string }> {
   const r = await safeFetch(`${API_BASE_URL}/geo/nuts/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2182,9 +2662,7 @@ export async function importNutsCsv(csv: string): Promise<{ loaded: number; by_l
     method: "POST", headers: authHeaders({ "Content-Type": "text/csv" }), body: csv,
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2299,7 +2777,7 @@ export async function fetchPooled(
 ): Promise<PooledResponse> {
   const q = `reviewed_only=${o.reviewedOnly}&verified_only=${o.verifiedOnly}&split_disease=${o.splitDisease}`;
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/pooled?${q}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2351,13 +2829,13 @@ export interface UnmappedResponse {
 
 export async function fetchCodebook(scenarioId: string): Promise<CodebookResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-export async function fetchUnmappedLabels(scenarioId: string, top = 50, offset = 0): Promise<UnmappedResponse> {
+async function fetchUnmappedLabels(scenarioId: string, top = 50, offset = 0): Promise<UnmappedResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook/unmapped?top=${top}&offset=${offset}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2382,9 +2860,7 @@ export async function addCodebookSynonym(
   });
   if (!r.ok) {
     // A node full of synonyms refuses a new one and says why: the reason is shown, not a bare status.
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
 }
 
@@ -2393,9 +2869,7 @@ export async function importCodebookCsv(scenarioId: string, csv: string): Promis
     method: "POST", headers: authHeaders({ "Content-Type": "text/csv" }), body: csv,
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2404,7 +2878,7 @@ export async function resetCodebook(scenarioId: string): Promise<void> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook`, {
     method: "DELETE", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
 }
 
 export function codebookExportUrl(scenarioId: string): string {
@@ -2492,10 +2966,12 @@ export interface EvidenceBriefData {
   evidence_level_distribution: Array<{ level: string; level_en?: string; count: number }>;
 }
 
-export async function fetchEvidenceBrief(scenarioId: string): Promise<EvidenceBriefData> {
+/** The corpus portrait, from its cache when its fingerprint still holds. `refresh`
+ *  recounts it now: free SQL, a few seconds on the largest corpora. */
+export async function fetchEvidenceBrief(scenarioId: string, opts: { refresh?: boolean } = {}): Promise<EvidenceBriefData> {
   const base = scenarioBase(scenarioId);
-  const r = await safeFetch(`${base}/${scenarioId}/evidence-brief`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(`${base}/${scenarioId}/evidence-brief${opts.refresh ? "?refresh=true" : ""}`);
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2508,8 +2984,20 @@ export interface KGNode {
   journal: string | null;
   design: string;
   quality: number;
+  /** The article's cluster in the Clusters tab; -1: in no group (unclustered, not reached
+   *  by the clustering, or the only drawn article of its cluster). */
   cluster: number;
+  /** Links of the article at the requested k. */
   degree: number;
+  /** Weighted degree: the sum of the cosines of its links. */
+  strength?: number;
+  /** Position in the unit square, from the server's force layout of the links. */
+  x?: number;
+  y?: number;
+  doi?: string | null;
+  pmid?: string | null;
+  /** The decision in this review, read when the graph is served. */
+  screening_status?: string | null;
 }
 
 export interface KGEdge {
@@ -2521,7 +3009,9 @@ export interface KGEdge {
 export interface KGCluster {
   id: number;
   size: number;
-  /** Étiquette thématique (mots-clés des titres). */
+  /** The cluster's name in the Clusters tab ("Cluster 3"). */
+  name?: string | null;
+  /** Its key words in the Clusters tab. */
   label?: string;
   years: number[];
   designs: string[];
@@ -2539,9 +3029,28 @@ export interface KnowledgeGraphData {
   n_nodes: number;
   n_edges: number;
   n_clusters: number;
-  /** Nombre total d'articles éligibles (n_nodes peut être un sous-ensemble). */
+  /** Relevant articles that can be drawn (an abstract and an embedding); n_nodes can be a subset. */
   n_total?: number;
+  /** Every relevant article, and those the graph cannot draw (no abstract or no
+   *  embedding: `n_included_not_drawable` of them were included by hand), and those the
+   *  `max_nodes` cap left out (`n_capped`). Absent from a graph of before. */
+  n_relevant?: number;
+  n_not_drawable?: number;
+  n_included_not_drawable?: number;
+  n_capped?: number;
+  max_nodes?: number | null;
+  /** Links per article: each article is linked to its k nearest neighbours (k_max: the bound). */
+  k?: number;
+  k_max?: number;
+  /** A floor on the links' cosine (0: none). */
   min_similarity: number;
+  /** "force" when the positions come from the server's layout. */
+  layout?: string;
+  n_ungrouped?: number;
+  /** The most connected articles by weighted degree, most first. */
+  hubs?: number[];
+  /** Where the groups come from: the Clusters tab's cache, or nowhere yet. */
+  groups?: { source: "clustering" | null; stale: boolean; built_at: string | null };
   nodes: KGNode[];
   edges: KGEdge[];
   clusters: KGCluster[];
@@ -2616,6 +3125,10 @@ export interface ConceptGraphData {
   n_without_text?: number;
   /** The last annotation pass in this server process: paused when the provider was unavailable. */
   annotation?: { status: "done" | "paused"; reason: string | null; annotated: number; charged: number; pending: number } | null;
+  /** The annotation someone asked for and that is not finished: it survives a restart and
+   *  resumes by itself (`resume_at`, null meaning at the server's next look) until nothing
+   *  is left, or gives up after several resumes that annotated nothing (`gave_up`). */
+  request?: ConceptRequest | null;
   source: "llm" | "structured";
   /** True while the API normalises the missing concepts with the LLM; re-fetch later. */
   enriching?: boolean;
@@ -2623,44 +3136,228 @@ export interface ConceptGraphData {
   types: { type: ConceptType; count: number }[];
   nodes: ConceptNode[];
   edges: ConceptEdge[];
-  triples: { nodes: number[]; count: number }[];
+  /** Documented chains (subject, exposure or intervention, outcome) and up to 20 of their
+   *  papers; absent from a map cached before they carried them. */
+  triples: { nodes: number[]; count: number; articles?: number[]; articles_listed?: number }[];
   gaps: { nodes: number[]; expected: number }[];
   articles: Record<string, ConceptArticle>;
+}
+
+export interface ConceptRequest {
+  requested_at: string | null;
+  stop: string | null;
+  reason: string | null;
+  resume_at: string | null;
+  remaining: number | null;
+  resumes: number;
+  gave_up: boolean;
 }
 
 export async function fetchConceptGraph(scenarioId: string, refresh = false): Promise<ConceptGraphData> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/concept-graph${refresh ? "?refresh=true" : ""}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 /** Starts the concept annotation of the relevant articles that have none (needs the admin key).
  *  `status`: started, running, no_llm, or paused with a `reason` (switch, budget, quota breaker).
- *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures.
- *  One route for every scenario: the built-in ones are scenarios of the same table. */
+ *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
 export async function startConceptAnnotation(
   scenarioId: string, retryGivenUp = false,
-): Promise<{ status: string; reason?: string; n_reset?: number }> {
+): Promise<{ status: string; reason?: string; n_reset?: number; request?: ConceptRequest | null }> {
   const q = retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-graph/annotate${q}`, {
     method: "POST", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
+/** The article similarity graph: each article linked to its `k` nearest neighbours. Every k
+ *  is served from the same cached graph, so the positions do not move from one to the next. */
 export async function fetchKnowledgeGraph(
   scenarioId: string,
   maxNodes = 400,
-  minSimilarity = 0.35,
+  k = 5,
 ): Promise<KnowledgeGraphData> {
   const base = scenarioBase(scenarioId);
-  const r = await safeFetch(
-    `${base}/${scenarioId}/knowledge-graph?max_nodes=${maxNodes}&min_similarity=${minSimilarity}`,
-  );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(`${base}/${scenarioId}/knowledge-graph?max_nodes=${maxNodes}&k=${k}`);
+  if (!r.ok) throw await fail(r);
   return r.json();
+}
+
+// ─── Neighbours (api/neighbours.py) ──────────────────────────────────────────
+// The 12 nearest articles of each article of a scenario, computed exactly on the server and
+// read four ways: near-duplicates, possibly missed papers, outliers, one article's
+// neighbours. The first three answer `{status: "computing"}` while the server computes the
+// graph (the screen polls), and say what the graph covers. These routes are registered under
+// /user-scenarios, the prefix of every scenario.
+
+/** An article as the neighbour lists show it. */
+export interface NeighbourArticle {
+  id: number;
+  title: string;
+  year: number | null;
+  journal: string | null;
+  doi: string | null;
+  pmid: string | null;
+  url: string | null;
+  /** The review's decision: included, excluded or pending. */
+  status: string;
+  reason: string | null;
+  /** The cosine against the scenario's question. */
+  similarity_score: number | null;
+  /** Above the threshold or included by hand, never excluded. */
+  relevant: boolean;
+}
+
+/** What a neighbours graph covers. */
+export interface NeighbourGraphInfo {
+  scope: "corpus" | "relevant";
+  k: number;
+  /** Articles per graph (0: no cap). */
+  cap: number;
+  n_total: number;
+  n_without_embedding: number;
+  n_articles: number;
+  n_beyond_cap: number;
+  n_degenerate?: number;
+  built_at?: string | null;
+  duration_ms?: number | null;
+}
+
+/** The answer while the server computes the graph, or when it failed. */
+export interface NeighboursPending {
+  status: "computing" | "error";
+  graph: NeighbourGraphInfo;
+  progress: { done: number; total: number | null };
+  error?: string;
+}
+
+export type DuplicateDecision = "same_record" | "companion" | "distinct";
+
+export interface DuplicatePair {
+  a: NeighbourArticle;
+  b: NeighbourArticle;
+  similarity: number;
+  decision: DuplicateDecision | null;
+  kept_id: number | null;
+  decided_at: string | null;
+}
+
+export interface NeighbourDuplicates {
+  status: "ready";
+  graph: NeighbourGraphInfo;
+  min_similarity: number;
+  n_pairs: number;
+  n_undecided: number;
+  /** Pairs judged in this scenario, at any similarity: what the export holds. */
+  n_decisions: number;
+  limit: number;
+  pairs: DuplicatePair[];
+}
+
+export interface NeighbourRef { id: number; title: string; status: string; similarity?: number | null }
+
+export interface MissedCandidate extends NeighbourArticle {
+  /** The similarity to the nearest included (or relevant) article. */
+  similarity: number;
+  nearest: NeighbourRef;
+}
+
+export interface NeighbourMissed {
+  status: "ready";
+  graph: NeighbourGraphInfo;
+  limit: number;
+  targets: { mode: "included" | "relevant"; n: number; n_included: number;
+             reason: null | "none_included" | "included_without_embedding" };
+  n_candidates: number;
+  n_linked: number;
+  candidates: MissedCandidate[];
+}
+
+export interface OutlierArticle extends NeighbourArticle {
+  mean_similarity: number;
+  k_used: number;
+  nearest: NeighbourRef | null;
+}
+
+export interface NeighbourOutliers {
+  status: "ready";
+  graph: NeighbourGraphInfo;
+  limit: number;
+  n_scored: number;
+  median_mean_similarity: number | null;
+  outliers: OutlierArticle[];
+}
+
+export interface ArticleNeighbour extends NeighbourArticle { similarity: number; rank: number }
+
+export interface ArticleNeighbours {
+  status: "ready";
+  k: number;
+  article: NeighbourArticle;
+  no_embedding: boolean;
+  n_compared: number;
+  n_without_embedding: number;
+  neighbours: ArticleNeighbour[];
+}
+
+const neighboursBase = (scenarioId: string) =>
+  `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/neighbours`;
+
+export async function fetchNeighbourDuplicates(
+  scenarioId: string, minSimilarity = 0.95,
+): Promise<NeighbourDuplicates | NeighboursPending> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/duplicates?min_similarity=${minSimilarity}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchNeighbourMissed(
+  scenarioId: string, limit = 100,
+): Promise<NeighbourMissed | NeighboursPending> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/missed?limit=${limit}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchNeighbourOutliers(
+  scenarioId: string, limit = 100,
+): Promise<NeighbourOutliers | NeighboursPending> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/outliers?limit=${limit}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchArticleNeighbours(scenarioId: string, documentId: number): Promise<ArticleNeighbours> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/article/${documentId}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A reviewer's word on a pair of near-duplicates; `undecided` takes it back. "Same record"
+ *  excludes the record not kept (`keepId`) with the reason "duplicate". */
+export async function decideDuplicatePair(
+  scenarioId: string, documentId: number, otherId: number,
+  decision: DuplicateDecision | "undecided", keepId?: number,
+): Promise<{ decision: DuplicateDecision | null; kept_id: number | null; statuses: Record<string, string> }> {
+  const body: Record<string, unknown> = { document_id: documentId, other_id: otherId, decision };
+  if (keepId != null) body.keep_id = keepId;
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/duplicates/decision`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Every pair a reviewer judged, as CSV. */
+export async function exportDuplicateDecisions(scenarioId: string): Promise<{ blob: Blob; filename: string }> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/duplicates/export`, undefined, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
+  const m = /filename="?([^";]+)"?/.exec(r.headers.get("Content-Disposition") ?? "");
+  return { blob: await r.blob(), filename: m?.[1] ?? "duplicate-pairs.csv" };
 }
 
 // ─── Streaming RAG SSE ────────────────────────────────────────────────────────
@@ -2705,12 +3402,17 @@ export interface KappaStratum {
   kappa: number | null;
   po_observed?: number;
   pe_expected?: number;
+  /** The Landis and Koch band: almost_perfect, substantial, moderate, fair, slight, none.
+   *  Translated by the interface; `interpretation` is the API's French sentence. */
+  interpretation_code?: string;
   interpretation: string;
   conflicts: number;
   agreements: Record<string, number>;
   matrix?: Record<string, Record<string, number>>;
   /** What the stratum covers, in words: a kappa must say what it is computed on. */
   covers?: string;
+  /** relevant, suggested or audit_sample: the stratum, for the interface to name. */
+  covers_code?: string;
 }
 
 export interface KappaStats {
@@ -2719,25 +3421,25 @@ export interface KappaStats {
   kappa: number | null;
   po_observed: number;
   pe_expected: number;
+  interpretation_code?: string;
   interpretation: string;
   conflicts: number;
   agreements: Record<string, number>;
   matrix: Record<string, Record<string, number>>;
   /** The top-level figures are the relevant set's. Each stratum is reported apart: the
-   *  relevant set (the machine's selection plus hand inclusions) and the audit sample
-   *  drawn below the threshold. */
+   *  relevant set (the machine's selection plus hand inclusions), the model's suggestions
+   *  served below the threshold, and the audit sample drawn below the threshold. A pair
+   *  belongs to the stratum the queue served it under. */
   covers?: string;
-  strata?: { relevant: KappaStratum; audit_sample: KappaStratum };
+  strata?: { relevant: KappaStratum; suggested?: KappaStratum; audit_sample: KappaStratum };
   /** Size of the below-threshold audit sample (0 = switched off). */
   audit_sample_size?: number;
 }
 
+/** A vote. No `reviewer`: the API derives the role from the reviewer code, server side (a
+ *  client that picks its own role ends up giving the same one to two people). */
 export interface DoubleBlindDecision {
   article_id: number;
-  /** Kept for backward compatibility and ignored by the API: the role is derived from
-   *  the reviewer code, server side. A client that picks its own role ends up giving
-   *  the same one to two people. */
-  reviewer?: 1 | 2;
   status: "included" | "excluded" | "pending";
   reason?: string;
   reviewer_code: string;
@@ -2756,7 +3458,7 @@ export async function submitDoubleBlindDecision(
       body: JSON.stringify(payload),
     },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2848,24 +3550,29 @@ export async function fetchMyDoubleBlindDecisions(
   const base = scenarioBase(scenarioId);
   const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/decisions?${qs}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-/** Revenir sur sa propre décision. `undecided` la retire et remet l'article dans la file. */
+/** Revenir sur sa propre décision. `undecided` la retire et remet l'article dans la file.
+ *  La paire est réglée de nouveau aussitôt : `agreement` et `final_status` disent ce
+ *  qu'elle décide maintenant (null tant qu'il manque un vote), `screening_status` le
+ *  statut de la revue qui en découle (`pending` pour un conflit à arbitrer). */
 export async function changeDoubleBlindDecision(
   scenarioId: string,
   payload: { article_id: number; status: "included" | "excluded" | "pending" | "undecided";
              reason?: string | null; reviewer_code: string },
 ): Promise<{ was: string | null; now: string | null; changes: number;
-             arbitration_cleared: boolean; agreement_recomputed: boolean }> {
+             arbitration_cleared: boolean; agreement_recomputed: boolean;
+             agreement?: boolean | null; final_status?: string | null;
+             screening_status?: string | null }> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/decision/change`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2877,7 +3584,7 @@ export async function fetchDoubleBlindQueue(
   const base = scenarioBase(scenarioId);
   const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/queue?${qs}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2895,8 +3602,7 @@ export async function registerDoubleBlindReviewer(
     { method: "POST", headers: authHeaders() },
   );
   if (!r.ok) {
-    const body = await r.json().catch(() => null);
-    throw new Error(body?.detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2904,6 +3610,98 @@ export async function registerDoubleBlindReviewer(
 /** Arbitrate a disagreement. This is NOT the decision endpoint: pressing the
  *  arbitration buttons used to rewrite a reviewer's own vote, which manufactured the
  *  agreement the kappa then counted. */
+// ─── The full-text stage of the double blind (api/fulltext_stage.py) ─────────
+// The records retained at title and abstract, read in full by the same two reviewers, who
+// vote again; an exclusion names its reason from a closed list, in the order of the usual
+// hierarchy (two exclusions for different reasons keep the first one).
+export const FULLTEXT_REASONS = ["wrong_population", "wrong_exposure", "wrong_outcome", "wrong_design",
+  "no_full_text", "duplicate", "other"] as const;
+export type FullTextReason = typeof FULLTEXT_REASONS[number];
+
+/** A record of the full-text queue, with what it takes to read it. Never the other vote. */
+export interface FullTextQueueItem {
+  id: number;
+  title: string;
+  abstract: string | null;
+  year: number | null;
+  journal: string | null;
+  doi: string | null;
+  pmid: string | null;
+  url: string | null;
+  oa_url: string | null;
+  pmcid: string | null;
+  /** LiteRev holds its full text (read from /documents/{id}). */
+  fulltext_held: boolean;
+}
+
+export interface FullTextQueue {
+  reviewer: 1 | 2;
+  remaining: number;
+  articles: FullTextQueueItem[];
+}
+
+export interface FullTextKappa extends Omit<KappaStats, "strata" | "audit_sample_size" | "covers"> {
+  started: boolean;
+  counts: { assessed: number; included: number; excluded: number; awaiting: number; conflicts_open: number;
+            excluded_by_reason: { reason: string; articles: number }[] };
+}
+
+export interface FullTextConflict {
+  id: number;
+  title: string;
+  reviewer_1_status: string; reviewer_1_reason: string | null; reviewer_1_code: string | null;
+  reviewer_1_by_name: string | null;
+  reviewer_2_status: string; reviewer_2_reason: string | null; reviewer_2_code: string | null;
+  reviewer_2_by_name: string | null;
+  final_status: "included" | "excluded" | null;
+  final_reason: string | null;
+}
+
+const fullTextBase = (scenarioId: string) => `${API_BASE_URL}/user-scenarios/${scenarioId}/double-blind/fulltext`;
+
+export async function fetchFullTextQueue(scenarioId: string, reviewerCode: string, limit = 25): Promise<FullTextQueue> {
+  const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/queue?${qs}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchFullTextKappa(scenarioId: string): Promise<FullTextKappa> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/kappa`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchFullTextConflicts(scenarioId: string): Promise<FullTextConflict[]> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/conflicts`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A full-text vote, once per reviewer; an exclusion names its reason (`reason_text` for "other"). */
+export async function submitFullTextVote(scenarioId: string, payload: {
+  article_id: number; status: "included" | "excluded"; reviewer_code: string;
+  reason?: FullTextReason; reason_text?: string;
+}): Promise<{ agreement: boolean | null; final_status: string | null }> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/decision`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The arbitration of a full-text conflict, once; an exclusion names its reason. */
+export async function resolveFullTextConflict(scenarioId: string, articleId: number,
+  finalStatus: "included" | "excluded", reason?: FullTextReason, reasonText?: string,
+): Promise<{ final_status: string; reason: string | null }> {
+  const qs = new URLSearchParams({ article_id: String(articleId), final_status: finalStatus });
+  if (reason) qs.set("reason", reason);
+  if (reasonText) qs.set("reason_text", reasonText);
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/resolve?${qs}`, { method: "POST", headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export async function resolveDoubleBlindConflict(
   scenarioId: string,
   articleId: number,
@@ -2915,7 +3713,7 @@ export async function resolveDoubleBlindConflict(
   if (arbitratorNotes) qs.set("arbitrator_notes", arbitratorNotes);
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/resolve?${qs}`,
                             { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2924,7 +3722,7 @@ export async function fetchKappaStats(scenarioId: string): Promise<KappaStats> {
   const r = await safeFetch(
     `${base}/${scenarioId}/double-blind/kappa`,
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2935,15 +3733,8 @@ export async function fetchDoubleBlindConflicts(
   const r = await safeFetch(
     `${base}/${scenarioId}/double-blind/conflicts`,
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
-}
-
-// ─── Evidence Brief PDF côté serveur ─────────────────────────────────────────
-
-export function getEvidenceBriefPdfUrl(scenarioId: string): string {
-  const base = scenarioBase(scenarioId);
-  return `${base}/${scenarioId}/evidence-brief/pdf`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2951,31 +3742,23 @@ export function getEvidenceBriefPdfUrl(scenarioId: string): string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Retourne true si l'ID est un scénario utilisateur (préfixe "usr-").
- * Utilisé pour router vers /user-scenarios/... au lieu de /gesica/scenarios/...
+ * The URL prefix of a scenario's routes: `/user-scenarios`, for every scenario. Every scenario
+ * is a user scenario: the built-in scenarios of the GESICA catalogue, and the `/gesica` prefix
+ * of their routes, were removed on 7 November 2026, and no code tells two kinds of scenario
+ * apart by the prefix of an id any more. The argument stays so that each call names the
+ * scenario it builds a URL for.
  */
-export function isUserScenario(scenarioId: string): boolean {
-  return scenarioId.startsWith('usr-');
-}
-
-/**
- * Retourne le préfixe d'URL correct selon le type de scénario.
- * - Scénario GESICA : /gesica/scenarios
- * - Scénario utilisateur : /user-scenarios
- */
-export function scenarioBase(scenarioId: string): string {
-  return isUserScenario(scenarioId)
-    ? `${API_BASE_URL}/user-scenarios`
-    : `${API_BASE_URL}/gesica/scenarios`;
+function scenarioBase(_scenarioId: string): string {
+  return `${API_BASE_URL}/user-scenarios`;
 }
 
 // ─── Types user-scenarios ─────────────────────────────────────────────────────
 
-export interface UserScenario extends GesicaScenario {
+export interface UserScenario extends ScenarioCard {
   query: string;
-  // Multi-facet search: full expression "(A) AND (B)" for display, plus the saved
-  // facets/combinator so a replay can restore them. Absent on single-query searches.
-  combined_query?: string;
+  // Multi-facet search: the saved facets and combinator, so that a replay can restore
+  // them; absent on single-query searches. The full expression "(A) AND (B)" shown on the
+  // card is composed from them (`scenarioQueryText`): the list no longer sends it.
   sub_queries?: SubQuery[] | null;
   combinator?: "union" | "intersection" | null;
   mode: string;
@@ -2988,14 +3771,9 @@ export interface UserScenario extends GesicaScenario {
   created_at: string | null;
   // No `created_ip`: the creator's address is served through the admin key only (the admin
   // monitor, lib/adminMonitor.ts), never with the public scenario.
-  updated_at: string | null;
   is_user_scenario: true;
   populate_status?: string;
   pipeline_status?: string;
-  pipeline_step?: string | null;
-  pipeline_progress?: number;
-  /** When the last full pipeline finished; null for a scenario that never finished one. */
-  pipeline_done_at?: string | null;
   /** Its pipeline or search was cut by a server restart and not relaunched (an existing
    *  scenario): "Rebuild everything" runs it again. */
   pipeline_interrupted?: boolean;
@@ -3005,6 +3783,52 @@ export interface UserScenario extends GesicaScenario {
   pipeline_budget_paused_at?: string | null;
   pipeline_budget_paused_by?: "ceiling" | "brake" | null;
   pipeline_budget_resume?: "auto" | "manual" | null;
+  /** The AI provider refused paid steps of its last pipeline (credit, quota, outage): it resumes
+   *  by itself from `pipeline_resume_from` once the provider answers again. List only. */
+  pipeline_waiting_provider?: boolean;
+  pipeline_resume_from?: string | null;
+  /** The folder it is filed in on the dashboard; absent or null outside any folder. */
+  folder_id?: string | null;
+  /** The scenario this one is a copy of (`duplicateUserScenario`), or null. */
+  duplicated_from?: string | null;
+  /** Only in the answer of a patch that made a review predictive: what became of the two
+   *  steps its pipeline skipped (api/scenarios.py, `start_predictive_steps`). */
+  predictive_steps?: PredictiveSteps;
+  /** This key's role in the review (api/core.py, `scenario_role`): `owner` for the key that
+   *  made it and the master key, `reviewer` or `viewer` for a review shared by invitation.
+   *  Absent from a server older than roles: the owner. */
+  my_role?: ScenarioRole;
+  /** How many people it is shared with (its members, the owner apart). */
+  members?: number;
+  /** For a review shared with this key: its owner's name. */
+  owner_name?: string | null;
+}
+
+/** A key's role in one review (api/members.py). */
+export type ScenarioRole = "owner" | "reviewer" | "viewer";
+export type MemberRole = Exclude<ScenarioRole, "owner">;
+
+/** What a switch from review to predictive did about the variables and model spec and the
+ *  recommended actions: each `started`, `already_running`, `present` or `not_started`, or the
+ *  whole held (`in_pipeline`, `waiting` for a chosen threshold, `empty`, `error`). */
+export interface PredictiveSteps {
+  status: "started" | "present" | "in_pipeline" | "waiting" | "empty" | "not_started" | "error";
+  variables: string | null;
+  actions: string | null;
+  reason: string | null;
+}
+
+/** A copy, or a scenario a copy was made from: they share their query by design, and neither
+ *  stands for the other as the same search run twice. */
+export function isCopyRelated(s: UserScenario, all: readonly UserScenario[]): boolean {
+  return !!s.duplicated_from || all.some((o) => o.duplicated_from === s.id);
+}
+
+/** A scenario the list never hides nor replaces as a repeat of the same search: a copy or its
+ *  original, or a search with screening decisions, someone's work. The server keeps both from
+ *  its purge of repeated searches (`human_work_sql`). */
+export function isKeptApart(s: UserScenario, all: readonly UserScenario[]): boolean {
+  return isCopyRelated(s, all) || (s.included_count ?? 0) + (s.excluded_count ?? 0) > 0;
 }
 
 /** One facet of a multi-query search: a boolean or natural-language sub-query. */
@@ -3052,6 +3876,9 @@ export interface UserScenarioCreatePayload {
    *  returned by the upsert keeps its own, which is what protects a review under way. */
   scoring_question?: string | null;
   scoring_question_by?: "model" | "reviewer";
+  /** The nature of a NEW scenario; absent, the server makes it a literature review (since
+   *  6 November 2026). A scenario the creation finds and returns keeps its own. */
+  kind?: ScenarioKind;
 }
 
 export interface PipelineStepStatus {
@@ -3106,6 +3933,14 @@ export interface UserScenarioPipelineStatus {
   waiting_for?: "ceiling" | "brake" | null;
   // Coupé par un redémarrage du serveur et non relancé (scénario existant).
   interrupted?: boolean;
+  /** The AI provider refused paid steps (credit, quota, outage): the pipeline resumes by itself
+   *  from `resume_from` once it answers again, paying only what is left. */
+  waiting_provider?: boolean;
+  resume_from?: string | null;
+  /** This pass resumes one a restart cut ("restart", "crash") or the provider cut ("provider"),
+   *  from `resumed_from` ("end": it had finished its steps). */
+  resume_why?: "restart" | "crash" | "provider" | null;
+  resumed_from?: string | null;
   message?: string;
   error?: string;
   steps: {
@@ -3119,19 +3954,18 @@ export interface UserScenarioPipelineStatus {
   };
 }
 
-export interface EmbeddingChunkType {
-  type: string;
-  total: number;
-  embedded: number;
-  pct: number;
-}
-
 export interface EmbeddingStatus {
   scenario_id: string;
   status: 'none' | 'partial' | 'complete';
   status_label: string;
   corpus_total?: number;
+  /** Every document without a chunk: `chunkless_pending` plus `chunkless_uncuttable`. */
   chunkless?: number;
+  /** The documents without a chunk that the chunker will still cut: pending. */
+  chunkless_pending?: number;
+  /** The documents without a chunk that the chunker never will (too little text, or
+   *  outside the library's context): neither indexed nor in progress. */
+  chunkless_uncuttable?: number;
   abstract_only: {
     total_docs: number;
     embedded_docs: number;
@@ -3151,6 +3985,13 @@ export interface EmbeddingStatus {
     pending_chunks: number;
   };
   total_pending_chunks: number;
+  /** The documents with at least one chunk the worker will still embed, each once. */
+  docs_pending?: number;
+  /** The chunks the worker gave up on (refused three times, or too short): never pending. */
+  given_up_chunks?: number;
+  /** The documents those leave with no vector and nothing pending: neither indexed nor
+   *  in progress, since the Assistant's search cannot reach them. */
+  given_up_docs?: number;
   /** Le jeu de compteurs commun, d'un seul instantané (cf. CorpusCounts). */
   counts?: CorpusCounts;
   // Pertinence (ranking) - scores réellement présents sur le corpus (≠ indexation RAG).
@@ -3182,6 +4023,10 @@ export interface EmbeddingStatus {
 
 // ─── CRUD user-scenarios ──────────────────────────────────────────────────────
 
+// One row of `GET /user-scenarios` (or the card a creation or a patch answers) as the
+// dashboard reads it. The row carries what the card shows and nothing twice (WP-14): the
+// title is the name, a scenario's cluster is "user", its description is its query text; the
+// card reads the recommended actions from their own route.
 function _mapUserScenario(u: any): UserScenario {
   // article_count = articles réellement en DB après ingestion + nettoyage
   // result_count  = snapshot du nombre de résultats au moment de la recherche
@@ -3192,24 +4037,19 @@ function _mapUserScenario(u: any): UserScenario {
     ...u,
     articleCount,
     resultCount: u.result_count ?? u.resultCount ?? 0,
-    livingEvidenceNote: u.living_evidence_note ?? u.livingEvidenceNote ?? '',
-    recommendedActions: u.recommended_actions ?? u.recommendedActions ?? [],
-    relevantArticles: u.relevant_articles ?? u.relevantArticles ?? [],
-    hidden: u.hidden ?? false,
-    cluster: u.cluster ?? 'user',
-    title: u.title ?? u.name ?? '',
-    description: u.description ?? `Recherche : ${u.query ?? ''}`,
+    cluster: 'user',
+    title: u.name ?? '',
+    description: scenarioQueryText(u),
+    is_user_scenario: true,
     populate_status: u.populate_status ?? 'idle',
     pipeline_status: u.pipeline_status ?? 'idle',
-    pipeline_step: u.pipeline_step ?? null,
-    pipeline_progress: u.pipeline_progress ?? 0,
     kind: (u.kind === 'review' ? 'review' : 'predictive') as ScenarioKind,
   };
 }
 
 export async function fetchUserScenarios(): Promise<UserScenario[]> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const data: any[] = await r.json();
   return data.map(_mapUserScenario);
 }
@@ -3222,13 +4062,13 @@ export async function createUserScenario(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return _mapUserScenario(await r.json());
 }
 
 export async function deleteUserScenario(scenarioId: string): Promise<{ deleted: boolean; id: string }> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}`, { method: 'DELETE', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3243,8 +4083,48 @@ export async function patchUserScenario(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(patch),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return _mapUserScenario(await r.json());
+}
+
+/** A copy of the scenario, the caller's own, with the same article set and scores: nothing is
+ *  searched or paid again. `copyDecisions`: the screening decisions, double-blind votes and
+ *  extraction reviews come with it; off, its reviewer screens from scratch. Without a name, the
+ *  server names it "<name> (copy)" in the interface language. */
+export async function duplicateUserScenario(
+  scenarioId: string,
+  opts: { name?: string; copyDecisions?: boolean } = {},
+): Promise<UserScenario> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/duplicate?lang=${currentLang()}`, {
+    method: 'POST',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...(opts.name ? { name: opts.name } : {}), copy_decisions: !!opts.copyDecisions }),
+  });
+  if (!r.ok) throw await fail(r);
+  return _mapUserScenario(await r.json());
+}
+
+/** What the key in hand may do (`GET /access/me`): a read-only key, the public demo tour's,
+ *  is refused every write by the server. `role` names the three kinds of key at once (absent
+ *  from a server older than it: lib/access.ts reads `kind` and `read_only` then). */
+export interface KeyAccess {
+  role?: "master" | "user" | "read_only";
+  kind: "master" | "user";
+  read_only: boolean;
+  name: string | null;
+  /** The parts of the interface this key tries before everyone (`caller_previews`): every one
+   *  for the master key, those the admin panel switched on for a user key. Absent from a
+   *  server older than them: none. */
+  previews?: string[];
+  /** A key made by accepting an invitation: it works inside the reviews it was invited to and
+   *  starts none of its own (api/core.py, `_GUEST_REFUSED`). */
+  guest?: boolean;
+}
+
+export async function fetchKeyAccess(): Promise<KeyAccess> {
+  const r = await safeFetch(`${API_BASE_URL}/access/me`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 /** Lance le pipeline complet. `maxResults` absent : le serveur applique son plafond par
@@ -3260,7 +4140,7 @@ export async function startUserScenarioPipeline(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/pipeline?${params}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3268,7 +4148,7 @@ export async function fetchUserScenarioPipelineStatus(
   scenarioId: string,
 ): Promise<UserScenarioPipelineStatus> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/pipeline/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3295,11 +4175,20 @@ export interface CorpusCounts {
   reranked: number;
   /** Ce que les extractions lisent vraiment (porte commune), pas un partage par le score. */
   relevant: number;
+  /** The terms from `above_threshold` to `relevant` (api/scenario_store.scenario_counts_sql):
+   *  relevant = above_threshold - above_excluded - above_rerank_cut + included_below. Absent
+   *  from older answers. */
+  above_excluded?: number;
+  above_rerank_cut?: number;
+  included_below?: number;
   included: number;
   excluded: number;
   pending: number;
   with_fulltext: number;
   chunkless: number;
+  /** Those of `chunkless` the chunker never cuts. Counted for /embedding-status only:
+   *  absent from /counts, from the corpus answer and from older answers. */
+  chunkless_uncuttable?: number;
   newly_fetched: number;
   from_local: number;
   years_covered: number;
@@ -3337,7 +4226,7 @@ export interface ScenarioCounts {
 
 export async function fetchScenarioCounts(scenarioId: string): Promise<ScenarioCounts> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/counts`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3355,7 +4244,7 @@ export interface ActivityItem {
 
 export async function fetchActivity(): Promise<{ running: ActivityItem[]; count: number; checked_at: string }> {
   const r = await safeFetch(`${API_BASE_URL}/activity`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3369,6 +4258,13 @@ export interface SearchLimits {
   ranked_per_source: number;
   /** How long the databases are given to return everything, in seconds. */
   budget_s: number;
+  /** The server's cross-encoder switch: while it is off the search page shows no rerank
+   *  step, notice or score (lib/crossEncoder.ts). */
+  cross_encoder_enabled?: boolean;
+  /** The Terrain tab, the owner's choice (TERRAIN_TAB on the server): `banner` shows it under
+   *  an "illustrative data, no live feed" banner, `hidden` takes it out of the tab bar. An
+   *  older API that does not say means `banner`. */
+  terrain_tab?: "banner" | "hidden";
 }
 
 /** null when the server cannot say (older API, network): the screen keeps its defaults. */
@@ -3408,8 +4304,30 @@ export async function populateUserScenario(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/populate?${params}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
+}
+
+/** Why a search's semantic scoring produced no score (api/relevance.empty_scoring_reason).
+ *  `reason_code`: `nothing_to_embed` (no article has an abstract), `no_openai_key`, `brake` (the
+ *  admin panel's emergency brake, which refuses the embeddings too), `cost_ceiling` (only on a
+ *  reason recorded before #422, when the daily ceiling still refused the embeddings, with its
+ *  figures and `resumes_at`), `openai_paused` (another pause: `pause_kind` names it,
+ *  `detail` is its raw English reason), or `no_scores` (no known fact names it, `detail`
+ *  carries the pass's error when there is one). */
+export interface UnrankedScoring {
+  ok: boolean;
+  reason_code: 'nothing_to_embed' | 'no_openai_key' | 'brake' | 'cost_ceiling' | 'openai_paused' | 'no_scores' | string;
+  reason: string;
+  /** With `openai_paused` (api/relevance.OPENAI_PAUSE_KINDS): `quota` (the quota breaker),
+   *  `disabled` (OPENAI_ENABLED=0), `token_budget` (LLM_DAILY_TOKEN_BUDGET), `refused` (a key or
+   *  model refused by the provider), `other`. */
+  pause_kind?: 'quota' | 'disabled' | 'token_budget' | 'refused' | 'other' | string | null;
+  detail?: string | null;
+  resumes_at?: string | null;
+  spent?: number | null;
+  ceiling?: number | null;
+  retry_after_s?: number | null;
 }
 
 export async function fetchUserScenarioPopulateStatus(
@@ -3425,14 +4343,15 @@ export async function fetchUserScenarioPopulateStatus(
   phase?: 'local' | 'federation' | 'scoring' | 'done';
   // Statut du cross-encoder Cohere qui réordonne en arrière-plan après l'affichage.
   rerank_status?: 'idle' | 'running' | 'done' | 'skipped';
-  /** Present only when `status === 'unranked'`: why no score was produced. */
-  scoring?: { ok: boolean; reason_code: string; reason: string };
+  /** Present only when `status === 'unranked'`: why no score was produced. The interface
+   *  says it from `reason_code` (lib/unranked.ts); `reason` is the server's own sentence. */
+  scoring?: UnrankedScoring;
   sources?: Record<string, number>;
   /** Sources replayed from the cache of the last identical search (no network call). */
   cached_sources?: string[];
 }> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/populate/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3448,7 +4367,23 @@ export async function subscribeAlerts(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ email, scenario_id: scenarioId, frequency }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Stops the alerts of one address for this scenario: the way out a digest names when it
+ *  carries no unsubscribe link (the server has no signing secret). 404 when the address
+ *  holds no subscription here. */
+export async function unsubscribeAlerts(
+  email: string,
+  scenarioId: string,
+): Promise<{ status: string; email: string; scenario_id: string }> {
+  const params = new URLSearchParams({ email, scenario_id: scenarioId, lang: currentLang() });
+  const r = await safeFetch(`${API_BASE_URL}/alerts/unsubscribe?${params}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3460,8 +4395,59 @@ export async function triggerLivingReview(
 ): Promise<{ status: string; message: string; scenarios: any[] }> {
   const params = new URLSearchParams({ dry_run: String(dryRun), lang: currentLang() });
   if (scenarioId) params.set("scenario_id", scenarioId);
-  const r = await safeFetch(`${API_BASE_URL}/gesica/living-review/trigger?${params}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(`${API_BASE_URL}/living-review/trigger?${params}`, { method: 'POST', headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Who ran a daily job: the API's schedule, the server's old crontab, or someone by hand. */
+export type ScheduledTrigger = "worker" | "cron" | "manual";
+/** `partial`: it ended, with some of its work failed, said in `error`. */
+export type ScheduledState = "running" | "done" | "partial" | "error" | "interrupted";
+
+/** One run of a daily job (`scheduled_job_run`). */
+export interface ScheduledRun {
+  id: number;
+  job: string;
+  scenario_id: string;
+  run_day: string;
+  scheduled: boolean;
+  triggered_by: ScheduledTrigger;
+  state: ScheduledState;
+  started_at: string | null;
+  finished_at: string | null;
+  new_papers: number | null;
+  linked: number | null;
+  error: string | null;
+  attempts: number | null;
+}
+
+export interface JobSchedule {
+  job: string;
+  /** "HH:MM" in Geneva, or null when the job is off. */
+  at: string | null;
+  timezone: string;
+  /** False when this server does not run the schedule (worker off, schedule off). */
+  enabled: boolean;
+}
+
+/** The daily watch of one scenario, as its Alerts tab shows it. */
+export interface LivingReviewStatus {
+  scenario_id: string;
+  covered: boolean;
+  reason: "no_owner" | "no_query" | null;
+  reason_text: string | null;
+  schedule: JobSchedule & { days: number };
+  next_run_at: string | null;
+  last_run: ScheduledRun | null;
+  runs: ScheduledRun[];
+  alerts: { schedule: JobSchedule; last_run: ScheduledRun | null; next_run_at: string | null };
+}
+
+export async function getLivingReviewStatus(scenarioId: string): Promise<LivingReviewStatus> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/living-review/status?lang=${currentLang()}`,
+    { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3542,7 +4528,7 @@ export async function startEnrichmentBatch(
   if (scenarioId) params.set('scenario_id', scenarioId);
   if (scope) params.set('scope', scope);
   const r = await safeFetch(`${API_BASE_URL}${ENRICHMENT_PATHS[kind]}?${params}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3554,7 +4540,7 @@ export async function fetchEnrichmentJobs(
   const params = new URLSearchParams();
   if (scenarioId) params.set('scenario_id', scenarioId);
   const r = await safeFetch(`${API_BASE_URL}/enrichment/jobs?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3566,7 +4552,7 @@ export async function fetchEnrichmentStatus(
   if (scenarioId) params.set('scenario_id', scenarioId);
   if (scope) params.set('scope', scope);
   const r = await safeFetch(`${API_BASE_URL}/enrichment/status?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3583,7 +4569,7 @@ export interface ScenarioFolder {
 
 export async function fetchFolders(): Promise<ScenarioFolder[]> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenario-folders`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3597,7 +4583,7 @@ export async function createFolder(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ name, color, sort_order }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3612,13 +4598,13 @@ export async function updateFolder(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ name, color, sort_order }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function deleteFolder(folderId: string): Promise<{ deleted: boolean; id: string }> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenario-folders/${folderId}`, { method: 'DELETE', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3662,7 +4648,7 @@ export interface ScenarioSettings {
 
 export async function getScenarioSettings(scenarioId: string): Promise<ScenarioSettings> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/settings`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3743,7 +4729,12 @@ export interface EvidenceGaps {
   rows_total: number;
   cols_total: number;
   cells: Array<{ row: string; col: string; n: number }>;
+  /** The empty cells of the grid that the one gap rule calls gaps (api/concept_gaps.py). */
   gaps: Array<{ row: string; col: string }>;
+  /** Empty cells whose two concepts a relevant title or abstract names together. */
+  index_artefacts?: Array<{ row: string; col: string; mentioned: number }>;
+  /** The rule's support: the relevant papers each concept needs for its empty cell to be a gap. */
+  min_support?: number;
   pairs_observed: number;
   cells_shown: number;
   complete: boolean;
@@ -3778,13 +4769,13 @@ export interface StudyDesignVocabulary {
 
 export async function fetchStudyDesignVocabulary(lang: string): Promise<StudyDesignVocabulary> {
   const r = await safeFetch(`${API_BASE_URL}/study-design-vocabulary?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 /** The report is written in the interface's language (its headings, notes and claim
  *  strengths); the brief's own prose stays in the language it was generated in. */
-export function evidenceReportUrl(scenarioId: string, lang?: string): string {
+function evidenceReportUrl(scenarioId: string, lang?: string): string {
   const qs = lang ? `&lang=${encodeURIComponent(lang)}` : "";
   return `${API_BASE_URL}/user-scenarios/${scenarioId}/evidence-report?download=true${qs}`;
 }
@@ -3796,10 +4787,9 @@ export function evidenceReportUrl(scenarioId: string, lang?: string): string {
  *  report's name. The endpoint now answers 409; this reads it and throws the detail, so
  *  the page can say why. */
 export async function downloadEvidenceReport(scenarioId: string, lang?: string): Promise<void> {
-  const r = await safeFetch(evidenceReportUrl(scenarioId, lang));
+  const r = await safeFetch(evidenceReportUrl(scenarioId, lang), undefined, { timeoutMs: 0 });
   if (!r.ok) {
-    const body = await r.json().catch(() => null);
-    throw new Error(body?.detail || httpMessage(r.status));
+    throw await fail(r);
   }
   const blob = await r.blob();
   const name = (r.headers.get("Content-Disposition") || "")
@@ -3825,7 +4815,7 @@ export async function fetchEvidenceGaps(
   if (cols) qs.set('cols', cols);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/evidence-gaps${suffix}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3839,7 +4829,7 @@ export async function fetchThresholdCurve(
   if (score !== 'similarity') p.set('score', score);
   const qs = p.toString() ? `?${p.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/threshold-curve${qs}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3852,7 +4842,7 @@ export async function patchScenarioSettings(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3860,7 +4850,7 @@ export async function fetchUserScenarioEmbeddingStatus(
   scenarioId: string,
 ): Promise<EmbeddingStatus> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/embedding-status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3907,7 +4897,7 @@ export async function triggerRerank(
   if (missingOnly) p.set('missing_only', 'true');
   const params = p.toString() ? `?${p.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/rerank${params}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3923,7 +4913,7 @@ export async function getRerankStatus(
   disabled?: boolean; missing_if_enabled?: number;
 }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/rerank/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4020,7 +5010,7 @@ export interface LlmEvidenceBrief {
 
 export async function getLlmEvidenceBrief(scenarioId: string): Promise<LlmEvidenceBrief> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/evidence-brief/llm?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4032,7 +5022,7 @@ export async function generateEvidenceBrief(
     `${API_BASE_URL}/scenarios/${scenarioId}/evidence-brief/generate?force=${force}&lang=${currentLang()}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4040,7 +5030,7 @@ export async function getBriefGenerationStatus(
   scenarioId: string,
 ): Promise<{ status: string; generated_at?: string; error?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/evidence-brief/generate/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4108,12 +5098,44 @@ export interface ScenarioVariables {
 /** Un paramètre épidémiologique mis en commun sur le corpus pertinent : la valeur
  *  pondérée par la qualité, son intervalle, le nombre d'études. Produit de REVUE
  *  autant que de prévision, d'où un accès qui ne passe pas par le modèle. */
+/** How a parameter was pooled (seir_model.normalize_extracted_parameters): a random-effects
+ *  meta-analysis, a quality-weighted mean (fewer than `min_studies` studies give an
+ *  uncertainty), one study, or the model's narrative estimate. */
+export type EpiPoolingMethod = "random_effects" | "quality_weighted_mean" | "single_study" | "narrative";
+
+export interface EpiPooling {
+  method: Exclude<EpiPoolingMethod, "narrative">;
+  /** Random effects: the studies pooled, the scale, the heterogeneity (tau2 on that scale). */
+  k?: number;
+  scale?: "log" | "logit";
+  pi_low?: number | null;
+  pi_high?: number | null;
+  /** What the SEIR projection draws from: mu +/- 1.96 sqrt(tau2 + se^2) on the pool's scale,
+   *  never narrower than its interval (the t-based prediction interval is for display). */
+  draw_low?: number | null;
+  draw_high?: number | null;
+  heterogeneity?: { Q: number; df: number; p: number; I2: number; tau2: number; band: string };
+  /** Quality: a sensitivity analysis beside a random-effects pool, the weights of the mean. */
+  quality?: { role: "sensitivity" | "weights"; value?: number; ci_low?: number; ci_high?: number;
+              shift_pct?: number | null };
+  se_from?: Record<string, number>;
+  n_interval_assumed?: number;
+  n_without_uncertainty?: number;
+  /** The fallback: how many studies give an uncertainty, against the minimum. */
+  k_with_uncertainty?: number;
+  min_studies?: number;
+}
+
 export interface PooledEpidemicParameter {
   value: number | null;
   ci_low: number | null;
   ci_high: number | null;
   n_studies: number | null;
   unit: string | null;
+  method?: EpiPoolingMethod | null;
+  pi_low?: number | null;
+  pi_high?: number | null;
+  pooling?: EpiPooling | null;
 }
 
 export interface EpidemicParameterCandidates {
@@ -4147,7 +5169,7 @@ export async function fetchEpidemicParameterCandidates(
 ): Promise<EpidemicParameterCandidates> {
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/candidates?limit=${limit}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4163,12 +5185,12 @@ export interface EpidemicParameterExtractionJob {
   batches?: number;
 }
 
-export async function getEpidemicParameterExtractionStatus(
+async function getEpidemicParameterExtractionStatus(
   scenarioId: string,
 ): Promise<EpidemicParameterExtractionJob> {
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/extract/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4183,7 +5205,7 @@ export async function extractEpidemicParameters(
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/extract`,
     { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const started: EpidemicParameterExtractionJob = await r.json();
   // Un serveur qui aurait répondu avec le résultat lui-même (ou `wait=true`).
   if (started.status === "done" && started.result) return started.result;
@@ -4205,7 +5227,7 @@ export async function extractEpidemicParameters(
 
 export async function getScenarioVariables(scenarioId: string): Promise<ScenarioVariables> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/variables?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4213,7 +5235,7 @@ export async function generateScenarioVariables(
   scenarioId: string,
 ): Promise<{ status: string; scenario_id?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/variables/generate?lang=${currentLang()}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4221,7 +5243,7 @@ export async function getVariablesGenerationStatus(
   scenarioId: string,
 ): Promise<{ status: string; generated_at?: string; variables_count?: number; error?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/variables/generate/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4234,7 +5256,7 @@ export async function validateScenarioVariables(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4269,8 +5291,28 @@ export interface ModelMonitor {
   window?: number;
   model?: { run_id: number; family: string; task_type: string; metric: string; metrics: Record<string, number> };
   alert_thresholds?: Record<string, { label?: string; condition?: string }>;
-  generated_at?: string;
+  /** When this monitor was computed (stored runs: by the daily schedule, by hand, or at the
+   *  first read of a new model), not when it was read. `generated_at` repeats it. */
+  computed_at?: string | null;
+  generated_at?: string | null;
+  stored?: boolean;
+  monitor_run_id?: number | null;
+  triggered_by?: "worker" | "manual" | "first_read" | null;
+  /** The last stored runs, oldest first. */
+  history?: ModelMonitorPoint[];
+  schedule?: { at: string | null; timezone: string; enabled: boolean };
+  next_run_at?: string | null;
   message?: string;
+}
+
+export interface ModelMonitorPoint {
+  id: number;
+  computed_at: string | null;
+  status: string;
+  status_color: string | null;
+  value: number | null;
+  model_run_id: number | null;
+  triggered_by: string | null;
 }
 
 export interface SpecDiff {
@@ -4299,31 +5341,6 @@ export interface SpecDiff {
   };
 }
 
-/** What a regeneration would change, and by how much: the full answer to "does this
- *  change the evidence or the model". Unlike the digest's cheap signals it compares two
- *  specs that were really generated. It applies nothing. */
-export interface ChangeReport {
-  status: "ready" | "empty" | "generating" | "error";
-  scenario_id: string;
-  has_changes?: boolean;
-  /** What moved, in plain language, most consequential first. */
-  changes?: string[];
-  diff?: SpecDiff;
-  corpus?: { active_articles: number | null; proposal_articles: number | null; delta?: number };
-  active_generated_at?: string | null;
-  proposal_generated_at?: string | null;
-  applied?: boolean;
-  apply_endpoint?: string;
-  message?: string;
-  error?: string;
-}
-
-export async function getChangeReport(scenarioId: string): Promise<ChangeReport> {
-  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/change-report`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.json();
-}
-
 export interface SpecProposal {
   status: string; // ready | empty | generating | error
   diff?: SpecDiff;
@@ -4338,13 +5355,13 @@ export async function getModelRun(scenarioId: string): Promise<ModelRun> {
   // Authentifié, comme getModelDataset : le modèle est entraîné sur les données chargées,
   // et ses importances et son résumé en sont tirés.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/run`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function trainModel(scenarioId: string): Promise<{ status: string; scenario_id?: string; n_trials?: number }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/train`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4352,7 +5369,7 @@ export async function trainModel(scenarioId: string): Promise<{ status: string; 
 // meilleure. Partage le même job + endpoint de statut que trainModel.
 export async function compareModels(scenarioId: string): Promise<{ status: string; scenario_id?: string; n_trials?: number; mode?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/compare`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4361,7 +5378,7 @@ export async function generateSyntheticData(
   nRows = 400,
 ): Promise<{ status: string; n_rows?: number; n_cols?: number }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data/synthetic?n_rows=${nRows}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4386,7 +5403,7 @@ export interface ModelDataset {
 export async function getModelDataset(scenarioId: string): Promise<ModelDataset> {
   // Authentifié : le schéma des données uploadées n'est pas public.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4401,7 +5418,7 @@ export interface DataConnector {
 /** List the public-data connectors the app can auto-fetch variables from. */
 export async function listDataConnectors(): Promise<DataConnector[]> {
   const r = await safeFetch(`${API_BASE_URL}/model/connectors`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return (await r.json()).connectors ?? [];
 }
 
@@ -4422,20 +5439,29 @@ export async function autoFetchModelData(scenarioId: string, payload: {
     method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function getModelTrainStatus(scenarioId: string): Promise<{ status: string; error?: string; metrics?: Record<string, number> }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/train/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function getModelMonitor(scenarioId: string): Promise<ModelMonitor> {
   // Authentifié : la valeur courante est calculée sur les dernières lignes des données chargées.
+  // Le dernier calcul STOCKÉ, avec sa date et son historique : la lecture ne recalcule pas.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor?lang=${currentLang()}`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** "Run now": compute the monitor of the active model and store it (write key). */
+export async function runModelMonitor(scenarioId: string): Promise<ModelMonitor> {
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor/run?lang=${currentLang()}`,
+    { method: "POST", headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4450,6 +5476,12 @@ export interface SeirParamValue {
   n_studies?: number;
   provenance?: number[];
   overridden?: boolean;
+  method?: EpiPoolingMethod | null;
+  pooling?: EpiPooling | null;
+  /** The interval the projection draws this parameter from (a random-effects pool only;
+   *  a value typed by hand has none). */
+  draw_low?: number | null;
+  draw_high?: number | null;
 }
 export interface SeirOverride { value: number; ci_low?: number | null; ci_high?: number | null; }
 export interface SeirProjection {
@@ -4464,14 +5496,17 @@ export interface SeirProjection {
   /** true = projection obtenue via des paramètres SAISIS, pas extraits de la littérature. */
   forced?: boolean;
   /** Provenance du R₀ effectivement simulé - l'UI ne doit pas présenter "assumed"/"user" comme sourcé. */
-  r0_source?: "literature" | "user" | "assumed";
+  r0_source?: "literature" | "user" | "assumed" | "demo";
+  /** The parameters of the built-in demonstration scenario: written by hand, not extracted
+   *  from a corpus. Their sources read "demo". */
+  is_demo?: boolean;
   /** The infectious period decides gamma, hence the peak day, the peak height, the
    *  growth rate and the epidemic duration. It was silently set to 7 days on any corpus
    *  that does not report one, and the resulting curve was labelled "from the
    *  literature". Its provenance now travels with it. */
   infectious_period_days?: number | null;
-  infectious_period_source?: "literature" | "user" | "assumed";
-  parameter_sources?: Record<string, "literature" | "user" | "assumed">;
+  infectious_period_source?: "literature" | "user" | "assumed" | "demo";
+  parameter_sources?: Record<string, "literature" | "user" | "assumed" | "demo">;
   assumed_parameters?: string[];
   /** Paramètres extraits mais inexploitables (le backend nomme ce qui manque). */
   missing?: string[];
@@ -4530,19 +5565,41 @@ export async function fetchSeirProjection(
   const q = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => { if (v != null) q.set(k, String(v)); });
   const qs = q.toString();
-  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection${qs ? `?${qs}` : ""}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  // A projection other than the default one asks for the key: it is computed on demand.
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection${qs ? `?${qs}` : ""}`,
+    { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-// Bundle de reproductibilité d'un modèle (spec + runs + hyperparamètres + dataset +
-// prédiction) - authentifié (expose le schéma/les données du scénario).
-export async function exportModelBundle(scenarioId: string, includeData = true): Promise<Record<string, unknown>> {
-  const r = await safeFetch(
-    `${API_BASE_URL}/scenarios/${scenarioId}/model/export?include_data=${includeData}`,
-    { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.json();
+/** The rows of a model's dataset an export carries, and of how many: the API carries at most
+ *  50,000 (`X-Dataset-Rows`, `X-Dataset-Rows-Total`, and `rows_truncated` in the JSON). */
+export interface DatasetRows { rows: number; total: number }
+
+/** The counts an export's headers state, or null when it carries no dataset. */
+export function datasetRowsOf(headers: Headers): DatasetRows | null {
+  const rows = Number(headers.get("X-Dataset-Rows"));
+  const total = Number(headers.get("X-Dataset-Rows-Total"));
+  return headers.get("X-Dataset-Rows") !== null && Number.isFinite(rows) && Number.isFinite(total)
+    ? { rows, total } : null;
+}
+
+/** The counts when the export was cut short of the whole dataset, else null: what the screen says. */
+export function datasetCut(d: DatasetRows | null): DatasetRows | null {
+  return d && d.rows < d.total ? d : null;
+}
+
+// Bundle de reproductibilité d'un modèle (spec + runs + hyperparamètres + dataset, au plus
+// 50 000 lignes + prédiction) - authentifié (expose le schéma/les données du scénario).
+export async function exportModelBundle(
+  scenarioId: string, includeData = true, lang?: string,
+): Promise<{ bundle: Record<string, unknown>; rows: DatasetRows | null }> {
+  const q = new URLSearchParams({ include_data: String(includeData) });
+  if (lang) q.set("lang", lang);
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/export?${q}`,
+    { headers: authHeaders() }, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
+  return { rows: datasetRowsOf(r.headers), bundle: await r.json() };
 }
 
 // ─── Relevant articles export (csv, xlsx, ris, bibtex, json, md) ─────────────
@@ -4559,8 +5616,8 @@ export async function exportRelevantArticles(
   if (opts.includeAbstract === false) params.set("include_abstract", "false");
   // The threshold currently shown, so the file matches the count next to the button.
   if (typeof opts.threshold === "number") params.set("threshold", String(opts.threshold));
-  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/relevant/export?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/relevant/export?${params}`, undefined, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
   const disposition = r.headers.get("Content-Disposition") ?? "";
   const m = /filename="?([^";]+)"?/.exec(disposition);
   return { blob: await r.blob(), filename: m?.[1] ?? `relevant-articles.${format === "bibtex" ? "bib" : format}` };
@@ -4585,8 +5642,8 @@ async function _exportResponse(
   url: string, format: RelevantExportFormat, fallback: string, init?: RequestInit,
 ): Promise<{ blob: Blob; filename: string }> {
   // A read, even as a POST: a 502/503/504 is retried like a GET's.
-  const r = await safeFetch(url, init, init ? { retryOn5xx: true } : {});
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(url, init, { timeoutMs: 0, ...(init ? { retryOn5xx: true } : {}) });
+  if (!r.ok) throw await fail(r);
   const m = /filename="?([^";]+)"?/.exec(r.headers.get("Content-Disposition") ?? "");
   const ext = format === "bibtex" ? "bib" : format;
   return { blob: await r.blob(), filename: m?.[1] ?? `${fallback}.${ext}` };
@@ -4599,9 +5656,7 @@ async function _exportResponse(
 // selection cannot judge (outside the capped clustering, or with no extracted concepts).
 // They are kept unless `unassigned: "exclude"` says otherwise.
 //
-// These four go to /user-scenarios directly rather than through `scenarioBase`: that is
-// the only prefix the routes are registered under, and the lookup behind them resolves a
-// system scenario by id just as well, so the gesica prefix would only produce a 404.
+// These four go to /user-scenarios directly, the prefix `scenarioBase` gives every scenario.
 
 export interface SubsetSelection {
   clusters?: number[];
@@ -4674,7 +5729,7 @@ export async function previewScenarioSubset(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(selection),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4686,14 +5741,14 @@ export async function applyScenarioSubset(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(selection),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 /** Un corps de réponse rendu à l'utilisateur comme fichier, sous le nom que le serveur
  *  donne : lui seul sait combien d'articles il a mis dedans et sous quel format. */
 async function downloadResponse(r: Response, fallback: string): Promise<void> {
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const name = (r.headers.get("Content-Disposition") || "")
     .match(/filename="?([^"]+)"?/)?.[1] || fallback;
   const url = URL.createObjectURL(await r.blob());
@@ -4722,7 +5777,7 @@ export async function downloadScenarioSubset(
 
 export async function fetchScenarioSubsetState(scenarioId: string): Promise<SubsetState> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/subset`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4733,20 +5788,10 @@ export async function undoScenarioSubset(
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/subset/undo${qs}`, {
     method: 'POST', headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-/** The API's own `detail` when it has one: "cluster 42 unknown" is worth more to the
- *  reader than "404". */
-async function _detail(r: Response): Promise<string> {
-  try {
-    const body = await r.json();
-    return typeof body?.detail === "string" ? body.detail : "";
-  } catch {
-    return "";
-  }
-}
 
 /** One cluster's articles. Complete for that cluster; the clustering itself is a
  *  projection over the most relevant CLUSTER_MAX_DOCS, which the file states. */
@@ -4826,13 +5871,17 @@ export function downloadBlob(blob: Blob, filename: string): void {
 }
 
 // Même export, en classeur Excel (.xlsx) : feuilles Variables / Dataset (valeurs +
-// issue) / Model runs. Renvoie le binaire à télécharger.
-export async function exportModelXlsx(scenarioId: string): Promise<Blob> {
+// issue, au plus 50 000 lignes) / Model runs. Renvoie le binaire à télécharger, et les
+// lignes qu'il porte.
+export async function exportModelXlsx(
+  scenarioId: string, lang?: string,
+): Promise<{ blob: Blob; rows: DatasetRows | null }> {
+  const q = lang ? `?lang=${encodeURIComponent(lang)}` : "";
   const r = await safeFetch(
-    `${API_BASE_URL}/scenarios/${scenarioId}/model/export.xlsx`,
-    { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.blob();
+    `${API_BASE_URL}/scenarios/${scenarioId}/model/export.xlsx${q}`,
+    { headers: authHeaders() }, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
+  return { rows: datasetRowsOf(r.headers), blob: await r.blob() };
 }
 
 // Projection AVEC paramètres modifiés par l'utilisateur (onglet SEIR) - explore des
@@ -4846,10 +5895,10 @@ export async function postSeirProjection(
 ): Promise<SeirProjection> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4867,7 +5916,7 @@ export async function postSeirObserved(
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/observed`, {
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4875,7 +5924,7 @@ export async function deleteSeirObserved(scenarioId: string): Promise<{ ok: bool
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/observed`, {
     method: "DELETE", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4887,7 +5936,7 @@ export async function calibrateSeir(
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/calibrate`, {
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4916,11 +5965,13 @@ export interface ModelSpecResponse {
   provenance_index?: Record<string, ProvArticle>;
   validated?: boolean;
   message?: string;
+  /** Incremented by every change of the spec: the spec editor is keyed on it. */
+  version?: number | null;
 }
 
 export async function getScenarioModelSpec(scenarioId: string): Promise<ModelSpecResponse> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/spec?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4952,7 +6003,7 @@ export async function editModelSpec(scenarioId: string, payload: EditSpecPayload
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4964,8 +6015,9 @@ export interface OutcomeTemplate {
   features: { name: string; machine_name: string; dtype: string }[];
 }
 export async function listOutcomeTemplates(): Promise<OutcomeTemplate[]> {
-  const r = await safeFetch(`${API_BASE_URL}/model/outcome-templates`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  // Names and descriptions in the interface's language.
+  const r = await safeFetch(`${API_BASE_URL}/model/outcome-templates?lang=${currentLang()}`);
+  if (!r.ok) throw await fail(r);
   return (await r.json()).templates ?? [];
 }
 export async function applyOutcomeTemplate(scenarioId: string, templateId: string): Promise<{ status: string; model_spec?: unknown }> {
@@ -4974,19 +6026,19 @@ export async function applyOutcomeTemplate(scenarioId: string, templateId: strin
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ template_id: templateId }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function proposeSpec(scenarioId: string): Promise<{ status: string; scenario_id?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/spec/propose?lang=${currentLang()}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function getSpecProposal(scenarioId: string): Promise<SpecProposal> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/spec/proposal`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4999,15 +6051,17 @@ export async function validateSpecProposal(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ action }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 // ─── Heatmap avec vrais noms ──────────────────────────────────────────────────
+// The one route of the Stats tab's year series and matrices: the plain by-year route,
+// which it absorbed, is gone (WP-16).
 
 export async function fetchCorpusStatsByYearNamed(): Promise<CorpusStatsByYear> {
   const r = await safeFetch(`${API_BASE_URL}/corpus/stats/by-year/named`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const data = await r.json();
   return {
     byYear: data.by_year,
@@ -5042,8 +6096,8 @@ export function askScenarioRagStreamFiltered(
         signal: controller.signal,
       });
 
-      if (!resp.ok) throw new Error(httpMessage(resp.status));
-      if (!resp.body) throw new Error('No response body');
+      if (!resp.ok) throw await fail(resp);
+      if (!resp.body) throw new ApiError(httpMessage(502), 502);
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -5085,13 +6139,13 @@ export function askScenarioRagStreamFiltered(
                 callbacks.onError(assistantErrorMessage(String(parsed.error)));
                 return;
               }
-            } catch {}
+            } catch { /* a data line that is not JSON is skipped, and the stream goes on */ }
           }
         }
       }
       callbacks.onDone();
-    } catch (e: any) {
-      if (!aborted) callbacks.onError(e.message ?? 'Erreur streaming');
+    } catch (e) {
+      if (!aborted) callbacks.onError(errorText(e));
     }
   })();
 
@@ -5162,7 +6216,7 @@ export async function searchLive(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/search/live?max_per_source=${maxPerSource}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5189,7 +6243,7 @@ export async function ingestLiveRecords(
     { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ records, include }) },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5218,7 +6272,8 @@ export interface SearchStrategy {
   proposal_reason?: string | null;
   proposal_reasons?: Record<string, string> | null;
   /** What was found: "unclosed_parenthesis", "unmatched_closing_parenthesis",
-   *  "unpaired_quote", "typographic_quotes", and "model" when the model proposed it. */
+   *  "unpaired_quote", "typographic_quotes", "single_quotes" (Embase's 'phrase'),
+   *  "unpaired_single_quote", and "model" when the model proposed it. */
   proposal_issues?: string[];
   /** The sentence the two relevance scores compare each record to. `null` means nobody
    *  asked the question, and both scores read the Boolean strategy, which is what every
@@ -5293,7 +6348,7 @@ export interface SavedSearchStrategy extends SourceQueryPlan {
 export async function fetchSourceQueryPlan(scenarioId: string): Promise<SourceQueryPlan> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/source-query-plan`,
                             { headers: authHeaders() });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5307,7 +6362,7 @@ export async function putSearchStrategy(scenarioId: string, general: string,
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(pubmed ? { general, pubmed } : { general }),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5324,7 +6379,7 @@ export async function rerunScenarioSource(
     `${scenarioBase(scenarioId)}/${scenarioId}/sources/${encodeURIComponent(source)}/rerun`
     + (qs.toString() ? `?${qs}` : ""),
     { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5336,7 +6391,7 @@ export async function fetchSourceQueryPlanFor(query: string): Promise<SourceQuer
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ query }),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5350,24 +6405,27 @@ export async function fetchSearchStrategy(query: string): Promise<SearchStrategy
     // La langue de l'interface : celle de l'explication d'une correction proposée.
     body: JSON.stringify({ query, lang: currentLang() }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 /** What a strategy would give as a question, before any scenario exists: the search screen
  *  proposes it while the strategy is still editable, and whatever is on screen then travels
  *  with the scenario. `question` is null when there is nothing to propose: a query that is
- *  already a sentence IS the question, and an unavailable model invents none. */
+ *  already a sentence IS the question, and an unavailable model invents none. `signal`
+ *  aborts it, when the text it was asked for has changed (lib/useScoringQuestion.ts). */
 export async function fetchScoringQuestionFor(
   query: string,
+  signal?: AbortSignal,
 ): Promise<{ question: string | null; chars: number; strategy_chars: number;
             input_kind: "boolean" | "natural" }> {
   const r = await safeFetch(`${API_BASE_URL}/scoring-question`, {
     method: 'POST',
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ query }),
+    ...(signal ? { signal } : {}),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5398,7 +6456,7 @@ export async function getSearchStrategy(scenarioId: string): Promise<SearchStrat
     `${API_BASE_URL}/user-scenarios/${scenarioId}/search-strategy`,
     { headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5414,7 +6472,7 @@ export async function previewSearchFacets(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ sub_queries: subQueries, combinator, filters }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5472,24 +6530,13 @@ export async function fetchSituationReports(
   if (options?.limit) params.set("limit", String(options.limit));
   if (options?.offset) params.set("offset", String(options.offset));
   const r = await safeFetch(`${API_BASE_URL}/reliefweb/reports?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchReliefWebStatus(): Promise<ReliefWebStatus> {
   const r = await safeFetch(`${API_BASE_URL}/reliefweb/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.json();
-}
-
-export async function ingestSituationReports(
-  body: { scenario_id?: string; pathogens?: string[]; countries?: string[]; date_from?: string; limit?: number; max_calls?: number },
-): Promise<Record<string, unknown>> {
-  const r = await safeFetch(`${API_BASE_URL}/reliefweb/ingest`, {
-    method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5558,7 +6605,7 @@ export async function saveScenarioQuestion(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5570,7 +6617,7 @@ export async function fetchScenarioQuestions(
   if (options?.offset) params.set("offset", String(options.offset));
   const r = await safeFetch(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/questions?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5591,7 +6638,7 @@ export async function deleteScenarioQuestion(scenarioId: string, questionId: num
   const r = await safeFetch(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/questions/${questionId}`,
     { method: "DELETE", headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
 }
 
 export async function decideQuestionProposal(
@@ -5605,7 +6652,7 @@ export async function decideQuestionProposal(
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ key, decision }),
     });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5678,7 +6725,7 @@ export interface VoiRegister {
 export async function fetchVariablesOfInterest(scenarioId: string, lang: string): Promise<VoiRegister> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/variables-of-interest?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5709,7 +6756,7 @@ export async function fetchVariablesCrosstab(
   const qs = `rows=${encodeURIComponent(rows)}&cols=${encodeURIComponent(cols)}&lang=${encodeURIComponent(lang)}`;
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/variables-of-interest/crosstab?${qs}`);
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5740,7 +6787,7 @@ export async function fetchCodebookTemplates(lang: string): Promise<{
   templates: CodebookTemplate[]; default_for_new: string;
 }> {
   const r = await safeFetch(`${API_BASE_URL}/codebook/templates?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5751,7 +6798,7 @@ export async function loadCodebookTemplate(
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/codebook/template/${encodeURIComponent(key)}`,
     { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5773,7 +6820,7 @@ export interface VariableGap {
 export async function fetchVariableGap(scenarioId: string): Promise<VariableGap> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/extraction/variable-gap`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5785,23 +6832,15 @@ export async function runExtractionForNewVariables(
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/extraction/run?new_variables=true`,
     { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 // ─── Lire l'annexe d'un partenaire ────────────────────────────────────────────
-export interface CodebookNodeIn {
-  sheet: string;
-  l1: string;
-  l2: string | null;
-  l3: string | null;
-  synonyms: string[];
-  label_en: string | null;
-  label_fr: string | null;
-}
-
+// A node read from an annex has the shape of a stored one (`CodebookNode`), and is written
+// back as such.
 export interface CodebookProposal {
-  nodes: CodebookNodeIn[];
+  nodes: CodebookNode[];
   n_nodes: number;
   n_groups: number;
   groups: Array<{ sheet: string; group: string }>;
@@ -5826,7 +6865,7 @@ export async function readCodebookAnnex(
     method: "POST", headers: authHeaders({ "Content-Type": "application/octet-stream" }),
     body: await file.arrayBuffer(),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5834,13 +6873,13 @@ export async function readCodebookAnnex(
  *  annexe : elle nomme les covariables d'une revue, à côté du vocabulaire de départ et non
  *  par-dessus) ; sans lui, l'écriture REMPLACE, comme un import. */
 export async function writeCodebook(
-  scenarioId: string, nodes: CodebookNodeIn[], mode: "add" | "replace",
+  scenarioId: string, nodes: CodebookNode[], mode: "add" | "replace",
 ): Promise<{ n_nodes: number; mode: string; n_added: number; n_merged: number }> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook`, {
     method: "PUT", headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ nodes, mode }),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5884,7 +6923,7 @@ export interface ModelEvidence {
 export async function fetchModelEvidence(scenarioId: string, lang: string): Promise<ModelEvidence> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/variables-of-interest/model-evidence?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5942,7 +6981,7 @@ export async function fetchScenarioOutputs(
 ): Promise<ScenarioOutputs> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/outputs?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5971,12 +7010,189 @@ export async function rebuildScenarioOutputs(
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/outputs/rebuild?${qs}`,
     { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchRebuildStatus(scenarioId: string): Promise<RebuildStatus> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/outputs/rebuild/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+
+// ─── A review's members and its invitations (api/members.py) ─────────────────────────────
+
+export interface ScenarioMember {
+  user_id: string;
+  name: string | null;
+  role: MemberRole;
+  /** A key made by the invitation itself. */
+  guest: boolean;
+  /** Its key was revoked from the admin panel: it opens nothing any more. */
+  revoked: boolean;
+  added_at: string | null;
+  added_by_name: string | null;
+}
+
+export interface ScenarioInvitation {
+  id: number;
+  role: MemberRole;
+  label: string | null;
+  created_at: string | null;
+  expires_at: string | null;
+  created_by_name: string | null;
+  state: "open" | "accepted" | "expired" | "revoked";
+}
+
+export interface ScenarioMembers {
+  scenario_id: string;
+  my_role: ScenarioRole;
+  owner: { id: string | null; name: string | null };
+  members: ScenarioMember[];
+  /** The invitations still waiting, for the owner only (never their token). */
+  invitations: ScenarioInvitation[];
+  roles: MemberRole[];
+}
+
+export async function getScenarioMembers(scenarioId: string): Promise<ScenarioMembers> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members`,
+    { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function setScenarioMemberRole(scenarioId: string, userId: string, role: MemberRole): Promise<ScenarioMembers> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members/${encodeURIComponent(userId)}`, {
+      method: "PUT", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ role }),
+    });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function removeScenarioMember(scenarioId: string, userId: string): Promise<ScenarioMembers> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members/${encodeURIComponent(userId)}`, {
+      method: "DELETE", headers: authHeaders(),
+    });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A member leaves the review (the owner cannot: 409). */
+export async function leaveScenario(scenarioId: string): Promise<void> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/members/me`, {
+    method: "DELETE", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+}
+
+/** The owner invites someone for a role; the answer carries the token this once. */
+export async function createScenarioInvitation(
+  scenarioId: string, opts: { role: MemberRole; label?: string; days?: number },
+): Promise<{ invitation: ScenarioInvitation; token: string }> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/invitations`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ role: opts.role, ...(opts.label ? { label: opts.label } : {}),
+                           ...(opts.days ? { days: opts.days } : {}) }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function revokeScenarioInvitation(scenarioId: string, invitationId: number): Promise<void> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/invitations/${invitationId}`, {
+      method: "DELETE", headers: authHeaders(),
+    });
+  if (!r.ok) throw await fail(r);
+}
+
+/** The link an invitation's token makes: the token in the fragment, which the browser never
+ *  sends to a server (no access log keeps it). */
+export function invitationLink(token: string, base: string = `${globalThis.location?.origin ?? ""}${globalThis.location?.pathname ?? "/"}`): string {
+  return `${base}#invite=${encodeURIComponent(token)}`;
+}
+
+/** The token of an invitation link opened in this tab, or null. */
+export function invitationTokenFromHash(hash: string = globalThis.location?.hash ?? ""): string | null {
+  const m = /^#invite=([^&]+)$/.exec(hash || "");
+  if (!m) return null;
+  try {
+    const t = decodeURIComponent(m[1]);
+    // `lri_` a review's invitation, `lrf_` a forecast's (api/forecast_sharing.py).
+    return t.startsWith("lri_") || t.startsWith("lrf_") ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+export type InvitationPreview =
+  | { state: "open"; kind?: "review" | "forecast"; scenario_name: string; forecast_name?: string;
+      role: MemberRole | "decider"; invited_by: string | null; expires_at: string | null }
+  | { state: "accepted" | "expired" | "revoked"; kind?: "review" | "forecast"; message: string };
+
+/** What an invitation opens, asked without a key (the person may have none yet). */
+export async function previewInvitation(token: string): Promise<InvitationPreview> {
+  const r = await safeFetch(`${API_BASE_URL}/invitations/preview`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export interface InvitationAccepted {
+  /** `forecast` for a forecast's invitation: it opens on `#ops=<forecast_id>`. */
+  kind?: "review" | "forecast";
+  scenario_id?: string;
+  forecast_id?: string;
+  scenario_name: string;
+  role: MemberRole | "decider";
+  user: { id: string; name: string | null };
+  /** The key made for a person who had none, shown this once; null when they had one. */
+  key: string | null;
+}
+
+/** Accept an invitation: with the key in hand when there is one, otherwise with a name, the
+ *  answer then carrying a new key. */
+export async function acceptInvitation(token: string, opts: { name?: string; withKey: boolean }): Promise<InvitationAccepted> {
+  const headers: Record<string, string> = opts.withKey ? authHeaders({ "Content-Type": "application/json" })
+                                                       : { "Content-Type": "application/json" };
+  const r = await safeFetch(`${API_BASE_URL}/invitations/accept`, {
+    method: "POST", headers, body: JSON.stringify({ token, ...(opts.name ? { name: opts.name } : {}) }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+// ─── What a paid action costs before it runs (api/costs.py) ──────────────────────────────
+
+/** The kinds of paid call the interface prices (api/costs.py, `CALL_KINDS`). */
+export type CallKind =
+  | "extraction" | "epi_parameters" | "concepts" | "cluster_summary" | "brief" | "actions"
+  | "variables" | "assistant" | "search_strategy" | "scoring_question" | "codebook_read" | "pico"
+  | "template_extraction";
+
+export interface CallPrice {
+  /** One call, in dollars; null when the model's price is unknown. */
+  usd: number | null;
+  /** `measured`: the average of the calls of that kind over the window on this model;
+   *  `typical`: too few were metered, a typical call priced on this model. */
+  basis: "measured" | "typical";
+  calls_measured: number;
+  model: string;
+  role: string;
+}
+
+export interface CallPrices {
+  provider: string;
+  window_days: number;
+  kinds: Partial<Record<CallKind, CallPrice>>;
+}
+
+export async function fetchCallPrices(): Promise<CallPrices> {
+  const r = await safeFetch(`${API_BASE_URL}/costs/per-call`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
   return r.json();
 }

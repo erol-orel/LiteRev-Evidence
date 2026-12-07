@@ -11,10 +11,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import scenario_scope_sql  # noqa: E402
+import main
+from api.scenario_store import scenario_scope_sql
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
 
 # ── the statement (pure) ─────────────────────────────────────────────────────
@@ -55,7 +55,7 @@ def test_the_worker_runs_this_statement_and_no_other():
     old spend running under the new name."""
     import inspect
     import api.schema_boot as sb
-    src = inspect.getsource(sb.startup_event)
+    src = inspect.getsource(sb._enrichment_cycle)
     assert "background_pico_sql()" in src
     assert "FROM literature_document\n                        WHERE project_context" not in src
 
@@ -65,34 +65,12 @@ def test_the_worker_runs_this_statement_and_no_other():
 S1, S2 = "bg-pico-a", "bg-pico-b"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL DEFAULT 'pubmed',"
-            "abstract text, is_duplicate boolean DEFAULT false, has_fulltext boolean,"
-            "pico_json jsonb, pico_attempts int DEFAULT 0, pico_fulltext_attempted boolean,"
-            "project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "screening_status text, PRIMARY KEY (scenario_id, document_id))")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
+        # The worker reads the stored flag the database keeps for it (`has_fulltext_chunk`),
+        # its triggers born on this new table.
+        main._ensure_fulltext_chunk_flag(full=True)
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id IN (%s, %s)", (S1, S2))
         # S1: a threshold a person chose (0.50). S2: none chosen, the starting 0.45 applies.
         cur.execute(
@@ -101,28 +79,32 @@ def seeded(db_conn):
         long = "an abstract long enough for the worker to bother reading it at all"
         cur.execute(
             "INSERT INTO literature_document (id, title, abstract, is_duplicate, has_fulltext, pico_json,"
-            " pico_attempts, pico_fulltext_attempted) VALUES "
-            "(1, 'above the threshold', %(a)s, false, false, NULL, 0, NULL),"
-            "(2, 'below the threshold', %(a)s, false, false, NULL, 0, NULL),"
-            "(3, 'a duplicate', %(a)s, true, false, NULL, 0, NULL),"
-            "(4, 'set aside by a reviewer', %(a)s, false, false, NULL, 0, NULL),"
-            "(5, 'rescued by a reviewer', %(a)s, false, false, NULL, 0, NULL),"
-            "(6, 'in no scenario', %(a)s, false, false, NULL, 0, NULL),"
-            "(7, 'below in S1, above in S2', %(a)s, false, false, NULL, 0, NULL),"
-            "(8, 'already summarized', %(a)s, false, false, '{\"pico_source\": \"abstract\"}', 1, NULL),"
-            "(9, 'full text arrived since', %(a)s, false, true, '{\"pico_source\": \"abstract\"}', 1, NULL),"
-            "(10, 'abstract too short', 'short', false, false, NULL, 0, NULL),"
-            "(11, 'failed three times', %(a)s, false, false, NULL, 3, NULL),"
+            " pico_attempts, pico_fulltext_attempted, source, project_context) VALUES "
+            "(1, 'above the threshold', %(a)s, false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(2, 'below the threshold', %(a)s, false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(3, 'a duplicate', %(a)s, true, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(4, 'set aside by a reviewer', %(a)s, false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(5, 'rescued by a reviewer', %(a)s, false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(6, 'in no scenario', %(a)s, false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(7, 'below in S1, above in S2', %(a)s, false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(8, 'already summarized', %(a)s, false, false, '{\"pico_source\": \"abstract\"}', 1, NULL, 'pubmed', 'literev'),"
+            "(9, 'full text arrived since', %(a)s, false, true, '{\"pico_source\": \"abstract\"}', 1, NULL, 'pubmed', 'literev'),"
+            "(10, 'abstract too short', 'short', false, false, NULL, 0, NULL, 'pubmed', 'literev'),"
+            "(11, 'failed three times', %(a)s, false, false, NULL, 3, NULL, 'pubmed', 'literev'),"
             "(12, 'below the threshold, full text arrived', %(a)s, false, true,"
-            " '{\"pico_source\": \"abstract\"}', 1, NULL)",
+            " '{\"pico_source\": \"abstract\"}', 1, NULL, 'pubmed', 'literev'),"
+            "(13, 'flagged, no text stored', %(a)s, false, true, '{\"pico_source\": \"abstract\"}', 1, NULL, 'pubmed', 'literev')",
             {"a": long})
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
+                    "(9, 0, %(t)s, 'fulltext_section'), (12, 0, %(t)s, 'fulltext_section')",
+                    {"t": "Methods. " + long * 4})
         cur.execute(
             "INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, screening_status) VALUES "
             "(%(s1)s, 1, 0.90, NULL), (%(s1)s, 2, 0.40, NULL), (%(s1)s, 3, 0.95, NULL),"
             "(%(s1)s, 4, 0.95, 'excluded'), (%(s1)s, 5, 0.01, 'included'),"
             "(%(s1)s, 7, 0.40, NULL), (%(s2)s, 7, 0.46, NULL),"
             "(%(s1)s, 8, 0.90, NULL), (%(s1)s, 9, 0.90, NULL), (%(s1)s, 10, 0.90, NULL),"
-            "(%(s1)s, 11, 0.90, NULL), (%(s1)s, 12, 0.40, NULL)",
+            "(%(s1)s, 11, 0.90, NULL), (%(s1)s, 12, 0.40, NULL), (%(s1)s, 13, 0.90, NULL)",
             {"s1": S1, "s2": S2})
     yield db_conn
     with db_conn.cursor() as cur:
@@ -138,6 +120,12 @@ def _batch(limit=50, max_attempts=3):
 
 def test_only_relevant_articles_are_summarized(seeded):
     assert set(_batch()) == {1, 5, 7, 9}
+
+
+def test_a_flag_with_no_text_stored_is_not_read_again(seeded):
+    """13 is flagged `has_fulltext` with no chunk: re-reading it would read the same abstract
+    and mark it tried, so its real full text, arriving later, would never be read."""
+    assert 13 not in _batch()
 
 
 def test_below_the_threshold_nothing_is_paid_for(seeded):

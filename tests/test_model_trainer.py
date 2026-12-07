@@ -208,7 +208,9 @@ def test_leaderboard_families_excludes_absent_packages():
 
 
 def test_compare_models_ranks_and_picks_best():
-    res = mt.compare_models(_linear_df(), _reg_spec(), n_trials=5)
+    # Three trials of the search per family: the ranking and the leaderboard's shape are what
+    # is tested, not how well a longer search tunes (five took about 17 s a test, A10-05).
+    res = mt.compare_models(_linear_df(), _reg_spec(), n_trials=3)
     assert res["metric"] == "rmse"
     assert res["lower_is_better"] is True
     board = res["leaderboard"]
@@ -228,10 +230,10 @@ def test_compare_models_best_matches_standalone_train():
     # On a linear DGP the linear model should win (or tie) - and the leaderboard
     # value for a family must equal what train_model reports for it alone.
     df = _linear_df()
-    res = mt.compare_models(df, _reg_spec(), n_trials=5)
+    res = mt.compare_models(df, _reg_spec(), n_trials=3)
     lin = next((e for e in res["leaderboard"] if e["family"] == "linear_regression"), None)
     assert lin is not None
-    solo = mt.train_model(df, _reg_spec("linear_regression"), n_trials=5)
+    solo = mt.train_model(df, _reg_spec("linear_regression"), n_trials=3)
     assert abs(lin["value"] - solo["metrics"]["rmse"]) < 1e-9   # same split/seed → identical
 
 
@@ -246,7 +248,7 @@ def test_compare_models_classification_uses_roc_auc():
         "algorithm": {"family": "logistic_regression", "metric": "roc_auc",
                       "cv": {"strategy": "stratified_kfold", "folds": 4}},
     }
-    res = mt.compare_models(df, spec, n_trials=5)
+    res = mt.compare_models(df, spec, n_trials=3)
     assert res["metric"] == "roc_auc"
     assert res["lower_is_better"] is False
     scored = [e for e in res["leaderboard"] if e.get("value") is not None]
