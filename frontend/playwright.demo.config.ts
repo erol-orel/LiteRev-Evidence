@@ -23,7 +23,10 @@ export default defineConfig({
     viewport: { width: 1440, height: 810 },
     deviceScaleFactor: 2,
     locale: process.env.DEMO_LANG === "fr" ? "fr-FR" : "en-US",
-    colorScheme: "dark",
+    // The site's video is filmed in the dark theme. DEMO_COLOR_SCHEME=light films the light
+    // one, for stills that sit on a light page (a slide, a poster); the interface follows
+    // the browser's scheme when no theme is chosen.
+    colorScheme: process.env.DEMO_COLOR_SCHEME === "light" ? "light" : "dark",
     // A locator that never resolves fails the scene instead of waiting for ever.
     actionTimeout: 30_000,
   },

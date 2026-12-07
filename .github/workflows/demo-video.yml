@@ -8,13 +8,16 @@ name: Demo video
 #   two secrets of the "production" environment: DEMO_READ_ONLY_KEY, a read-only user key
 #   that sees the filmed scenario, and DEMO_TTS_API_KEY, the narration. Without either, the
 #   run says so and stops there: the video the site plays stays as it is;
-# - from the Actions tab, with three inputs:
+# - from the Actions tab, with these inputs:
 #     base_url  a deployment to film, read-only (https://literev-scenario.com); empty for the
 #               local demo on its synthetic corpus
 #     scenario  the scenario to film on that deployment (required with base_url)
 #     commit    put the six files the site plays into docs/demo/ and push them to the branch
 #               the workflow was started on (a separate job: see "commit" below)
 #     publish   put them on the site as well, as after a deploy (a deployment only)
+#     theme     dark (the site's video) or light, for stills that sit on a light page
+#     stills    the screens themselves, for a slide or a poster: French only, no narration,
+#               and the raw screens kept as the artifact demo-screens
 # - on a pull request that changes the demo's own files: the local demo, as a check that the
 #   tour still runs. It needs no key, so it runs outside the "production" environment, which
 #   only main may use (a pull request asking for it was refused in two seconds).
@@ -36,6 +39,15 @@ on:
         default: false
       publish:
         description: "Put the videos on the site now, as after a deploy (a deployment only, from main)"
+        type: boolean
+        default: false
+      theme:
+        description: "Interface theme to film: dark (the site's video) or light (stills for a light page)"
+        type: choice
+        options: [dark, light]
+        default: dark
+      stills:
+        description: "Stills: French only, no narration, the raw screens kept as the artifact demo-screens"
         type: boolean
         default: false
   pull_request:
@@ -98,6 +110,9 @@ jobs:
       BASE_URL: ${{ github.event_name == 'workflow_run' && 'https://literev-scenario.com' || inputs.base_url }}
       SCENARIO: ${{ github.event_name == 'workflow_run' && (vars.DEMO_SCENARIO_ID || 'usr-dcee3a83fb30') || inputs.scenario }}
       AFTER_DEPLOY: ${{ github.event_name == 'workflow_run' }}
+      # After a deploy the site's video, always dark; by hand, the theme and the stills asked.
+      DEMO_COLOR_SCHEME: ${{ github.event_name == 'workflow_dispatch' && inputs.theme || 'dark' }}
+      STILLS: ${{ github.event_name == 'workflow_dispatch' && inputs.stills && 'true' || 'false' }}
     steps:
       # filmed = site (a deployment), local (the synthetic demo) or none (nothing to do).
       - name: What to film
@@ -196,7 +211,9 @@ jobs:
           else
             set --
           fi
-          python scripts/demo_video.py "$@" --lang en --lang fr --out-dir demo-video --keep-work --work demo-work
+          # Stills: the French interface only, and no narration to pay for.
+          if [ "$STILLS" = true ]; then langs=(--lang fr --no-narration); else langs=(--lang en --lang fr); fi
+          python scripts/demo_video.py "$@" "${langs[@]}" --out-dir demo-video --keep-work --work demo-work
 
       - name: Upload the videos
         if: steps.what.outputs.filmed != 'none'
@@ -204,6 +221,15 @@ jobs:
         with:
           name: demo-video
           path: demo-video/
+          if-no-files-found: error
+
+      # Stills: the screens as the tour took them (2880 x 1620), before any framing.
+      - name: Upload the screens, for stills
+        if: env.STILLS == 'true' && steps.what.outputs.filmed != 'none'
+        uses: actions/upload-artifact@v7
+        with:
+          name: demo-screens
+          path: demo-work/*/frames/
           if-no-files-found: error
 
       - name: Upload the recording, on failure
