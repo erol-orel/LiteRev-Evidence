@@ -255,6 +255,14 @@ jobs:
           # Who is told by email when CORE has been down for hours, and when it is back
           # (api/sources.py, `watch_core`): an address, kept as a variable.
           W1_SOURCES_WATCH_EMAIL_VAR: ${{ vars.SOURCES_WATCH_EMAIL }}
+          # The password of the mailbox LiteRev sends from (digests, forecast levels, CORE's
+          # outages): a secret only, never a variable. It lived only in
+          # /opt/literev-api/secrets.env, edited by hand over SSH; set here, a changed password
+          # reaches the server with the next deploy, and nobody sees it on the way. Microsoft 365
+          # refused the old one from 28 November 2026 ("535 5.7.139 ... credentials were
+          # incorrect") and no email left the server.
+          M1_SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          M2_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           # The owner's admin key (the live monitor of the OpenAI spend and the limits, opened
           # with #admin): a secret only, never a variable, which anyone with access reads in
           # clear. Unset, the admin routes answer 404.
@@ -290,14 +298,15 @@ jobs:
           pick OPENAI_API_KEY P1_LITEREV_OPENAI_API_KEY
           pick CORE_API_KEY R1_CORE_API_KEY R2_CORE_KEY R3_CORE_API_KEY_VAR
           pick SOURCES_WATCH_EMAIL W1_SOURCES_WATCH_EMAIL_VAR
+          pick SMTP_PASS M1_SMTP_PASS M2_SMTP_PASSWORD
           {
-            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL; do
+            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS; do
               if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}"; fi
             done
             cat <<'REMOTE'
           set -e
           f=/etc/literev-api.env
-          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL; do
+          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS; do
             if [ -z "${!name:-}" ]; then echo "$name: no secret in this environment, server line left as it is"; continue; fi
             tmp=$(mktemp)
             grep -v "^${name}=" "$f" > "$tmp" || true
@@ -312,6 +321,14 @@ jobs:
             grep -m1 "^CORE_API_KEY=" /opt/literev-api/secrets.env >> "$f"
             echo "CORE_API_KEY: copied from /opt/literev-api/secrets.env to $f"
           fi
+          # The mail settings too, the same way: the canonical file is read first, so a password
+          # the environment wrote above wins, and the others come over once, values unchanged.
+          for name in SMTP_HOST SMTP_USER SMTP_PASS SMTP_PORT SMTP_SECURITY; do
+            if ! grep -q "^${name}=" "$f" && grep -q "^${name}=" /opt/literev-api/secrets.env 2>/dev/null; then
+              grep -m1 "^${name}=" /opt/literev-api/secrets.env >> "$f"
+              echo "$name: copied from /opt/literev-api/secrets.env to $f"
+            fi
+          done
           # Two settings lived only in the repository's .env, where the env audit called
           # them "scattered": in force, from a file nobody looks in. They move to the
           # canonical file once, values unchanged.

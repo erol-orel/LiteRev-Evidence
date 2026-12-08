@@ -436,18 +436,6 @@ def _insert(conn, purpose, model, prompt, completion, ts_sql, *params):
                                                                prompt + completion))
 
 
-@pytest.fixture()
-def day_started_two_hours_ago(monkeypatch):
-    """The budget day (Geneva time) started two hours ago, whatever the clock says. Without it,
-    rows written 30 minutes ago belonged to yesterday between midnight and 00:30 in Geneva, and
-    both tests below failed every night between 23:00 and 23:30 UTC (22:00 in summer): seen on
-    3 November 2026 at 23:17 UTC."""
-    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
-    monkeypatch.setattr(llm_usage, "budget_day_start", lambda now=None: start)
-    monkeypatch.setattr(llm_usage, "budget_resets_at", lambda now=None: start + timedelta(days=1))
-    return start
-
-
 def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows, day_started_two_hours_ago):
     conn = usage_rows
     day_start = llm_usage.budget_day_start()
@@ -539,7 +527,8 @@ def test_the_bar_and_the_projection_read_the_chat_spend_and_the_embeddings_are_s
     assert body["pauses"]["ceiling_refusing"] is False and body["pauses"]["calls_allowed"] is True
 
 
-def test_the_embeddings_are_not_said_to_go_through_while_a_pause_holds_them(admin_key, usage_rows, monkeypatch):
+def test_the_embeddings_are_not_said_to_go_through_while_a_pause_holds_them(
+        admin_key, usage_rows, monkeypatch, day_started_two_hours_ago):
     """The ceiling refusing chat ($10.50 of $10) beside a pause that holds the embedding writers:
     the panel said "the embeddings go through" because `embeddings_allowed` read the switch and
     the brake alone. A pause of the embedding role (a 404 on EMBEDDING_MODEL) or the common one
@@ -586,7 +575,7 @@ def test_the_ceilings_pause_shows_as_the_chat_roles_and_the_panel_lifts_it(admin
     assert C._openai_role_pauses() == {}
 
 
-def test_the_by_purpose_list_keeps_the_dozen_dearest(admin_key, usage_rows):
+def test_the_by_purpose_list_keeps_the_dozen_dearest(admin_key, usage_rows, day_started_two_hours_ago):
     for i in range(15):
         _insert(usage_rows, f"p{i:02d}:chat", "gpt-5.6-luna", 0, (i + 1) * 10_000, "now() - interval '1 minute'")
     body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
@@ -811,7 +800,7 @@ def test_the_deploy_writes_the_admin_key_like_the_other_keys_of_the_environment(
     # Sent and written by the same two loops as the source keys.
     loops = re.findall(r"for name in ([A-Z_ ]+); do", step)
     assert loops[:2] == ["SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY "
-                         "CORE_API_KEY SOURCES_WATCH_EMAIL"] * 2, loops
+                         "CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS"] * 2, loops
     # What the step echoes names keys, never their values.
     for said in re.findall(r'echo "([^"]*)"', step):
         assert "${!" not in said and "$ADMIN_API_KEY" not in said and "A1_ADMIN" not in said, said

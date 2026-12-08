@@ -143,7 +143,7 @@ export const fr = {
     },
     sources: {
       title: "Sources surveillées",
-      state: { up: "répond", limited: "le budget de notre clé est épuisé", down: "ne répond pas", no_key: "pas de clé : non interrogée" },
+      state: { up: "répond", limited: "le budget de notre clé est épuisé", down: "ne répond pas", no_key: "pas de clé : non interrogée", no_credit: "refuse ses appels faute de crédit" },
       since: "depuis {when}",
       checked: "vérifiée {when}",
       lastOk: "dernière réponse {when}",
@@ -265,6 +265,12 @@ export const fr = {
           openai: "OpenAI",
           anthropic: "Claude (Anthropic)",
         },
+        LLM_REASONING_EFFORT_WRITING: {
+          same: "comme l'effort de raisonnement",
+        },
+        LLM_REASONING_EFFORT_EXTRACTION: {
+          same: "comme l'effort de raisonnement",
+        },
       },
       provider: {
         title: "Modèle de chaque rôle",
@@ -316,6 +322,18 @@ export const fr = {
         LLM_REASONING_EFFORT: {
           label: "Effort de raisonnement",
           effect: "L'effort demandé aux modèles à chaque appel de chat. OpenAI : au-delà de none, les températures tombent et les jetons de raisonnement sont facturés. Claude : de low à max, c'est l'effort de chaque rôle (le rôle bulk reste sans réflexion, à high au plus), et à none chacun garde le sien.",
+        },
+        LLM_REASONING_EFFORT_WRITING: {
+          label: "Effort de raisonnement de la rédaction",
+          effect: "L'effort des appels qui rédigent les synthèses d'un scénario (le brief d'évidence, les actions recommandées, la spécification des variables et du modèle) : une poignée d'appels par scénario, contre des milliers pour les passes sur ses articles. Par défaut, il suit l'effort de raisonnement.",
+        },
+        LLM_REASONING_EFFORT_EXTRACTION: {
+          label: "Effort de raisonnement de l'extraction",
+          effect: "L'effort de l'extraction structurée et du modèle d'extraction d'une revue, pour chaque article. Mesuré sur 30 articles : à none, le tableau des observations gardait les deux tiers des lignes trouvées dans le texte à high ; au palier Flex, high coûte ce que none coûte au palier standard. Par défaut, il suit l'effort de raisonnement.",
+        },
+        LLM_FLEX_BACKGROUND: {
+          label: "Palier Flex pour les passes sur les articles",
+          effect: "Activé, les passes sur les articles d'un scénario (extraction structurée, modèles d'extraction, PICO, métadonnées, concepts, paramètres, résultats) demandent le palier Flex d'OpenAI : le même modèle et la même réponse à moitié prix, plus lentement ; refusé quand OpenAI est chargé, l'appel repart au palier standard. Claude n'a pas de tel palier.",
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Âge d'un scénario neuf",
@@ -1014,6 +1032,9 @@ export const fr = {
     pipelineWaitingThresholdLarge: "En attente du seuil de pertinence : celui par défaut garde {n} articles, plus que les {max} qui partent seuls. Réglez-le, puis relancez le pipeline.",
     pipelineUnranked: "Pas encore classé : aucun article n'a pu être scoré, les embeddings ont été refusés. Rien n'est pertinent tant qu'ils ne passent pas ; le pipeline d'un scénario neuf repart alors seul.",
     pipelineInterrupted: "Interrompu par un redémarrage du serveur, non relancé : « Tout recalculer » sur cette carte le relance.",
+    pipelineWaitingProvider: "En pause : le fournisseur d'IA a refusé des étapes payantes (crédit, quota ou panne). Le pipeline reprendra de lui-même à l'étape « {step} » dès qu'il répondra, sans repayer ce qui est fait.",
+    pipelineResuming: "Coupé par un redémarrage du serveur : le pipeline reprend de lui-même à l'étape « {step} » dans une minute environ, sans repayer ce qui est fait.",
+    pipelineResumingEnd: "Coupé par un redémarrage du serveur : le pipeline finit de lui-même dans une minute environ, sans repayer ce qui est fait.",
     pipelineWaitingBudgetAuto: "En pause : le budget LLM du jour est épuisé. Le pipeline reprendra de lui-même après minuit, heure de Genève.",
     pipelineWaitingBudgetManual: "En pause : le budget LLM du jour est épuisé. Après minuit, heure de Genève, « Tout recalculer » sur cette carte le reprend.",
     pipelineWaitingBrakeAuto: "En pause : les appels LLM ont été suspendus depuis le panneau d'administration. Le pipeline reprendra de lui-même dès qu'ils seront rétablis.",

@@ -254,12 +254,15 @@ erDiagram
   as the variables are regenerated) and the concept map (`concept_graph_json`).
   At startup the API warms HDBSCAN in the background (`WARM_ON_STARTUP`; UMAP is not
   warmed there any more: it runs in a process of its own, see the memory bullet below),
-  and relaunches the searches and pipelines a restart
-  interrupted, in the language they were started in (`pipeline_lang`,
-  `RESUME_ON_STARTUP`), for NEW scenarios only: never through a full pipeline
-  (`pipeline_done_at`) and created less than `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago.
-  Those of an existing scenario are marked interrupted, leave `/activity`, and are
-  relaunched from the scenario's card.
+  and resumes the pipelines a restart cut, a minute later, in the language they were
+  started in (`pipeline_lang`, `RESUME_ON_STARTUP`), from the first step their pass
+  left unfinished (`pipeline_pass`), taking over what that pass finished; a pipeline
+  the AI provider cut resumes the same way once it answers again (`pipeline_resume`,
+  the background worker). A search alone is relaunched for NEW scenarios only: never
+  through a full pipeline (`pipeline_done_at`) and created less than
+  `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago. An existing scenario's is marked interrupted,
+  leaves `/activity`, and is relaunched from the scenario's card. With
+  `RESUME_ON_STARTUP=0` nothing resumes: the cut pipelines are marked interrupted too.
 - **A day of OpenAI chat calls costs ten dollars at most; the embeddings are never
   capped.** Every metered call asks `llm_usage.check_allowed` first; once the chat calls
   (the roles bulk, write and chat, `llm_usage.CHAT_ROLES`) recorded since midnight in Geneva

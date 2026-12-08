@@ -541,22 +541,25 @@ Then:
   searches or the preflight with `--lang`;
 - **after a restart** the API warms HDBSCAN by itself in the background
   (`WARM_ON_STARTUP=1`; UMAP runs in a process of its own and compiles there, about 12 s
-  at each clustering, section 7a′) and relaunches the searches and
-  pipelines the restart interrupted (`RESUME_ON_STARTUP=1`) of NEW scenarios only:
+  at each clustering, section 7a′) and resumes the pipelines the restart cut
+  (`RESUME_ON_STARTUP=1`, section 33): a minute after the start, from the first step their
+  pass left unfinished, whatever the scenario's age, its card saying so meanwhile. A
+  search alone (no pipeline over it) is relaunched for NEW scenarios only:
   never through a full pipeline (`pipeline_done_at` empty) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago, within `PIPELINE_RESTART_BUDGET` (3)
-  relaunches (section 27). An existing scenario's interrupted pipeline or search is not relaunched:
-  it is marked interrupted (a pipeline: `pipeline_status` failed and `pipeline_step`
-  interrupted; a search: `populate_status` error and `populate_interrupted_at`, cleared by
+  relaunches (section 27). An existing scenario's interrupted search is not relaunched:
+  it is marked interrupted (`populate_status` error and `populate_interrupted_at`, cleared by
   the next search or pipeline), leaves `/activity`, its card says so, and "Rebuild
-  everything" on the card runs it again. On the deploy that adds `pipeline_done_at`, a
+  everything" on the card runs it again; a search its pipeline was running is run again by the
+  pipeline's resume. On the deploy that adds `pipeline_done_at`, a
   one-time backfill dates it for every scenario whose pipeline status is done or that holds
   an LLM brief, recommended actions or variables, and, for one older than 48 hours, a
   clustering or an evidence portrait (the search and the Evidence tab write those before
   any pipeline). The log has one `Startup:` line per decision
-  ("scénario neuf ... relancé" or "scénario existant ... non relancé"). A scenario
-  presented after a deploy that was mid-pipeline must be relaunched by hand; the
-  preflight still warns when the API restarted recently. Every search runs the full pipeline once its
+  ("scénario neuf ... relancé", "scénario existant ... non relancé", or "... reprise à
+  l'étape X dans 60 s"). A scenario presented after a deploy that was mid-pipeline finishes
+  on its own, from where it stopped; the preflight still warns when the API restarted
+  recently. Every search runs the full pipeline once its
   corpus is scored (`AUTO_PIPELINE_AFTER_SEARCH=1`); set it to 0 for a day of many
   throw-away searches if the OpenAI bill matters more than ready tabs;
 - **prefer pre-built scenarios** in the session; a live search can take up to the
@@ -599,7 +602,7 @@ env audit (names and fingerprints only):
 |---|---|
 | `/etc/literev-api.env` | `DB_URL`, `OPENAI_API_KEY`, `WRITE_API_KEY`, `CDS_API_KEY`, `COHERE_API_KEY`, `NCBI_API_KEY`, `RELIEFWEB_APPNAME`, `LIVE_MAX_PER_SOURCE` and `POPULATE_FEDERATION_BUDGET` (moved there by the deploy of #353), and `SEMANTIC_SCHOLAR_API_KEY` and `OPENALEX_API_KEY` once the deploy finds them |
 | `/opt/literev-api/.env` | `OPEN_API_KEY` (an OpenAI key under a misspelt name, read by nothing) |
-| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings, which the API still reads from here only: do not delete this file before they are moved too |
+| `/opt/literev-api/secrets.env` | stale copies of `OPENAI_API_KEY`, `DB_URL`, `WRITE_API_KEY`, `CDS_API_KEY`, plus `CORE_API_KEY` (copied to the canonical file by the deploy since 30 November 2026) and the mail settings (copied there too since 2 December 2026; `SMTP_PASS` is now a secret of the GitHub environment "production", written by the deploy): kept as it is, nothing reads from it any more that the canonical file does not hold |
 
 GitHub holds the keys that reach the server through a workflow:
 
@@ -715,7 +718,8 @@ only: its description and its confirmation say so, and the embeddings are never 
 included), `PICO_AUTOEXTRACT_ENABLED`
 (next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
 16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
-`LLM_REASONING_EFFORT` (next call) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
+`LLM_REASONING_EFFORT` (next call), `LLM_REASONING_EFFORT_WRITING` and
+`LLM_REASONING_EFFORT_EXTRACTION` (next call), `LLM_FLEX_BACKGROUND` (next call, section 34) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
 and the next refusal by the ceiling or the brake: a pipeline already waiting keeps the decision
 written at its refusal, `pipeline_budget_resumes_alone`, so a change relaunches nothing and takes
 back nothing its card promised). The article caps are deliberately not there. Raising the ceiling above
@@ -1347,6 +1351,18 @@ search or a backfill came out thin. What was found, looking everywhere:
   `/sources/health` (`watched`) and the owner's monitor (`sources`). An outage that lasts
   `CORE_WATCH_ALERT_AFTER_H` (6) hours is emailed once to `SOURCES_WATCH_EMAIL` (a variable of the
   GitHub environment "production", written by the deploy; needs `SMTP_HOST`), and its end once.
+
+**The AI providers' credit, watched (2 December 2026).** On 1 December at 22:23 the OpenAI credit
+ran out ("You have no credits remaining"): embeddings, extraction, PICO and briefs were refused,
+and the owner learned it the next day. A refusal for want of credit is now recorded per provider
+(`core._PROVIDER_CREDIT_REFUSED_AT`, set where the pause is set), and the worker reads it once a
+minute without calling anyone (`sources.watch_providers`): refused after its last answered call
+(`llm_usage`) is `no_credit`, kept across a restart until a call is answered again. Its row in
+`source_health` (`openai`, and `anthropic` when a chat role is on Claude) shows in `/sources/health`
+and in the owner's monitor; `SOURCES_WATCH_EMAIL` is emailed once `PROVIDER_WATCH_ALERT_AFTER_MIN`
+(10) minutes into the refusal, then once the provider answers again. Adding credit is enough: the
+extraction requests and the background reading resume by themselves; a pipeline cut by the outage
+ends with its paid steps undone and is relaunched from its card.
 
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
@@ -2114,8 +2130,11 @@ block passes with
 | `pipeline_budget_paused_at` | a date | a pipeline whose paid steps the ceiling or the brake refused, waiting | section 4, section 10a |
 | ReliefWeb's quota | calls a day (1,000) | the situation reports, counted in `reliefweb_quota` | `reliefweb_source.QUOTA_CALLS_PER_DAY` |
 
-**The restart budget.** At startup the API relaunches the interrupted search or pipeline of a NEW
-scenario only (section 9). Each relaunch adds one to `user_scenarios.pipeline_restarts`; at
+**The restart budget.** At startup the API resumes every pipeline a restart cut, and relaunches
+the interrupted search of a NEW scenario only (sections 9 and 33). A pipeline the API's own
+shutdown marked (`pipeline_resume`, `why` restart: a deploy, a `systemctl restart`) is not
+counted: a stop the process saw coming is not a death. Any other relaunch (the process died:
+an out-of-memory kill, a crash) adds one to `user_scenarios.pipeline_restarts`; at
 `PIPELINE_RESTART_BUDGET` (3, a constant of `api/scenarios.py`, not a setting) the scenario is
 marked failed instead, and the log says `déjà relancé N fois (budget 3)`: a pipeline that died
 the same way at every deploy used to restart for ever (audit A4-05). A pipeline that ends `done`
@@ -2240,8 +2259,9 @@ of `document_search`).
 and `ENRICHMENT_WORKER_ON_STARTUP=0` in `/etc/literev-api.env` kept the two growing workers from
 starting with the API; they were put back to 1 once the disk had room (copies of the file
 before each change: `/root/literev-api.env.before-*`). Two searches were cut at their full-text step
-by the outage; a restart marks such runs interrupted (or relaunches those of a scenario created
-less than 48 hours ago): relaunch the others from their card.
+by the outage; a restart marked such runs interrupted (or relaunched those of a scenario created
+less than 48 hours ago): the others had to be relaunched from their card. Since 2 December 2026
+a pipeline resumes on its own (section 33); a search alone of an existing scenario still does not.
 
 **What to watch.** The app server cannot see the database server's disk. Read it in the Hetzner
 console (the server's Graphs, Disk), or compare the database size with the disk:
@@ -2603,3 +2623,132 @@ SELECT t.scenario_id, t.name, t.run_requested_at, count(e.*) FILTER (WHERE e.sta
   FROM extraction_templates t LEFT JOIN template_extractions e ON e.template_id = t.id
  GROUP BY t.id ORDER BY t.id;
 ```
+
+## 33. A cut pipeline resumes by itself, where it stopped (2 December 2026)
+
+On 1 December 2026 OpenAI's credit ran out at 21:23 UTC: two reviews created that evening ended
+"done" with 1,509 papers unread, and only a click on their card would have finished them, paying
+again for every step they had done. A deploy cut every pipeline in flight, and only a new
+scenario's was relaunched: merges waited for an idle moment while ISS ran pipelines all day.
+
+**What a pass keeps.** Each pass writes its record in `user_scenarios.pipeline_pass` at every
+step: the state of each step, the fingerprint of what it read at its start (`sha_at_start`:
+question, threshold, language, nature) and the date its incremental reads start from
+(`read_from`). A new pass clears it; a resumed pass carries it on.
+
+**Two cuts, one resume.** `user_scenarios.pipeline_resume` holds what a resume needs:
+`{"from": step, "why": "restart" | "provider", "at": date, "fruitless": n}`.
+
+- *A restart.* The API's shutdown (the lifespan's end, `mark_pipelines_cut_by_shutdown`) marks
+  every running pipeline `why` restart. At the next start (`RESUME_ON_STARTUP=1`) each pipeline
+  left running resumes 60 s later (`PIPELINE_RESUME_AFTER_RESTART_S`) from the first step its pass
+  left unfinished, whatever the scenario's age. A marked one is not counted against
+  `PIPELINE_RESTART_BUDGET`; one without the mark (the process died) is, as before (section 27).
+  The card says the pipeline resumes by itself at step X in about a minute while it waits.
+  With `RESUME_ON_STARTUP=0` (the tests, the smoke test, the demo video) nothing resumes:
+  every cut pipeline is marked interrupted, to relaunch from its card.
+- *The provider.* A pass whose paid step the provider refused (its credit, quota or key, an
+  outage: a step `paused` or `stopped` by such a reason, or ending in error or skipped with
+  it) is not finished: it ends with the mark `why` provider, no `pipeline_done_at` and no
+  fingerprint, and its card says it stopped at step X and will resume on its own. The ceiling
+  and the brake are not such cuts: they keep their own hold (`pipeline_budget_paused_at`,
+  section 4). The background worker (`resume_cut_pipelines`, at most once a minute) resumes it
+  from that step as soon as a chat call was answered after the cut (`llm_usage`, the embeddings
+  left out), or else after 30 minutes (`PIPELINE_RESUME_WAIT_S`), doubled at each resume the
+  provider cut again at the same step (`fruitless`), up to 6 hours. Nothing while the
+  provider's pause, the ceiling or the brake refuses calls. The mark is cleared before the
+  launch, so a pass resumes once; a click on "Rebuild everything" clears it too.
+
+**What a resumed pass pays.** The incremental steps (embeddings, scoring, full texts, PICO,
+metadata) run again and find nothing left but what the cut left. The
+others (extraction, clustering, knowledge graph, brief, variables, actions) that the pass
+finished before the step it resumes from are taken over, marked `taken_over` in the steps,
+never paid again: unless the fingerprint changed since the pass started (a new threshold, a
+new question), and then every step runs. The pipeline's own extraction records its request
+(`scenario_settings.extraction_request`, `"by": "pipeline"`), so it survives a restart on its
+own like a reviewer's; a request someone made stands as asked, and a pass the ceiling holds
+that will not resume by itself drops the pipeline's request, as before.
+
+**Reading it on the server.**
+`SELECT id, pipeline_status, pipeline_step, pipeline_resume FROM user_scenarios WHERE pipeline_resume IS NOT NULL;`
+lists the pipelines waiting to resume; the log has one `Startup:` line per pipeline resumed
+after a restart ("reprise à l'étape X dans 60 s") and a `cut by the provider at X, which
+answers again` line per resume after an outage. `tests/test_a_cut_pipeline_resumes_where_it_stopped.py`
+pins all of this.
+
+## 34. What the LLM costs on the card, and the passes over the articles at half price (3 December 2026)
+
+**The meter and the card.** OpenAI is paid by automatic top-ups of $10 of credit. Each one is
+charged $10.81 (Swiss VAT, 8.1%) and the card adds its foreign-currency fee: on 2 December 2026
+each top-up cost CHF 9.21 plus a fee of about CHF 0.79, so **CHF 10.00 per $10 of credit**.
+`llm_usage` counts OpenAI's list price in dollars, before VAT and the card's fee, and counts it
+right: the five whole gaps between that day's top-ups held $10.56, $9.73, $9.03, $9.83 and
+$9.81 of metered calls ($48.96 for $50 of credit). Read the meter accordingly: **$1 metered is
+about CHF 1 on the card**. A top-up pays for what was spent before it, so a day's charges do not
+line up with that day's meter (the 01:25 top-up of 2 December paid for the night before, the
+balance having gone negative). Two savings outside the code: a card without a foreign-currency
+fee (or a USD account) removes some 8%, and a VAT number entered in OpenAI's billing settings
+may remove the VAT line, if LiteRev is registered for VAT (ask the accountant first).
+
+**Where the money went.** From 30 October to 3 December 2026 the panel's `LLM_REASONING_EFFORT`
+was `high`, for every call: the structured extraction wrote some 7,000 output tokens per paper,
+most of them reasoning nobody reads, and on 2 December about $32 of the $54 metered went to it.
+On 3 December at 06:39 UTC the panel was set back to `none` (the design baseline, temperature 0
+and seed 42) and the ceiling to $30.
+
+**The writing and the extraction keep their own effort.** `LLM_REASONING_EFFORT_WRITING`
+(panel, next call) is the effort of the three calls that write a scenario's syntheses: the
+evidence brief, the recommended actions, the variables and model spec, a handful of calls per
+scenario. `LLM_REASONING_EFFORT_EXTRACTION` is the effort of the structured extraction and of a
+review's own template, for each paper. `same` (the default of both) follows
+`LLM_REASONING_EFFORT`; any effort set there is sent to those calls alone. The brief's
+`_meta.reasoning_effort` says the effort it was written at, and each extraction now records its
+own (`extraction_json.reasoning_effort`).
+
+**Flex for the passes over the articles.** `LLM_FLEX_BACKGROUND` (panel, on by default): the
+clients built for the passes over a scenario's articles (`MeteredOpenAI(..., background=True)`:
+structured extraction, templates, PICO in the worker and in the pipeline, metadata, concepts,
+parameters, findings) send their OpenAI chat calls with `service_tier="flex"`. OpenAI's price
+page lists Flex for gpt-5.6-luna at $0.10 / $0.60 per million tokens, half the standard
+$0.20 / $1.20: the same model, the same answer, more slowly. Such a call waits up to 600 s
+(`FLEX_MIN_TIMEOUT_S`), never the 90 s of a PICO call. OpenAI refuses it with a 429 when it lacks
+the capacity (not billed): the same call goes at once at the standard tier, and the process
+sends its calls at the standard tier for 5 minutes (`FLEX_COOLDOWN_S`). An exhausted quota is
+not asked again. The writing, the assistant, the scoring and the translations never go at Flex.
+A call served at Flex is recorded as `<model>@flex` and priced at half its model's card
+(`price_detail_of`), so the ceiling, the admin monitor and every sum count what OpenAI bills;
+`LLM_PRICES_JSON` may name `gpt-5.6-luna@flex` to set its price. OpenAI says it will not add
+Flex to new models: a model that refuses the parameter loses it for the process
+(`_create_with_repair`) and its calls are billed and recorded at the standard price. Claude has
+no such tier.
+
+**Measuring what a lower effort costs in quality.** The extraction's accuracy has never been
+measured, at either effort (docs/handoff-extraction.md). `scripts/extraction_effort_ab.py`
+measures the next best thing on the papers themselves: it draws articles extracted at `high`
+(13 November to 3 December 2026), whose prompt and text are still those of today, reads each
+again at the tested effort (`--effort`, default none) and at `high` again (the noise floor: two
+runs at the same effort do not agree perfectly either), stores nothing, and prints the agreement
+with the stored extraction: reference fields, coverage flags, the recall and precision of the
+observation rows, the agreement of their values, and the share of quotes found in the text.
+Counts and rates only (the logs of the server command are public). About $0.50 for 30 articles,
+metered as `extraction_effort_ab`, stopped at `--budget-usd` (1.50).
+
+The first measurement, on 3 December 2026 (30 papers, 19 read from their full text, the same
+sample for every effort, at the standard tier):
+
+| effort | rows | rows whose quote is in the text | numeric values | output tokens per paper | cost per paper |
+|---|---|---|---|---|---|
+| stored (high) | 380 | 335 (88%) | 239 | | |
+| high again | 383 | 361 (94%) | 244 | 5,990 | $0.0085 |
+| medium | 216 | 199 (92%) | 130 | 2,053 | $0.0037 |
+| low | 172 | 164 (95%) | 106 | 1,247 | $0.0028 |
+| none | 285 | 236 (83%) | 193 | 1,522 | $0.0031 |
+
+The reference fields (article type, place, dates, population, model) and the coverage flags
+agree with the stored extraction about as well at none as at high again (73% and 77% of the
+reference fields, 95% and 96% of the flags). The table of observations does not: at none it
+keeps two thirds of the rows whose quote is found in the text, and medium and low keep fewer
+still. The settings applied on 3 December after it: the extraction at high on Flex (half of $0.0085, about what
+none costs at the standard tier), every other pass at none on Flex, the writing at high.
+
+`tests/test_the_passes_over_the_articles_pay_half.py` pins all of this.

@@ -1,15 +1,19 @@
-"""A restart relaunches the pipelines and searches of NEW scenarios only, and a pipeline the
-daily cost ceiling stopped resumes the next day, for a new scenario only.
+"""A restart resumes every pipeline it cut and relaunches the searches of NEW scenarios only, and a
+pipeline the daily cost ceiling stopped resumes the next day, for a new scenario only.
 
 The owner's decision of 29 October 2026: "do not relaunch existing scenario pipelines unless they
 are new scenarios". Every merge deploys and restarts the API, and the startup relaunched every
-pipeline and search still marked running: on a day of deploys, paid passes over scenarios nobody
-was looking at.
+pipeline and search still marked running, in full: on a day of deploys, paid passes over
+scenarios nobody was looking at.
 
-A NEW scenario has never finished a full pipeline (`pipeline_done_at` empty) and was created less
-than RELAUNCH_NEW_SCENARIO_HOURS (48) hours ago; the age bound keeps a scenario stuck since
-September from counting as new forever. An existing one is left interrupted: it leaves
-GET /activity, its card says so, and it is relaunched from the scenario.
+Since 2 December 2026 a pipeline a restart cut RESUMES, whatever its scenario's age, from the
+first step its pass left unfinished, paying only what was left of the work someone asked for
+(tests/test_a_cut_pipeline_resumes_where_it_stopped.py). The rule of the new scenario stays for
+the searches and for the ceiling: a NEW scenario has never finished a full pipeline
+(`pipeline_done_at` empty) and was created less than RELAUNCH_NEW_SCENARIO_HOURS (48) hours ago;
+the age bound keeps a scenario stuck since September from counting as new forever. An existing
+one's search alone is left interrupted: it leaves GET /activity, its card says so, and it is
+relaunched from the scenario.
 """
 import inspect
 import threading
@@ -102,31 +106,33 @@ def _listed(sid):
     return next(s for s in SC.list_user_scenarios() if s["id"] == sid)
 
 
-# ── B: at startup, an existing scenario is left interrupted ──────────────────
+# ── B: at startup, an existing scenario's pipeline resumes, its search alone does not ─
 
-def test_an_existing_scenarios_interrupted_pipeline_is_not_relaunched_and_says_why(scenarios, launches, caplog):
+def test_an_existing_scenarios_cut_pipeline_resumes_from_its_step_and_says_so(scenarios, launches, caplog):
     _set(scenarios, OLD, "pipeline_status = 'running', pipeline_step = 'pico'")
     with caplog.at_level("WARNING"):
         SB._relaunch_orphans(only=OLD)
-    assert launches == []
-    status, step, restarts = _row(scenarios, OLD, "pipeline_status, pipeline_step, COALESCE(pipeline_restarts, 0)")
-    assert (status, step, restarts) == ("failed", SB.INTERRUPTED_STEP, 0)
-    assert all(i["scenario_id"] != OLD for i in SC.get_activity()["running"]), "it leaves /activity"
+    assert launches == [("pipeline", OLD)]
+    status, restarts = _row(scenarios, OLD, "pipeline_status, COALESCE(pipeline_restarts, 0)")
+    assert (status, restarts) == ("running", 1), "no mark of the shutdown: counted as a process that died"
+    assert any(i["scenario_id"] == OLD for i in SC.get_activity()["running"]), "it stays in /activity"
     job = SC.get_user_scenario_pipeline_status(OLD)
-    assert job["overall_status"] == "error" and job["interrupted"] is True
-    assert "restart" in job["message"] and "relaunch it from the scenario" in job["message"]
-    assert _listed(OLD)["pipeline_interrupted"] is True
-    assert any(OLD in r.getMessage() and "scénario existant" in r.getMessage() for r in caplog.records), \
-        "one log line per decision"
+    assert job["overall_status"] == "starting" and not job.get("interrupted")
+    assert job["resumed_from"] == "pico" and job["resume_why"] == "crash"
+    assert _listed(OLD)["pipeline_interrupted"] is False
+    assert any(OLD in r.getMessage() and "scénario existant" in r.getMessage() and "reprise" in r.getMessage()
+               for r in caplog.records), "one log line per decision"
 
 
-def test_an_existing_scenarios_interrupted_search_is_not_relaunched(scenarios, launches):
+def test_an_existing_scenarios_search_cut_under_its_pipeline_is_run_again_by_it(scenarios, launches):
+    """The pipeline was at its first step, the search: it resumes there and runs the search
+    again (its first step reads the corpus as not built), so the search is not marked."""
     _set(scenarios, OLD, "pipeline_status = 'running', populate_status = 'running'")
     SB._relaunch_orphans(only=OLD)
-    assert launches == [], "neither the search nor the pipeline that would follow it"
-    assert _row(scenarios, OLD, "pipeline_status, populate_status") == ("failed", "error")
-    assert SC.get_user_scenario_populate_status(OLD)["status"] == "error"
-    assert all(i["scenario_id"] != OLD for i in SC.get_activity()["running"])
+    assert launches == [("pipeline", OLD)], "the pipeline, which runs the search again"
+    assert _row(scenarios, OLD, "pipeline_status, populate_status, populate_interrupted_at") == (
+        "running", "error", None)
+    assert SC._user_scenario_pipeline_jobs[OLD]["resumed_from"] == "ingest"
 
 
 def test_an_interrupted_search_keeps_the_pipelines_step_and_its_mark_goes_with_the_next_search(
@@ -158,15 +164,16 @@ def test_an_interrupted_search_keeps_the_pipelines_step_and_its_mark_goes_with_t
     assert _row(scenarios, OLD, "populate_interrupted_at")[0] is None
 
 
-def test_an_interrupted_pipeline_keeps_its_mark_when_only_the_search_is_run_again(scenarios, launches, monkeypatch):
-    _set(scenarios, OLD, "pipeline_status = 'running', pipeline_step = 'pico'")
+def test_a_search_cut_while_its_pipeline_was_past_its_own_search_is_interrupted_alone(scenarios, launches):
+    """A search run again from the search page while the pipeline was at its PICO: the pipeline
+    resumes at its PICO, and the search alone is marked interrupted, as any search of an
+    existing scenario."""
+    _set(scenarios, OLD, "pipeline_status = 'running', pipeline_step = 'pico', populate_status = 'running'")
     SB._relaunch_orphans(only=OLD)
-    assert _row(scenarios, OLD, "populate_interrupted_at")[0] is None, "no search was cut"
-    monkeypatch.setattr(threading, "Thread", _NoThread)
-    assert SC._launch_populate_job(OLD, "avian influenza", {}, 10, lang="en") == "started"
-    _set(scenarios, OLD, "populate_status = 'done'")
-    assert _row(scenarios, OLD, "pipeline_status, pipeline_step") == ("failed", SB.INTERRUPTED_STEP)
-    assert _listed(OLD)["pipeline_interrupted"] is True, "the pipeline itself was not run again"
+    assert launches == [("pipeline", OLD)]
+    status, populate, mark = _row(scenarios, OLD, "pipeline_status, populate_status, populate_interrupted_at")
+    assert (status, populate) == ("running", "error") and mark is not None
+    assert SC.get_user_scenario_populate_status(OLD)["interrupted"] is True
 
 
 def test_a_new_scenarios_interrupted_pipeline_and_search_are_relaunched(scenarios, launches, caplog):
@@ -183,19 +190,24 @@ def test_a_new_scenarios_interrupted_pipeline_and_search_are_relaunched(scenario
 
 
 def test_a_new_scenario_is_young_and_has_never_finished_a_pipeline(scenarios, launches, monkeypatch):
-    # Created three days ago and never finished: stuck, not new.
+    # A pipeline resumes whatever its scenario's age: three days old and never finished.
     _set(scenarios, NEW, "pipeline_status = 'running', created_at = NOW() - interval '3 days'")
     SB._relaunch_orphans(only=NEW)
-    assert launches == [] and _row(scenarios, NEW, "pipeline_status")[0] == "failed"
+    assert launches == [("pipeline", NEW)]
+    # A search alone of that scenario is an existing one's: left interrupted.
+    launches.clear()
+    _set(scenarios, NEW, "pipeline_status = 'done', populate_status = 'running'")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == [] and _row(scenarios, NEW, "populate_status")[0] == "error"
     # The bound is a setting.
     monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "100")
-    _set(scenarios, NEW, "pipeline_status = 'running'")
+    _set(scenarios, NEW, "populate_status = 'running'")
     SB._relaunch_orphans(only=NEW)
-    assert launches == [("pipeline", NEW)]
+    assert launches == [("search", NEW)]
     # Created an hour ago but already through a full pipeline: existing.
     launches.clear()
     monkeypatch.delenv("RELAUNCH_NEW_SCENARIO_HOURS")
-    _set(scenarios, NEW, "pipeline_status = 'running', created_at = NOW() - interval '1 hour', "
+    _set(scenarios, NEW, "populate_status = 'running', created_at = NOW() - interval '1 hour', "
                          "pipeline_done_at = NOW()")
     SB._relaunch_orphans(only=NEW)
     assert launches == []
@@ -248,9 +260,10 @@ def test_the_backfill_runs_once_from_the_status_or_an_artefact(scenarios, launch
     assert got[young_rerun] is not None, "an artefact only a paid run writes is, at any age"
     assert SB.scenario_is_new(young) is True
     assert SB.scenario_is_new(young_rerun) is False
+    # Its cut pipeline resumes all the same: since 2 December 2026 a pipeline resumes whatever
+    # its scenario's age, paying only what was left (the age still decides a search, the ceiling).
     SB._relaunch_orphans(only=young_rerun)
-    assert launches == [], "a scenario that finished a full pipeline is not relaunched"
-    assert _row(scenarios, young_rerun, "pipeline_status, pipeline_step") == ("failed", SB.INTERRUPTED_STEP)
+    assert launches == [("pipeline", young_rerun)]
     # Once: a later 'done' (a budget-paused pipeline, say) is not taken for a finished one.
     _set(scenarios, none, "pipeline_status = 'done'")
     assert SC._ensure_pipeline_done_at() == "present"

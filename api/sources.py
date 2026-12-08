@@ -1678,7 +1678,7 @@ CORE_WATCH_QUERY = "influenza"
 CORE_SEARCH_URL = "https://api.core.ac.uk/v3/search/works"
 #: up: it answered; limited: our key's budget is spent (429); down: no answer, or a refusal
 #: that is CORE's (5xx); no_key: CORE_API_KEY is not set, CORE is not queried at all.
-SOURCE_STATES = ("up", "limited", "down", "no_key")
+SOURCE_STATES = ("up", "limited", "down", "no_key", "no_credit")
 _core_watch_last = [0.0]
 
 
@@ -1730,11 +1730,6 @@ def source_health_rows() -> list[dict[str, Any]]:
 def _core_watch_mail(kind: str, row: dict[str, Any]) -> bool:
     """The owner told of CORE's outage (`kind` "down") or of its end ("up"), at
     SOURCES_WATCH_EMAIL, when it and SMTP_HOST are set. True when sent."""
-    to = (os.getenv("SOURCES_WATCH_EMAIL") or "").strip()
-    host = (os.getenv("SMTP_HOST") or "").strip()
-    if not to or not host:
-        return False
-    from .alerts import _send_email_smtp  # lazy: alerts is loaded after this module
     if kind == "down":
         subject = "LiteRev: CORE has not answered for hours"
         body = (f"CORE has not answered LiteRev since {row['since']} (last check {row['checked_at']}).\n\n"
@@ -1746,12 +1741,23 @@ def _core_watch_mail(kind: str, row: dict[str, Any]) -> bool:
         subject = "LiteRev: CORE answers again"
         body = (f"CORE answers LiteRev again (since {row['since']}). The searches made during the outage did not "
                 "read CORE: run them again from their card if CORE's records matter to them.")
+    return _send_watch_mail(subject, body, "CORE watch")
+
+
+def _send_watch_mail(subject: str, body: str, who: str) -> bool:
+    """One email of a watch to SOURCES_WATCH_EMAIL, when it and SMTP_HOST are set. True when
+    sent; a failure is logged and the watch tries again at its next check."""
+    to = (os.getenv("SOURCES_WATCH_EMAIL") or "").strip()
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    if not to or not host:
+        return False
+    from .alerts import _send_email_smtp  # lazy: alerts is loaded after this module
     html = "".join(f"<p>{line}</p>" for line in body.split("\n\n"))
     try:
         _send_email_smtp(host, os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASS", ""), to, subject, html, body)
         return True
     except Exception as e:                                   # noqa: BLE001 - logged, tried again next check
-        logger.warning(f"CORE watch: the email could not be sent: {redact_keys(e)}")
+        logger.warning(f"{who}: the email could not be sent: {redact_keys(e)}")
         return False
 
 
@@ -1800,6 +1806,123 @@ def watch_core(force: bool = False, probe=None) -> dict[str, Any]:
     except Exception as e:                                   # noqa: BLE001 - never blocking
         logger.warning(f"CORE watch: {redact_keys(e)}")
         return {}
+
+
+# ── The AI providers, watched (2 December 2026) ──────────────────────────────
+# On 1 December 2026 at 22:23 the OpenAI credit ran out: every embedding, extraction, PICO and
+# brief was refused ("You have no credits remaining"), and the owner learned it the next day.
+# The worker now reads, once a minute and without calling anyone, whether a provider has
+# refused a call for want of credit (`core._PROVIDER_CREDIT_REFUSED_AT`) since its last call
+# that was answered (`llm_usage`): its state in `source_health` (`no_credit` or `up`), and
+# SOURCES_WATCH_EMAIL told once PROVIDER_WATCH_ALERT_AFTER_MIN minutes into the refusal, then
+# once the provider answers again. OpenAI is always watched (the embeddings are its); Claude
+# when a chat role is on it.
+
+#: The providers watched, by the name `source_health` keeps them under, and what they are called.
+PROVIDER_NAMES = {"openai": "OpenAI", "anthropic": "Claude (Anthropic)"}
+#: The minutes a refusal for credit lasts before the owner is told.
+PROVIDER_WATCH_ALERT_AFTER_MIN = float(os.getenv("PROVIDER_WATCH_ALERT_AFTER_MIN", "0") or 0) or 10.0
+PROVIDER_WATCH_EVERY_S = 60
+_provider_watch_last = [0.0]
+
+
+def _providers_in_use() -> list[str]:
+    """OpenAI always (the embeddings); Claude when one of the chat roles is on it."""
+    out = ["openai"]
+    try:
+        from llm_usage import CLAUDE_ROLES, is_claude_model, model_for
+        if any(is_claude_model(model_for(r)) for r in CLAUDE_ROLES):
+            out.append("anthropic")
+    except Exception:                                        # noqa: BLE001 - OpenAI alone
+        pass
+    return out
+
+
+def _last_answered(provider: str):
+    """The last call this provider answered, as `llm_usage` metered it, or None."""
+    cond = "model LIKE 'claude%'" if provider == "anthropic" else "model NOT LIKE 'claude%'"
+    with engine.connect() as c:
+        return c.execute(text(f"SELECT ts FROM llm_usage WHERE {cond} ORDER BY ts DESC LIMIT 1")).scalar()
+
+
+def _provider_mail(provider: str, kind: str, row: dict[str, Any]) -> bool:
+    name = PROVIDER_NAMES.get(provider, provider)
+    where = ("platform.openai.com, Settings, Billing" if provider == "openai"
+             else "console.anthropic.com, Settings, Billing")
+    if kind == "down":
+        subject = f"LiteRev: {name} refuses its calls for lack of credit"
+        body = (f"Since {row['since']}, {name} refuses LiteRev's calls for lack of credit. "
+                f"{row.get('last_said') or ''}\n\n"
+                + ("New searches cannot be scored, and the extractions, the PICO, the briefs and the assistant wait. "
+                   if provider == "openai" else "The chat calls Claude answers (extraction, PICO, briefs) wait. ")
+                + f"Add credit ({where}): the work that waits resumes by itself within minutes. Another email will "
+                "say when it answers again.")
+    else:
+        subject = f"LiteRev: {name} answers again"
+        body = (f"{name} answers LiteRev again (since {row['since']}). The extractions and the background reading "
+                "that were waiting resume by themselves; a pipeline cut during the outage may need relaunching "
+                "from its review's card.")
+    return _send_watch_mail(subject, body, f"{name} watch")
+
+
+def watch_providers(force: bool = False, refused: dict | None = None) -> dict[str, Any]:
+    """One look at the AI providers by the background worker, at most once a minute
+    (`force`, `refused`: the tests). No call to any provider: a refusal for credit recorded
+    after its last answered call is `no_credit`, kept until a call is answered again. Writes
+    `source_health`, tells the owner once PROVIDER_WATCH_ALERT_AFTER_MIN minutes into the
+    refusal and once at its end. Never raises."""
+    import time as _t
+    from datetime import datetime as _dt, timezone as _tz
+    if not force and _provider_watch_last[0] and _t.monotonic() - _provider_watch_last[0] < PROVIDER_WATCH_EVERY_S:
+        return {}
+    _provider_watch_last[0] = _t.monotonic()
+    out: dict[str, Any] = {}
+    try:
+        from . import core as _core
+        marks = dict(_core._PROVIDER_CREDIT_REFUSED_AT if refused is None else refused)
+        now = _dt.now(_tz.utc)
+        for provider in _providers_in_use():
+            last_ok = _last_answered(provider)
+            refused_at = marks.get(provider)
+            with engine.connect() as c:
+                old = c.execute(text("SELECT state, since, alerted_at FROM source_health WHERE source = :p"),
+                                {"p": provider}).mappings().first()
+            if refused_at and (last_ok is None or last_ok.timestamp() < float(refused_at)):
+                state = "no_credit"
+            elif old and old["state"] == "no_credit" and (last_ok is None or last_ok <= old["since"]):
+                state = "no_credit"                          # refused before a restart, not answered since
+            else:
+                state = "up"
+            since = old["since"] if old and old["state"] == state else now
+            said = (f"Refused for lack of credit; its last answered call was at {last_ok.isoformat() if last_ok else 'none'}."
+                    if state == "no_credit" else
+                    f"Last answered call at {last_ok.isoformat() if last_ok else 'none yet'}.")
+            alerted_at = old["alerted_at"] if old else None
+            row = {"since": since.isoformat(), "last_said": said}
+            mailed = None
+            if state == "no_credit" and alerted_at is None and \
+                    (now - since).total_seconds() >= PROVIDER_WATCH_ALERT_AFTER_MIN * 60:
+                if _provider_mail(provider, "down", row):
+                    alerted_at, mailed = now, "down"
+            elif state == "up" and alerted_at is not None:
+                if _provider_mail(provider, "up", row):
+                    mailed = "up"
+                alerted_at = None
+            with engine.begin() as c:
+                c.execute(text("""
+                    INSERT INTO source_health (source, state, since, checked_at, last_ok_at, last_said, alerted_at)
+                    VALUES (:p, :st, :since, :now, :ok, :said, :alerted)
+                    ON CONFLICT (source) DO UPDATE SET state = EXCLUDED.state, since = EXCLUDED.since,
+                        checked_at = EXCLUDED.checked_at, last_ok_at = EXCLUDED.last_ok_at,
+                        last_said = EXCLUDED.last_said, alerted_at = EXCLUDED.alerted_at
+                """), {"p": provider, "st": state, "since": since, "now": now, "ok": last_ok, "said": said,
+                       "alerted": alerted_at})
+            if old is None or old["state"] != state:
+                logger.info(f"{PROVIDER_NAMES[provider]} watch: {state}")
+            out[provider] = {"state": state, "mailed": mailed}
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"provider watch: {redact_keys(e)}")
+    return out
 
 
 @app.get("/sources/health")

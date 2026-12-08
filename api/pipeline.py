@@ -33,7 +33,8 @@ from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_OR
                              date_own_move,
                              enrich_gate, fulltext_settled_sql, gate_rows_written, has_abstract_sql,
                              has_fulltext_chunk_sql, not_duplicate_sql, pending_embedding_sql,
-                             pending_steps, pipeline_enrich_gate, pipeline_enrich_scope,
+                             carried_steps, first_provider_cut,
+                             pending_steps, provider_resume_mark, pipeline_enrich_gate, pipeline_enrich_scope,
                              scenario_deleted, scenario_row_exists, scenario_scope_sql,
                              scenario_threshold_info)
 from .search import (
@@ -5138,6 +5139,19 @@ def _pipeline_read_mark(scenario_id: str):
         return None
 
 
+def _read_mark_of(value: Any):
+    """The read mark a pass record keeps (`pipeline_pass.read_from`, ISO), as the aware datetime
+    `_pipeline_read_mark` gives, or None when it names none or cannot be read. Pure."""
+    from datetime import datetime as _dt_mark, timezone as _tz_mark
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = _dt_mark.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=_tz_mark.utc)
+
+
 def _pipeline_run_sha_or_none(scenario_id: str, query: str | None, lang: str | None) -> str | None:
     """`scenarios.pipeline_run_sha`, ou None quand elle ne se calcule pas. Jamais bloquant :
     sans empreinte, l'épinglage relance, ce qui est le sens sûr."""
@@ -5153,7 +5167,7 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                           progress: int | None = None, article_count: int | None = None,
                           budget_paused_at: float | None = None, extraction_left_running: bool = False,
                           done_sha: str | None = None, read_from=None,
-                          budget_paused_by: str | None = None) -> None:
+                          budget_paused_by: str | None = None, resume_mark: dict | None = None) -> None:
     """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
     normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
     l'indicateur global listait le scénario pour toujours et chaque redémarrage le
@@ -5190,7 +5204,13 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
     même façon (`budget_paused_by="brake"`, `ceiling` sinon) : ses étapes payantes refusées,
     il n'est pas allé au bout, et il attend que le frein soit relâché
     (`pipeline_budget_paused_by`, cf. schema_boot.relaunch_budget_paused_pipelines). Il
-    s'écrivait « fini » : le scénario neuf n'était plus jamais relancé, à moitié construit."""
+    s'écrivait « fini » : le scénario neuf n'était plus jamais relancé, à moitié construit.
+
+    `resume_mark` (`scenario_store.provider_resume_mark`): the provider cut a paid step of this
+    pass, which resumes by itself from that step once it answers again
+    (schema_boot.resume_cut_pipelines). Written as `pipeline_resume`, and the pass is not
+    finished either: no `pipeline_done_at`, no fingerprint. Every end writes its own mark, or
+    clears the one before (a restart's, a refusal's): a pass that ends owes no resume but its own."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -5207,6 +5227,12 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
             _conn.execute(text(f"UPDATE user_scenarios SET {', '.join(sets)} WHERE id = :sid"), params)
     except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"Pipeline {scenario_id}: état final '{status}' non écrit en base: {_e}")
+    try:
+        with engine.begin() as _conn:
+            _conn.execute(text("UPDATE user_scenarios SET pipeline_resume = CAST(:m AS jsonb) WHERE id = :sid"),
+                          {"m": json.dumps(resume_mark) if resume_mark else None, "sid": scenario_id})
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: resume mark not written: {_e}")
     if status == "done":
         try:
             with engine.begin() as _conn:
@@ -5226,7 +5252,7 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                                    "by": "brake" if budget_paused_by == "brake" else "ceiling",
                                    "new_hours": _relaunch_new_scenario_hours()})
                     _write_run_sha(_conn, scenario_id, None)
-                elif extraction_left_running:
+                elif extraction_left_running or resume_mark:
                     _write_run_sha(_conn, scenario_id, None)
                 else:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
@@ -5360,6 +5386,10 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
         return
     from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
     _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
+    if _resume == "manual":
+        # Its extraction waits with it, as before the pipeline's step recorded a request.
+        from .extraction import drop_pipeline_request  # lazy, like the extraction step
+        drop_pipeline_request(scenario_id)
     # Le job en mémoire de ce passage, s'il est encore là, le dit aussi (cf. _end_pipeline_job).
     _job = _user_scenario_pipeline_jobs.get(scenario_id)
     if _job is not None and _job.get("overall_status") == "done":
@@ -5627,7 +5657,8 @@ def pipeline_produced_its_outputs(steps: dict | None, waited_for_threshold: bool
 
 
 def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict,
-                                     max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None) -> None:
+                                     max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None,
+                                     resume: dict | None = None) -> None:
     # max_results : MÊME plafond par source que le populate appelé par l'API
     # (LIVE_MAX_PER_SOURCE, 2000 par défaut). Il valait 500 ici, d'où deux corpus
     # différents pour la même requête selon qu'elle partait de l'interface ou de l'API
@@ -5644,6 +5675,17 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                    puis ce résultat pour les PICO pertinents écrits avant ce champ
     6. metadata  – Extraction métadonnées étude (LLM)
     7. clustering – K-means sur embeddings pgvector
+
+    `resume` (a pass that resumes another one: schema_boot._relaunch_orphans after a restart,
+    schema_boot.resume_cut_pipelines once the provider answers again): {"from": the first step
+    the pass it resumes left unfinished or the provider cut, None when it finished them all,
+    "why": "restart", "crash" or "provider", "pass": that pass's record (`pipeline_pass`),
+    "fruitless": the resumes in a row the provider cut again at the same step}. Every step
+    runs as in any pass, and finds nothing left to do where that pass did it, except the
+    steps it takes over from that pass (`scenario_store.carried_steps`), never redone: a
+    clustering, a concept map, a brief, a spec or actions it finished before `from`, and its
+    extraction, whose request carries it on by itself. Taken over only while the question, the
+    threshold, the language and the nature are those that pass read (`pipeline_run_sha`).
     """
     from .variables import _generate_variables_from_pico  # lazy: variables is loaded after this module
     # Ces deux noms n'étaient importés nulle part dans ce module : l'étape cross-encoder
@@ -5666,6 +5708,32 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     # démarrage et la réponse de la route (audit A1-16).
 
     _step_write_state: dict = {}
+    # This pass's record in the base (`pipeline_pass`): its steps and what it read, which a
+    # resume reads after a restart (the job in memory goes with the process). `_carry`: the steps
+    # this pass takes over from the pass it resumes (decided once the question it reads is known).
+    _pass_meta: dict[str, Any] = {"sha_at_start": None, "read_from": None}
+    _resumed_pass: dict = resume.get("pass") if resume and isinstance(resume.get("pass"), dict) else {}
+    # The steps it may take over, in its own record from its start: a restart that cuts this
+    # resumed pass before it reaches them leaves them to the next resume, never to be paid again.
+    # With what that pass read, which they were written from.
+    _carry: dict[str, dict] = carried_steps(_resumed_pass.get("steps"), resume.get("from")) if resume else {}
+    if resume:
+        _pass_meta["resumed"] = {"from": resume.get("from"), "why": resume.get("why")}
+        if _carry:
+            _pass_meta.update(sha_at_start=_resumed_pass.get("sha_at_start"),
+                              read_from=_resumed_pass.get("read_from"))
+    _taken: set[str] = set()
+
+    def _write_pass(steps_now: dict) -> None:
+        """This pass's record in the base, its steps as they stand. Never blocking: a pass whose
+        record is not written is resumed from the step the base names (`pipeline_step`)."""
+        try:
+            _rec = json.dumps({**_pass_meta, "steps": steps_now}, default=str)
+            with engine.begin() as _conn:
+                _conn.execute(text("UPDATE user_scenarios SET pipeline_pass = CAST(:p AS jsonb) WHERE id = :sid"),
+                              {"p": _rec, "sid": scenario_id})
+        except Exception as _e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: pass record not written: {_e}")
 
     def update_step(step: str, status: str, **kwargs):
         import time as _hb
@@ -5688,6 +5756,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, job["heartbeat"])
             job["overall_status"] = "running"
             _user_scenario_pipeline_jobs[scenario_id] = job
+            _steps_snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in job["steps"].items()}
         # La base et le journal à chaque transition, sinon toutes les
         # PIPELINE_STEP_WRITE_EVERY_S secondes au plus (`step_write_due`, audit A1-22) ;
         # l'état en mémoire ci-dessus suit chaque tic.
@@ -5712,11 +5781,34 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         if _written == 0:
             # La ligne du scénario n'existe plus : supprimé, par ce processus ou un autre.
             raise ScenarioDeleted(scenario_id)
+        _write_pass(_steps_snapshot)
         logger.info(f"Pipeline {scenario_id} [{step}]: {status} {kwargs}")
         if status not in ("running", "pending"):
             # La mémoire du processus à la fin de chaque étape : une croissance se date et se
             # place dans le journal (WP-19, audit A0-16).
             log_rss(f"pipeline step {step} ({status})", scenario_id)
+
+    def _taken_over(step: str) -> bool:
+        """Does this resumed pass take `step` over from the pass it resumes (`_carry`)? Its record
+        is written once, marked `taken_over`, and its work is not redone."""
+        if step in _taken:
+            return True
+        record = _carry.get(step)
+        if record is None:
+            return False
+        fields = {k: v for k, v in record.items() if k != "status"}
+        fields["taken_over"] = True
+        if step == "extraction":
+            # Its job runs again by its request, or has ended: the record says which, now, and
+            # the end of this pass waits for it only if it runs (`when_extraction_ends`).
+            try:
+                from .extraction import extraction_status
+                fields["still_running"] = bool(extraction_status(scenario_id).get("running"))
+            except Exception:                                 # noqa: BLE001 - then it is not waited for
+                fields["still_running"] = False
+        update_step(step, str(record.get("status") or "done"), **fields)
+        _taken.add(step)
+        return True
 
     def ingest_callback(event: str, value):
         if event == "pubmed_found":
@@ -5748,8 +5840,13 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         "lang": lang or "fr",
         "threshold_at_start": _thr_at_start,
         "started_at": _now, "heartbeat": _now,
-        "steps": pending_steps(),
+        "steps": {**pending_steps(), **{k: dict(v) for k, v in _carry.items()}},
     }
+    if resume:
+        # A resumed pass says so, and from which step (None: the pass it resumes had finished its
+        # steps and was cut while it wrote its end).
+        _this_run["resumed_from"] = resume.get("from") or "end"
+        _this_run["resume_why"] = resume.get("why")
     with _pipeline_jobs_lock:
         _launcher = _user_scenario_pipeline_jobs.get(scenario_id)
         if _launcher is not None and _launcher.get("overall_status") in ("starting", "running"):
@@ -5845,6 +5942,22 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # répondait « à jour » sur des scores et un spec qui ne les avaient jamais vues
         # (revue de WP-08). None si elle ne se calcule pas : pas d'empreinte, dans le doute.
         _sha_at_start = _pipeline_run_sha_or_none(scenario_id, query, lang)
+        if not _carry:
+            _pass_meta["sha_at_start"] = _sha_at_start
+        if resume:
+            # What this resumed pass takes over from the pass it resumes, never redone: only
+            # while it reads what that pass read (question, threshold, language, nature).
+            if _carry and (not _sha_at_start or _resumed_pass.get("sha_at_start") != _sha_at_start):
+                logger.info(f"Pipeline {scenario_id}: question, threshold, language or nature changed since "
+                            f"the pass it resumes: nothing taken over, every step runs.")
+                with _pipeline_jobs_lock:
+                    _steps_job = (_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps")
+                    if isinstance(_steps_job, dict):
+                        _steps_job.update({k: {"status": "pending"} for k in _carry})
+                _carry = {}
+                _pass_meta["sha_at_start"] = _sha_at_start
+            logger.info(f"Pipeline {scenario_id}: resumed ({resume.get('why')}) from "
+                        f"{resume.get('from') or 'its end'}; taken over: {sorted(_carry) or 'nothing'}.")
 
         # ── Étape 4 : Score SÉMANTIQUE via pgvector (cosinus sur embeddings stockés) ───
         # Ce qui est écrit ici est `similarity_score`, et rien d'autre. Le cross-encoder
@@ -5967,6 +6080,13 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # avant ce mouvement, sans le texte intégral ni le PICO des nouveaux articles (revue
         # de WP-08). `pipeline_done_at`, elle, reste la fin du passage.
         _read_from = _pipeline_read_mark(scenario_id)
+        if _carry:
+            # What this pass takes over was written from what the pass it resumes read, from that
+            # pass's mark: the earlier one, so that a move of the corpus since it is one the
+            # steps taken over did not read (`_sha_of_what_was_read`). Unknown: no fingerprint.
+            _read_from = _read_mark_of(_resumed_pass.get("read_from"))
+        if not _carry:
+            _pass_meta["read_from"] = _read_from.isoformat() if hasattr(_read_from, "isoformat") else None
         _enrich_scope = pipeline_enrich_scope()
         # Les étapes payantes attendent-elles ? Un seuil choisi, ou un sous-ensemble pertinent
         # au seuil par défaut qui tient sous PIPELINE_AUTO_ENRICH_MAX_ARTICLES (décision du
@@ -6031,7 +6151,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             if openai_key and not _enrich_waits:
                 from llm_usage import MeteredOpenAI as _OAI, ProviderWatch as _PicoWatch
                 from .enrichment import pico_todo_sql, run_pico_rows
-                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico")
+                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico", background=True)
                 # Le PICO est AFFICHÉ tel quel (onglet PICO, export CSV) : sa PROSE suit
                 # donc la langue de l'interface, comme le reste du pipeline. `study_design`
                 # et `finding_direction` restent en anglais : ce sont des identifiants que
@@ -6104,7 +6224,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 from .enrichment import metadata_one, metadata_system_prompt, metadata_todo_sql
                 # Un délai, comme tous les autres appels : sans lui, une requête pendue
                 # bloquait l'étape, et le pipeline avec elle.
-                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata")
+                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata", background=True)
                 # Le prompt, la sélection et le rédacteur sont ceux du lot /metadata/extract :
                 # l'étape avait les siens, déjà divergents, et sans compteur d'essais un
                 # échec déterministe était repayé à chaque passage (audit A1-07, A5-02).
@@ -6170,158 +6290,171 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # C'est maintenant une étape comme les autres : TOUS les articles pertinents qui
         # n'en ont pas encore, jamais un échantillon, et le pipeline l'ATTEND pour que
         # les étapes suivantes lisent ce qu'elle vient d'écrire.
-        update_step("extraction", "running")
-        try:
-            from .extraction import extraction_status, start_extraction
-            _ex0 = extraction_status(scenario_id)
-            if _enrich_waits:
-                update_step("extraction", "skipped", reason=_WAIT_REASON)
-            elif not os.getenv("OPENAI_API_KEY"):
-                update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
-            elif not _ex0.get("n_pending"):
-                # Rien à lire : y compris quand des articles ATTENDENT leur texte intégral
-                # (lus une fois, quand son issue sera définitive, `n_waiting_fulltext`). Le
-                # passage est daté : la relance de fond des erreurs de texte intégral lancera
-                # leur lecture une fois leur issue tranchée.
-                if _ex0.get("n_waiting_fulltext"):
-                    from .extraction import note_extraction_step
-                    note_extraction_step(scenario_id)
-                update_step("extraction", "done", relevant=_ex0.get("n_relevant", 0),
-                            extracted=_ex0.get("n_extracted", 0), pending=0,
-                            waiting_fulltext=_ex0.get("n_waiting_fulltext", 0),
-                            observations=_ex0.get("n_observations", 0))
-            else:
-                # Le nom du scénario sert d'indice de maladie dans le prompt, comme
-                # pour le bouton : sans lui l'étape extrairait autrement que lui.
-                try:
-                    _ex_hint = (_get_user_scenario_or_404(scenario_id) or {}).get("name")
-                except Exception:                            # noqa: BLE001
-                    _ex_hint = None
-                _ex_out = start_extraction(scenario_id, _ex_hint, 0)
-                # `scores_stale` : la question de scoring a changé et le corpus n'est pas
-                # encore rescoré sur elle (un balayage arrêté en route) : rien n'est payé
-                # sur le sous-ensemble de l'ancienne question.
-                if _ex_out.get("status") in ("no_llm", "paused", "scores_stale"):
-                    update_step("extraction", "skipped",
-                                reason=_ex_out.get("reason") or _ex_out.get("status"))
+        if _taken_over("extraction"):
+            pass
+        else:
+            update_step("extraction", "running")
+            try:
+                from .extraction import extraction_status, start_extraction
+                _ex0 = extraction_status(scenario_id)
+                if _enrich_waits:
+                    update_step("extraction", "skipped", reason=_WAIT_REASON)
+                elif not os.getenv("OPENAI_API_KEY"):
+                    update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
+                elif not _ex0.get("n_pending"):
+                    # Rien à lire : y compris quand des articles ATTENDENT leur texte intégral
+                    # (lus une fois, quand son issue sera définitive, `n_waiting_fulltext`). Le
+                    # passage est daté : la relance de fond des erreurs de texte intégral lancera
+                    # leur lecture une fois leur issue tranchée.
+                    if _ex0.get("n_waiting_fulltext"):
+                        from .extraction import note_extraction_step
+                        note_extraction_step(scenario_id)
+                    update_step("extraction", "done", relevant=_ex0.get("n_relevant", 0),
+                                extracted=_ex0.get("n_extracted", 0), pending=0,
+                                waiting_fulltext=_ex0.get("n_waiting_fulltext", 0),
+                                observations=_ex0.get("n_observations", 0))
                 else:
-                    # Attente bornée : une extraction qui dure (plusieurs milliers
-                    # d'articles) ne doit pas retenir le pipeline pour toujours. Passé le
-                    # budget, elle CONTINUE en arrière-plan et l'étape le dit, au lieu de
-                    # se déclarer finie.
-                    _ex_budget = _extraction_wait_budget_s()
-                    _ex_t0 = _time.time()
-                    _ex = _ex0
-                    while True:
-                        _time.sleep(3)
-                        _ex = extraction_status(scenario_id)
-                        if not _ex.get("running"):
-                            break
-                        _job = _ex.get("job") or {}
-                        _tot, _dn = int(_job.get("total") or 0), int(_job.get("done") or 0)
-                        update_step("extraction", "running", done=_dn, total=_tot,
-                                    failed=int(_job.get("failed") or 0),
-                                    pct=round(_dn / _tot * 100, 1) if _tot else 0)
-                        if _time.time() - _ex_t0 > _ex_budget:
-                            break
-                    # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
-                    # dans son propre fil, avec son propre client), lue par la fin du passage ;
-                    # `held_at`, l'instant où elle a été arrêtée, qui date l'attente du passage.
-                    update_step("extraction",
-                                "running" if _ex.get("running") else "done",
-                                relevant=_ex.get("n_relevant", 0),
-                                extracted=_ex.get("n_extracted", 0),
-                                pending=_ex.get("n_pending", 0),
-                                waiting_fulltext=_ex.get("n_waiting_fulltext", 0),
-                                observations=_ex.get("n_observations", 0),
-                                still_running=bool(_ex.get("running")),
-                                paused=(_ex.get("job") or {}).get("paused"),
-                                held_at=(_ex.get("job") or {}).get("paused_at"))
-        except Exception as e:
-            update_step("extraction", "error", error=str(e))
+                    # Le nom du scénario sert d'indice de maladie dans le prompt, comme
+                    # pour le bouton : sans lui l'étape extrairait autrement que lui.
+                    try:
+                        _ex_hint = (_get_user_scenario_or_404(scenario_id) or {}).get("name")
+                    except Exception:                            # noqa: BLE001
+                        _ex_hint = None
+                    # Recorded as the scenario's request (`persist="pipeline"`): a restart or an
+                    # outage that cuts it, it resumes by itself (api/extraction.py), and a resume
+                    # of this pass that starts after this step takes it over instead of waiting.
+                    _ex_out = start_extraction(scenario_id, _ex_hint, 0, persist="pipeline")
+                    # `scores_stale` : la question de scoring a changé et le corpus n'est pas
+                    # encore rescoré sur elle (un balayage arrêté en route) : rien n'est payé
+                    # sur le sous-ensemble de l'ancienne question.
+                    if _ex_out.get("status") in ("no_llm", "paused", "scores_stale"):
+                        update_step("extraction", "skipped",
+                                    reason=_ex_out.get("reason") or _ex_out.get("status"))
+                    else:
+                        # Attente bornée : une extraction qui dure (plusieurs milliers
+                        # d'articles) ne doit pas retenir le pipeline pour toujours. Passé le
+                        # budget, elle CONTINUE en arrière-plan et l'étape le dit, au lieu de
+                        # se déclarer finie.
+                        _ex_budget = _extraction_wait_budget_s()
+                        _ex_t0 = _time.time()
+                        _ex = _ex0
+                        while True:
+                            _time.sleep(3)
+                            _ex = extraction_status(scenario_id)
+                            if not _ex.get("running"):
+                                break
+                            _job = _ex.get("job") or {}
+                            _tot, _dn = int(_job.get("total") or 0), int(_job.get("done") or 0)
+                            update_step("extraction", "running", done=_dn, total=_tot,
+                                        failed=int(_job.get("failed") or 0),
+                                        pct=round(_dn / _tot * 100, 1) if _tot else 0)
+                            if _time.time() - _ex_t0 > _ex_budget:
+                                break
+                        # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
+                        # dans son propre fil, avec son propre client), lue par la fin du passage ;
+                        # `held_at`, l'instant où elle a été arrêtée, qui date l'attente du passage.
+                        update_step("extraction",
+                                    "running" if _ex.get("running") else "done",
+                                    relevant=_ex.get("n_relevant", 0),
+                                    extracted=_ex.get("n_extracted", 0),
+                                    pending=_ex.get("n_pending", 0),
+                                    waiting_fulltext=_ex.get("n_waiting_fulltext", 0),
+                                    observations=_ex.get("n_observations", 0),
+                                    still_running=bool(_ex.get("running")),
+                                    paused=(_ex.get("job") or {}).get("paused"),
+                                    held_at=(_ex.get("job") or {}).get("paused_at"))
+            except Exception as e:
+                update_step("extraction", "error", error=str(e))
 
         # ── Étape 9 : Clustering (UMAP+HDBSCAN avec fallback KMeans) ────────────
-        update_step("clustering", "running")
-        try:
-            # Clustering du pipeline sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique
-            # OU inclus manuellement ; jamais exclus) - cohérent avec le clustering à la
-            # demande et le knowledge graph.
-            _thr = _get_scenario_threshold(scenario_id)
-            cl_docs, _cl_total = _clustering_docs(scenario_id, _thr)   # plafonné (CLUSTER_MAX_DOCS)
+        if _taken_over("clustering"):
+            pass
+        else:
+            update_step("clustering", "running")
+            try:
+                # Clustering du pipeline sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique
+                # OU inclus manuellement ; jamais exclus) - cohérent avec le clustering à la
+                # demande et le knowledge graph.
+                _thr = _get_scenario_threshold(scenario_id)
+                cl_docs, _cl_total = _clustering_docs(scenario_id, _thr)   # plafonné (CLUSTER_MAX_DOCS)
 
-            if len(cl_docs) >= 5:
-                texts = [f"{d['title']} {d['abstract'] or ''}" for d in cl_docs]
+                if len(cl_docs) >= 5:
+                    texts = [f"{d['title']} {d['abstract'] or ''}" for d in cl_docs]
 
-                # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ──
-                _cc = _cluster_core(cl_docs, texts, openai_key=None,
-                                    allow_openai_embeddings=False, tfidf_min_df=1)
-                # Les documents PROJETÉS : un document sans vecteur stocké est laissé hors de
-                # la carte (et compté), plus posé au centroïde (audit A7-14).
-                cl_docs = _cc["docs"]
-                labels = _cc["labels"]
-                method_used = _cc["method"]
-                logger.info(f"Pipeline clustering {scenario_id}: {len(cl_docs)} docs projected "
-                            f"({_cc['n_no_vector']} without a vector left out), "
-                            f"source={_cc['embedding_source']}, method={method_used}, "
-                            f"projection={_cc['projection']}")
+                    # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ──
+                    _cc = _cluster_core(cl_docs, texts, openai_key=None,
+                                        allow_openai_embeddings=False, tfidf_min_df=1)
+                    # Les documents PROJETÉS : un document sans vecteur stocké est laissé hors de
+                    # la carte (et compté), plus posé au centroïde (audit A7-14).
+                    cl_docs = _cc["docs"]
+                    labels = _cc["labels"]
+                    method_used = _cc["method"]
+                    logger.info(f"Pipeline clustering {scenario_id}: {len(cl_docs)} docs projected "
+                                f"({_cc['n_no_vector']} without a vector left out), "
+                                f"source={_cc['embedding_source']}, method={method_used}, "
+                                f"projection={_cc['projection']}")
 
-                n_clusters = len(set(int(l) for l in labels if int(l) != -1))
+                    n_clusters = len(set(int(l) for l in labels if int(l) != -1))
 
-                # ── Persister en DB ───────────────────────────────────────────
-                with engine.begin() as _cl_conn:
-                    for _cl_idx, _cl_doc in enumerate(cl_docs):
-                        _cl_id = int(labels[_cl_idx])
-                        _cl_conn.execute(text("""
-                            UPDATE article_scenarios
-                            SET cluster_id = :cid, cluster_label = :clabel
-                            WHERE scenario_id = :sid AND document_id = :did
-                        """), {
-                            "cid": _cl_id,
-                            "clabel": f"Cluster {_cl_id + 1}" if _cl_id != -1 else "Non-classés",
-                            "sid": scenario_id,
-                            "did": _cl_doc["id"],
-                        })
+                    # ── Persister en DB ───────────────────────────────────────────
+                    with engine.begin() as _cl_conn:
+                        for _cl_idx, _cl_doc in enumerate(cl_docs):
+                            _cl_id = int(labels[_cl_idx])
+                            _cl_conn.execute(text("""
+                                UPDATE article_scenarios
+                                SET cluster_id = :cid, cluster_label = :clabel
+                                WHERE scenario_id = :sid AND document_id = :did
+                            """), {
+                                "cid": _cl_id,
+                                "clabel": f"Cluster {_cl_id + 1}" if _cl_id != -1 else "Non-classés",
+                                "sid": scenario_id,
+                                "did": _cl_doc["id"],
+                            })
 
-                # Cache de visualisation : MÊME helper que le calcul en arrière-plan
-                # (plus de duplication) → le cache DB, et lui seul. AVEC les résumés,
-                # dans la langue de l'interface qui a lancé le pipeline : la première
-                # ouverture de l'onglet ne doit rien attendre (avant : « sans résumés, générés
-                # à la première ouverture » - soit 12 appels LLM sous les yeux de l'utilisateur).
-                _cl_payload = _build_clusters_payload(scenario_id, cl_docs, _cc, with_summaries=True,
-                                                      openai_key=os.getenv("OPENAI_API_KEY"),
-                                                      lang=lang or "fr", n_docs_total=_cl_total)
-                _persist_clustering_result(scenario_id, _cl_payload)
-                update_step("clustering", "done", n_clusters=n_clusters, n_docs=len(cl_docs),
-                            n_docs_total=_cl_total, method=method_used)
-            else:
-                update_step("clustering", "skipped", reason=f"Corpus insuffisant ({len(cl_docs)} articles)")
-        except Exception as e:
-            update_step("clustering", "error", error=str(e))
+                    # Cache de visualisation : MÊME helper que le calcul en arrière-plan
+                    # (plus de duplication) → le cache DB, et lui seul. AVEC les résumés,
+                    # dans la langue de l'interface qui a lancé le pipeline : la première
+                    # ouverture de l'onglet ne doit rien attendre (avant : « sans résumés, générés
+                    # à la première ouverture » - soit 12 appels LLM sous les yeux de l'utilisateur).
+                    _cl_payload = _build_clusters_payload(scenario_id, cl_docs, _cc, with_summaries=True,
+                                                          openai_key=os.getenv("OPENAI_API_KEY"),
+                                                          lang=lang or "fr", n_docs_total=_cl_total)
+                    _persist_clustering_result(scenario_id, _cl_payload)
+                    update_step("clustering", "done", n_clusters=n_clusters, n_docs=len(cl_docs),
+                                n_docs_total=_cl_total, method=method_used)
+                else:
+                    update_step("clustering", "skipped", reason=f"Corpus insuffisant ({len(cl_docs)} articles)")
+            except Exception as e:
+                update_step("clustering", "error", error=str(e))
 
         # ── Knowledge graph (cache DB) - visualisation prête ──────────────────
-        try:
-            update_step("knowledge_graph", "running")
-            _precompute_user_kg(scenario_id, concepts=False)     # the concept map is computed below, once
-            # Carte des concepts : annotation LLM (une fois par article) des articles
-            # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
-            # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble
-            # qu'elle paierait n'est pas celui qui sera retenu (audit A1-06) ; la carte se
-            # calcule sur ce qui est déjà en base.
-            from .knowledge_graph import _precompute_concept_graph  # lazy: keeps the import list short
-            _cg = _precompute_concept_graph(scenario_id, extract=not _enrich_waits) or {}
-            _kg_note = {"concepts_waiting": True, "reason": _WAIT_REASON} if _enrich_waits else {}
-            update_step("knowledge_graph", "done", concepts_articles=_cg.get("n_with_concepts"),
-                        concept_nodes=len(_cg.get("nodes") or []), **_kg_note)
-        except Exception as _e_kg:
-            logger.warning(f"Précalcul KG pipeline {scenario_id}: {_e_kg}")
-            update_step("knowledge_graph", "error", error=str(_e_kg))
+        if _taken_over("knowledge_graph"):
+            pass
+        else:
+            try:
+                update_step("knowledge_graph", "running")
+                _precompute_user_kg(scenario_id, concepts=False)     # the concept map is computed below, once
+                # Carte des concepts : annotation LLM (une fois par article) des articles
+                # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
+                # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble
+                # qu'elle paierait n'est pas celui qui sera retenu (audit A1-06) ; la carte se
+                # calcule sur ce qui est déjà en base.
+                from .knowledge_graph import _precompute_concept_graph  # lazy: keeps the import list short
+                _cg = _precompute_concept_graph(scenario_id, extract=not _enrich_waits) or {}
+                _kg_note = {"concepts_waiting": True, "reason": _WAIT_REASON} if _enrich_waits else {}
+                update_step("knowledge_graph", "done", concepts_articles=_cg.get("n_with_concepts"),
+                            concept_nodes=len(_cg.get("nodes") or []), **_kg_note)
+            except Exception as _e_kg:
+                logger.warning(f"Précalcul KG pipeline {scenario_id}: {_e_kg}")
+                update_step("knowledge_graph", "error", error=str(_e_kg))
 
         # ── Evidence Brief (narratif LLM, mis en cache) - prêt sans clic ───────
         # Les trois générateurs (brief, variables, actions) écrivent sur le sous-ensemble
         # pertinent : tant que le seuil n'est pas choisi, ils attendent, comme le texte
         # intégral, le PICO et les métadonnées (audit A1-06).
         # Le portrait du corpus, lui, est du SQL : il se calcule même pendant l'attente.
-        _evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)
+        if not _taken_over("evidence"):
+            _evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)
 
         # ── Variables & Modèle (spec déterministe : outcome, features, algorithme,
         # data_template, paramètres SEIR) - le scénario est « modèle-prêt » d'emblée.
@@ -6345,7 +6478,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # doit pas retirer une moitié de l'application sur une panne de lecture.
             logger.warning(f"Nature du scénario illisible pour {scenario_id}: {_e_kind}")
             _wants_model = True
-        if not _wants_model:
+        if _taken_over("variables"):
+            pass
+        elif not _wants_model:
             update_step("variables", "skipped",
                         reason="Revue de littérature : pas de variables prédictives")
             logger.info(f"Variables & modèle ignorés pour {scenario_id} : revue de littérature")
@@ -6379,7 +6514,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # ── Actions recommandées (carte du tableau de bord) : générées ICI, dans la
         # langue de l'interface - elles l'étaient à la première ouverture de la carte.
         # They serve the forecast too: a review skips them, on the nature read above.
-        if not _wants_model:
+        if _taken_over("actions"):
+            pass
+        elif not _wants_model:
             update_step("actions", "skipped",
                         reason="Revue de littérature : pas d'actions recommandées")
             logger.info(f"Actions recommandées ignorées pour {scenario_id} : revue de littérature")
@@ -6428,9 +6565,20 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _hold = _hold_of_this_run(_ceiling_scope, _user_scenario_pipeline_jobs.get(scenario_id))
         _budget_refused = _hold[0] if _hold else None
         _held_by = _hold[1] if _hold else None
+        # The AI provider cut a paid step of this pass (its credit or quota spent, its key
+        # refused, an outage): the pass has not finished. It resumes by itself from that step
+        # once the provider answers again (schema_boot.resume_cut_pipelines), paying only what is
+        # left. Not when the ceiling or the brake held it: that pass waits on its own mark.
+        _cut = None if _budget_refused else first_provider_cut(
+            (_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps"))
+        _resume_mark = None
+        if _cut:
+            from datetime import datetime as _dt_cut, timezone as _tz_cut
+            _resume_mark = provider_resume_mark(_cut, resume, _dt_cut.now(_tz_cut.utc).isoformat())
         # L'extraction a dépassé son attente et tourne encore : ce passage n'est fini, ou en
-        # attente du budget, que quand elle l'est (cf. _close_pipeline_after_extraction).
-        _extraction_left_running = (not _budget_refused and bool(
+        # attente du budget, que quand elle l'est (cf. _close_pipeline_after_extraction). Pas
+        # un passage que le fournisseur a coupé : sa reprise le finira.
+        _extraction_left_running = (not _budget_refused and not _cut and bool(
             ((_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps") or {})
             .get("extraction", {}).get("still_running")))
         # L'empreinte de ce passage : un épinglage qui ne change rien ne relance pas un
@@ -6453,6 +6601,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             elif _unranked:
                 logger.info(f"Pipeline {scenario_id}: aucun article scoré : pas d'empreinte, "
                             f"l'épinglage relancera.")
+            elif _cut:
+                logger.info(f"Pipeline {scenario_id}: step {_cut} cut by the provider: no fingerprint, "
+                            f"the resume writes it.")
             elif pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
                                                _enrich_waits, _chosen_now is not False):
                 # L'empreinte de la fin doit être celle du début (`_sha_at_start`) : une
@@ -6475,7 +6626,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
                               budget_paused_at=_budget_refused, budget_paused_by=_held_by,
                               extraction_left_running=_extraction_left_running,
-                              done_sha=_done_sha, read_from=_read_from)
+                              done_sha=_done_sha, read_from=_read_from, resume_mark=_resume_mark)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans
@@ -6508,6 +6659,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # ce que la relance fera.
             from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
             _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
+            if _resume == "manual":
+                # Its extraction waits with it, as before the step recorded a request.
+                from .extraction import drop_pipeline_request  # lazy, like the extraction step
+                drop_pipeline_request(scenario_id)
             _budget_fields = {"waiting_budget": _resume, "waiting_for": _held_by}
             if _held_by == "brake":
                 # Le frein d'urgence : la reprise vient quand il est relâché, pas à minuit.
@@ -6524,6 +6679,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                             "relancez-le après minuit, heure de Genève."))
                 logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "
                                f"de dépense, en attente du budget ({_resume}).")
+        if _cut:
+            _budget_fields.update(waiting_provider=True, resume_from=_cut)
+            _message += (f" Des étapes payantes ont été refusées par le fournisseur d'IA (crédit, quota ou "
+                         f"panne) : le pipeline reprendra de lui-même à l'étape « {_cut} » dès qu'il "
+                         f"répondra, sans repayer ce qui est fait.")
+            logger.warning(f"Pipeline {scenario_id}: step {_cut} cut by the provider "
+                           f"({_resume_mark.get('fruitless') if _resume_mark else 0} fruitless resume(s) "
+                           f"before): resumes by itself once it answers again.")
         # Ce que ce passage a lu, tant que son extraction tourne : la base n'en porte rien
         # avant la fin de l'extraction (#419), et un épinglage sans changement relançait un
         # pipeline complet à côté d'elle (cf. scenarios._pipeline_awaits_its_extraction).

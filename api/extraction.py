@@ -65,6 +65,8 @@ from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _ge
 import runtime_settings
 from llm_usage import (LLMCallBlocked, LLMProviderDeclined, LLMProviderError, LLMTruncated, ProviderWatch,
                        budget_resets_at, is_admin_pause_reason, is_cost_ceiling_reason, is_transient_llm_error)
+from llm_usage import call_settings as _call_settings
+from llm_usage import extraction_effort as _extraction_effort
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
@@ -781,6 +783,9 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
     system = system or _EXTRACTION_SYSTEM
     payload = {"disease_of_interest": disease_hint or None, "text_is": source, "text": source_text}
     model = _model("bulk")
+    # The extraction's own effort (the panel's LLM_REASONING_EFFORT_EXTRACTION), read once with
+    # the model: the condensed second call is asked at the same one, and the record names it.
+    effort = _extraction_effort()
     ceiling = [min(_FALLBACK_MAX_TOKENS, _EXTRACTION_MAX_TOKENS) if model in _CEILING_REFUSED
                else _EXTRACTION_MAX_TOKENS]
 
@@ -788,6 +793,7 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
         def create(max_tokens: int):
             return client.chat.completions.create(
                 model=model,
+                reasoning_effort=effort,
                 messages=[{"role": "system", "content": system_prompt},
                           {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 temperature=0, seed=42, max_tokens=max_tokens,
@@ -873,7 +879,7 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
                    "cut_answer": cut_answer, "salvaged": salvaged,
                    **({"duplicates_dropped": raw["n_duplicates"]} if salvaged else {}),
                    "n_chars": len(source_text), "model": model, "max_tokens": ceiling[0],
-                   "prompt_sha": prompt_sha,
+                   "prompt_sha": prompt_sha, "reasoning_effort": _effort_of(model, effort),
                    "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
     # How much of the paper that text is, and under which limit: a paper cut under a smaller
     # limit than the current one is read again (`_needs_extraction`).
@@ -881,6 +887,17 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
         if text_info and k in text_info:
             parsed[k] = text_info[k]
     return parsed
+
+
+def _effort_of(model: str, effort: str | None = None) -> str | None:
+    """The reasoning effort this extraction was asked at (`llm_usage.call_settings`, with the
+    extraction's own `effort` when it sent one), kept with the model and the prompt: the effort
+    was "high" from 30 October to 3 December 2026, and an answer that cannot say how it was made
+    cannot be compared. None in doubt; never raises."""
+    try:
+        return str(_call_settings(model, effort).get("reasoning_effort") or "") or None
+    except Exception:                                        # noqa: BLE001 - a record, never a failure
+        return None
 
 
 def _cut_under_smaller_limit(ex: dict) -> bool:
@@ -1209,7 +1226,8 @@ def _llm_client():
     retry (`_SDK_MAX_RETRIES`, the SDK's default is 2): a retried long answer is billed
     again, out of sight of the meter."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction", max_retries=_SDK_MAX_RETRIES)
+    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction", max_retries=_SDK_MAX_RETRIES,
+                background=True)
 
 
 #: The per-job counters: `transient` failures cost no attempt, `skipped` articles were not
@@ -1971,15 +1989,20 @@ def _store_request(scenario_id: str, rec: dict | None) -> None:
 def _record_request(scenario_id: str, request: dict, mode: str, stop: str | None = None,
                     reason: str | None = None) -> dict:
     """Write the request and the outcome of its start. `mode`: `new` (someone asked: a fresh
-    record, no resume counted, a request that had given up starts over) or `resume` (the
-    worker started it again: one more resume when a run did start). `stop`: None for a run
+    record, no resume counted, a request that had given up starts over), `resume` (the
+    worker started it again: one more resume when a run did start) or `pipeline` (the
+    pipeline's extraction step: a request of its own, `by` the pipeline, unless the scenario
+    has one already, which stands as it is, what it asks included). `stop`: None for a run
     started or queued on the one running, else why none could start (the ceiling, the brake,
     an outage, a stale scoring question)."""
-    rec = (_load_request(scenario_id) if mode == "resume" else None) or {"requested_at": _now_utc().isoformat()}
-    resumes = int(rec.get("resumes") or 0) if mode == "resume" else 0
+    before = _load_request(scenario_id) if mode in ("resume", "pipeline") else None
+    rec = before or {"requested_at": _now_utc().isoformat(), **({"by": "pipeline"} if mode == "pipeline" else {})}
+    resumes = int(rec.get("resumes") or 0) if mode in ("resume", "pipeline") else 0
     if mode == "resume" and stop is None:
         resumes += 1
-    rec.update({"req": {k: request.get(k) for k in _REQUEST_KEYS}, "resumes": resumes, "stop": stop,
+    if not (mode == "pipeline" and before):
+        rec["req"] = {k: request.get(k) for k in _REQUEST_KEYS}
+    rec.update({"resumes": resumes, "stop": stop,
                 "reason": str(reason)[:300] if reason else None, "gave_up": False,
                 "resume_at": _resume_at(stop, resumes)})
     _store_request(scenario_id, rec)
@@ -2032,6 +2055,23 @@ def _settle_request(scenario_id: str, done: int) -> None:
                     + ("gave up resuming by itself" if gave_up else f"resumes at {rec['resume_at'] or 'the next look'}"))
     except Exception as e:                                   # noqa: BLE001 - the run is over
         logger.warning(f"extraction {scenario_id}: request not settled ({e})")
+
+
+def drop_pipeline_request(scenario_id: str) -> bool:
+    """The request the pipeline's extraction step recorded (`by` the pipeline), dropped: the
+    pass the daily ceiling or the brake held will not resume by itself (an existing scenario,
+    schema_boot.budget_resume_sql), and its extraction waits with it for someone to relaunch it,
+    as before the pipeline recorded one. A request someone made stays. True when one was dropped.
+    Never raises."""
+    try:
+        rec = _load_request(scenario_id)
+        if isinstance(rec, dict) and rec.get("by") == "pipeline":
+            _store_request(scenario_id, None)
+            logger.info(f"extraction {scenario_id}: the pipeline's request dropped, its pass waits to be relaunched")
+            return True
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"extraction {scenario_id}: the pipeline's request not dropped ({e})")
+    return False
 
 
 def request_view(rec: dict | None) -> dict | None:
@@ -2127,11 +2167,13 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     started while no call could be made (the master switch, the day's budget, the quota
     circuit breaker): `paused`, with the reason.
 
-    `persist` (`new` from the button, `resume` from the background worker): the request is
-    written on the scenario and carried to its end (`_record_request`, `_settle_request`,
-    `resume_requested_extractions`), even when no call can be made now: `paused` or
-    `scores_stale` then also carry `request`, which says when it starts by itself. The
-    pipeline does not persist its step: its own relaunch rules apply to it.
+    `persist` (`new` from the button, `resume` from the background worker, `pipeline` from the
+    pipeline's extraction step): the request is written on the scenario and carried to its end
+    (`_record_request`, `_settle_request`, `resume_requested_extractions`), even when no call
+    can be made now: `paused` or `scores_stale` then also carry `request`, which says when it
+    starts by itself. The pipeline's step recorded none until 2 December 2026, and a deploy that
+    cut it left the articles it had not read until someone clicked; the pass that the ceiling
+    or the brake holds and that will not resume by itself drops it (`drop_pipeline_request`).
 
     `only_ids`: read these articles and no other (`_run_rows`). The background follow-up of
     the full-text errors passes the ones its fetch settled: it starts a run nobody clicked, so
@@ -2159,7 +2201,7 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
                "new_variables": bool(new_variables), "reread_fulltext": bool(reread_fulltext),
                "fetch_first": bool(fetch_first),
                "only_ids": sorted({int(i) for i in only_ids}) if only_ids is not None else None}
-    keep = persist in ("new", "resume") and _persistable(request)
+    keep = persist in ("new", "resume", "pipeline") and _persistable(request)
     probe = ProviderWatch(cooldown=_openai_pause_reason)
     if probe.preflight("extraction"):
         out: dict[str, Any] = {"status": "paused", "reason": probe.reason}

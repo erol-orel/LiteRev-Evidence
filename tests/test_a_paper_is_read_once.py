@@ -536,7 +536,7 @@ def test_the_pipeline_step_starts_no_run_while_every_article_waits(seeded):
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     step = src[src.index('update_step("extraction", "running")'):src.index('update_step("clustering"')]
     assert 'elif not _ex0.get("n_pending"):' in step
-    assert "start_extraction(scenario_id, _ex_hint, 0)" in step and "fetch_first" not in step
+    assert 'start_extraction(scenario_id, _ex_hint, 0, persist="pipeline")' in step and "fetch_first" not in step
     # It dates the pass it did not need, so the background follow-up of the full-text errors
     # (which starts an extraction only where one was asked) reads them once settled.
     assert step.index('elif not _ex0.get("n_pending"):') < step.index("note_extraction_step(scenario_id)")

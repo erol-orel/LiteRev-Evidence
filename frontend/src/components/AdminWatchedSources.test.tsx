@@ -32,4 +32,15 @@ describe("the sources the worker watches", () => {
     expect(row).not.toContain("last answer");
     expect(row).not.toContain("owner emailed");
   });
+
+  it("says OpenAI refuses its calls for lack of credit", () => {
+    render(<LanguageProvider><WatchedSources rows={[{
+      source: "openai", state: "no_credit", since: "2026-12-01T21:23:54Z", checked_at: "2026-12-01T21:40:00Z",
+      last_ok_at: "2026-12-01T21:23:03Z", last_http: null, last_ms: null, alerted_at: "2026-12-01T21:34:00Z",
+      last_said: "Refused for lack of credit; its last answered call was at 2026-12-01T21:23:03+00:00.",
+    }]} /></LanguageProvider>);
+    const row = screen.getByTestId("admin-sources").textContent ?? "";
+    expect(row).toContain("refuses its calls for lack of credit");
+    expect(row).toContain("owner emailed");
+  });
 });

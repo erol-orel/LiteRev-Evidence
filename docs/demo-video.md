@@ -144,6 +144,12 @@ From the Actions tab, run the **Demo video** workflow with
 - `commit`: ticked to put the six files (`literev-demo-{en,fr}.{mp4,vtt,jpg}`) into
   `docs/demo/` on the branch the workflow was started on;
 - `publish`: ticked to put them on the site at once, as after a deploy (started from main).
+- `theme`: `dark`, the site's video, or `light`, for stills that sit on a light page (a
+  slide, a poster). After a deploy the video is always dark;
+- `stills`: ticked for the screens themselves: the French interface only, no narration,
+  and the raw screens (2880 x 1620, before any framing) kept as the run's artifact
+  `demo-screens`, one folder of PNG files per scene. Leave `commit` and `publish` unticked:
+  a silent video in one language is not the site's.
 
 The render job records and encodes both languages (about twenty minutes, an hour at
 most); the narration key reaches its render step only. The commit is a job of its own,
@@ -166,6 +172,9 @@ screenshots, to render again without recording
 (`python3 scripts/demo_render.py --frames <work>/<lang> -o out.mp4`); `--no-narration`
 keeps it silent even with a key set; `--crf` trades size for sharpness (28 by default,
 about 20 MB for five minutes).
+
+`DEMO_COLOR_SCHEME=light` films the light theme (`frontend/playwright.demo.config.ts`); the
+dark one otherwise.
 
 ## Change it
 

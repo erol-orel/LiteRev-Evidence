@@ -3783,6 +3783,10 @@ export interface UserScenario extends ScenarioCard {
   pipeline_budget_paused_at?: string | null;
   pipeline_budget_paused_by?: "ceiling" | "brake" | null;
   pipeline_budget_resume?: "auto" | "manual" | null;
+  /** The AI provider refused paid steps of its last pipeline (credit, quota, outage): it resumes
+   *  by itself from `pipeline_resume_from` once the provider answers again. List only. */
+  pipeline_waiting_provider?: boolean;
+  pipeline_resume_from?: string | null;
   /** The folder it is filed in on the dashboard; absent or null outside any folder. */
   folder_id?: string | null;
   /** The scenario this one is a copy of (`duplicateUserScenario`), or null. */
@@ -3929,6 +3933,14 @@ export interface UserScenarioPipelineStatus {
   waiting_for?: "ceiling" | "brake" | null;
   // Coupé par un redémarrage du serveur et non relancé (scénario existant).
   interrupted?: boolean;
+  /** The AI provider refused paid steps (credit, quota, outage): the pipeline resumes by itself
+   *  from `resume_from` once it answers again, paying only what is left. */
+  waiting_provider?: boolean;
+  resume_from?: string | null;
+  /** This pass resumes one a restart cut ("restart", "crash") or the provider cut ("provider"),
+   *  from `resumed_from` ("end": it had finished its steps). */
+  resume_why?: "restart" | "crash" | "provider" | null;
+  resumed_from?: string | null;
   message?: string;
   error?: string;
   steps: {
