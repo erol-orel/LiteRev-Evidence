@@ -67,7 +67,8 @@ and the interface says how many articles they draw.
   CSS variable, so a chart takes its colours from `chartColors(useResolvedTheme())`.
   A coloured TEXT (`text-amber-400`) reads its own variable (`--t-…`), which the generator
   steps along the same hue until it reads at 4.5:1 on every background; its fill and its line
-  keep the plain shade. In the light theme a panel (`bg-white/5`, `bg-white/[0.03]`, or a tinted
+  keep the plain shade. From `/50` up, a coloured text is drawn opaque, and `text-white/<n>`
+  adds the theme's `--text-lift`, so that it too reads at 4.5:1 on a white card. In the light theme a panel (`bg-white/5`, `bg-white/[0.03]`, or a tinted
   `bg-gold-500/5`) is a white card on a sage canvas, and a panel in a panel a faint well
   (`src/index.css`, `tintedCards`); lines (`border-white/*`) are multiplied by `--line-gain`.
   An opacity modifier off Tailwind's scale of fives (`/3`, `/8`) generates nothing unless

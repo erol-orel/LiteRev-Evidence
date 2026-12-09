@@ -117,6 +117,36 @@ def test_the_faint_ink_stays_fainter_than_the_muted_one(mode: str):
     assert contrast(faint, page) < contrast(muted, page) < contrast(_triplet(block, "ink"), page)
 
 
+#: The lowest alpha a text may still write as `text-white/<n>` (LOW_INK forbids under 50).
+WHITE_TEXT_FLOOR = 0.5
+
+
+def _lift(mode: str) -> float:
+    m = re.search(r"--text-lift:\s*([0-9.]+);", _block(mode))
+    assert m, "--text-lift is missing from a block of theme.css: run node scripts/gen-theme.mjs"
+    return float(m.group(1))
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_white_text_at_half_ink_reaches_4_5_to_1_on_every_background(mode: str):
+    """`text-white/50` read 3.4:1 on a white card and 4.2:1 on the dark page: the classes add
+    `--text-lift` to every alpha from 0.5 up, which must carry 0.5 over 4.5:1 everywhere. axe
+    could not see it while those labels sat on a gradient; on the light theme's white cards it
+    can, and its run in frontend/e2e/smoke.spec.ts failed on three of them."""
+    ink = _triplet(_block(mode), "ink")
+    alpha = WHITE_TEXT_FLOOR + _lift(mode)
+    low = {name: round(contrast(_over(ink, bg, alpha), bg), 2) for name, bg in backgrounds(mode).items()
+           if contrast(_over(ink, bg, alpha), bg) < MINIMUM}
+    assert not low, (f"text-white/50 reads under {MINIMUM}:1 in the {mode} theme on {low}: "
+                     f"textLift() of scripts/gen-theme.mjs must reach it")
+
+
+def test_white_text_reads_the_lift():
+    text = CONFIG.read_text(encoding="utf-8")
+    assert ("white: 'rgb(var(--ink) / calc(<alpha-value> + clamp(0, (<alpha-value> - 0.45) * 20, 1)"
+            " * var(--text-lift, 0)))'") in text
+
+
 def test_the_classes_read_the_tokens():
     text = CONFIG.read_text(encoding="utf-8")
     assert "muted: 'rgb(var(--ink-muted) / <alpha-value>)'" in text
@@ -190,8 +220,11 @@ def test_text_colours_read_their_own_variables():
     """`text-<hue>-<shade>` reads `--t-…`, while the fill and the line of the same shade keep
     `--c-…`: darkening a label must not darken a badge's background."""
     config = CONFIG.read_text(encoding="utf-8")
-    assert "textColor: Object.fromEntries(HUES.map(h => [h, themedText(h)]))" in config
-    assert "rgb(var(--t-${hue}-${s}) / <alpha-value>)" in config
+    assert "...Object.fromEntries(HUES.map(h => [h, themedText(h)]))," in config
+    assert "rgb(var(--t-${hue}-${s}) / ${LABEL_ALPHA})" in config
+    # From 0.5 up a coloured label is drawn opaque: its shade reads at 4.5:1 only so
+    # (`text-gold-400/80` failed the axe run of the light theme's scenario page).
+    assert "const LABEL_ALPHA = 'max(<alpha-value>, clamp(0, (<alpha-value> - 0.45) * 20, 1))'" in config
     css = THEME.read_text(encoding="utf-8")
     for mode, block in (("dark", _block("dark")), ("light", _block("light"))):
         assert re.search(r"--t-brand-300:\s*\d+", block), f"no text variables in the {mode} block"

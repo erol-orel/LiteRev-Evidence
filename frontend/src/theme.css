@@ -17,6 +17,7 @@
      les panneaux d'un voile d'encre. */
   --card: 22 33 28;
   --line-gain: 1;
+  --text-lift: 0.06;
   --chart-surface: 15 24 20;
   --chart-ink: 255 255 255;
   --chart-edge: 155 231 196;
@@ -575,6 +576,7 @@
   --page: 238 242 239;
   --card: 255 255 255;
   --line-gain: 1.6;
+  --text-lift: 0.13;
   --chart-surface: 255 255 255;
   --chart-ink: 9 24 17;
   --chart-edge: 45 122 82;

@@ -151,6 +151,26 @@ const textHex = (mode, hue, shade) => {
   return scale[steps[steps.length - 1]] ?? scale[shade]
 }
 
+/** `text-white/50` et au-delà : l'encre du thème à 50 % se lisait à 3,4:1 sur une carte
+ *  blanche et à 4,2:1 sur la page sombre, sous le seuil WCAG ; axe ne le voyait pas tant que
+ *  ces libellés se posaient sur un dégradé, qu'il ne sait pas mesurer. La classe
+ *  (tailwind.config.js) ajoute donc aux alphas de 0,5 et plus ce `--text-lift`, le plus petit
+ *  qui porte l'encre à 0,5 au-dessus de 4,5:1 sur chaque fond d'un libellé ; l'ordre des
+ *  alphas est gardé, et ceux sous 0,45 (un trait décoratif `text-white/10`) ne bougent pas.
+ *  Refait par tests/test_secondary_ink_reads_in_both_themes.py. */
+const TEXT_ALPHA_FLOOR = 0.5
+const CARD_IN_CARD_INK = 0.08
+const textLift = (mode) => {
+  const ends = SHELL[mode].map(rgbOf)
+  const closest = ends.reduce((a, b) => (contrast(INK[mode], a) <= contrast(INK[mode], b) ? a : b))
+  const bgs = [...textBackgrounds(mode), over(INK[mode], closest, CARD_IN_CARD_INK)]
+  for (let lift = 0; lift <= 0.5; lift = Math.round((lift + 0.01) * 100) / 100) {
+    const alpha = TEXT_ALPHA_FLOOR + lift
+    if (bgs.every(bg => contrast(over(INK[mode], bg, alpha), bg) >= TEXT_MIN)) return lift
+  }
+  return 0.5
+}
+
 const textBlock = (mode) => {
   const out = []
   for (const [hue, scale] of Object.entries(scales)) {
@@ -226,6 +246,7 @@ const text = `${header}
      les panneaux d'un voile d'encre. */
   --card: ${SURFACE.dark.join(' ')};
   --line-gain: ${LINE_GAIN.dark};
+  --text-lift: ${textLift('dark')};
   --chart-surface: ${SURFACE_DEEP.dark.join(' ')};
   --chart-ink: 255 255 255;
   --chart-edge: 155 231 196;
@@ -258,6 +279,7 @@ ${textBlock('dark')}
   --page: ${PAGE.light.join(' ')};
   --card: 255 255 255;
   --line-gain: ${LINE_GAIN.light};
+  --text-lift: ${textLift('light')};
   --chart-surface: 255 255 255;
   --chart-ink: 9 24 17;
   --chart-edge: 45 122 82;
