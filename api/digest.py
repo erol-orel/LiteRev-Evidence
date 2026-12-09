@@ -349,6 +349,119 @@ def _findings(conn, scenario_id: str, thr: float) -> dict[str, Any]:
     return out
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# The study card: where, when, on how many (api/study_card.py writes it)
+# ─────────────────────────────────────────────────────────────────────────────
+# The REDUCE half of the card: every relevant article's card (`pico_json.study_card`, written
+# once per article by the map), counted in SQL over the whole relevant subset. No model, no
+# sample: an article without its card yet is counted as such (`n_with_card`), never guessed.
+
+#: A number of the card, NULL when it is not a JSON number (a card is normalised on the way
+#: in, but a row written by hand must not break a count).
+def _card_num(field: str, cast: str = "int") -> str:
+    return f"(CASE WHEN jsonb_typeof(c->'{field}') = 'number' THEN (c->>'{field}')::{cast} END)"
+
+
+_CARD_YEAR_FROM = f"COALESCE({_card_num('period_start')}, {_card_num('period_end')})"
+_CARD_YEAR_TO = f"COALESCE({_card_num('period_end')}, {_card_num('period_start')})"
+_CARD_SIZE = _card_num("sample_size", "bigint")
+_CARD_COUNTRIES = "(CASE WHEN jsonb_typeof(c->'countries') = 'array' THEN c->'countries' ELSE '[]'::jsonb END)"
+#: How many countries and regions the page lists; the prompt keeps `_TOP_N`. The totals are
+#: always the whole subset's.
+CARD_TOP = 30
+
+
+def _cards() -> str:
+    """The cards of the relevant subset, as a CTE named `c` with one column `c`."""
+    return f"""
+        WITH cards AS (
+            SELECT d.pico_json->'study_card' AS c
+            {_relevant()} AND jsonb_typeof(d.pico_json->'study_card') = 'object'
+        )
+    """
+
+
+def _study_card(conn, scenario_id: str, thr: float, top: int) -> dict[str, Any]:
+    """The card counted over the whole relevant subset: countries, regions, years of data
+    collection, sample sizes by what they count. Raises on a database error."""
+    head = _rows(conn, f"""
+        {_cards()}
+        SELECT COUNT(*) AS n_with_card,
+               COUNT(*) FILTER (WHERE jsonb_array_length({_CARD_COUNTRIES}) = 0) AS n_no_country,
+               COUNT(*) FILTER (WHERE jsonb_array_length({_CARD_COUNTRIES}) > 1) AS n_multi_country,
+               COUNT(*) FILTER (WHERE COALESCE(TRIM(c->>'region'), '') <> '') AS n_with_region,
+               COUNT(*) FILTER (WHERE {_CARD_YEAR_FROM} IS NOT NULL) AS n_with_period,
+               MIN({_CARD_YEAR_FROM}) AS period_min, MAX({_CARD_YEAR_TO}) AS period_max,
+               COUNT(*) FILTER (WHERE {_CARD_SIZE} IS NOT NULL) AS n_with_size
+        FROM cards AS x(c)
+    """, scenario_id, thr)
+    out: dict[str, Any] = {k: (int(v) if v is not None else None) for k, v in (head[0] if head else {}).items()}
+    countries = _rows(conn, f"""
+        {_cards()}
+        SELECT cc AS value, COUNT(*) AS n, COUNT(*) OVER () AS n_values
+        FROM cards AS x(c) CROSS JOIN LATERAL jsonb_array_elements_text({_CARD_COUNTRIES}) AS cc
+        GROUP BY cc ORDER BY n DESC, cc LIMIT :top
+    """, scenario_id, thr, top=top)
+    out["countries_total"] = int(countries[0]["n_values"]) if countries else 0
+    out["by_country"] = [{"value": r["value"], "n": int(r["n"])} for r in countries]
+    regions = _rows(conn, f"""
+        {_cards()}
+        SELECT MIN(TRIM(c->>'region')) AS value, c->'countries'->>0 AS country, COUNT(*) AS n,
+               COUNT(*) OVER () AS n_values
+        FROM cards AS x(c)
+        WHERE COALESCE(TRIM(c->>'region'), '') <> ''
+        GROUP BY LOWER(TRIM(c->>'region')), c->'countries'->>0
+        ORDER BY n DESC, 1 LIMIT :top
+    """, scenario_id, thr, top=top)
+    out["regions_total"] = int(regions[0]["n_values"]) if regions else 0
+    out["by_region"] = [{"value": r["value"], "country": r["country"], "n": int(r["n"])} for r in regions]
+    out["by_decade"] = [{"value": int(r["value"]), "n": int(r["n"])} for r in _rows(conn, f"""
+        {_cards()}
+        SELECT (y / 10) * 10 AS value, COUNT(*) AS n
+        FROM (SELECT {_CARD_YEAR_FROM} AS y FROM cards AS x(c)) q
+        WHERE y IS NOT NULL GROUP BY 1 ORDER BY 1
+    """, scenario_id, thr)]
+    # Sizes are summed up per unit only: a median over participants and studies together
+    # would mean nothing.
+    out["by_unit"] = [{"value": r["value"], "n": int(r["n"]),
+                       **{k: (round(float(r[k])) if r[k] is not None else None)
+                          for k in ("p25", "median", "p75", "min", "max")}}
+                      for r in _rows(conn, f"""
+        {_cards()}
+        SELECT c->>'sample_unit' AS value, COUNT(*) AS n,
+               percentile_cont(0.25) WITHIN GROUP (ORDER BY s) AS p25,
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY s) AS median,
+               percentile_cont(0.75) WITHIN GROUP (ORDER BY s) AS p75,
+               MIN(s) AS min, MAX(s) AS max
+        FROM (SELECT c, {_CARD_SIZE} AS s FROM cards AS x(c)) q
+        WHERE s IS NOT NULL
+        GROUP BY 1 ORDER BY n DESC, 1
+    """, scenario_id, thr)]
+    return out
+
+
+def study_card_digest(scenario_id: str, threshold: float | None = None, top: int = CARD_TOP) -> dict[str, Any]:
+    """The study card of the WHOLE relevant subset, for the page: how many articles carry
+    their card, and what the cards say. `complete` is False when a count failed, and nothing
+    is then asserted."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr}
+    try:
+        with engine.connect() as conn:
+            head = _rows(conn, f"""
+                SELECT COUNT(*) AS n_relevant, COUNT(*) FILTER (WHERE d.pico_json IS NOT NULL) AS n_with_pico
+                {_relevant()}
+            """, scenario_id, thr)
+            out.update({k: int(v or 0) for k, v in (head[0] if head else {}).items()})
+            out.update(_study_card(conn, scenario_id, thr, top))
+        out["complete"] = True
+    except Exception as e:                                   # noqa: BLE001 - never blocks a page
+        logger.warning(f"study_card_digest {scenario_id}: {e}")
+        out["complete"] = False
+        out["error"] = str(e)[:300]
+    return out
+
+
 def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str, Any]:
     """Portrait chiffré du corpus PERTINENT COMPLET : volumétrie, couverture, années,
     devis, pays, journaux, concepts typés, et ce que les études ont trouvé (direction du
@@ -469,6 +582,14 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
         except Exception as _fe:                             # noqa: BLE001 - jamais bloquant
             logger.warning(f"corpus_digest findings {scenario_id}: {_fe}")
             out["findings"] = {"error": str(_fe)[:300]}
+        # La fiche d'étude (pays, région, période, effectif), comptée de même sur tout le
+        # sous-ensemble pertinent ; un décompte en échec est dit, jamais rendu comme vide.
+        try:
+            with engine.connect() as sconn:
+                out["study_card"] = _study_card(sconn, scenario_id, thr, _TOP_N)
+        except Exception as _se:                             # noqa: BLE001 - jamais bloquant
+            logger.warning(f"corpus_digest study card {scenario_id}: {_se}")
+            out["study_card"] = {"error": str(_se)[:300]}
         out["complete"] = True                               # calculé sur TOUT le corpus pertinent
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
         # `complete` était posé HORS du try : une agrégation en échec renvoyait
@@ -663,6 +784,42 @@ def _findings_sections(d: dict) -> list[tuple[str, str]]:
     return out
 
 
+def study_card_prompt(card: dict | None, n_articles: int) -> str:
+    """The study card's lines of the prompt: what the cards say and on how many articles they
+    were read. Empty when no article carries its card yet; a failed count is said. PURE."""
+    if not isinstance(card, dict):
+        return ""
+    if card.get("error"):
+        return "Fiche d'etude: decompte indisponible (erreur), ne rien en affirmer."
+    n = int(card.get("n_with_card") or 0)
+    if n <= 0:
+        return ""
+    lines = [f"Fiche d'etude (lue sur {n} articles / {n_articles}; les autres ne l'ont pas encore):"]
+    countries = card.get("by_country") or []
+    if countries:
+        more = int(card.get("countries_total") or len(countries)) - len(countries)
+        lines.append("- Pays ou les donnees ont ete collectees: "
+                     + ", ".join(f"{r['value']} ({r['n']})" for r in countries)
+                     + (f" (+{more} more)" if more > 0 else "")
+                     + f"; {card.get('n_multi_country') or 0} articles multi-pays, "
+                       f"{card.get('n_no_country') or 0} sans pays dit.")
+    regions = card.get("by_region") or []
+    if regions:
+        more = int(card.get("regions_total") or len(regions)) - len(regions)
+        lines.append("- Regions: " + ", ".join(
+            f"{r['value']}{' [' + r['country'] + ']' if r.get('country') else ''} ({r['n']})" for r in regions)
+            + (f" (+{more} more)" if more > 0 else "") + ".")
+    if card.get("n_with_period"):
+        decades = ", ".join(f"{r['value']}s: {r['n']}" for r in card.get("by_decade") or [])
+        lines.append(f"- Periode de collecte des donnees: {card.get('period_min')} a {card.get('period_max')} "
+                     f"({card['n_with_period']} articles la disent; debut par decennie: {decades}).")
+    units = card.get("by_unit") or []
+    if units:
+        lines.append("- Taille d'echantillon, par ce qu'elle compte (articles, mediane [IQR]): " + "; ".join(
+            f"{r['value']}: {r['n']}, {r.get('median')} [{r.get('p25')}-{r.get('p75')}]" for r in units) + ".")
+    return "\n".join(lines)
+
+
 def digest_to_prompt(digest: dict, max_chars: int = PROMPT_BLOCK_CHARS) -> str:
     """Le digest en un bloc de texte compact pour un prompt. Dit d'emblée sur combien
     d'articles il porte, pour que le modèle ne parle jamais au nom d'un échantillon.
@@ -681,6 +838,9 @@ def digest_to_prompt(digest: dict, max_chars: int = PROMPT_BLOCK_CHARS) -> str:
         f"(seuil {d.get('threshold')}), dont {d.get('n_included') or 0} inclus par un relecteur, "
         f"{d.get('n_with_pico') or 0} avec PICO extrait, {d.get('n_with_fulltext') or 0} avec texte integral.")]
     sections += _findings_sections(d)
+    card = study_card_prompt(d.get("study_card"), d["n_articles"])
+    if card:
+        sections.append(("Fiche d'etude", card))
     if d.get("year_min") and d.get("year_max"):
         sections.append(("Annees", f"Annees: {d['year_min']} a {d['year_max']}."))
     sections.append(("Qualite et citations", "\n".join(_quality_and_citation_lines(d))))

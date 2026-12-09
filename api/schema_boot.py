@@ -2409,6 +2409,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["concept_passes_resumed"] = int(resume_requested_concept_passes().get("started") or 0)
     except Exception as _rcp:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG reprise des annotations de concepts demandées: {_rcp}")
+    # The study card someone asked for, carried to its end the same way.
+    try:
+        from .study_card import resume_requested_card_passes  # lazy, as above
+        _did["card_passes_resumed"] = int(resume_requested_card_passes().get("started") or 0)
+    except Exception as _rsc:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des fiches d'étude demandées: {_rsc}")
 
     # ── 2. EMBEDDING ──────────────────────────────────────────────────────────
     # On embède TOUS les chunks standard sans embedding - y compris le title_abstract des
@@ -3529,6 +3535,8 @@ def _ensure_scenario_settings_table():
         # The same for the concept annotation someone asked for (api/knowledge_graph.py,
         # `resume_requested_concept_passes`).
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_request JSONB",
+        # And for the study card's catch-up pass (api/study_card.py, `resume_requested_card_passes`).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS study_card_request JSONB",
         # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
         # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
         # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et

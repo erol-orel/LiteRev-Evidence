@@ -24,6 +24,10 @@ MODULES = (
     # comme textes intégraux (Cost PR C) ; lu par le pipeline et par additions à l'appel.
     "fulltext_check",
     "enrichment",
+    # The study card of every relevant article (countries, region, years, sample size): the
+    # catch-up pass for a PICO written before the card, its request and its routes. The
+    # reduce is api/digest.py.
+    "study_card",
     "terrain",
     "living_review",
     "clustering",

@@ -73,6 +73,9 @@ CALL_KINDS: dict[str, dict[str, Any]] = {
     # One article's PICO.
     "pico": {"role": "bulk", "purposes": ("pipeline_pico:chat", "extract_pico_batch:chat", "_enrichment_cycle:chat"),
              "typical": (2000, 250)},
+    # One article's study card, for a PICO written before the card (api/study_card.py): the
+    # PICO's text, the card alone asked.
+    "study_card": {"role": "bulk", "purposes": ("study_card:chat",), "typical": (2600, 90)},
 }
 
 _prices_cache: dict[str, Any] = {"at": 0.0, "value": None}

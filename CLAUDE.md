@@ -13,7 +13,7 @@ text must keep asking the model not to use it.
 ## Every extraction reads all the relevant papers
 
 Any information or evidence extraction (brief, recommended actions, variables and model
-spec, epidemiological parameters, concepts, any future one) draws on **all** the relevant
+spec, epidemiological parameters, concepts, the study card, any future one) draws on **all** the relevant
 articles of the scenario: those above the similarity threshold, plus those a reviewer
 included by hand, and never the excluded. Never a sample, never a top 20, 25, 30 or 40.
 
