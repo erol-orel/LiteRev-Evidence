@@ -212,3 +212,34 @@ def test_the_backfill_can_be_held_to_one_scenario(corpus, db_conn):
     assert got[9301][0] > 0 and got[9301][1] == "Cohort"
     assert got[9302][0] > 0                         # year and open access are signals too
     assert got[9309][0] == 0.0                      # the other scenario is untouched
+
+
+# ── a size the column cannot hold (9 December 2026) ───────────────────────────
+
+
+def test_a_coerced_size_stays_below_the_card_ceiling():
+    from api import documents as DOC
+    from api import pico_map as PM
+    assert DOC._coerce_int("1,250") == 1250
+    assert DOC._coerce_int(PM.MAX_SAMPLE - 1) == PM.MAX_SAMPLE - 1
+    for nonsense in (PM.MAX_SAMPLE, 12_345_678_901, "9" * 30, float("inf"), "nan", 0, -3, "n/a"):
+        assert DOC._coerce_int(nonsense) is None, nonsense
+
+
+def test_a_legacy_size_the_column_cannot_hold_no_longer_fails_the_batch(corpus, db_conn):
+    # Production, 9 December 2026: one article's legacy metadata said a sample of 12 billion,
+    # the UPDATE of the INTEGER column refused it ("integer out of range"), and the whole page
+    # of 5,000 failed, every time, so the recompute stopped after id 16392.
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE literature_document SET metadata_json = %s WHERE id = 9301",
+                    (json.dumps({"study_type": "Cohort", "sample_size": "12345678901"}),))
+        cur.execute("UPDATE literature_document SET metadata_json = %s WHERE id = 9302",
+                    (json.dumps({"study_type": "Cohort", "sample_size": 480}),))
+    out = main.recompute_quality_scores(limit=5000, only_missing=False, scenario_id=SID)
+    assert out["scanned"] == 4 and out["updated"] == 4
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT id, sample_size, quality_score FROM literature_document "
+                    "WHERE id IN (9301, 9302) ORDER BY id")
+        got = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+    assert got[9301][0] is None and got[9301][1] > 0   # the nonsense is left out, the score written
+    assert got[9302][0] == 480

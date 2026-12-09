@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key, say
+from .pico_map import MAX_SAMPLE
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -454,13 +455,17 @@ _BIAS_RISK_FACTOR = {"low": 1.0, "faible": 1.0, "moderate": 0.85, "modéré": 0.
 
 
 def _coerce_int(value: Any) -> int | None:
-    """Convertit prudemment une valeur (str/float/None) en int positif, sinon None."""
+    """Convertit prudemment une valeur (str/float/None) en int positif, sinon None.
+
+    Below the study card's ceiling (`pico_map.MAX_SAMPLE`): a size above it is a misreading,
+    and the INTEGER column it is written to refused it, which failed the whole batch of the
+    quality recompute (9 December 2026: "integer out of range" after id 16392)."""
     if value is None:
         return None
     try:
         n = int(float(str(value).replace(",", "").strip()))
-        return n if n > 0 else None
-    except (ValueError, TypeError):
+        return n if 0 < n < MAX_SAMPLE else None
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
