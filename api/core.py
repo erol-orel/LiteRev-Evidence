@@ -217,6 +217,20 @@ if not WRITE_API_KEY:
 ADMIN_API_KEY = (os.getenv("ADMIN_API_KEY") or "").strip()
 ADMIN_KEY_MIN_CHARS = 32
 
+#: Every connection the API opens runs without JIT (9 December 2026). That day at 16:04 UTC the
+#: database server ran out of memory: the kernel killed an IDLE backend of the API's pool that
+#: held 6.6 GB of private memory (`anon-rss`), with `work_mem` at 4 MB and `shared_buffers` at
+#: 128 MB, so memory kept between requests, not a query running; systemd then stopped PostgreSQL
+#: and the site answered 500 for three hours (docs/ops-runbook.md, section 38). LLVM's
+#: compilation is the one allocation of a backend that `work_mem` does not bound, and it already
+#: cost 5 to 6 s per page open where it was left on (`scenario_counts`, 5 November). A query
+#: that would gain from it can still `SET LOCAL jit = on`.
+DB_SESSION_OPTIONS = "-c jit=off"
+#: A backend lives at most this long in the pool (seconds): whatever memory a heavy request
+#: left in it goes back to the server when SQLAlchemy replaces it at its next checkout. 30
+#: minutes before 9 December 2026; a new connection on the private network costs a few ms.
+DB_POOL_RECYCLE_S = 600
+
 # Configurer le pool DB de manière optimale pour éviter la saturation (M-3)
 engine = create_engine(
     DB_URL,
@@ -224,7 +238,8 @@ engine = create_engine(
     pool_size=10,         # Taille de base du pool de connexions (M-3)
     max_overflow=20,      # Nombre max de connexions temporaires supplémentaires (M-3)
     pool_timeout=30,      # Timeout d'attente d'une connexion du pool (M-3)
-    pool_recycle=1800,    # Recycle les connexions toutes les 30 minutes pour éviter les coupures (M-3)
+    pool_recycle=DB_POOL_RECYCLE_S,
+    connect_args={"options": DB_SESSION_OPTIONS},
 )
 # ── Observabilité optionnelle : Sentry ────────────────────────────────────────
 # Activé UNIQUEMENT si SENTRY_DSN est défini dans l'environnement. Sans DSN c'est
