@@ -16,7 +16,7 @@ import {
   getModelTrainStatus, listOutcomeTemplates, applyOutcomeTemplate, type OutcomeTemplate,
   type ScenarioDetail, type ModelEvidence, type ScenarioVariables, editModelSpec,
   type EditSpecPayload, type ModelRun, type ModelDataset, type ModelSpecResponse, type ProvArticle,
-  modelDataTemplateUrl,
+  modelDataTemplateUrl, hasOneHealth,
 } from "../../../lib/api";
 import { ExportButton } from "../../ExportButton";
 import { pollJob, type PollHandle } from "../../../lib/poll";
@@ -456,7 +456,10 @@ export function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: 
         <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 px-4 py-2.5 flex items-center gap-2">
           <CheckCircle2 size={12} className="text-brand-400 shrink-0" />
           <p className="text-[10px] text-brand-300">
-            {t("scenarioDetail.variables.validatedBannerPrefix")} {formatDate(llmVars._generated_at, lang)}.
+            {/* A spec written without a date (the demo's seed) said "validated on ." */}
+            {llmVars._generated_at
+              ? `${t("scenarioDetail.variables.validatedBannerPrefix")} ${formatDate(llmVars._generated_at, lang)}.`
+              : t("scenarioDetail.variables.validatedBanner")}
           </p>
         </div>
       )}
@@ -504,7 +507,9 @@ export function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: 
             <SectionHeader
               icon={<Brain size={14} className="text-brand-400" />}
               title={t("scenarioDetail.variables.modelVariablesTitle")}
-              subtitle={`${t("scenarioDetail.variables.modelVariablesSubtitlePart1")} ${llmVars._meta?.pico_articles_used ?? '?'} ${t("scenarioDetail.variables.modelVariablesSubtitlePart2")}${llmVars._meta?.relevant_total != null ? ` · ${llmVars._meta.relevant_total}${t("scenarioDetail.variables.modelVariablesSubtitleRelevant")}` : ''}${llmVars._meta?.corpus_total != null ? `${t("scenarioDetail.variables.modelVariablesSubtitleCorpusPrefix")}${llmVars._meta.corpus_total}${t("scenarioDetail.variables.modelVariablesSubtitleCorpusSuffix")}` : ''}`}
+              subtitle={`${llmVars._meta?.pico_articles_used != null
+                ? `${t("scenarioDetail.variables.modelVariablesSubtitlePart1")} ${llmVars._meta.pico_articles_used} ${t("scenarioDetail.variables.modelVariablesSubtitlePart2")}`
+                : t("scenarioDetail.variables.modelVariablesSubtitleNoCount")}${llmVars._meta?.relevant_total != null ? ` · ${llmVars._meta.relevant_total}${t("scenarioDetail.variables.modelVariablesSubtitleRelevant")}` : ''}${llmVars._meta?.corpus_total != null ? `${t("scenarioDetail.variables.modelVariablesSubtitleCorpusPrefix")}${llmVars._meta.corpus_total}${t("scenarioDetail.variables.modelVariablesSubtitleCorpusSuffix")}` : ''}`}
             />
             <div className="flex gap-2">
               {llmVars._validated ? (
@@ -750,8 +755,12 @@ export function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: 
             </div>
           )}
 
-          {/* Outcomes GESICA prêts à l'emploi (surcharge urgences, appels, occupation lits…) */}
-          <OutcomeTemplatePicker scenarioId={scenarioId} onApplied={() => reloadModelState()} />
+          {/* Outcomes GESICA prêts à l'emploi (surcharge urgences, appels, occupation lits…) :
+              des cibles hospitalières, d'une revue One Health seulement ; une revue générique
+              (une question clinique, d'éducation...) n'en a que faire. */}
+          {hasOneHealth(detail) && (
+            <OutcomeTemplatePicker scenarioId={scenarioId} onApplied={() => reloadModelState()} />
+          )}
 
           {/* Éditeur de spec : choisir l'algorithme (candidats de l'évidence),
               le type de tâche, ajouter/supprimer des variables, puis ré-entraîner. */}

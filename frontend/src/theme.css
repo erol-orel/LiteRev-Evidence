@@ -1,19 +1,24 @@
 /* Fichier GÉNÉRÉ par scripts/gen-theme.mjs. Ne pas modifier à la main :
    relancer "node scripts/gen-theme.mjs" depuis frontend/.
 
-   Une variable par teinte et par nuance. Le jeu sombre reprend exactement les couleurs
-   d'avant le mode clair, donc le mode sombre est l'interface telle qu'elle a toujours été.
-   Le jeu clair prend, pour chaque nuance, la nuance opposée de la même teinte. */
+   Une variable par teinte et par nuance (--c-…) pour les fonds et les filets, et une pour
+   le TEXTE de la même nuance (--t-…), réglée à 4,5:1 au moins sur chaque fond. Le jeu clair
+   prend, pour chaque nuance, la nuance opposée de la même teinte. */
 
 :root {
   /* « white » dans ce code veut dire premier plan, pas la couleur blanche. */
-  --ink: 255 255 255;
+  --ink: 232 239 235;
   /* Les encres secondaires, à 4,5:1 au moins sur chaque fond (text-muted, text-faint). */
-  --ink-muted: 157 161 159;
-  --ink-faint: 147 152 150;
+  --ink-muted: 159 167 163;
+  --ink-faint: 151 159 155;
   /* Le fond de page et les surfaces, pour ce que le CSS pose hors de Tailwind. */
-  --page: 10 20 16;
-  --chart-surface: 7 15 10;
+  --page: 18 28 24;
+  /* La carte d'un panneau : seul le thème clair la peint (index.css), le sombre éclaire
+     les panneaux d'un voile d'encre. */
+  --card: 22 33 28;
+  --line-gain: 1;
+  --text-lift: 0.06;
+  --chart-surface: 15 24 20;
   --chart-ink: 255 255 255;
   --chart-edge: 155 231 196;
   --chart-noise: 148 163 184;
@@ -23,11 +28,11 @@
   --shadow-gold: 0 4px 20px rgba(227, 172, 59, 0.25);
   --shadow-green: 0 4px 20px rgba(10, 54, 33, 0.40);
   /* Le fond de l'application, posé une fois sur la coque. */
-  --app-shell: radial-gradient(circle at top, rgba(10, 54, 33, 0.18), transparent 35%),
-               linear-gradient(180deg, #0a1410 0%, #121e19 100%);
+  --app-shell: radial-gradient(circle at top, rgba(45, 122, 82, 0.16), transparent 38%),
+               linear-gradient(180deg, #131e19 0%, #1a2520 100%);
   /* Les surfaces opaques : barre du haut, boîtes de dialogue, fond des graphiques. */
-  --surface: 10 20 16;
-  --surface-deep: 7 15 10;
+  --surface: 22 33 28;
+  --surface-deep: 15 24 20;
   /* La pastille sélectionnée (onglet actif, langue, thème) : vert foncé et or dans les
      DEUX thèmes. Inversée, elle donnerait de l'or moyen sur vert pâle, illisible. */
   --pill: 10 54 33;
@@ -296,26 +301,295 @@
   --c-stone-800: 41 37 36;
   --c-stone-900: 28 25 23;
   --c-stone-950: 12 10 9;
+  /* brand, texte */
+  --t-brand-50: 240 247 243;
+  --t-brand-100: 214 234 222;
+  --t-brand-200: 174 212 188;
+  --t-brand-300: 125 184 151;
+  --t-brand-400: 125 184 151;
+  --t-brand-500: 125 184 151;
+  --t-brand-600: 31 92 60;
+  --t-brand-700: 10 54 33;
+  --t-brand-800: 8 42 26;
+  --t-brand-900: 5 29 18;
+  --t-brand-950: 3 15 9;
+  /* gold, texte */
+  --t-gold-50: 253 248 236;
+  --t-gold-100: 250 239 208;
+  --t-gold-200: 245 222 160;
+  --t-gold-300: 239 201 106;
+  --t-gold-400: 227 172 59;
+  --t-gold-500: 212 148 26;
+  --t-gold-600: 176 118 18;
+  --t-gold-700: 138 90 14;
+  --t-gold-800: 107 68 16;
+  --t-gold-900: 87 55 17;
+  --t-gold-950: 49 29 5;
+  /* forest, texte */
+  --t-forest-50: 242 245 243;
+  --t-forest-100: 224 232 227;
+  --t-forest-200: 193 209 199;
+  --t-forest-300: 154 180 164;
+  --t-forest-400: 154 180 164;
+  --t-forest-500: 154 180 164;
+  --t-forest-600: 58 92 76;
+  --t-forest-700: 44 71 57;
+  --t-forest-800: 30 48 40;
+  --t-forest-900: 18 30 25;
+  --t-forest-950: 10 20 16;
+  /* rose, texte */
+  --t-rose-50: 255 241 242;
+  --t-rose-100: 255 228 230;
+  --t-rose-200: 254 205 211;
+  --t-rose-300: 253 164 175;
+  --t-rose-400: 251 113 133;
+  --t-rose-500: 251 113 133;
+  --t-rose-600: 225 29 72;
+  --t-rose-700: 190 18 60;
+  --t-rose-800: 159 18 57;
+  --t-rose-900: 136 19 55;
+  --t-rose-950: 76 5 25;
+  /* amber, texte */
+  --t-amber-50: 255 251 235;
+  --t-amber-100: 254 243 199;
+  --t-amber-200: 253 230 138;
+  --t-amber-300: 252 211 77;
+  --t-amber-400: 251 191 36;
+  --t-amber-500: 245 158 11;
+  --t-amber-600: 217 119 6;
+  --t-amber-700: 180 83 9;
+  --t-amber-800: 146 64 14;
+  --t-amber-900: 120 53 15;
+  --t-amber-950: 69 26 3;
+  /* emerald, texte */
+  --t-emerald-50: 236 253 245;
+  --t-emerald-100: 209 250 229;
+  --t-emerald-200: 167 243 208;
+  --t-emerald-300: 110 231 183;
+  --t-emerald-400: 52 211 153;
+  --t-emerald-500: 16 185 129;
+  --t-emerald-600: 5 150 105;
+  --t-emerald-700: 4 120 87;
+  --t-emerald-800: 6 95 70;
+  --t-emerald-900: 6 78 59;
+  --t-emerald-950: 2 44 34;
+  /* violet, texte */
+  --t-violet-50: 245 243 255;
+  --t-violet-100: 237 233 254;
+  --t-violet-200: 221 214 254;
+  --t-violet-300: 196 181 253;
+  --t-violet-400: 167 139 250;
+  --t-violet-500: 167 139 250;
+  --t-violet-600: 124 58 237;
+  --t-violet-700: 109 40 217;
+  --t-violet-800: 91 33 182;
+  --t-violet-900: 76 29 149;
+  --t-violet-950: 46 16 101;
+  /* red, texte */
+  --t-red-50: 254 242 242;
+  --t-red-100: 254 226 226;
+  --t-red-200: 254 202 202;
+  --t-red-300: 252 165 165;
+  --t-red-400: 248 113 113;
+  --t-red-500: 248 113 113;
+  --t-red-600: 220 38 38;
+  --t-red-700: 185 28 28;
+  --t-red-800: 153 27 27;
+  --t-red-900: 127 29 29;
+  --t-red-950: 69 10 10;
+  /* blue, texte */
+  --t-blue-50: 239 246 255;
+  --t-blue-100: 219 234 254;
+  --t-blue-200: 191 219 254;
+  --t-blue-300: 147 197 253;
+  --t-blue-400: 96 165 250;
+  --t-blue-500: 96 165 250;
+  --t-blue-600: 37 99 235;
+  --t-blue-700: 29 78 216;
+  --t-blue-800: 30 64 175;
+  --t-blue-900: 30 58 138;
+  --t-blue-950: 23 37 84;
+  /* teal, texte */
+  --t-teal-50: 240 253 250;
+  --t-teal-100: 204 251 241;
+  --t-teal-200: 153 246 228;
+  --t-teal-300: 94 234 212;
+  --t-teal-400: 45 212 191;
+  --t-teal-500: 20 184 166;
+  --t-teal-600: 13 148 136;
+  --t-teal-700: 15 118 110;
+  --t-teal-800: 17 94 89;
+  --t-teal-900: 19 78 74;
+  --t-teal-950: 4 47 46;
+  /* slate, texte */
+  --t-slate-50: 248 250 252;
+  --t-slate-100: 241 245 249;
+  --t-slate-200: 226 232 240;
+  --t-slate-300: 203 213 225;
+  --t-slate-400: 148 163 184;
+  --t-slate-500: 148 163 184;
+  --t-slate-600: 71 85 105;
+  --t-slate-700: 51 65 85;
+  --t-slate-800: 30 41 59;
+  --t-slate-900: 15 23 42;
+  --t-slate-950: 2 6 23;
+  /* sky, texte */
+  --t-sky-50: 240 249 255;
+  --t-sky-100: 224 242 254;
+  --t-sky-200: 186 230 253;
+  --t-sky-300: 125 211 252;
+  --t-sky-400: 56 189 248;
+  --t-sky-500: 14 165 233;
+  --t-sky-600: 2 132 199;
+  --t-sky-700: 3 105 161;
+  --t-sky-800: 7 89 133;
+  --t-sky-900: 12 74 110;
+  --t-sky-950: 8 47 73;
+  /* cyan, texte */
+  --t-cyan-50: 236 254 255;
+  --t-cyan-100: 207 250 254;
+  --t-cyan-200: 165 243 252;
+  --t-cyan-300: 103 232 249;
+  --t-cyan-400: 34 211 238;
+  --t-cyan-500: 6 182 212;
+  --t-cyan-600: 8 145 178;
+  --t-cyan-700: 14 116 144;
+  --t-cyan-800: 21 94 117;
+  --t-cyan-900: 22 78 99;
+  --t-cyan-950: 8 51 68;
+  /* pink, texte */
+  --t-pink-50: 253 242 248;
+  --t-pink-100: 252 231 243;
+  --t-pink-200: 251 207 232;
+  --t-pink-300: 249 168 212;
+  --t-pink-400: 244 114 182;
+  --t-pink-500: 244 114 182;
+  --t-pink-600: 219 39 119;
+  --t-pink-700: 190 24 93;
+  --t-pink-800: 157 23 77;
+  --t-pink-900: 131 24 67;
+  --t-pink-950: 80 7 36;
+  /* green, texte */
+  --t-green-50: 240 253 244;
+  --t-green-100: 220 252 231;
+  --t-green-200: 187 247 208;
+  --t-green-300: 134 239 172;
+  --t-green-400: 74 222 128;
+  --t-green-500: 34 197 94;
+  --t-green-600: 22 163 74;
+  --t-green-700: 21 128 61;
+  --t-green-800: 22 101 52;
+  --t-green-900: 20 83 45;
+  --t-green-950: 5 46 22;
+  /* orange, texte */
+  --t-orange-50: 255 247 237;
+  --t-orange-100: 255 237 213;
+  --t-orange-200: 254 215 170;
+  --t-orange-300: 253 186 116;
+  --t-orange-400: 251 146 60;
+  --t-orange-500: 251 146 60;
+  --t-orange-600: 234 88 12;
+  --t-orange-700: 194 65 12;
+  --t-orange-800: 154 52 18;
+  --t-orange-900: 124 45 18;
+  --t-orange-950: 67 20 7;
+  /* fuchsia, texte */
+  --t-fuchsia-50: 253 244 255;
+  --t-fuchsia-100: 250 232 255;
+  --t-fuchsia-200: 245 208 254;
+  --t-fuchsia-300: 240 171 252;
+  --t-fuchsia-400: 232 121 249;
+  --t-fuchsia-500: 232 121 249;
+  --t-fuchsia-600: 192 38 211;
+  --t-fuchsia-700: 162 28 175;
+  --t-fuchsia-800: 134 25 143;
+  --t-fuchsia-900: 112 26 117;
+  --t-fuchsia-950: 74 4 78;
+  /* purple, texte */
+  --t-purple-50: 250 245 255;
+  --t-purple-100: 243 232 255;
+  --t-purple-200: 233 213 255;
+  --t-purple-300: 216 180 254;
+  --t-purple-400: 192 132 252;
+  --t-purple-500: 192 132 252;
+  --t-purple-600: 147 51 234;
+  --t-purple-700: 126 34 206;
+  --t-purple-800: 107 33 168;
+  --t-purple-900: 88 28 135;
+  --t-purple-950: 59 7 100;
+  /* indigo, texte */
+  --t-indigo-50: 238 242 255;
+  --t-indigo-100: 224 231 255;
+  --t-indigo-200: 199 210 254;
+  --t-indigo-300: 165 180 252;
+  --t-indigo-400: 165 180 252;
+  --t-indigo-500: 165 180 252;
+  --t-indigo-600: 79 70 229;
+  --t-indigo-700: 67 56 202;
+  --t-indigo-800: 55 48 163;
+  --t-indigo-900: 49 46 129;
+  --t-indigo-950: 30 27 75;
+  /* lime, texte */
+  --t-lime-50: 247 254 231;
+  --t-lime-100: 236 252 203;
+  --t-lime-200: 217 249 157;
+  --t-lime-300: 190 242 100;
+  --t-lime-400: 163 230 53;
+  --t-lime-500: 132 204 22;
+  --t-lime-600: 101 163 13;
+  --t-lime-700: 77 124 15;
+  --t-lime-800: 63 98 18;
+  --t-lime-900: 54 83 20;
+  --t-lime-950: 26 46 5;
+  /* yellow, texte */
+  --t-yellow-50: 254 252 232;
+  --t-yellow-100: 254 249 195;
+  --t-yellow-200: 254 240 138;
+  --t-yellow-300: 253 224 71;
+  --t-yellow-400: 250 204 21;
+  --t-yellow-500: 234 179 8;
+  --t-yellow-600: 202 138 4;
+  --t-yellow-700: 161 98 7;
+  --t-yellow-800: 133 77 14;
+  --t-yellow-900: 113 63 18;
+  --t-yellow-950: 66 32 6;
+  /* stone, texte */
+  --t-stone-50: 250 250 249;
+  --t-stone-100: 245 245 244;
+  --t-stone-200: 231 229 228;
+  --t-stone-300: 214 211 209;
+  --t-stone-400: 168 162 158;
+  --t-stone-500: 168 162 158;
+  --t-stone-600: 87 83 78;
+  --t-stone-700: 68 64 60;
+  --t-stone-800: 41 37 36;
+  --t-stone-900: 28 25 23;
+  --t-stone-950: 12 10 9;
 }
 
 :root[data-theme='light'] {
   color-scheme: light;
   /* Pas un noir pur : l'encre des textes reprend le vert très foncé du logo. */
   --ink: 9 24 17;
-  --ink-muted: 80 92 86;
-  --ink-faint: 90 101 96;
-  --page: 247 250 248;
+  --ink-muted: 73 85 79;
+  --ink-faint: 82 94 88;
+  --page: 238 242 239;
+  --card: 255 255 255;
+  --line-gain: 1.6;
+  --text-lift: 0.13;
   --chart-surface: 255 255 255;
   --chart-ink: 9 24 17;
   --chart-edge: 45 122 82;
   --chart-noise: 100 116 139;
-  --shadow-panel: 0 8px 28px rgba(9, 24, 17, 0.10);
-  --shadow-gold: 0 4px 18px rgba(176, 118, 18, 0.18);
-  --shadow-green: 0 4px 18px rgba(9, 24, 17, 0.12);
-  --app-shell: radial-gradient(circle at top, rgba(45, 122, 82, 0.10), transparent 40%),
-               linear-gradient(180deg, #ffffff 0%, #eef3f0 100%);
+  /* Une ombre courte et nette plus un halo large et léger : la carte se pose sur la toile
+     sans la salir de gris. */
+  --shadow-panel: 0 1px 2px rgba(9, 24, 17, 0.06), 0 6px 20px rgba(9, 24, 17, 0.06);
+  --shadow-gold: 0 4px 16px rgba(138, 90, 14, 0.16);
+  --shadow-green: 0 1px 2px rgba(9, 24, 17, 0.08), 0 4px 14px rgba(31, 92, 60, 0.12);
+  --app-shell: radial-gradient(circle at top, rgba(45, 122, 82, 0.08), transparent 40%),
+               linear-gradient(180deg, #eef2ef 0%, #e6ebe7 100%);
   --surface: 255 255 255;
-  --surface-deep: 250 252 251;
+  --surface-deep: 248 250 249;
   --pill: 10 54 33;
   --on-pill: 239 201 106;
   /* brand */
@@ -582,4 +856,359 @@
   --c-stone-800: 231 229 228;
   --c-stone-900: 245 245 244;
   --c-stone-950: 250 250 249;
+  /* brand, texte */
+  --t-brand-50: 31 92 60;
+  --t-brand-100: 31 92 60;
+  --t-brand-200: 31 92 60;
+  --t-brand-300: 31 92 60;
+  --t-brand-400: 31 92 60;
+  --t-brand-500: 31 92 60;
+  --t-brand-600: 77 156 114;
+  --t-brand-700: 125 184 151;
+  --t-brand-800: 174 212 188;
+  --t-brand-900: 214 234 222;
+  --t-brand-950: 240 247 243;
+  /* gold, texte */
+  --t-gold-50: 138 90 14;
+  --t-gold-100: 138 90 14;
+  --t-gold-200: 138 90 14;
+  --t-gold-300: 138 90 14;
+  --t-gold-400: 138 90 14;
+  --t-gold-500: 138 90 14;
+  --t-gold-600: 227 172 59;
+  --t-gold-700: 239 201 106;
+  --t-gold-800: 245 222 160;
+  --t-gold-900: 250 239 208;
+  --t-gold-950: 253 248 236;
+  /* forest, texte */
+  --t-forest-50: 58 92 76;
+  --t-forest-100: 58 92 76;
+  --t-forest-200: 58 92 76;
+  --t-forest-300: 58 92 76;
+  --t-forest-400: 58 92 76;
+  --t-forest-500: 58 92 76;
+  --t-forest-600: 110 146 128;
+  --t-forest-700: 154 180 164;
+  --t-forest-800: 193 209 199;
+  --t-forest-900: 224 232 227;
+  --t-forest-950: 242 245 243;
+  /* rose, texte */
+  --t-rose-50: 190 18 60;
+  --t-rose-100: 190 18 60;
+  --t-rose-200: 190 18 60;
+  --t-rose-300: 190 18 60;
+  --t-rose-400: 190 18 60;
+  --t-rose-500: 190 18 60;
+  --t-rose-600: 251 113 133;
+  --t-rose-700: 253 164 175;
+  --t-rose-800: 254 205 211;
+  --t-rose-900: 255 228 230;
+  --t-rose-950: 255 241 242;
+  /* amber, texte */
+  --t-amber-50: 146 64 14;
+  --t-amber-100: 146 64 14;
+  --t-amber-200: 146 64 14;
+  --t-amber-300: 146 64 14;
+  --t-amber-400: 146 64 14;
+  --t-amber-500: 146 64 14;
+  --t-amber-600: 251 191 36;
+  --t-amber-700: 252 211 77;
+  --t-amber-800: 253 230 138;
+  --t-amber-900: 254 243 199;
+  --t-amber-950: 255 251 235;
+  /* emerald, texte */
+  --t-emerald-50: 6 95 70;
+  --t-emerald-100: 6 95 70;
+  --t-emerald-200: 6 95 70;
+  --t-emerald-300: 6 95 70;
+  --t-emerald-400: 6 95 70;
+  --t-emerald-500: 6 95 70;
+  --t-emerald-600: 52 211 153;
+  --t-emerald-700: 110 231 183;
+  --t-emerald-800: 167 243 208;
+  --t-emerald-900: 209 250 229;
+  --t-emerald-950: 236 253 245;
+  /* violet, texte */
+  --t-violet-50: 124 58 237;
+  --t-violet-100: 124 58 237;
+  --t-violet-200: 124 58 237;
+  --t-violet-300: 124 58 237;
+  --t-violet-400: 124 58 237;
+  --t-violet-500: 124 58 237;
+  --t-violet-600: 167 139 250;
+  --t-violet-700: 196 181 253;
+  --t-violet-800: 221 214 254;
+  --t-violet-900: 237 233 254;
+  --t-violet-950: 245 243 255;
+  /* red, texte */
+  --t-red-50: 185 28 28;
+  --t-red-100: 185 28 28;
+  --t-red-200: 185 28 28;
+  --t-red-300: 185 28 28;
+  --t-red-400: 185 28 28;
+  --t-red-500: 185 28 28;
+  --t-red-600: 248 113 113;
+  --t-red-700: 252 165 165;
+  --t-red-800: 254 202 202;
+  --t-red-900: 254 226 226;
+  --t-red-950: 254 242 242;
+  /* blue, texte */
+  --t-blue-50: 29 78 216;
+  --t-blue-100: 29 78 216;
+  --t-blue-200: 29 78 216;
+  --t-blue-300: 29 78 216;
+  --t-blue-400: 29 78 216;
+  --t-blue-500: 29 78 216;
+  --t-blue-600: 96 165 250;
+  --t-blue-700: 147 197 253;
+  --t-blue-800: 191 219 254;
+  --t-blue-900: 219 234 254;
+  --t-blue-950: 239 246 255;
+  /* teal, texte */
+  --t-teal-50: 17 94 89;
+  --t-teal-100: 17 94 89;
+  --t-teal-200: 17 94 89;
+  --t-teal-300: 17 94 89;
+  --t-teal-400: 17 94 89;
+  --t-teal-500: 17 94 89;
+  --t-teal-600: 45 212 191;
+  --t-teal-700: 94 234 212;
+  --t-teal-800: 153 246 228;
+  --t-teal-900: 204 251 241;
+  --t-teal-950: 240 253 250;
+  /* slate, texte */
+  --t-slate-50: 71 85 105;
+  --t-slate-100: 71 85 105;
+  --t-slate-200: 71 85 105;
+  --t-slate-300: 71 85 105;
+  --t-slate-400: 71 85 105;
+  --t-slate-500: 71 85 105;
+  --t-slate-600: 148 163 184;
+  --t-slate-700: 203 213 225;
+  --t-slate-800: 226 232 240;
+  --t-slate-900: 241 245 249;
+  --t-slate-950: 248 250 252;
+  /* sky, texte */
+  --t-sky-50: 3 105 161;
+  --t-sky-100: 3 105 161;
+  --t-sky-200: 3 105 161;
+  --t-sky-300: 3 105 161;
+  --t-sky-400: 3 105 161;
+  --t-sky-500: 3 105 161;
+  --t-sky-600: 56 189 248;
+  --t-sky-700: 125 211 252;
+  --t-sky-800: 186 230 253;
+  --t-sky-900: 224 242 254;
+  --t-sky-950: 240 249 255;
+  /* cyan, texte */
+  --t-cyan-50: 21 94 117;
+  --t-cyan-100: 21 94 117;
+  --t-cyan-200: 21 94 117;
+  --t-cyan-300: 21 94 117;
+  --t-cyan-400: 21 94 117;
+  --t-cyan-500: 21 94 117;
+  --t-cyan-600: 34 211 238;
+  --t-cyan-700: 103 232 249;
+  --t-cyan-800: 165 243 252;
+  --t-cyan-900: 207 250 254;
+  --t-cyan-950: 236 254 255;
+  /* pink, texte */
+  --t-pink-50: 190 24 93;
+  --t-pink-100: 190 24 93;
+  --t-pink-200: 190 24 93;
+  --t-pink-300: 190 24 93;
+  --t-pink-400: 190 24 93;
+  --t-pink-500: 190 24 93;
+  --t-pink-600: 244 114 182;
+  --t-pink-700: 249 168 212;
+  --t-pink-800: 251 207 232;
+  --t-pink-900: 252 231 243;
+  --t-pink-950: 253 242 248;
+  /* green, texte */
+  --t-green-50: 22 101 52;
+  --t-green-100: 22 101 52;
+  --t-green-200: 22 101 52;
+  --t-green-300: 22 101 52;
+  --t-green-400: 22 101 52;
+  --t-green-500: 22 101 52;
+  --t-green-600: 74 222 128;
+  --t-green-700: 134 239 172;
+  --t-green-800: 187 247 208;
+  --t-green-900: 220 252 231;
+  --t-green-950: 240 253 244;
+  /* orange, texte */
+  --t-orange-50: 154 52 18;
+  --t-orange-100: 154 52 18;
+  --t-orange-200: 154 52 18;
+  --t-orange-300: 154 52 18;
+  --t-orange-400: 154 52 18;
+  --t-orange-500: 154 52 18;
+  --t-orange-600: 251 146 60;
+  --t-orange-700: 253 186 116;
+  --t-orange-800: 254 215 170;
+  --t-orange-900: 255 237 213;
+  --t-orange-950: 255 247 237;
+  /* fuchsia, texte */
+  --t-fuchsia-50: 162 28 175;
+  --t-fuchsia-100: 162 28 175;
+  --t-fuchsia-200: 162 28 175;
+  --t-fuchsia-300: 162 28 175;
+  --t-fuchsia-400: 162 28 175;
+  --t-fuchsia-500: 162 28 175;
+  --t-fuchsia-600: 232 121 249;
+  --t-fuchsia-700: 240 171 252;
+  --t-fuchsia-800: 245 208 254;
+  --t-fuchsia-900: 250 232 255;
+  --t-fuchsia-950: 253 244 255;
+  /* purple, texte */
+  --t-purple-50: 126 34 206;
+  --t-purple-100: 126 34 206;
+  --t-purple-200: 126 34 206;
+  --t-purple-300: 126 34 206;
+  --t-purple-400: 126 34 206;
+  --t-purple-500: 126 34 206;
+  --t-purple-600: 192 132 252;
+  --t-purple-700: 216 180 254;
+  --t-purple-800: 233 213 255;
+  --t-purple-900: 243 232 255;
+  --t-purple-950: 250 245 255;
+  /* indigo, texte */
+  --t-indigo-50: 79 70 229;
+  --t-indigo-100: 79 70 229;
+  --t-indigo-200: 79 70 229;
+  --t-indigo-300: 79 70 229;
+  --t-indigo-400: 79 70 229;
+  --t-indigo-500: 79 70 229;
+  --t-indigo-600: 129 140 248;
+  --t-indigo-700: 165 180 252;
+  --t-indigo-800: 199 210 254;
+  --t-indigo-900: 224 231 255;
+  --t-indigo-950: 238 242 255;
+  /* lime, texte */
+  --t-lime-50: 63 98 18;
+  --t-lime-100: 63 98 18;
+  --t-lime-200: 63 98 18;
+  --t-lime-300: 63 98 18;
+  --t-lime-400: 63 98 18;
+  --t-lime-500: 63 98 18;
+  --t-lime-600: 163 230 53;
+  --t-lime-700: 190 242 100;
+  --t-lime-800: 217 249 157;
+  --t-lime-900: 236 252 203;
+  --t-lime-950: 247 254 231;
+  /* yellow, texte */
+  --t-yellow-50: 133 77 14;
+  --t-yellow-100: 133 77 14;
+  --t-yellow-200: 133 77 14;
+  --t-yellow-300: 133 77 14;
+  --t-yellow-400: 133 77 14;
+  --t-yellow-500: 133 77 14;
+  --t-yellow-600: 250 204 21;
+  --t-yellow-700: 253 224 71;
+  --t-yellow-800: 254 240 138;
+  --t-yellow-900: 254 249 195;
+  --t-yellow-950: 254 252 232;
+  /* stone, texte */
+  --t-stone-50: 87 83 78;
+  --t-stone-100: 87 83 78;
+  --t-stone-200: 87 83 78;
+  --t-stone-300: 87 83 78;
+  --t-stone-400: 87 83 78;
+  --t-stone-500: 87 83 78;
+  --t-stone-600: 168 162 158;
+  --t-stone-700: 214 211 209;
+  --t-stone-800: 231 229 228;
+  --t-stone-900: 245 245 244;
+  --t-stone-950: 250 250 249;
 }
+
+/* Les panneaux teintés du thème clair : des cartes blanches à peine teintées (voir
+   tintedCards dans scripts/gen-theme.mjs). */
+:where(:root)[data-theme='light'] .bg-brand-400\/3 { background-color: rgb(246 248 247); }
+:where(:root)[data-theme='light'] .bg-brand-400\/5 { background-color: rgb(239 244 241); }
+:where(:root)[data-theme='light'] .bg-brand-500\/3 { background-color: rgb(246 249 248); }
+:where(:root)[data-theme='light'] .bg-brand-500\/5 { background-color: rgb(240 246 243); }
+:where(:root)[data-theme='light'] .bg-gold-400\/3 { background-color: rgb(252 249 245); }
+:where(:root)[data-theme='light'] .bg-gold-400\/5 { background-color: rgb(249 245 238); }
+:where(:root)[data-theme='light'] .bg-gold-500\/3 { background-color: rgb(253 251 245); }
+:where(:root)[data-theme='light'] .bg-gold-500\/5 { background-color: rgb(252 248 239); }
+:where(:root)[data-theme='light'] .bg-forest-400\/3 { background-color: rgb(247 248 247); }
+:where(:root)[data-theme='light'] .bg-forest-400\/5 { background-color: rgb(241 244 242); }
+:where(:root)[data-theme='light'] .bg-forest-500\/3 { background-color: rgb(248 249 248); }
+:where(:root)[data-theme='light'] .bg-forest-500\/5 { background-color: rgb(243 245 244); }
+:where(:root)[data-theme='light'] .bg-rose-400\/3 { background-color: rgb(254 246 247); }
+:where(:root)[data-theme='light'] .bg-rose-400\/5 { background-color: rgb(253 239 242); }
+:where(:root)[data-theme='light'] .bg-rose-500\/3 { background-color: rgb(255 247 248); }
+:where(:root)[data-theme='light'] .bg-rose-500\/5 { background-color: rgb(254 242 244); }
+:where(:root)[data-theme='light'] .bg-amber-400\/3 { background-color: rgb(253 249 245); }
+:where(:root)[data-theme='light'] .bg-amber-400\/5 { background-color: rgb(252 245 238); }
+:where(:root)[data-theme='light'] .bg-amber-500\/3 { background-color: rgb(255 251 245); }
+:where(:root)[data-theme='light'] .bg-amber-500\/5 { background-color: rgb(254 248 238); }
+:where(:root)[data-theme='light'] .bg-emerald-400\/3 { background-color: rgb(245 251 249); }
+:where(:root)[data-theme='light'] .bg-emerald-400\/5 { background-color: rgb(238 248 245); }
+:where(:root)[data-theme='light'] .bg-emerald-500\/3 { background-color: rgb(245 252 250); }
+:where(:root)[data-theme='light'] .bg-emerald-500\/5 { background-color: rgb(238 250 246); }
+:where(:root)[data-theme='light'] .bg-violet-400\/3 { background-color: rgb(249 247 254); }
+:where(:root)[data-theme='light'] .bg-violet-400\/5 { background-color: rgb(246 241 254); }
+:where(:root)[data-theme='light'] .bg-violet-500\/3 { background-color: rgb(250 248 255); }
+:where(:root)[data-theme='light'] .bg-violet-500\/5 { background-color: rgb(247 244 254); }
+:where(:root)[data-theme='light'] .bg-red-400\/3 { background-color: rgb(254 246 246); }
+:where(:root)[data-theme='light'] .bg-red-400\/5 { background-color: rgb(253 240 240); }
+:where(:root)[data-theme='light'] .bg-red-500\/3 { background-color: rgb(254 247 247); }
+:where(:root)[data-theme='light'] .bg-red-500\/5 { background-color: rgb(254 242 242); }
+:where(:root)[data-theme='light'] .bg-blue-400\/3 { background-color: rgb(246 248 254); }
+:where(:root)[data-theme='light'] .bg-blue-400\/5 { background-color: rgb(240 244 254); }
+:where(:root)[data-theme='light'] .bg-blue-500\/3 { background-color: rgb(247 250 255); }
+:where(:root)[data-theme='light'] .bg-blue-500\/5 { background-color: rgb(241 246 254); }
+:where(:root)[data-theme='light'] .bg-teal-400\/3 { background-color: rgb(245 251 250); }
+:where(:root)[data-theme='light'] .bg-teal-400\/5 { background-color: rgb(238 248 247); }
+:where(:root)[data-theme='light'] .bg-teal-500\/3 { background-color: rgb(245 252 251); }
+:where(:root)[data-theme='light'] .bg-teal-500\/5 { background-color: rgb(239 250 249); }
+:where(:root)[data-theme='light'] .bg-slate-400\/3 { background-color: rgb(247 248 249); }
+:where(:root)[data-theme='light'] .bg-slate-400\/5 { background-color: rgb(242 243 245); }
+:where(:root)[data-theme='light'] .bg-slate-500\/3 { background-color: rgb(248 249 250); }
+:where(:root)[data-theme='light'] .bg-slate-500\/5 { background-color: rgb(244 245 247); }
+:where(:root)[data-theme='light'] .bg-sky-400\/3 { background-color: rgb(244 250 253); }
+:where(:root)[data-theme='light'] .bg-sky-400\/5 { background-color: rgb(237 246 251); }
+:where(:root)[data-theme='light'] .bg-sky-500\/3 { background-color: rgb(245 251 254); }
+:where(:root)[data-theme='light'] .bg-sky-500\/5 { background-color: rgb(238 249 253); }
+:where(:root)[data-theme='light'] .bg-cyan-400\/3 { background-color: rgb(245 250 252); }
+:where(:root)[data-theme='light'] .bg-cyan-400\/5 { background-color: rgb(238 247 250); }
+:where(:root)[data-theme='light'] .bg-cyan-500\/3 { background-color: rgb(245 252 253); }
+:where(:root)[data-theme='light'] .bg-cyan-500\/5 { background-color: rgb(238 250 252); }
+:where(:root)[data-theme='light'] .bg-pink-400\/3 { background-color: rgb(253 246 249); }
+:where(:root)[data-theme='light'] .bg-pink-400\/5 { background-color: rgb(252 240 245); }
+:where(:root)[data-theme='light'] .bg-pink-500\/3 { background-color: rgb(254 247 251); }
+:where(:root)[data-theme='light'] .bg-pink-500\/5 { background-color: rgb(254 242 248); }
+:where(:root)[data-theme='light'] .bg-green-400\/3 { background-color: rgb(245 251 247); }
+:where(:root)[data-theme='light'] .bg-green-400\/5 { background-color: rgb(239 249 242); }
+:where(:root)[data-theme='light'] .bg-green-500\/3 { background-color: rgb(246 253 248); }
+:where(:root)[data-theme='light'] .bg-green-500\/5 { background-color: rgb(240 251 244); }
+:where(:root)[data-theme='light'] .bg-orange-400\/3 { background-color: rgb(254 248 245); }
+:where(:root)[data-theme='light'] .bg-orange-400\/5 { background-color: rgb(254 243 238); }
+:where(:root)[data-theme='light'] .bg-orange-500\/3 { background-color: rgb(255 249 245); }
+:where(:root)[data-theme='light'] .bg-orange-500\/5 { background-color: rgb(255 245 239); }
+:where(:root)[data-theme='light'] .bg-fuchsia-400\/3 { background-color: rgb(252 246 253); }
+:where(:root)[data-theme='light'] .bg-fuchsia-400\/5 { background-color: rgb(251 240 252); }
+:where(:root)[data-theme='light'] .bg-fuchsia-500\/3 { background-color: rgb(253 247 254); }
+:where(:root)[data-theme='light'] .bg-fuchsia-500\/5 { background-color: rgb(252 242 254); }
+:where(:root)[data-theme='light'] .bg-purple-400\/3 { background-color: rgb(250 246 254); }
+:where(:root)[data-theme='light'] .bg-purple-400\/5 { background-color: rgb(247 241 254); }
+:where(:root)[data-theme='light'] .bg-purple-500\/3 { background-color: rgb(251 248 255); }
+:where(:root)[data-theme='light'] .bg-purple-500\/5 { background-color: rgb(249 243 254); }
+:where(:root)[data-theme='light'] .bg-indigo-400\/3 { background-color: rgb(248 247 254); }
+:where(:root)[data-theme='light'] .bg-indigo-400\/5 { background-color: rgb(243 242 253); }
+:where(:root)[data-theme='light'] .bg-indigo-500\/3 { background-color: rgb(248 249 254); }
+:where(:root)[data-theme='light'] .bg-indigo-500\/5 { background-color: rgb(244 244 254); }
+:where(:root)[data-theme='light'] .bg-lime-400\/3 { background-color: rgb(249 251 245); }
+:where(:root)[data-theme='light'] .bg-lime-400\/5 { background-color: rgb(244 249 238); }
+:where(:root)[data-theme='light'] .bg-lime-500\/3 { background-color: rgb(250 253 245); }
+:where(:root)[data-theme='light'] .bg-lime-500\/5 { background-color: rgb(246 251 239); }
+:where(:root)[data-theme='light'] .bg-yellow-400\/3 { background-color: rgb(253 250 244); }
+:where(:root)[data-theme='light'] .bg-yellow-400\/5 { background-color: rgb(251 247 237); }
+:where(:root)[data-theme='light'] .bg-yellow-500\/3 { background-color: rgb(254 252 245); }
+:where(:root)[data-theme='light'] .bg-yellow-500\/5 { background-color: rgb(254 250 238); }
+:where(:root)[data-theme='light'] .bg-stone-400\/3 { background-color: rgb(248 248 248); }
+:where(:root)[data-theme='light'] .bg-stone-400\/5 { background-color: rgb(243 243 243); }
+:where(:root)[data-theme='light'] .bg-stone-500\/3 { background-color: rgb(249 249 249); }
+:where(:root)[data-theme='light'] .bg-stone-500\/5 { background-color: rgb(246 245 245); }

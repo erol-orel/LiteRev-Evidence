@@ -4418,6 +4418,9 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
     boolean at all. `pubmed` is the strategy's own PubMed variant, the only one that keeps
     its field tags (eutils reads them; every other API matches them as text).
 
+    A `note` comes with its `note_code` (and `note_detail`, the PubMed problem), which the
+    interface translates: the note itself is English, for the logs and the API's readers.
+
     PURE: no network, no database, no model."""
     from .sources import EPMC_POST_ABOVE_ENCODED  # lazy: sources is loaded after this module
     out: list[dict] = []
@@ -4430,12 +4433,12 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
         row: dict = {"source": name, "limit": limit_name, "carriage": carriage}
         if not real:
             row.update(how="keywords", note="no boolean query: every source gets keywords",
-                       sent=[plain])
+                       note_code="no_boolean", sent=[plain])
             out.append(row)
             continue
         if carriage == "keywords":
             row.update(how="keywords", note="this API reads free text, never a boolean",
-                       sent=[plain])
+                       note_code="free_text", sent=[plain])
         elif carriage == "body":
             # PubMed is the one source that keeps the field tags: it takes the strategy's
             # own PubMed variant when there is one, OR-ed with the portable boolean, as the
@@ -4455,6 +4458,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
             if name == "core" and core_drops_exclusions(boolean):
                 row["note"] = ("sent without its exclusions, which made CORE answer nothing: "
                                "LiteRev applies them to the records CORE returns")
+                row["note_code"] = "core_exclusions"
             # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
             # whole query find nothing): said before the search, which checks it against the
             # general strategy alone when the model wrote it (`_fetch_pubmed`).
@@ -4464,6 +4468,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
                 row["note"] = (f"the PubMed variant cannot be read as written ({_problem}): PubMed would find nothing or "
                                f"too little; a model-written variant is replaced by the general "
                                f"strategy when that alone finds more")
+                row.update(note_code="pubmed_unreadable", note_detail=_problem)
         elif carriage == "body_above":
             # Above EPMC_MAX_QUERY_CHARS, Europe PMC's engine cannot finish the query in
             # time and answers 503, in a body as in a URL: the search sends the parts.
@@ -4481,6 +4486,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
                 if not parts and len(whole) > EPMC_MAX_QUERY_CHARS:
                     row["note"] = ("too long for Europe PMC to finish in one query and no split "
                                    "fits: sent whole, and halved if Europe PMC refuses it")
+                    row["note_code"] = "epmc_too_long"
         elif carriage == "operators":
             # OpenAIRE's query is ALWAYS compiled by `_shorten_boolean`, which also drops
             # the exclusions, or replaced by the split when one exists: the search never
@@ -4511,7 +4517,8 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
                        parts=len(oa["sent"]) if oa["how"] == "parts" else None,
                        param=oa["param"], sent=list(oa["sent"]))
             if oa["how"] == "keywords":
-                row["note"] = "no form of the boolean fits this API's URL limit"
+                row.update(note="no form of the boolean fits this API's URL limit",
+                           note_code="url_limit")
         else:                                   # url
             render, measure, cap = _url_source_render(name)
             if name in ("semantic_scholar", "arxiv"):
@@ -4523,7 +4530,8 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
                 rendered = clean       # OpenAlex, ClinicalTrials.gov, DOAJ: the clean boolean
             if not rendered:
                 row.update(how="keywords", note="this API cannot express the query (a NOT it "
-                                                "has no syntax for)", sent=[plain])
+                                                "has no syntax for)", note_code="no_syntax",
+                           sent=[plain])
             elif _url_source_fits_whole(name, rendered):
                 row.update(how="whole", encoded=measure(rendered), limit_value=cap,
                            sent=[rendered])

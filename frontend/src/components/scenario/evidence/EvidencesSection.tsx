@@ -450,8 +450,9 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
           )}
           <button onClick={handleRegenerate} disabled={regenerating || llmLoading}
             className="flex items-center gap-1.5 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-medium px-3 py-1.5 text-xs transition disabled:opacity-50">
-            {regenerating ? (<Loader2 size={11} className="animate-spin" />) : (<RefreshCw size={11} />)}
-            {t("scenarioDetail.evidences.regenerateBrief")}
+            {regenerating ? (<Loader2 size={11} className="animate-spin" />) : hasLlmContent ? (<RefreshCw size={11} />) : (<Sparkles size={11} />)}
+            {/* « Régénérer » quand rien n'avait jamais été écrit se lisait comme une erreur. */}
+            {t(hasLlmContent ? "scenarioDetail.evidences.regenerateBrief" : "scenarioDetail.evidences.generateBrief")}
           </button>
           <CostHint kind="brief" calls={1} />
           {briefData && (
@@ -490,185 +491,9 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
         <p className="text-[10px] text-rose-400">{reportError}</p>
       )}
 
-      {/* ─── BANNIÈRE AVERTISSEMENT ──────────────────────────────────────────── */}
-      {briefData && briefData.corpus_stats.included === 0 && (
-        <div className="rounded-2xl border border-gold-500/20 bg-gold-500/5 px-4 py-3 flex items-start gap-3">
-          <AlertTriangle size={14} className="text-gold-400 shrink-0 mt-0.5" />
-          <div className="text-xs text-gold-200/80 leading-relaxed">
-            <strong className="text-gold-300">{t("scenarioDetail.evidences.noHumanValidatedTitle")}</strong>{t("scenarioDetail.evidences.noHumanValidatedBody")}
-          </div>
-        </div>
-      )}
-
-      {/* ─── STATS CORPUS ────────────────────────────────────────────────────── */}
-      {briefLoading && <LoadingSpinner text={t("scenarioDetail.evidences.loadingCorpusStats")} />}
-      {briefError && <ErrorBox message={briefError} />}
-      {briefData && (
-        <>
-          {/* KPIs - l'analyse (Evidence Brief, PICO, modèle) repose sur les
-              articles PERTINENTS (au-dessus du seuil sémantique). On montre le
-              corpus total pour le contexte, puis tout le reste sur les pertinents.
-              Les compteurs de screening (inclus/exclus/en attente) vivent dans
-              l'onglet Revue, pas ici. */}
-          {(()=>{
-            const cs = briefData.corpus_stats;
-            const dups = cs.duplicates ?? 0;
-            // `total` EXCLUT déjà les doublons côté backend (COUNT FILTER
-            // is_duplicate IS NOT TRUE) → même valeur que la carte scénario.
-            // (Soustraire `dups` de nouveau ici = double déduplication.)
-            const uniqueTotal = cs.total;
-            const relevant = cs.relevant ?? uniqueTotal;
-            const rTotal = relevant || 1;
-            const thr = cs.threshold ?? DEFAULT_SIMILARITY_THRESHOLD;
-            const boxes = [
-              {label:t("scenarioDetail.evidences.statCorpusArticles"), value:uniqueTotal,                            color:'text-white',       sub:dups>0?`${t("scenarioDetail.evidences.subDuplicatesPrefix")} ${dups} ${t("scenarioDetail.evidences.subDuplicatesSuffix")}`:t("scenarioDetail.evidences.subUnique")},
-              {label:t("scenarioDetail.evidences.statRelevantUsed"), value:relevant,                           color:'text-brand-300',   sub:`${t("scenarioDetail.evidences.subThresholdPrefix")} ${thr} · ${Math.round(relevant/(uniqueTotal||1)*100)}% ${t("scenarioDetail.evidences.subOfCorpus")}`},
-              {label:t("scenarioDetail.evidences.statPicoExtracted"),     value:cs.relevant_with_pico ?? cs.with_pico,  color:'text-gold-400',    sub:`${Math.round((cs.relevant_with_pico ?? cs.with_pico)/rTotal*100)}% ${t("scenarioDetail.evidences.subOfRelevant")}`},
-              {label:t("scenarioDetail.evidences.statFulltext"),    value:cs.relevant_with_fulltext ?? cs.with_fulltext ?? 0, color:'text-blue-300', sub:`${Math.round((cs.relevant_with_fulltext ?? cs.with_fulltext ?? 0)/rTotal*100)}% ${t("scenarioDetail.evidences.subOfRelevant")}`},
-            ];
-            return (
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-                {boxes.map(s=>(
-                  <div key={s.label} className="rounded-2xl border border-white/5 bg-white/2 p-3 text-center">
-                    <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-                    {s.sub && <div className="text-[9px] text-faint font-mono">{s.sub}</div>}
-                    <div className="text-[9px] text-faint mt-0.5 leading-tight">{s.label}</div>
-                  </div>
-                ))}
-              </div>
-            );
-          })()}
-
-          {/* Couverture temporelle */}
-          {briefData.corpus_stats.year_min && briefData.corpus_stats.year_max && (
-            <div className="flex flex-wrap gap-4 text-xs text-white/50">
-              <span>{t("scenarioDetail.evidences.coverage")} <span className="text-white/70 font-semibold">{briefData.corpus_stats.year_min} – {briefData.corpus_stats.year_max}</span></span>
-              {briefData.corpus_stats.avg_citations != null && (
-                <span>{t("scenarioDetail.evidences.avgCitations")}{" "}
-                  <span className="text-white/70 font-semibold">{briefData.corpus_stats.avg_citations.toFixed(1)}</span>
-                  {/* Le dénominateur : « moyenne 24,0 · max 24 » pouvait décrire UN
-                      article sur quatre cent soixante-sept sans le dire. */}
-                  {briefData.corpus_stats.citations_known != null && (
-                    <span className="text-faint">{" "}
-                      {t("scenarioDetail.evidences.citationsOver").replace("{n}", String(briefData.corpus_stats.citations_known))}
-                    </span>
-                  )}
-                </span>
-              )}
-              {briefData.corpus_stats.max_citations != null && <span>{t("scenarioDetail.evidences.max")} <span className="text-white/70 font-semibold">{briefData.corpus_stats.max_citations}</span></span>}
-            </div>
-          )}
-
-          {/* Distributions */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.studyTypes")}</p>
-              <div className="space-y-1.5">
-                {(() => {
-                  // Toutes les catégories + « Autres » (reste) pour que la somme corresponde au corpus
-                  const top = briefData.study_design_distribution;
-                  const remainder = relevant - top.reduce((s,d)=>s+d.count,0);
-                  return [
-                    ...top.map(d=>(
-                  <button key={d.design} type="button"
-                    onClick={() => toggle(keptDesigns, setKeptDesigns, d.design)}
-                    aria-pressed={keptDesigns.has(d.design)}
-                    title={t("scenarioDetail.subset.byDesign.hint")}
-                    className={`flex w-full items-center gap-2 text-[10px] rounded px-1 -mx-1 transition ${keptDesigns.has(d.design) ? "bg-brand-500/15" : "hover:bg-white/5"}`}>
-                    <span className={`w-28 truncate text-left ${keptDesigns.has(d.design) ? "text-brand-200" : "text-white/60"}`}
-                          title={d.design}>{(lang === "en" && d.design_en) || d.design}</span>
-                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
-                      <div className={`h-full rounded-full ${keptDesigns.has(d.design) ? "bg-brand-300" : "bg-brand-500"}`} style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
-                    </div>
-                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
-                  </button>
-                    )),
-                    // Le reste n'est PAS un devis : un clic le passait au serveur comme
-                    // filtre (le mot « Autres » traduit), qui ne pouvait que le refuser.
-                    // Il se lit, il ne se sélectionne pas.
-                    remainder > 0 && (
-                  <div key="__other" className="flex w-full items-center gap-2 text-[10px] px-1 -mx-1"
-                    title={t("scenarioDetail.evidences.otherNotSelectable")}>
-                    <span className="w-28 truncate text-left text-muted italic">{t("scenarioDetail.evidences.other")}</span>
-                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
-                      <div className="h-full rounded-full bg-white/20" style={{width:`${Math.round(remainder/relevant*100)}%`}}/>
-                    </div>
-                    <span className="w-7 text-right text-muted font-mono">{remainder}</span>
-                  </div>
-                    ),
-                  ];
-                })()}
-              </div>
-            </div>
-            <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.sources")}</p>
-              <div className="space-y-1.5">
-                {(() => {
-                  const top = (briefData.source_distribution ?? []);
-                  const remainder = relevant - top.reduce((s,d)=>s+d.count,0);
-                  const rows = remainder > 0 ? [...top, {source:t("scenarioDetail.evidences.other"), count:remainder}] : top;
-                  return rows.map(d=>(
-                  <div key={d.source} className="flex items-center gap-2 text-[10px]">
-                    <span className="w-28 text-white/60 truncate capitalize" title={d.source}>{d.source}</span>
-                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
-                      <div className="h-full bg-blue-500/60 rounded-full" style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
-                    </div>
-                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
-                  </div>
-                  ));
-                })()}
-              </div>
-            </div>
-            <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.evidenceLevels")}</p>
-              <div className="space-y-1.5">
-                {/* Tous les niveaux : la distribution est complète côté serveur, et la
-                    coupe à six aurait fait disparaître le septième sans le dire. */}
-                {(briefData.evidence_level_distribution ?? []).map(d=>(
-                  <button key={d.level} type="button"
-                    onClick={() => toggle(keptLevels, setKeptLevels, d.level)}
-                    aria-pressed={keptLevels.has(d.level)}
-                    title={t("scenarioDetail.subset.byLevel.hint")}
-                    className={`flex w-full items-center gap-2 text-[10px] rounded px-1 -mx-1 transition ${keptLevels.has(d.level) ? "bg-gold-500/15" : "hover:bg-white/5"}`}>
-                    <span className={`w-28 truncate text-left ${keptLevels.has(d.level) ? "text-gold-200" : "text-white/60"}`}
-                          title={d.level}>{(lang === "en" && d.level_en) || d.level}</span>
-                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
-                      <div className={`h-full rounded-full ${keptLevels.has(d.level) ? "bg-gold-300" : "bg-gold-400/60"}`} style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
-                    </div>
-                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-          {/* Restreindre le corpus aux devis / niveaux cochés : même mécanique que les
-              clusters, donc même aperçu, même exclusion réelle et même annulation. */}
-          <SubsetNarrowPanel
-            scenarioId={scenarioId}
-            selection={{
-              designs: [...keptDesigns].sort(),
-              levels: [...keptLevels].sort(),
-              combine: "all",
-            }}
-            enabled={keptDesigns.size > 0 || keptLevels.size > 0}
-            // `loadLlm()` aussi : restreindre le corpus rechargeait les CHIFFRES et
-            // laissait le récit, qui porte l'ancien nombre d'articles dans son propre
-            // bandeau et dans le PDF qu'on exporte juste à côté.
-            onApplied={() => {
-              setKeptDesigns(new Set()); setKeptLevels(new Set());
-              loadBrief(); loadLlm();
-            }}
-          />
-        </>
-      )}
-
-      {/* ─── SÉPARATEUR ─────────────────────────────────────────────────────── */}
-      {/* La légende des deux distributions ci-dessus : quel devis vaut quel niveau, et
-          pourquoi. Elle sert la MÊME table que les graphiques et la notation des
-          affirmations, donc l'explication ne peut pas diverger du comportement. */}
-      {briefData && <StudyDesignLegend />}
-
-      {briefData && (hasLlmContent || llmLoading) && (
+      {/* Le brief d'abord : c'est le livrable de l'étape. Il venait sous les chiffres du corpus,
+          tout en bas d'une longue page, et « Brief non généré » s'y lisait en dernier. */}
+      {(hasLlmContent || llmLoading) && (
         <div className="border-t border-gold-500/20 pt-2">
           <p className="text-[10px] font-bold uppercase tracking-wider text-gold-400/60">{t("scenarioDetail.evidences.narrativeBriefLlm")}</p>
         </div>
@@ -976,6 +801,190 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
 
         </div>
       )}
+
+      {/* ─── BANNIÈRE AVERTISSEMENT ──────────────────────────────────────────── */}
+      {briefData && briefData.corpus_stats.included === 0 && (
+        <div className="rounded-2xl border border-gold-500/20 bg-gold-500/5 px-4 py-3 flex items-start gap-3">
+          <AlertTriangle size={14} className="text-gold-400 shrink-0 mt-0.5" />
+          <div className="text-xs text-gold-200/80 leading-relaxed">
+            <strong className="text-gold-300">{t("scenarioDetail.evidences.noHumanValidatedTitle")}</strong>{t("scenarioDetail.evidences.noHumanValidatedBody")}
+          </div>
+        </div>
+      )}
+
+      {/* ─── STATS CORPUS ────────────────────────────────────────────────────── */}
+      {briefData && (
+        <div className="border-t border-white/10 pt-2">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.corpusFigures")}</p>
+        </div>
+      )}
+      {briefLoading && <LoadingSpinner text={t("scenarioDetail.evidences.loadingCorpusStats")} />}
+      {briefError && <ErrorBox message={briefError} />}
+      {briefData && (
+        <>
+          {/* KPIs - l'analyse (Evidence Brief, PICO, modèle) repose sur les
+              articles PERTINENTS (au-dessus du seuil sémantique). On montre le
+              corpus total pour le contexte, puis tout le reste sur les pertinents.
+              Les compteurs de screening (inclus/exclus/en attente) vivent dans
+              l'onglet Revue, pas ici. */}
+          {(()=>{
+            const cs = briefData.corpus_stats;
+            const dups = cs.duplicates ?? 0;
+            // `total` EXCLUT déjà les doublons côté backend (COUNT FILTER
+            // is_duplicate IS NOT TRUE) → même valeur que la carte scénario.
+            // (Soustraire `dups` de nouveau ici = double déduplication.)
+            const uniqueTotal = cs.total;
+            const relevant = cs.relevant ?? uniqueTotal;
+            const rTotal = relevant || 1;
+            const thr = cs.threshold ?? DEFAULT_SIMILARITY_THRESHOLD;
+            const boxes = [
+              {label:t("scenarioDetail.evidences.statCorpusArticles"), value:uniqueTotal,                            color:'text-white',       sub:dups>0?`${t("scenarioDetail.evidences.subDuplicatesPrefix")} ${dups} ${t("scenarioDetail.evidences.subDuplicatesSuffix")}`:t("scenarioDetail.evidences.subUnique")},
+              {label:t("scenarioDetail.evidences.statRelevantUsed"), value:relevant,                           color:'text-brand-300',   sub:`${t("scenarioDetail.evidences.subThresholdPrefix")} ${thr} · ${Math.round(relevant/(uniqueTotal||1)*100)}% ${t("scenarioDetail.evidences.subOfCorpus")}`},
+              {label:t("scenarioDetail.evidences.statPicoExtracted"),     value:cs.relevant_with_pico ?? cs.with_pico,  color:'text-gold-400',    sub:`${Math.round((cs.relevant_with_pico ?? cs.with_pico)/rTotal*100)}% ${t("scenarioDetail.evidences.subOfRelevant")}`},
+              {label:t("scenarioDetail.evidences.statFulltext"),    value:cs.relevant_with_fulltext ?? cs.with_fulltext ?? 0, color:'text-blue-300', sub:`${Math.round((cs.relevant_with_fulltext ?? cs.with_fulltext ?? 0)/rTotal*100)}% ${t("scenarioDetail.evidences.subOfRelevant")}`},
+            ];
+            return (
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {boxes.map(s=>(
+                  <div key={s.label} className="rounded-2xl border border-white/5 bg-white/2 p-3 text-center">
+                    <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
+                    {s.sub && <div className="text-[9px] text-faint font-mono">{s.sub}</div>}
+                    <div className="text-[9px] text-faint mt-0.5 leading-tight">{s.label}</div>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+
+          {/* Couverture temporelle */}
+          {briefData.corpus_stats.year_min && briefData.corpus_stats.year_max && (
+            <div className="flex flex-wrap gap-4 text-xs text-white/50">
+              <span>{t("scenarioDetail.evidences.coverage")} <span className="text-white/70 font-semibold">{briefData.corpus_stats.year_min} – {briefData.corpus_stats.year_max}</span></span>
+              {briefData.corpus_stats.avg_citations != null && (
+                <span>{t("scenarioDetail.evidences.avgCitations")}{" "}
+                  <span className="text-white/70 font-semibold">{briefData.corpus_stats.avg_citations.toFixed(1)}</span>
+                  {/* Le dénominateur : « moyenne 24,0 · max 24 » pouvait décrire UN
+                      article sur quatre cent soixante-sept sans le dire. */}
+                  {briefData.corpus_stats.citations_known != null && (
+                    <span className="text-faint">{" "}
+                      {t("scenarioDetail.evidences.citationsOver").replace("{n}", String(briefData.corpus_stats.citations_known))}
+                    </span>
+                  )}
+                </span>
+              )}
+              {briefData.corpus_stats.max_citations != null && <span>{t("scenarioDetail.evidences.max")} <span className="text-white/70 font-semibold">{briefData.corpus_stats.max_citations}</span></span>}
+            </div>
+          )}
+
+          {/* Distributions */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.studyTypes")}</p>
+              <div className="space-y-1.5">
+                {(() => {
+                  // Toutes les catégories + « Autres » (reste) pour que la somme corresponde au corpus
+                  const top = briefData.study_design_distribution;
+                  const remainder = relevant - top.reduce((s,d)=>s+d.count,0);
+                  return [
+                    ...top.map(d=>(
+                  <button key={d.design} type="button"
+                    onClick={() => toggle(keptDesigns, setKeptDesigns, d.design)}
+                    aria-pressed={keptDesigns.has(d.design)}
+                    title={t("scenarioDetail.subset.byDesign.hint")}
+                    className={`flex w-full items-center gap-2 text-[10px] rounded px-1 -mx-1 transition ${keptDesigns.has(d.design) ? "bg-brand-500/15" : "hover:bg-white/5"}`}>
+                    <span className={`w-28 truncate text-left ${keptDesigns.has(d.design) ? "text-brand-200" : "text-white/60"}`}
+                          title={d.design}>{(lang === "en" && d.design_en) || d.design}</span>
+                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
+                      <div className={`h-full rounded-full ${keptDesigns.has(d.design) ? "bg-brand-300" : "bg-brand-500"}`} style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
+                    </div>
+                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
+                  </button>
+                    )),
+                    // Le reste n'est PAS un devis : un clic le passait au serveur comme
+                    // filtre (le mot « Autres » traduit), qui ne pouvait que le refuser.
+                    // Il se lit, il ne se sélectionne pas.
+                    remainder > 0 && (
+                  <div key="__other" className="flex w-full items-center gap-2 text-[10px] px-1 -mx-1"
+                    title={t("scenarioDetail.evidences.otherNotSelectable")}>
+                    <span className="w-28 truncate text-left text-muted italic">{t("scenarioDetail.evidences.other")}</span>
+                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
+                      <div className="h-full rounded-full bg-white/20" style={{width:`${Math.round(remainder/relevant*100)}%`}}/>
+                    </div>
+                    <span className="w-7 text-right text-muted font-mono">{remainder}</span>
+                  </div>
+                    ),
+                  ];
+                })()}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.sources")}</p>
+              <div className="space-y-1.5">
+                {(() => {
+                  const top = (briefData.source_distribution ?? []);
+                  const remainder = relevant - top.reduce((s,d)=>s+d.count,0);
+                  const rows = remainder > 0 ? [...top, {source:t("scenarioDetail.evidences.other"), count:remainder}] : top;
+                  return rows.map(d=>(
+                  <div key={d.source} className="flex items-center gap-2 text-[10px]">
+                    <span className="w-28 text-white/60 truncate capitalize" title={d.source}>{d.source}</span>
+                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
+                      <div className="h-full bg-blue-500/60 rounded-full" style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
+                    </div>
+                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
+                  </div>
+                  ));
+                })()}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.evidenceLevels")}</p>
+              <div className="space-y-1.5">
+                {/* Tous les niveaux : la distribution est complète côté serveur, et la
+                    coupe à six aurait fait disparaître le septième sans le dire. */}
+                {(briefData.evidence_level_distribution ?? []).map(d=>(
+                  <button key={d.level} type="button"
+                    onClick={() => toggle(keptLevels, setKeptLevels, d.level)}
+                    aria-pressed={keptLevels.has(d.level)}
+                    title={t("scenarioDetail.subset.byLevel.hint")}
+                    className={`flex w-full items-center gap-2 text-[10px] rounded px-1 -mx-1 transition ${keptLevels.has(d.level) ? "bg-gold-500/15" : "hover:bg-white/5"}`}>
+                    <span className={`w-28 truncate text-left ${keptLevels.has(d.level) ? "text-gold-200" : "text-white/60"}`}
+                          title={d.level}>{(lang === "en" && d.level_en) || d.level}</span>
+                    <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
+                      <div className={`h-full rounded-full ${keptLevels.has(d.level) ? "bg-gold-300" : "bg-gold-400/60"}`} style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
+                    </div>
+                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          {/* Restreindre le corpus aux devis / niveaux cochés : même mécanique que les
+              clusters, donc même aperçu, même exclusion réelle et même annulation. */}
+          <SubsetNarrowPanel
+            scenarioId={scenarioId}
+            selection={{
+              designs: [...keptDesigns].sort(),
+              levels: [...keptLevels].sort(),
+              combine: "all",
+            }}
+            enabled={keptDesigns.size > 0 || keptLevels.size > 0}
+            // `loadLlm()` aussi : restreindre le corpus rechargeait les CHIFFRES et
+            // laissait le récit, qui porte l'ancien nombre d'articles dans son propre
+            // bandeau et dans le PDF qu'on exporte juste à côté.
+            onApplied={() => {
+              setKeptDesigns(new Set()); setKeptLevels(new Set());
+              loadBrief(); loadLlm();
+            }}
+          />
+        </>
+      )}
+
+      {/* ─── SÉPARATEUR ─────────────────────────────────────────────────────── */}
+      {/* La légende des deux distributions ci-dessus : quel devis vaut quel niveau, et
+          pourquoi. Elle sert la MÊME table que les graphiques et la notation des
+          affirmations, donc l'explication ne peut pas diverger du comportement. */}
+      {briefData && <StudyDesignLegend />}
+
     </div>
   );
 }

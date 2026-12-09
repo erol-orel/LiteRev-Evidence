@@ -42,6 +42,29 @@ body {
   box-sizing: border-box;
 }
 
+/* ── Thème clair : un panneau est une carte blanche sur la toile ─────────────────────
+   Le code peint ses panneaux d'un voile d'encre (`bg-white/5`, `bg-white/[0.03]`...), réglé
+   pour le sombre, où un voile blanc éclaire. En clair, ce même voile d'encre foncée donnait
+   des panneaux gris sur une page presque blanche : terne. Les panneaux deviennent donc des
+   cartes blanches sur la toile vert-de-gris, et un panneau DANS un panneau un creux à peine
+   teinté, comme chez GitHub, Linear ou Radix. Les survols (`hover:bg-white/10`) gardent leur
+   voile d'encre : ils foncent la carte, et leur spécificité (classe et :hover) l'emporte. Les
+   `:where()` laissent à ces règles la spécificité d'une seule classe : placées après les
+   utilitaires, elles remplacent la classe de base et rien d'autre. */
+:where(:root[data-theme='light']) :is(.bg-white\/1, .bg-white\/2, .bg-white\/3, .bg-white\/4, .bg-white\/5, .bg-white\/6,
+  .bg-white\/\[0\.02\], .bg-white\/\[0\.03\], .bg-white\/\[0\.04\],
+  .bg-white\/\[0\.05\], .bg-white\/\[0\.06\]) {
+  background-color: rgb(var(--card));
+}
+:where(:root[data-theme='light'] :is(.bg-white\/1, .bg-white\/2, .bg-white\/3, .bg-white\/4, .bg-white\/5, .bg-white\/6,
+  .bg-white\/\[0\.02\], .bg-white\/\[0\.03\], .bg-white\/\[0\.04\],
+  .bg-white\/\[0\.05\], .bg-white\/\[0\.06\]))
+  :is(.bg-white\/1, .bg-white\/2, .bg-white\/3, .bg-white\/4, .bg-white\/5, .bg-white\/6,
+  .bg-white\/\[0\.02\], .bg-white\/\[0\.03\], .bg-white\/\[0\.04\], .bg-white\/\[0\.05\],
+  .bg-white\/\[0\.06\]) {
+  background-color: rgb(var(--ink) / 0.035);
+}
+
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: var(--bg-surface); }
 ::-webkit-scrollbar-thumb { background: var(--color-brand-mid); border-radius: 3px; }

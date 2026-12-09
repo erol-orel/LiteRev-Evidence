@@ -6376,7 +6376,11 @@ export interface SourcePlanRow {
   limit_value?: number;
   parts?: number | null;
   operators?: number;
+  /** In English, for the logs; the interface shows `note_code` in the reader's language. */
   note?: string;
+  note_code?: "no_boolean" | "free_text" | "core_exclusions" | "pubmed_unreadable"
+    | "epmc_too_long" | "url_limit" | "no_syntax";
+  note_detail?: string;
 }
 
 export interface SourceQueryPlan {

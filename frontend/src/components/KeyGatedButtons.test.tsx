@@ -53,14 +53,13 @@ describe("the alerts tab", () => {
     primeKeyAccess("master");
     wrap(<AlertsSection scenarioId="usr-abc" />);
     expect(screen.getByRole("button", { name: A.simulateDryRun })).toBeInTheDocument();
-    expect(screen.queryByText(A.dryRunMasterOnly)).toBeNull();
   });
 
-  it("tells a user key the run is the master's, and lets it subscribe to its own scenario", () => {
+  it("shows a user key its alerts, not the server's watch it cannot run", () => {
     primeKeyAccess("user");
     wrap(<AlertsSection scenarioId="usr-abc" />);
     expect(screen.queryByRole("button", { name: A.simulateDryRun })).toBeNull();
-    expect(screen.getByText(A.dryRunMasterOnly)).toBeInTheDocument();
+    expect(screen.queryByText(A.livingReviewPipeline)).toBeNull();
     expect(screen.getByRole("button", { name: A.subscribeButton })).toBeInTheDocument();
   });
 
@@ -134,7 +133,7 @@ describe("a decision on an article and the notes about a missing button", () => 
     // forgetKeyAccess() in beforeEach: the server has not answered.
     wrap(<AlertsSection scenarioId="usr-abc" />);
     expect(screen.queryByText(A.readOnlyNote)).toBeNull();
-    expect(screen.queryByText(A.dryRunMasterOnly)).toBeNull();
+    expect(screen.queryByText(A.livingReviewPipeline)).toBeNull();
   });
 
   it("says why to a key the server has named read-only", () => {

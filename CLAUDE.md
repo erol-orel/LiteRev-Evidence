@@ -65,7 +65,16 @@ and the interface says how many articles they draw.
   `node scripts/gen-theme.mjs` regenerates `src/theme.css`. Never write `bg-[#0a1410]`:
   use a theme variable, as in `bg-[rgb(var(--surface))]`. An SVG attribute cannot read a
   CSS variable, so a chart takes its colours from `chartColors(useResolvedTheme())`.
-  `tests/test_the_interface_has_two_themes.py` pins all of this.
+  A coloured TEXT (`text-amber-400`) reads its own variable (`--t-…`), which the generator
+  steps along the same hue until it reads at 4.5:1 on every background; its fill and its line
+  keep the plain shade. From `/50` up, a coloured text is drawn opaque, and `text-white/<n>`
+  adds the theme's `--text-lift`, so that it too reads at 4.5:1 on a white card. In the light theme a panel (`bg-white/5`, `bg-white/[0.03]`, or a tinted
+  `bg-gold-500/5`) is a white card on a sage canvas, and a panel in a panel a faint well
+  (`src/index.css`, `tintedCards`); lines (`border-white/*`) are multiplied by `--line-gain`.
+  An opacity modifier off Tailwind's scale of fives (`/3`, `/8`) generates nothing unless
+  `opacity` in `tailwind.config.js` names it.
+  `tests/test_the_interface_has_two_themes.py` and `tests/test_secondary_ink_reads_in_both_themes.py`
+  pin all of this.
 
 ## Where the keys live (names only, never a value)
 
