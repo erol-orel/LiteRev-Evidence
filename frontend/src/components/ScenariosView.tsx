@@ -624,9 +624,10 @@ export function ScenariosView({
           }} />
       )}
       {errorPanel && <div className="flex justify-center">{errorPanel}</div>}
-      {/* En-tête unifié */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
+      {/* En-tête unifié. The buttons go under the title on a phone instead of pushing the page
+          sideways (e2e/smoke.spec.ts, 390 px). */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
           <Activity size={20} className="text-brand-400" />
           <div>
             <h2 className="text-xl font-semibold text-white">{t("scenarios.allScenarios")}</h2>
@@ -640,7 +641,7 @@ export function ScenariosView({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
         {onCreateFolder && (
           <button
             type="button"
