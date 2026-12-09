@@ -631,6 +631,8 @@ _DESIGN_LABELS = {
     "qualitative": {"en": "qualitative study", "fr": "étude qualitative"},
     "review": {"en": "review / guidance", "fr": "revue / recommandation"},
 }
+#: The settings an article can name: the metadata pass's words (`icu` among them, for an
+#: article read before) and those of the reading card (api/pico_map.SETTINGS).
 _SETTING_LABELS = {
     "hospital": {"en": "hospital", "fr": "hôpital"},
     "prehospital": {"en": "prehospital", "fr": "préhospitalier"},
@@ -638,6 +640,12 @@ _SETTING_LABELS = {
     "primary_care": {"en": "primary care", "fr": "soins primaires"},
     "icu": {"en": "intensive care", "fr": "soins intensifs"},
     "laboratory": {"en": "laboratory", "fr": "laboratoire"},
+    "household": {"en": "household", "fr": "foyer"},
+    "school": {"en": "school", "fr": "école"},
+    "workplace": {"en": "workplace", "fr": "lieu de travail"},
+    "farm": {"en": "farm", "fr": "élevage"},
+    "market": {"en": "market", "fr": "marché"},
+    "wildlife": {"en": "wildlife", "fr": "faune sauvage"},
 }
 # Mots-clés MeSH « check tags » sans valeur pour une carte de concepts.
 _TOPIC_STOP = {
@@ -805,7 +813,11 @@ def _article_concepts_sourced(row: dict) -> list[tuple[str, str, dict, str]]:
             pj = None
     pj = pj if isinstance(pj, dict) else {}
 
-    for code in (row.get("country"), mj.get("country")):
+    # The reading card (pico_json.study_card) says where the data were collected and in what
+    # setting; the metadata pass said it of an article read before.
+    card = pj.get("study_card") if isinstance(pj.get("study_card"), dict) else {}
+    card_countries = card.get("countries") if isinstance(card.get("countries"), list) else []
+    for code in (row.get("country"), mj.get("country"), *card_countries):
         c2 = _iso2(code)
         if c2:
             add("place", c2, c2, "fields")
@@ -813,7 +825,7 @@ def _article_concepts_sourced(row: dict) -> list[tuple[str, str, dict, str]]:
               or _normalise_design(row.get("study_design")))
     if design:
         add("design", _DESIGN_LABELS[design]["en"], _DESIGN_LABELS[design]["fr"], "fields")
-    setting = str(mj.get("setting") or "").strip().lower().replace(" ", "_")
+    setting = str(card.get("setting") or mj.get("setting") or "").strip().lower().replace(" ", "_")
     if setting in _SETTING_LABELS:
         add("setting", _SETTING_LABELS[setting]["en"], _SETTING_LABELS[setting]["fr"], "fields")
 

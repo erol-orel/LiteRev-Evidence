@@ -1446,6 +1446,9 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
                 pico_attempts = COALESCE(pico_attempts, 0) + 1
             WHERE id = :aid
         """), {"pico": json.dumps(pico), "ts": datetime.now(timezone.utc), "aid": article_id})
+        # The columns and the quality score follow the reading card, as for every PICO writer.
+        from .documents import refresh_reading_card_columns
+        refresh_reading_card_columns(conn, [article_id])
     return {"article_id": article_id, "pico": pico, "extracted": True, "pico_source": pico_source}
 
 

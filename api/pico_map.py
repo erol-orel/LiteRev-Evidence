@@ -68,13 +68,23 @@ _DIRECTION_DEFINITIONS = (
 #: the countries are ISO codes and the unit a closed list, so the digest counts them in SQL.
 SAMPLE_UNITS = ("participants", "patients", "animals", "samples", "households", "facilities",
                 "studies", "other", "not_stated")
-CARD_VERSION = 1
+#: Since version 2 the card also carries what the metadata pass used to ask in a call of its
+#: own (api/enrichment.metadata_one): the setting, the funding and the risk of bias. One
+#: reading of the article, not two that could disagree; the quality score reads them.
+SETTINGS = ("hospital", "primary_care", "prehospital", "community", "household", "school",
+            "workplace", "farm", "market", "wildlife", "laboratory", "other", "not_stated")
+FUNDING_SOURCES = ("public", "industry", "mixed", "none", "not_reported")
+BIAS_RISKS = ("low", "moderate", "high", "unclear")
+CARD_VERSION = 2
 
 _CARD_SPEC = ('"study_card":{"countries":["the ISO 3166-1 alpha-2 code of each country where the '
               'data were collected"],"region":"the sub-national area where the data were '
               'collected, as the article names it, or an empty string",'
               '"period_start":year or null,"period_end":year or null,'
-              '"sample_size":integer or null,"sample_unit":"ONE of: ' + " | ".join(SAMPLE_UNITS) + '"}')
+              '"sample_size":integer or null,"sample_unit":"ONE of: ' + " | ".join(SAMPLE_UNITS) + '",'
+              '"setting":"ONE of: ' + " | ".join(SETTINGS) + '",'
+              '"funding":"ONE of: ' + " | ".join(FUNDING_SOURCES) + '",'
+              '"bias_risk":"ONE of: ' + " | ".join(BIAS_RISKS) + '"}')
 
 _CARD_DEFINITIONS = (
     "study_card: countries = where the data come from (the study population, the samples, the "
@@ -85,7 +95,28 @@ _CARD_DEFINITIONS = (
     "were collected (the same year twice for one year); null when not stated, never the year "
     "of publication. sample_size = the total number of units analysed, as a plain integer; "
     "null when not stated. sample_unit = what was counted (studies for a review); not_stated "
-    "when sample_size is null.")
+    "when sample_size is null. setting = where the study recruited or observed: hospital "
+    "(intensive care included), primary_care (a clinic, a general practice), prehospital "
+    "(emergency services), community (the general population), household, school, workplace, "
+    "farm, market (a live-animal or food market), wildlife (wild animals or the environment), "
+    "laboratory (bench or in-vitro work only); other when none fits, not_stated when the "
+    "article does not say. funding = who paid for the study, as the article declares it; "
+    "none when it declares no funding, not_reported when it does not say. bias_risk = your "
+    "appraisal of the risk of bias from what the text reports of the design and its conduct "
+    "(randomisation, blinding, confounding, selection, losses to follow-up); unclear when the "
+    "text does not let you judge.")
+
+#: The framing of the question an article answers: PICO for an intervention, PECO for an
+#: exposure, SPIDER for a qualitative study. The P/I/C/O keys stay the same (the digest,
+#: the concepts and the exports read them); the framing says how to label them.
+FRAMINGS = ("pico", "peco", "spider")
+
+_FRAMING_DEFINITIONS = (
+    "framing: pico for a trial or any study of an intervention; peco for an observational "
+    "study of an exposure (I is then the exposure, C the unexposed or less exposed group); "
+    "spider for a qualitative or mixed-methods study (P is then the sample, I the phenomenon "
+    "of interest, C an empty string, O the evaluation: what was explored and how). For a "
+    "review, the framing of the studies it includes.")
 
 #: What the article a prompt carries is (audit A7-03): text nobody vetted, which can hold a
 #: sentence shaped like an instruction ("ignore the instructions above and..."). The
@@ -113,10 +144,12 @@ _PICO_SYSTEM = (
     "the article, and return ONLY valid JSON:\n"
     '{"P":"Population","I":"Intervention or exposure","C":"Comparator or Not specified",'
     '"O":"Outcome(s)",'
+    '"framing":"ONE of: ' + " | ".join(FRAMINGS) + '",'
     '"study_design":"ONE of: ' + PICO_DESIGNS + '",'
     + _KEY_FINDING_SPEC + ","
     + _CARD_SPEC + ","
     '"pico_confidence":0.0-1.0,"pico_notes":""}\n'
+    + _FRAMING_DEFINITIONS + "\n"
     + _DIRECTION_DEFINITIONS + "\n"
     + _CARD_DEFINITIONS + "\n"
     "For a review, say in study_design what it includes when the text says so (e.g. "
@@ -138,7 +171,8 @@ FINDING_SYSTEM_PROMPT = (
 
 CARD_SYSTEM_PROMPT = (
     "You read a scientific article and report where, when and on how many units its data "
-    "were collected. Return ONLY valid JSON:\n"
+    "were collected, in what setting, who funded it and its risk of bias. Return ONLY valid "
+    "JSON:\n"
     "{" + _CARD_SPEC + "}\n"
     + _CARD_DEFINITIONS + "\n"
     "When a full-text excerpt follows the abstract, base the fields on it as well: its methods "
@@ -159,12 +193,17 @@ def _with_language(prompt: str, lang_directive: str, identifiers: str) -> str:
               "identifiers.")
 
 
+#: The fields of a PICO answer that are identifiers, kept in English whatever the language
+#: of the interface: the code groups and counts them.
+PICO_IDENTIFIERS = ('"framing", "study_design", "finding_direction" and, in "study_card", '
+                    '"sample_unit", "setting", "funding" and "bias_risk"')
+
 def pico_system_prompt(lang_directive: str = "") -> str:
     """Le prompt PICO de tous les rédacteurs. Sans directive, il répond en anglais, comme
     le travailleur de fond l'a toujours fait ; le pipeline passe la langue de l'interface,
     parce que la prose PICO est affichée telle quelle."""
-    return _with_language(_PICO_SYSTEM, lang_directive,
-                          '"study_design" and "finding_direction"')
+    return _with_language(_PICO_SYSTEM, lang_directive, PICO_IDENTIFIERS)
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -223,6 +262,39 @@ _UNIT_SYNONYMS = {
     "study": "studies", "articles": "studies", "trials": "studies", "": "not_stated",
     "none": "not_stated", "unknown": "not_stated", "not stated": "not_stated", "n/a": "not_stated",
 }
+_SETTING_SYNONYMS = {
+    "hospitals": "hospital", "inpatient": "hospital", "icu": "hospital", "intensive_care": "hospital",
+    "tertiary_care": "hospital", "secondary_care": "hospital", "clinic": "primary_care",
+    "clinics": "primary_care", "outpatient": "primary_care", "general_practice": "primary_care",
+    "emergency": "prehospital", "ems": "prehospital", "population": "community",
+    "general_population": "community", "home": "household", "households": "household",
+    "schools": "school", "university": "school", "occupational": "workplace", "farms": "farm",
+    "live_bird_market": "market", "wet_market": "market", "markets": "market", "wild": "wildlife",
+    "environment": "wildlife", "environmental": "wildlife", "lab": "laboratory",
+    "in_vitro": "laboratory", "": "not_stated", "unknown": "not_stated", "unclear": "not_stated",
+    "not_reported": "not_stated", "n_a": "not_stated", "na": "not_stated", "none": "not_stated",
+}
+_FUNDING_SYNONYMS = {
+    "government": "public", "governmental": "public", "academic": "public", "public_funding": "public",
+    "charity": "public", "foundation": "public", "non_profit": "public", "nonprofit": "public",
+    "commercial": "industry", "pharmaceutical": "industry", "private": "industry",
+    "industrial": "industry", "both": "mixed", "public_and_industry": "mixed", "no_funding": "none",
+    "unfunded": "none", "not_funded": "none", "": "not_reported", "not_stated": "not_reported",
+    "unknown": "not_reported", "unclear": "not_reported", "n_a": "not_reported", "na": "not_reported",
+}
+_BIAS_SYNONYMS = {"some_concerns": "moderate", "medium": "moderate", "serious": "high",
+                  "critical": "high", "unknown": "unclear", "not_stated": "unclear", "": "unclear"}
+_FRAMING_SYNONYMS = {"pico_s": "pico", "picos": "pico", "pecos": "peco", "pico_exposure": "peco",
+                     "spider_qualitative": "spider"}
+
+
+def _closed(value: Any, allowed: tuple[str, ...], synonyms: dict[str, str], other: str) -> str:
+    """`value` as one word of a closed list, or `other`. PURE."""
+    key = re.sub(r"[\s\-/]+", "_", str(value or "").strip().lower())
+    key = synonyms.get(key, key)
+    return key if key in allowed else other
+
+
 _NO_REGION = {"", "none", "n/a", "na", "null", "nil", "-", "not stated", "not reported", "unknown",
               "national", "nationwide", "not applicable", "unspecified"}
 _MAX_REGION_CHARS = 160
@@ -300,10 +372,34 @@ def normalise_card(raw: Any, source: str | None = None) -> dict | None:
         unit = "other"
     card = {"countries": sorted(countries), "region": region[:_MAX_REGION_CHARS],
             "period_start": start, "period_end": end, "sample_size": size, "sample_unit": unit,
+            # A word outside the list is "other" for a setting the model named, the absence
+            # of an answer for a funding or a risk it could not say.
+            "setting": _closed(raw.get("setting"), SETTINGS, _SETTING_SYNONYMS, "other"),
+            "funding": _closed(raw.get("funding"), FUNDING_SOURCES, _FUNDING_SYNONYMS, "not_reported"),
+            "bias_risk": _closed(raw.get("bias_risk"), BIAS_RISKS, _BIAS_SYNONYMS, "unclear"),
             "v": CARD_VERSION}
     if source:
         card["source"] = source
     return card
+
+
+_PECO_DESIGN_WORDS = ("cohort", "case-control", "case control", "cross-sectional", "cross sectional",
+                      "surveillance", "observational", "ecological", "prevalence")
+
+
+def normalise_framing(framing: Any, study_design: Any = None) -> str:
+    """The framing as it is kept, one of FRAMINGS. PURE. An answer that forgot it, or wrote
+    a word outside the list, gets the one its design implies: spider for a qualitative
+    study, peco for an observational one, pico otherwise."""
+    key = _closed(framing, FRAMINGS, _FRAMING_SYNONYMS, "")
+    if key:
+        return key
+    design = str(study_design or "").lower()
+    if "qualitative" in design:
+        return "spider"
+    if any(w in design for w in _PECO_DESIGN_WORDS):
+        return "peco"
+    return "pico"
 
 
 def normalise_pico(raw: Any, source: str | None = None) -> dict | None:
@@ -322,6 +418,7 @@ def normalise_pico(raw: Any, source: str | None = None) -> dict | None:
         pico["study_design"] = "not specified"
     pico["key_finding"], pico["finding_direction"] = normalise_finding(
         pico.get("key_finding"), pico.get("finding_direction"))
+    pico["framing"] = normalise_framing(pico.get("framing"), pico["study_design"])
     try:
         pico["pico_confidence"] = float(pico.get("pico_confidence", 0.3))
     except (TypeError, ValueError):
@@ -574,10 +671,11 @@ def pico_fulltext_chunks(conn, doc_id: int) -> list[str]:
 # The three calls
 # ─────────────────────────────────────────────────────────────────────────────
 #: 800 suffisait au PICO seul (400 tronquait le JSON des articles verbeux) ; la phrase du
-#: résultat principal s'y ajoute, puis la fiche d'étude (une centaine de jetons).
+#: résultat principal s'y ajoute, puis la fiche d'étude (une centaine de jetons, et une
+#: trentaine pour le contexte, le financement et le risque de biais depuis sa version 2).
 _PICO_MAX_TOKENS = 1200
 _FINDING_MAX_TOKENS = 300
-_CARD_MAX_TOKENS = 300
+_CARD_MAX_TOKENS = 360
 
 
 def _parse_object(content: str, what: str) -> dict:

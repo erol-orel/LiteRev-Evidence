@@ -3195,6 +3195,12 @@ export interface StudyCardData {
   by_decade?: { value: number; n: number }[];
   by_unit?: { value: SampleUnit; n: number; p25: number | null; median: number | null; p75: number | null;
               min: number | null; max: number | null }[];
+  /** Since the card's version 2: how many cards carry the setting, the funding and the risk of
+   *  bias, and what they say (closed words, api/pico_map.py SETTINGS, FUNDING_SOURCES, BIAS_RISKS). */
+  n_with_appraisal?: number;
+  by_setting?: { value: string; n: number }[];
+  by_funding?: { value: string; n: number }[];
+  by_bias_risk?: { value: string; n: number }[];
   running: boolean;
   job: { total: number; done: number; failed: number; transient: number; skipped: number; paused: string | null } | null;
   request: ConceptRequest | null;

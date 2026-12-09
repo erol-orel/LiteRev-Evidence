@@ -18,7 +18,8 @@ from sqlalchemy import text
 
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
                    require_api_key, register_job_registry, say)
-from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
+from .documents import (METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params,
+                        refresh_reading_card_columns)
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
 from .scenario_store import (SCOPES, _get_scenario_threshold, _get_user_scenario_or_404,
@@ -126,9 +127,27 @@ def metadata_extractable_sql(doc: str = "ld") -> str:
             f" AND COALESCE({doc}.metadata_attempts, 0) < {METADATA_MAX_ATTEMPTS}, FALSE)")
 
 
+def card_appraisal_sql(doc: str = "ld") -> str:
+    """La fiche de lecture de cet article porte-t-elle ce que la passe métadonnées
+    demandait (contexte, financement, risque de biais) ? Vrai depuis la version 2 de sa
+    fiche d'étude (api/pico_map, `CARD_VERSION`). VRAI ou FAUX, jamais NULL."""
+    return f"(jsonb_typeof({doc}.pico_json->'study_card'->'bias_risk') IS NOT DISTINCT FROM 'string')"
+
+
+def metadata_done_sql(doc: str = "ld") -> str:
+    """Un article dont les métadonnées sont connues : par leur passe (un article lu avant),
+    ou par sa fiche de lecture, qui les porte depuis sa version 2."""
+    return (f"(({doc}.metadata_json IS NOT NULL AND {doc}.metadata_json <> '{{}}'::jsonb)"
+            f" OR {card_appraisal_sql(doc)})")
+
+
 def metadata_todo_sql(doc: str = "ld") -> str:
-    """Les articles qu'un lot de métadonnées PREND : sans métadonnées, et encore extractibles."""
+    """Les articles qu'un lot de métadonnées PREND : sans métadonnées, sans fiche de lecture
+    qui les porte, et encore extractibles. Un article dont le PICO s'écrit aujourd'hui a donc
+    ses métadonnées dans le même appel : la passe ne le relit pas, elle ne rattrape plus que
+    les articles lus avant, et ceux dont le PICO a échoué."""
     return (f"(({doc}.metadata_json IS NULL OR {doc}.metadata_json = '{{}}'::jsonb)"
+            f" AND NOT {card_appraisal_sql(doc)}"
             f" AND {metadata_extractable_sql(doc)})")
 
 
@@ -326,6 +345,10 @@ def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
                 WHERE id = :id
             """), {"pico": json.dumps(pico), "ts": datetime.now(timezone.utc),
                    "ft": bool(chunks), "id": aid})
+            # The reading card says the design, the size and the risk of bias: the columns
+            # and the quality score follow it in the same transaction, which the metadata
+            # pass, no longer asked of this article, used to feed.
+            refresh_reading_card_columns(conn, [aid])
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"{label} {aid} write: {e}")
         return "failed"
@@ -656,7 +679,7 @@ def _scope_counts_sql() -> str:
     # est donc à faire, et pas encore fait.
     todo_pico = pico_todo_sql("ld")
     done_pico = f"{pico_done_sql('ld')} AND NOT {todo_pico}"
-    done_meta = "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb"
+    done_meta = metadata_done_sql("ld")
     todo_meta = metadata_todo_sql("ld")
     # « Fait » pour le texte intégral veut dire qu'on DÉTIENT le texte : un morceau de
     # texte intégral en base, la même question que pose scenario_counts_sql. Le drapeau
@@ -748,7 +771,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                     COUNT(*) as total,
                     COUNT(*) FILTER (WHERE {pico_done_sql('ld')} AND NOT {pico_todo_sql('ld')}) as with_pico,
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
-                    COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
+                    COUNT(*) FILTER (WHERE {metadata_done_sql('ld')}) as with_metadata,
                     COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev'

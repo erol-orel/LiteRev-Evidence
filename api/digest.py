@@ -392,7 +392,8 @@ def _study_card(conn, scenario_id: str, thr: float, top: int) -> dict[str, Any]:
                COUNT(*) FILTER (WHERE COALESCE(TRIM(c->>'region'), '') <> '') AS n_with_region,
                COUNT(*) FILTER (WHERE {_CARD_YEAR_FROM} IS NOT NULL) AS n_with_period,
                MIN({_CARD_YEAR_FROM}) AS period_min, MAX({_CARD_YEAR_TO}) AS period_max,
-               COUNT(*) FILTER (WHERE {_CARD_SIZE} IS NOT NULL) AS n_with_size
+               COUNT(*) FILTER (WHERE {_CARD_SIZE} IS NOT NULL) AS n_with_size,
+               COUNT(*) FILTER (WHERE jsonb_typeof(c->'bias_risk') = 'string') AS n_with_appraisal
         FROM cards AS x(c)
     """, scenario_id, thr)
     out: dict[str, Any] = {k: (int(v) if v is not None else None) for k, v in (head[0] if head else {}).items()}
@@ -437,6 +438,18 @@ def _study_card(conn, scenario_id: str, thr: float, top: int) -> dict[str, Any]:
         WHERE s IS NOT NULL
         GROUP BY 1 ORDER BY n DESC, 1
     """, scenario_id, thr)]
+    # The appraisal the card carries since its version 2 (setting, funding, risk of bias),
+    # each a closed word counted over every card that says it: a card read before has none,
+    # and `n_with_appraisal` says on how many cards these counts stand.
+    appraisal = _rows(conn, f"""
+        {_cards()}
+        SELECT f.k AS field, c->>f.k AS value, COUNT(*) AS n
+        FROM cards AS x(c) CROSS JOIN (VALUES ('setting'), ('funding'), ('bias_risk')) AS f(k)
+        WHERE jsonb_typeof(c->f.k) = 'string'
+        GROUP BY 1, 2 ORDER BY 1, n DESC, 2
+    """, scenario_id, thr)
+    for field in ("setting", "funding", "bias_risk"):
+        out[f"by_{field}"] = [{"value": r["value"], "n": int(r["n"])} for r in appraisal if r["field"] == field]
     return out
 
 
@@ -817,6 +830,13 @@ def study_card_prompt(card: dict | None, n_articles: int) -> str:
     if units:
         lines.append("- Taille d'echantillon, par ce qu'elle compte (articles, mediane [IQR]): " + "; ".join(
             f"{r['value']}: {r['n']}, {r.get('median')} [{r.get('p25')}-{r.get('p75')}]" for r in units) + ".")
+    n_appraisal = int(card.get("n_with_appraisal") or 0)
+    for field, label in (("setting", "Contexte de l'etude"), ("funding", "Financement declare"),
+                         ("bias_risk", "Risque de biais (appreciation du modele a la lecture)")):
+        rows = card.get(f"by_{field}") or []
+        if n_appraisal and rows:
+            lines.append(f"- {label}, sur {n_appraisal} fiches qui le disent: "
+                         + ", ".join(f"{r['value']} ({r['n']})" for r in rows) + ".")
     return "\n".join(lines)
 
 

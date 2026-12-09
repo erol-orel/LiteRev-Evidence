@@ -2840,7 +2840,42 @@ so these never get their types on their own. Once, when production is idle (free
 .venv/bin/python3 scripts/backfill_publication_types.py --apply --all   # writes where the row has none
 ```
 
-It writes a type only where the row has none and prints counts only. The quality score still reads
-the metadata pass's design until its recompute is moved onto the same expression.
+It writes a type only where the row has none and prints counts only. The quality score reads the
+same expression since section 37.
 
 `tests/test_a_curated_design_comes_first.py` pins all of this.
+
+
+## 37. One reading of each article: the reading card (9 December 2026)
+
+**What changed.** The metadata pass (`enrichment.metadata_one`, the pipeline's step "metadata")
+asked the model, in a call of its own, what the PICO call already read: the design, the size, the
+country, the setting, the funding and the risk of bias. Two readings of the same abstract could
+disagree, and the second was paid for every article. The PICO answer, and its study card at
+version 2 (`pico_map.CARD_VERSION`), now say them all, as closed words the digest counts in SQL:
+`setting` (`SETTINGS`), `funding` (`FUNDING_SOURCES`), `bias_risk` (`BIAS_RISKS`), and the
+`framing` of the question (`pico`, `peco` for an exposure, `spider` for a qualitative study; the
+P/I/C/O keys stay the same, the framing says how to label them).
+
+- **The quality score** is computed as soon as a reading card is written, in the same transaction
+  (`documents.refresh_reading_card_columns`, called by the three PICO writers and the card's own
+  pass), by `documents.reading_card_params`: the raw design of the whole application (the curated
+  type of publication first, section 36), the card's size (unless it counts studies), the card's
+  risk of bias, then what the metadata pass wrote for an article read before. The admin recompute
+  (`POST /admin/recompute-quality-scores`) reads the same rule.
+- **The metadata pass** no longer reads an article whose card carries the appraisal
+  (`enrichment.card_appraisal_sql` in `metadata_todo_sql`): it only catches up the articles read
+  before, and those whose PICO failed. The panel counts an article done by either
+  (`metadata_done_sql`).
+- **The digest** counts the setting, the funding and the risk of bias over every card that says
+  them (`n_with_appraisal`, `by_setting`, `by_funding`, `by_bias_risk`), and the brief's prompt
+  says on how many cards they stand.
+- **The concepts** read the card's countries and setting (`knowledge_graph._article_concepts`).
+  The articles that held a card before are marked stale ONCE at startup, behind it
+  (`schema_migration`: `document_concepts_read_the_study_card`), not the whole library.
+
+**After the deploy, once, when idle** (free, no LLM): recompute the scores with the curated design
+first, after the publication types are caught up (section 36), by pages of 5,000 with
+`only_missing=false` and `after_id=next_after_id` until `scanned` is under `limit`.
+
+`tests/test_the_reading_card_carries_the_appraisal.py` pins all of this.
