@@ -21,6 +21,7 @@ from .core import (SCENARIO_OWNER, _msg, _norm_lang, app, caller_of, client_ip, 
                    redact_keys, require_api_key, register_job_registry, say, scenario_role,
                    visible_scenarios_sql)
 from .documents import _strategy_is_degraded
+from .eligibility import normalise_eligibility
 from .scenario_store import (
     CORPUS_IDS_MAX,
     CORPUS_LANGUAGE_FILTERS,
@@ -184,6 +185,10 @@ def _ensure_user_scenarios_table() -> None:
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_resume JSONB",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
+            # The review's eligibility criteria, as the creation wizard asked them (api/eligibility.py,
+            # `normalise_eligibility`): the period, the languages, the study designs. NULL for a
+            # review created otherwise, which has none said.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS eligibility JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
             # ni un plongement ni un cross-encoder ne lisent une stratégie booléenne de
             # 3 000 caractères (cf. SCORING_QUESTION_MAX_CHARS, api/search.py). NULL dit
@@ -528,6 +533,9 @@ class UserScenarioIn(BaseModel):
     #: literature review). A scenario the creation finds and returns instead (a search run
     #: again, a recent search promoted by a pin) keeps its own: only the INSERT writes this.
     kind: str | None = Field(default=None, max_length=_MODE_MAX)
+    #: The eligibility criteria the creation wizard asked (period, languages, study designs),
+    #: stored as `normalise_eligibility` leaves them; absent, the review keeps what it has.
+    eligibility: dict[str, Any] | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -710,6 +718,8 @@ def _user_scenario_card(
         "mode": row["mode"],
         "kind": normalise_kind(row.get("kind")),
         "filters": row.get("filters") or {},
+        # The eligibility criteria the creation wizard asked, or None (api/eligibility.py).
+        "eligibility": row.get("eligibility") or None,
         "result_count": row.get("result_count", 0),
         "folder_id": row.get("folder_id"),
         # The scenario this one is a copy of, or None: the list does not group a copy with
@@ -960,7 +970,7 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
                 {budget_resume_sql('us')} AS budget_resumes_alone, us.pipeline_resume,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
-                us.sub_queries, us.combinator,
+                us.sub_queries, us.combinator, us.eligibility,
                 -- Who shares it (api/members.py): read here, not in a statement of its own.
                 us.owner_user_id AS _owner_id,
                 (SELECT ou.name FROM api_users ou WHERE ou.id = us.owner_user_id) AS _owner_name,
@@ -1008,6 +1018,9 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     # jamais enregistrée avec la stratégie du scénario (le choix a déjà été fait).
     if payload.search_strategy:
         payload.search_strategy = _strategy_to_store(payload.search_strategy)
+    # The criteria as stored (api/eligibility.py): unknown values dropped, None when none said.
+    _eligibility = normalise_eligibility(payload.eligibility)
+    _eligibility_json = json.dumps(_eligibility) if _eligibility else None
     # La purge des doublons vit ICI désormais, et non plus dans le GET qui liste : une
     # lecture ne doit pas supprimer, et celle-là le faisait sans clé d'API et sans
     # nettoyer les enfants. À la création on a la clé, et on sait qu'une recherche
@@ -1062,7 +1075,8 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     UPDATE user_scenarios
                     SET name = :name, filters = CAST(:filters AS jsonb),
                         result_count = :result_count, created_at = now(),
-                        search_strategy = COALESCE(CAST(:strategy AS jsonb), search_strategy)
+                        search_strategy = COALESCE(CAST(:strategy AS jsonb), search_strategy),
+                        eligibility = COALESCE(CAST(:eligibility AS jsonb), eligibility)
                     WHERE id = :id
                 """), {
                     "id": existing,
@@ -1070,6 +1084,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     "filters": json.dumps(payload.filters),
                     "result_count": payload.result_count,
                     "strategy": json.dumps(payload.search_strategy) if payload.search_strategy else None,
+                    "eligibility": _eligibility_json,
                 })
                 row = _get_user_scenario_or_404(existing)
                 return _user_scenario_card(row)
@@ -1097,7 +1112,8 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     UPDATE user_scenarios
                     SET pinned = true, name = :name, filters = CAST(:filters AS jsonb),
                         result_count = :result_count, updated_at = now(),
-                        search_strategy = COALESCE(CAST(:strategy AS jsonb), search_strategy)
+                        search_strategy = COALESCE(CAST(:strategy AS jsonb), search_strategy),
+                        eligibility = COALESCE(CAST(:eligibility AS jsonb), eligibility)
                     WHERE id = :id
                 """), {
                     "id": existing,
@@ -1105,6 +1121,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                     "filters": json.dumps(payload.filters),
                     "result_count": payload.result_count,
                     "strategy": json.dumps(payload.search_strategy) if payload.search_strategy else None,
+                    "eligibility": _eligibility_json,
                 })
                 row = _get_user_scenario_or_404(existing)
                 # Scénario SAUVEGARDÉ (épinglé) → tout se calcule côté serveur : on
@@ -1119,10 +1136,11 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     new_id = "usr-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id, kind, extraction_profile)
-            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id, :kind, :profile)
+            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id, kind, extraction_profile, eligibility)
+            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id, :kind, :profile, CAST(:eligibility AS jsonb))
         """), {
             "id": new_id,
+            "eligibility": _eligibility_json,
             # One Health for a key that keeps the template, the common study card otherwise
             # (scenario_store, PROFILES): fixed now, by the key that creates the review.
             "profile": new_scenario_profile(caller_of(request)),
@@ -1445,6 +1463,9 @@ SCENARIO_ROW_COPY: dict[str, str] = {
     "query": "copy", "mode": "copy", "filters": "copy", "kind": "copy", "sub_queries": "copy",
     "combinator": "copy", "search_strategy": "copy", "search_mode": "copy",
     "scoring_question": "copy", "scoring_question_by": "copy",
+    # The eligibility criteria of the creation wizard (api/eligibility.py): the copy is the same
+    # review, read against the same criteria.
+    "eligibility": "copy",
     "prisma_identification": "copy", "result_count": "copy", "article_count": "copy",
     # Ready, and never running: a restart relaunches only what reads running or starting
     # (schema_boot._relaunch_orphans), so a copy is never taken for a new scenario whose search

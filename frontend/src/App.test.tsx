@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { LanguageProvider } from "./i18n/LanguageProvider";
 import { en } from "./i18n/locales/en";
+import { forgetKeyAccess, primeKeyAccess } from "./lib/access";
 import { fetchActivity } from "./lib/api";
 import { pollJob } from "./lib/poll";
 
@@ -336,5 +337,82 @@ describe("the scenario list read again (A9-20)", () => {
     release();
     await waitFor(() => expect(refreshing()).not.toBeInTheDocument());
     expect(screen.getByText(SCENARIO.name)).toBeInTheDocument();
+  });
+});
+
+// Lot B of the walk-through (9 December 2026): a user key comes for its reviews. It lands on
+// « My reviews », where « New review » opens the creation in three screens, and the review it
+// launches is created pinned, with its criteria, the question as the one the scores judge on.
+describe("a user key lands on its reviews and creates one there", () => {
+  const STRATEGY = {
+    general: '("measles vaccine" OR MMR) AND hospitali*', pubmed: '"Measles Vaccine"[Mesh] AND hospitali*[tiab]',
+    explanation: "", synonyms: [], input_kind: "natural",
+  };
+  const QUESTION = "Does measles vaccination reduce child hospitalisations?";
+
+  afterEach(() => forgetKeyAccess());
+
+  it("opens on « My reviews », and a link that names a tab keeps it", async () => {
+    primeKeyAccess("user");
+    stubApi(() => undefined, []);
+    showApp();
+    await waitFor(() => expect(tab(en.nav.myReviews)).toHaveAttribute("aria-selected", "true"));
+    expect(screen.queryByRole("tab", { name: en.nav.scenarios })).not.toBeInTheDocument();
+    expect(await screen.findByText(en.newReview.homeEmpty)).toBeInTheDocument();
+  });
+
+  it("stays on the page a link names", async () => {
+    window.history.replaceState({}, "", "/?tab=stats");
+    primeKeyAccess("user");
+    stubApi(() => undefined, []);
+    showApp();
+    await waitFor(() => expect(tab(en.nav.stats)).toHaveAttribute("aria-selected", "true"));
+  });
+
+  it("a master key keeps the search page, and no wizard of its own on an empty list", async () => {
+    primeKeyAccess("master");
+    stubApi(() => undefined, []);
+    showApp();
+    expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
+    expect(tab(en.nav.search)).toHaveAttribute("aria-selected", "true");
+    expect(tab(en.nav.scenarios)).toBeInTheDocument();
+  });
+
+  it("creates the review pinned, with its criteria and its question, and opens it", async () => {
+    primeKeyAccess("user");
+    const fetchMock = stubApi((url, init) => {
+      if (url.includes("/search-strategy")) return answer(STRATEGY);
+      if (url.includes("/search/estimate")) {
+        return answer({ pubmed: 420, pubmed_error: null, per_source: 2000, budget_s: 600, read_per_minute: 50, read_basis: "typical" });
+      }
+      if (/\/user-scenarios\?/.test(url) && init?.method === "POST") {
+        return answer({ ...SCENARIO, id: "usr-new-0001", name: QUESTION, query: QUESTION, article_count: 0 }, 201);
+      }
+      return undefined;
+    }, []);
+    showApp();
+    fireEvent.click(await screen.findByRole("button", { name: en.newReview.button }));
+    fireEvent.change(screen.getByLabelText(en.newReview.questionLabel), { target: { value: QUESTION } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: en.newReview.propose })); });
+    await screen.findByLabelText(en.newReview.strategyLabel);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: en.newReview.next })); });
+    fireEvent.change(screen.getByLabelText(en.newReview.yearFrom), { target: { value: "2010" } });
+    fireEvent.click(screen.getByLabelText(en.newReview.designs.cohort));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: en.newReview.next })); });
+    await screen.findByText(en.newReview.volumePubmed.replace("{n}", "420"));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: en.newReview.launch })); });
+
+    const posts = calls(fetchMock, "POST", "/user-scenarios?");
+    expect(posts).toHaveLength(1);
+    const body = JSON.parse(String((posts[0][1] as RequestInit).body));
+    expect(body).toMatchObject({
+      query: QUESTION, mode: "boolean", pinned: true, kind: "review",
+      search_strategy: STRATEGY, scoring_question: QUESTION, scoring_question_by: "reviewer",
+      filters: { year_min: 2010 },
+      eligibility: { year_min: 2010, year_max: null, languages: [], study_designs: ["cohort"] },
+    });
+    // The server starts the pipeline of a pinned review: the page follows it, starts none.
+    expect(calls(fetchMock, "POST", "/pipeline")).toHaveLength(0);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 });

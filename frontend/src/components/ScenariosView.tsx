@@ -7,7 +7,7 @@ import { ActionError } from "./ActionError";
 import { useAction } from "../lib/useAction";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  Activity, Copy, FolderOpen, RotateCcw, Search, ChevronDown, ChevronUp, Zap,
+  Activity, Copy, FolderOpen, Plus, RotateCcw, Search, ChevronDown, ChevronUp, Zap,
 } from "lucide-react";
 import {
   isCopyRelated, isKeptApart, errorText, type UserScenario, type ScenarioFolder,
@@ -70,6 +70,7 @@ export function ScenariosView({
   onAssignFolder: onAssignFolderProp,
   onRenameScenario,
   onDuplicateScenario,
+  onNewReview,
 }: {
   /** The first read of the list: nothing to show yet. */
   loading?: boolean;
@@ -98,6 +99,8 @@ export function ScenariosView({
   onRenameScenario?: (scenarioId: string, name: string) => Promise<UserScenario>;
   /** Makes a copy of a user scenario for another reviewer; resolves with the copy. */
   onDuplicateScenario?: (scenarioId: string, choice: DuplicateChoice) => Promise<UserScenario>;
+  /** Opens the creation of a review (components/NewReviewWizard.tsx); absent, no button. */
+  onNewReview?: () => void;
 }) {
   const { t, lang } = useI18n();
   // A read-only key (the demo tour's) is not shown a write it would be refused: the rename,
@@ -106,6 +109,7 @@ export function ScenariosView({
   const mayWrite = useCanWrite();
   const renameScenario = mayWrite ? onRenameScenario : undefined;
   const duplicateScenario = mayWrite ? onDuplicateScenario : undefined;
+  const newReview = mayWrite ? onNewReview : undefined;
   const onDeleteSearch = mayWrite ? onDeleteSearchProp : undefined;
   const onTogglePin = mayWrite ? onTogglePinProp : undefined;
   const onPopulateUserScenario = mayWrite ? onPopulateUserScenarioProp : undefined;
@@ -232,6 +236,20 @@ export function ScenariosView({
   // Une liste vide n'est PAS un chargement : l'état vide s'affiche quand rien n'existe (ni
   // scénario, ni recherche) ; sinon on rend la vue normale.
   if ((userScenarios?.length ?? 0) === 0 && (savedSearches?.length ?? 0) === 0) {
+    // A key that may create a review is invited to: the first thing it sees is the button.
+    if (newReview) {
+      return (
+        <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+          <FolderOpen size={22} className="text-forest-400 opacity-50" />
+          <p className="text-sm text-white">{t("newReview.homeEmpty")}</p>
+          <p className="max-w-md text-xs text-white/60">{t("newReview.homeEmptyHint")}</p>
+          <button type="button" onClick={newReview}
+            className="mt-2 inline-flex items-center gap-2 rounded-xl bg-brand-500 px-5 py-2.5 text-sm font-semibold text-onsolid shadow-lg hover:brightness-90">
+            <Plus size={16} /> {t("newReview.button")}
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="flex flex-col items-center justify-center py-16 text-forest-400 gap-3">
         <FolderOpen size={22} className="opacity-50" />
@@ -622,6 +640,7 @@ export function ScenariosView({
             </p>
           </div>
         </div>
+        <div className="flex shrink-0 items-center gap-2">
         {onCreateFolder && (
           <button
             type="button"
@@ -632,6 +651,13 @@ export function ScenariosView({
             {t("scenarios.newFolder")}
           </button>
         )}
+        {newReview && (
+          <button type="button" onClick={newReview}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-4 py-2 text-sm font-semibold text-onsolid shadow hover:brightness-90">
+            <Plus size={15} /> {t("newReview.button")}
+          </button>
+        )}
+        </div>
       </div>
 
       {/* Chercher parmi les scénarios */}
