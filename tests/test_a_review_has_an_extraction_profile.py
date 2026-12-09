@@ -72,7 +72,8 @@ def test_the_pipeline_brief_and_assistant_ask_the_profile_first():
     i = step.index("_one_health = is_one_health(scenario_id)")
     assert i < step.index("_ex_out = start_extraction(scenario_id"), "the pipeline asks the profile before it starts"
     assert "if is_one_health(scenario_id) else \"\"" in inspect.getsource(evidence)
-    assert "if is_one_health(scenario_id) else \"\"" in inspect.getsource(assistant._scenario_digest_blocks)
+    assert ("if state_profile(scenario_id, state) == PROFILE_ONE_HEALTH else \"\""
+            in inspect.getsource(assistant._scenario_digest_blocks))
 
 
 # ── With a database ──────────────────────────────────────────────────────────
@@ -251,6 +252,29 @@ def test_a_generic_register_leaves_the_template_out(gate, db_conn):
     k = variables_of_interest(kept)
     assert k["extraction_profile"] == "one_health" and k["n_extracted"] == 1
     assert template_keys <= {v["key"] for v in k["variables"]}
+
+
+def test_the_assistant_of_a_generic_review_reads_no_one_health_digest(gate, db_conn, monkeypatch):
+    """The profile comes with the state of the corpus, in the same statement: no extra read,
+    and switching it is another key of the digest cache."""
+    from api import assistant, extraction
+    from api.digest import _DIGEST_CACHE, corpus_state
+    generic = _create(gate, U_KEY, "Gil's questions")
+    kept = _create(gate, MASTER, "Master's questions")
+    for sid in (generic, kept):
+        _with_a_paper_read_by_another_review(db_conn, sid)
+    assert corpus_state(generic)[-1] == "generic" and corpus_state(kept)[-1] == "one_health"
+    _DIGEST_CACHE.clear()
+    read: list[str] = []
+    real = extraction.extraction_digest
+
+    def _spy(sid, *a, **k):
+        read.append(sid)
+        return real(sid, *a, **k)
+    monkeypatch.setattr(extraction, "extraction_digest", _spy)
+    assistant._scenario_digest_blocks(generic, 0.45)
+    assistant._scenario_digest_blocks(kept, 0.45)
+    assert read == [kept]
 
 
 def test_a_generic_review_is_never_told_its_template_extraction_is_missing(gate, db_conn):

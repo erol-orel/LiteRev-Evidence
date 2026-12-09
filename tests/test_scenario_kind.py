@@ -26,6 +26,7 @@ import main
 from conftest import patch_app
 from api.scenario_store import (
     CAP_MODEL,
+    CAP_ONE_HEALTH,
     CAPABILITIES,
     DEFAULT_KIND,
     KIND_PREDICTIVE,
@@ -183,12 +184,14 @@ def test_an_unknown_nature_is_refused_rather_than_stored(scenario):
 
 
 def test_the_detail_payload_carries_the_nature_and_its_capabilities(scenario):
+    # A scenario made before the extraction profiles reads as One Health (scenario_store,
+    # PROFILES): that capability comes with its nature's, and stays when the nature changes.
     d = main.get_user_scenario_detail(SID)
     assert d["kind"] == KIND_PREDICTIVE
-    assert sorted(d["capabilities"]) == sorted(CAPABILITIES)
+    assert sorted(d["capabilities"]) == sorted([*CAPABILITIES, CAP_ONE_HEALTH])
     main.patch_user_scenario(SID, main.UserScenarioPatch(kind=KIND_REVIEW))
     d = main.get_user_scenario_detail(SID)
-    assert d["kind"] == KIND_REVIEW and d["capabilities"] == []
+    assert d["kind"] == KIND_REVIEW and d["capabilities"] == [CAP_ONE_HEALTH]
 
 
 def test_generating_variables_on_a_review_answers_not_applicable(scenario):
