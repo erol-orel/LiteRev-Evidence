@@ -6193,6 +6193,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 except Exception as _fe:
                     logger.warning(f"Pipeline résultats principaux {scenario_id}: {_fe}")
                     _findings = {"status": "error", "error": str(_fe)[:300]}
+                # La fiche d'étude (pays, région, période, effectif) des PICO écrits avant
+                # qu'on la demande : une passe courte de même, une fois par article et mise
+                # en cache (api/study_card.py). Le brief la compte sur tout le corpus.
+                _cards: dict[str, Any] = {}
+                try:
+                    from .study_card import run_card_pass
+                    _cards = run_card_pass(scenario_id)
+                except Exception as _ce:
+                    logger.warning(f"Pipeline fiches d'étude {scenario_id}: {_ce}")
+                    _cards = {"status": "error", "error": str(_ce)[:300]}
                 # La couverture sur le périmètre que l'étape couvre (A1-21), PICO de faible
                 # confiance compris comme « à reprendre » : la règle du lot.
                 from .enrichment import pico_done_sql
@@ -6208,7 +6218,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                             paused=_pico_watch.reason,
                             findings_status=_findings.get("status"),
                             findings_filled=_findings.get("done", 0),
-                            findings_failed=_findings.get("failed", 0))
+                            findings_failed=_findings.get("failed", 0),
+                            cards_status=_cards.get("status"),
+                            cards_filled=_cards.get("done", 0),
+                            cards_failed=_cards.get("failed", 0))
             else:
                 update_step("pico", "skipped",
                             reason=_WAIT_REASON if _enrich_waits else "Clé OpenAI non configurée")

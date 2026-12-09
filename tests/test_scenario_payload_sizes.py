@@ -82,7 +82,9 @@ def test_settings_default_when_no_row(engine):
         # status, never served here.
         "extraction_request": False,
         # Likewise for a concept annotation someone asked for.
-        "concept_request": False}
+        "concept_request": False,
+        # Likewise for a study card pass someone asked for.
+        "study_card_request": False}
 
 
 def test_every_json_column_of_the_settings_table_is_declared_a_blob(engine):

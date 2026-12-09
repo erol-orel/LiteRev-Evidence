@@ -2781,3 +2781,38 @@ still. The settings applied on 3 December after it: the extraction at high on Fl
 none costs at the standard tier), every other pass at none on Flex, the writing at high.
 
 `tests/test_the_passes_over_the_articles_pay_half.py` pins all of this.
+
+## 35. Every review has a study card (9 December 2026)
+
+**What it is.** The facts every review wants of a paper, whatever its question: where its data
+were collected (the countries, as ISO codes, and the region it names), when (the years of data
+collection, never the year of publication), and on how many units (the sample size and what it
+counts: participants, patients, animals, samples, households, facilities, studies, other). Its
+design and its main finding were already in its PICO. A review that is not One Health (section
+22, "How a review extracts") extracts the card, then its own grid; a One Health review shows the
+card above its template.
+
+**How it is read (the house rule).** The map: the card is asked with the PICO of every new
+article (`api/pico_map.py`, `study_card` in `pico_json`), for about a hundred more answer
+tokens. An article whose PICO was written before has none, and is read for its card alone by a
+short pass (`api/study_card.py`): the PICO's text (the abstract, and the methods and results of
+the full text when there is one), one call per article on the bulk model at Flex, once, cached
+in `pico_json` and shared by every review the article is in; three unusable answers give an
+article up (`card_attempts`), an outage charges nothing. The reduce: `api/digest.py`
+(`study_card_digest` for the page, `corpus_digest` for the brief and the assistant) counts the
+cards over the whole relevant subset in SQL: countries, regions, years by decade, sizes per unit
+(median and quartiles, never across units).
+
+**When it runs.** In the pipeline, after the PICO step (its result in the step's
+`cards_filled`), and on request: the button of the study card in the extraction step, priced
+first ("Read the card of N papers", `POST /user-scenarios/{id}/study-card/run`). A request is
+kept on the scenario (`scenario_settings.study_card_request`) and resumes by itself after a
+restart, the daily ceiling or a provider outage, as the extraction does. Nothing reads the cards
+of the whole library in the background: on 9 December 2026 the library held 81,108 relevant
+articles with a PICO and no card, about $25 at Flex to read them all (about 2,600 tokens read
+and 90 written per article, $0.0003), paid only for the reviews
+that ask. `STUDY_CARD_MAX_ARTICLES` (0, no cap) is an operational fallback, as the other caps
+are.
+
+`tests/test_a_review_has_a_study_card.py` pins all of this.
+

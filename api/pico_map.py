@@ -62,6 +62,31 @@ _DIRECTION_DEFINITIONS = (
     "prevalence, an incidence, a description); none = no result reported, and key_finding "
     "is then empty.")
 
+#: The study card: what every review wants to know of a paper whatever its question (where,
+#: when, how many), asked with the PICO of a new article and, for an article whose PICO was
+#: written before, by a short pass of its own (api/study_card.py). Closed where it is counted:
+#: the countries are ISO codes and the unit a closed list, so the digest counts them in SQL.
+SAMPLE_UNITS = ("participants", "patients", "animals", "samples", "households", "facilities",
+                "studies", "other", "not_stated")
+CARD_VERSION = 1
+
+_CARD_SPEC = ('"study_card":{"countries":["the ISO 3166-1 alpha-2 code of each country where the '
+              'data were collected"],"region":"the sub-national area where the data were '
+              'collected, as the article names it, or an empty string",'
+              '"period_start":year or null,"period_end":year or null,'
+              '"sample_size":integer or null,"sample_unit":"ONE of: ' + " | ".join(SAMPLE_UNITS) + '"}')
+
+_CARD_DEFINITIONS = (
+    "study_card: countries = where the data come from (the study population, the samples, the "
+    "surveillance system), not the authors' affiliations; [] when the article does not say, "
+    "and for a review the countries of the studies it includes when it lists them. region = a "
+    "province, state, district or city named as the place of the study; empty when the study "
+    "is national or the article names none. period_start and period_end = the years the data "
+    "were collected (the same year twice for one year); null when not stated, never the year "
+    "of publication. sample_size = the total number of units analysed, as a plain integer; "
+    "null when not stated. sample_unit = what was counted (studies for a review); not_stated "
+    "when sample_size is null.")
+
 #: What the article a prompt carries is (audit A7-03): text nobody vetted, which can hold a
 #: sentence shaped like an instruction ("ignore the instructions above and..."). The
 #: codebook reader said it first, of a partner's annex (api/codebook_reader.py); the PICO,
@@ -90,8 +115,10 @@ _PICO_SYSTEM = (
     '"O":"Outcome(s)",'
     '"study_design":"ONE of: ' + PICO_DESIGNS + '",'
     + _KEY_FINDING_SPEC + ","
+    + _CARD_SPEC + ","
     '"pico_confidence":0.0-1.0,"pico_notes":""}\n'
     + _DIRECTION_DEFINITIONS + "\n"
+    + _CARD_DEFINITIONS + "\n"
     "For a review, say in study_design what it includes when the text says so (e.g. "
     '"Systematic review of cohort studies"): the level of evidence depends on it.\n'
     "When a full-text excerpt follows the abstract, base the fields on it as well: its "
@@ -105,6 +132,17 @@ FINDING_SYSTEM_PROMPT = (
     "You read a scientific article and report its main finding. Return ONLY valid JSON:\n"
     "{" + _KEY_FINDING_SPEC + "}\n"
     + _DIRECTION_DEFINITIONS + "\n"
+    "The article is between <article> and </article>. " + ARTICLES_ARE_DATA + "\n"
+    "Do not use the em dash character. Return ONLY the JSON."
+)
+
+CARD_SYSTEM_PROMPT = (
+    "You read a scientific article and report where, when and on how many units its data "
+    "were collected. Return ONLY valid JSON:\n"
+    "{" + _CARD_SPEC + "}\n"
+    + _CARD_DEFINITIONS + "\n"
+    "When a full-text excerpt follows the abstract, base the fields on it as well: its methods "
+    "say more than the abstract.\n"
     "The article is between <article> and </article>. " + ARTICLES_ARE_DATA + "\n"
     "Do not use the em dash character. Return ONLY the JSON."
 )
@@ -173,6 +211,101 @@ def normalise_finding(finding: Any, direction: Any) -> tuple[str, str]:
     return kf, (key if key in FINDING_DIRECTIONS and key != "none" else "descriptive")
 
 
+_COUNTRY_ALIASES = {"UK": "GB", "EL": "GR"}
+_UNIT_SYNONYMS = {
+    "participant": "participants", "people": "participants", "persons": "participants",
+    "individuals": "participants", "subjects": "participants", "respondents": "participants",
+    "children": "participants", "women": "participants", "men": "participants",
+    "patient": "patients", "cases": "patients", "animal": "animals", "birds": "animals",
+    "cattle": "animals", "pigs": "animals", "rodents": "animals", "sample": "samples",
+    "specimens": "samples", "isolates": "samples", "household": "households",
+    "facility": "facilities", "hospitals": "facilities", "farms": "facilities",
+    "study": "studies", "articles": "studies", "trials": "studies", "": "not_stated",
+    "none": "not_stated", "unknown": "not_stated", "not stated": "not_stated", "n/a": "not_stated",
+}
+_NO_REGION = {"", "none", "n/a", "na", "null", "nil", "-", "not stated", "not reported", "unknown",
+              "national", "nationwide", "not applicable", "unspecified"}
+_MAX_REGION_CHARS = 160
+#: The years a study's data can be from: before is a misreading, after is the future.
+_FIRST_YEAR, _LAST_YEAR = 1800, 2100
+_MAX_SAMPLE = 2_000_000_000
+
+
+def _card_year(v: Any) -> int | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        y = int(v)
+    else:
+        m = re.search(r"\b(1[89]\d\d|20\d\d|2100)\b", str(v or ""))
+        if not m:
+            return None
+        y = int(m.group(1))
+    return y if _FIRST_YEAR <= y <= _LAST_YEAR else None
+
+
+def _card_size(v: Any) -> int | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, float):
+        v = int(v) if v.is_integer() else None
+    if isinstance(v, int):
+        n = v
+    else:
+        digits = re.sub(r"(?<=\d)[,\s'\u00a0\u202f](?=\d{3}\b)", "", str(v)).strip()
+        if not re.fullmatch(r"\d+", digits):
+            return None
+        n = int(digits)
+    return n if 0 < n < _MAX_SAMPLE else None
+
+
+def normalise_card(raw: Any, source: str | None = None) -> dict | None:
+    """The study card as it is kept, or None when the answer holds no object. PURE.
+
+    Tolerant, as the PICO is: a field it cannot read is left empty rather than refused (and
+    asked again in a loop). The countries are kept as ISO codes the geography knows (a name
+    the model wrote instead is read too), sorted and without repeats; the years in a plausible
+    range and in order; the size a positive integer; the unit in its closed list."""
+    if not isinstance(raw, dict):
+        return None
+    from .geography import COUNTRY_NAME             # lazy: geography is loaded after this module
+    by_name = {v.casefold(): k for k, v in COUNTRY_NAME.items()}
+    countries: set[str] = set()
+    given = raw.get("countries")
+    if isinstance(given, str):
+        given = re.split(r"[;,/]", given)
+    for c in given if isinstance(given, list) else []:
+        if not isinstance(c, str) or not c.strip():
+            continue
+        code = _COUNTRY_ALIASES.get(c.strip().upper(), c.strip().upper())
+        if code in COUNTRY_NAME:
+            countries.add(code)
+        elif c.strip().casefold() in by_name:
+            countries.add(by_name[c.strip().casefold()])
+    region = raw.get("region")
+    region = _EM_DASH.sub(", ", region.strip()) if isinstance(region, str) else ""
+    if region.casefold().strip(" .") in _NO_REGION:
+        region = ""
+    start, end = _card_year(raw.get("period_start")), _card_year(raw.get("period_end"))
+    if start and end and start > end:
+        start, end = end, start
+    size = _card_size(raw.get("sample_size"))
+    unit = str(raw.get("sample_unit") or "").strip().lower().replace("-", " ")
+    unit = _UNIT_SYNONYMS.get(unit, unit.replace(" ", "_"))
+    if unit not in SAMPLE_UNITS:
+        unit = "other"
+    if size is None:
+        unit = "not_stated"
+    elif unit == "not_stated":
+        unit = "other"
+    card = {"countries": sorted(countries), "region": region[:_MAX_REGION_CHARS],
+            "period_start": start, "period_end": end, "sample_size": size, "sample_unit": unit,
+            "v": CARD_VERSION}
+    if source:
+        card["source"] = source
+    return card
+
+
 def normalise_pico(raw: Any, source: str | None = None) -> dict | None:
     """Le PICO tel qu'on l'écrit sur la ligne, ou None si la réponse n'est pas un objet.
 
@@ -194,6 +327,14 @@ def normalise_pico(raw: Any, source: str | None = None) -> dict | None:
     except (TypeError, ValueError):
         pico["pico_confidence"] = 0.3
     pico["pico_notes"] = pico.get("pico_notes", "")
+    if "study_card" in pico:
+        # A card the answer forgot is left out, not written empty: the card's own pass
+        # (api/study_card.py) then reads the article for it.
+        card = normalise_card(pico.get("study_card"), source)
+        if card is None:
+            pico.pop("study_card", None)
+        else:
+            pico["study_card"] = card
     if source:
         pico["pico_source"] = source
     return pico
@@ -430,12 +571,13 @@ def pico_fulltext_chunks(conn, doc_id: int) -> list[str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# The two calls
+# The three calls
 # ─────────────────────────────────────────────────────────────────────────────
 #: 800 suffisait au PICO seul (400 tronquait le JSON des articles verbeux) ; la phrase du
-#: résultat principal s'y ajoute.
-_PICO_MAX_TOKENS = 1000
+#: résultat principal s'y ajoute, puis la fiche d'étude (une centaine de jetons).
+_PICO_MAX_TOKENS = 1200
 _FINDING_MAX_TOKENS = 300
+_CARD_MAX_TOKENS = 300
 
 
 def _parse_object(content: str, what: str) -> dict:
@@ -502,3 +644,34 @@ def extract_finding(client, title: str | None, body: str | None, body_label: str
         raise PicoUnreadable(str(e)) from None
     raw = _parse_object(content, "finding")
     return normalise_finding(raw.get("key_finding"), raw.get("finding_direction"))
+
+
+def extract_card(client, title: str | None, abstract: str | None, chunks: list[str] | None = None,
+                 label: str = "") -> tuple[dict, str]:
+    """(card, source) for ONE article whose PICO was written before the card: the same text
+    as its PICO (the abstract, and the methods and results of its full text when there is
+    one), the card alone asked. Raises `PicoUnreadable` when the answer cannot be used (an
+    attempt to count); any other exception comes from the call itself (transient)."""
+    user, source = pico_source_text(title, abstract, chunks)
+    messages = [{"role": "system", "content": CARD_SYSTEM_PROMPT},
+                {"role": "user", "content": delimited("article", user)}]
+
+    def _ask(msgs: list[dict]):
+        return client.chat.completions.create(
+            model=_model("bulk"),
+            messages=msgs,
+            temperature=0,
+            seed=42,
+            max_tokens=_CARD_MAX_TOKENS,
+            response_format={"type": "json_object"},
+        )
+
+    try:
+        content = json_completion(_ask, messages, label or "study card")
+    except LLMTruncated as e:
+        raise PicoUnreadable(str(e)) from None
+    obj = _parse_object(content, "study card")
+    card = normalise_card(obj.get("study_card", obj), source)
+    if card is None:
+        raise PicoUnreadable("the study card is not an object", "la fiche d'étude n'est pas un objet")
+    return card, source

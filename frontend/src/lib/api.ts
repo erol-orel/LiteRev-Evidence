@@ -3163,6 +3163,60 @@ export interface ConceptRequest {
   gave_up: boolean;
 }
 
+/** What a study card counts: the closed list of api/pico_map.py `SAMPLE_UNITS`. */
+export type SampleUnit =
+  | "participants" | "patients" | "animals" | "samples" | "households" | "facilities" | "studies"
+  | "other" | "not_stated";
+
+/** The study card of a review (api/study_card.py, api/digest.py `study_card_digest`): where, when
+ *  and on how many units the data of its relevant papers were collected, counted in SQL over
+ *  ALL of them, and how many carry their card. */
+export interface StudyCardData {
+  scenario_id: string;
+  complete: boolean;
+  error?: string | null;
+  n_relevant: number;
+  n_with_pico: number;
+  n_with_card: number;
+  n_pending: number;
+  n_given_up: number;
+  n_without_pico: number;
+  n_no_country?: number;
+  n_multi_country?: number;
+  n_with_region?: number;
+  n_with_period?: number;
+  period_min?: number | null;
+  period_max?: number | null;
+  n_with_size?: number;
+  countries_total?: number;
+  by_country?: { value: string; n: number }[];
+  regions_total?: number;
+  by_region?: { value: string; country: string | null; n: number }[];
+  by_decade?: { value: number; n: number }[];
+  by_unit?: { value: SampleUnit; n: number; p25: number | null; median: number | null; p75: number | null;
+              min: number | null; max: number | null }[];
+  running: boolean;
+  job: { total: number; done: number; failed: number; transient: number; skipped: number; paused: string | null } | null;
+  request: ConceptRequest | null;
+  max_articles: number;
+}
+
+export async function fetchStudyCard(scenarioId: string): Promise<StudyCardData> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/study-card`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Read the card of every relevant paper whose PICO has none: in the background, the request
+ *  kept and carried to its end. */
+export async function startStudyCard(scenarioId: string): Promise<{ status: string; n_relevant?: number; n_pending?: number }> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/study-card/run`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export async function fetchConceptGraph(scenarioId: string, refresh = false): Promise<ConceptGraphData> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/concept-graph${refresh ? "?refresh=true" : ""}`);
@@ -7182,7 +7236,7 @@ export async function acceptInvitation(token: string, opts: { name?: string; wit
 export type CallKind =
   | "extraction" | "epi_parameters" | "concepts" | "cluster_summary" | "brief" | "actions"
   | "variables" | "assistant" | "search_strategy" | "scoring_question" | "codebook_read" | "pico"
-  | "template_extraction";
+  | "template_extraction" | "study_card";
 
 export interface CallPrice {
   /** One call, in dollars; null when the model's price is unknown. */

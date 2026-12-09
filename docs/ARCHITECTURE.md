@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  73,000 lines of Python in the `api` package, 65 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 316 routes (one per method and path of `main.app.routes`),
+  73,000 lines of Python in the `api` package, 66 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 318 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -606,7 +606,7 @@ for the scripts, tools and tests.
 | `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, the request's language (`say`, from `api/messages.py`), `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
 | `languages` | a record's language as ISO 639-1: the source's own word (`eng`, `fr`, `English`) normalised, else a deterministic stop-word detector on its title and abstract (seven languages, no model, no dependency), else unknown; pure, read by the ingestion and the corpus filters |
 | `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
-| `pico_map` | the per-article map of the house rule: what each article is asked for its PICO and main finding, what is kept, which text the model reads |
+| `pico_map` | the per-article map of the house rule: what each article is asked for its PICO, main finding and study card, what is kept, which text the model reads |
 | `param_terms` | the terms that measure an epidemiological parameter, and the per-article flag (`document_param_terms`) the threshold curve and the candidate scan join |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
 | `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_name`, `_get_scenario_threshold`, and the predicates written once that every domain reads (below, "Written once") |
@@ -617,6 +617,7 @@ for the scripts, tools and tests.
 | `corpus` | corpus and full-text statistics, the year bounds of the library (`/corpus/year-bounds`), maintenance, embed-pending, deduplication status |
 | `fulltext_check` | is a downloaded text the paper: the checks run before any text is stored, and the relabelling of the landing pages stored before (`/admin/fulltext/flag-refused`) |
 | `enrichment` | batch PICO / metadata / full-text enrichment, the main-finding pass, and their status |
+| `study_card` | the study card of every relevant article (countries, region, years of data collection, sample size and what it counts): the catch-up pass for a PICO written before the card, its request carried to its end (`scenario_settings.study_card_request`), `/user-scenarios/{id}/study-card`; the card itself is asked with the PICO (`pico_map`) and counted by `digest` |
 | `terrain` | `/terrain/*` field data |
 | `living_review` | living review status, run and trigger (`POST /living-review/trigger`), over the scenarios the watch reads |
 | `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
@@ -630,7 +631,7 @@ for the scripts, tools and tests.
 | `members` | a review's members and its invitations: the owner invites for a role (reviewer, viewer) by a link whose token is shown once and kept as its hash, the person accepts it with their key or, without one, receives a key of their own that works only in the reviews it was invited to (`api_users.guest`); the owner changes a role or removes a member, a member leaves (`/user-scenarios/{id}/members`, `/user-scenarios/{id}/invitations`, the open `/invitations/preview` and `/invitations/accept`); what each role may do is `scenario_role` and `scenario_refusal` in `core` |
 | `pipeline` | `_run_user_scenario_populate` and its federation (`FederationRun`, the state the fetchers share, and one module-level fetcher per source, `FETCHERS`, each runnable alone with a run built by hand), `_run_user_scenario_full_pipeline` (launched by `POST /user-scenarios/{id}/pipeline`), the full-text download |
 | `relevance` | semantic scoring, the Cohere cross-encoder rerank (off by default), `scenario_settings`, `_get_above_threshold_articles`, the threshold curve, rerank and settings endpoints, corpus rebuild, chunk backfill |
-| `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note` |
+| `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note`; `study_card_digest`, the study cards counted the same way |
 | `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
 | `screening_export` | each reviewer's screening decisions for one scenario, side by side, for a public deposit (`/screening-decisions/export`, csv or xlsx: every double-blind vote, the final decision and who made it, the kappa of `double_blind`), reviewers coded `Reviewer 1, 2...` unless the owner asks for names, never an abstract |
 | `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |

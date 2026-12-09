@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-316 routes (one per method and path), in the modules of the `api` package
+318 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -149,7 +149,9 @@ Each accepts `?scenario_id=<id>` (omit = whole library) and `?limit=<n>`.
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | POST | `/fulltext/fetch?scenario_id=…&scope=…&limit=…&retry_recent=…` (scope `relevant` or `all`) | ✅ | download the open-access full text (PMC, Europe PMC, Unpaywall, bioRxiv/medRxiv, Semantic Scholar, OpenAlex, CORE) of the articles that have none, with the pipeline's own code; an article that gains a text is read again by the next extraction. Every attempt is dated (`fulltext_checked_at`), text found or not, errors included, and an article checked within `FULLTEXT_RECHECK_AFTER_S` (7 days) is left out of the batch's selection, before its limit, and out of the panel's `todo` (`retry_recent=true` asks it again); `errors` counts the downloads a service, or the host of a known open-access copy, did not answer (no answer, 429, 5xx) or the server failed, as opposed to `not_available`, and an error comes back sooner, after `FULLTEXT_ERROR_RETRY_S` (6 hours) |
-| POST | `/pico/extract?scenario_id=…&limit=…` | ✅ | LLM PICO extraction |
+| POST | `/pico/extract?scenario_id=…&limit=…` | ✅ | LLM PICO extraction; a new PICO carries its study card |
+| GET | `/user-scenarios/{id}/study-card` | open | the review's study card (countries, regions, years of data collection, sample sizes per unit) counted over ALL its relevant articles, how many carry theirs, and the request it keeps; never starts the pass (runbook section 35) |
+| POST | `/user-scenarios/{id}/study-card/run?max_articles=…` | ✅ owner | reads, in the background, the card of every relevant article whose PICO came before the card (one call each, at Flex); without a cap the request is kept and resumes by itself after a restart, the ceiling or an outage |
 | POST | `/metadata/extract?scenario_id=…&limit=…` | ✅ | LLM metadata extraction; fills the design, sample size and quality score columns, as the pipeline step does |
 
 ```bash

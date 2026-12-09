@@ -7,6 +7,7 @@ import { currentLang, useI18n } from "../i18n/LanguageProvider";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { CodebookPanel } from "./CodebookPanel";
 import { ExtractionTemplatePanel } from "./ExtractionTemplatePanel";
+import { StudyCardPanel } from "./StudyCardPanel";
 import { GeographyPanel } from "./GeographyPanel";
 import { ObservationPanel } from "./ObservationPanel";
 import { PooledPanel } from "./PooledPanel";
@@ -62,6 +63,7 @@ function GenericExtraction({ scenarioId }: { scenarioId: string }) {
           <p className="text-xs text-white/50 mt-0.5">{T("genericSubtitle")}</p>
         </div>
       </div>
+      <StudyCardPanel scenarioId={scenarioId} />
       <ExtractionTemplatePanel scenarioId={scenarioId} />
     </div>
   );
@@ -300,7 +302,9 @@ function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
           <p className="text-xs text-white/50 mt-0.5">{T("subtitle")}</p>
         </div>
       </div>
-      {/* The review's own Excel template, filled beside the standard extraction. */}
+      {/* The study card every review has (where, when, how many), then the review's own Excel
+          template, filled beside the standard extraction. */}
+      <StudyCardPanel scenarioId={scenarioId} />
       <ExtractionTemplatePanel scenarioId={scenarioId} />
 
       {/* Stats */}

@@ -313,6 +313,8 @@ NOT_AN_OUTPUT = {
                           "its result is the extraction declared above",
     "concept_request": "the state of a concept annotation someone asked for, carried to its end; "
                        "its result is the concepts declared above",
+    "study_card_request": "the state of a study card pass someone asked for, carried to its end; "
+                          "its result is each article's card, in its PICO",
 }
 
 
