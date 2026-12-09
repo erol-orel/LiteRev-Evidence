@@ -218,3 +218,21 @@ def test_the_digest_counts_the_appraisal_over_every_card(seeded):
     text = D.study_card_prompt(out, 4)
     assert "Contexte de l'etude, sur 1 fiches qui le disent: hospital (1)" in text
     assert "Risque de biais" in text and chr(0x2014) not in text
+
+
+def test_the_article_card_says_its_design_and_where_it_comes_from(seeded, client, write_headers):
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET publication_type = 'Journal Article; Observational Study' "
+                    "WHERE id = 8601")
+        cur.execute("UPDATE literature_document SET publication_type = 'Journal Article' WHERE id = 8602")
+    refined = client.get(f"/user-scenarios/{SID}/articles/8601/pico", headers=write_headers).json()
+    assert refined["design"] == "Cohort study" and refined["design_source"] == "refined"
+    assert refined["pico"]["study_card"]["bias_risk"] == "low"
+    read = client.get(f"/user-scenarios/{SID}/articles/8602/pico", headers=write_headers).json()
+    assert read["design"] == "Cohort study" and read["design_source"] == "read"
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET publication_type = 'Randomized Controlled Trial' WHERE id = 8602")
+    curated = client.get(f"/user-scenarios/{SID}/articles/8602/pico", headers=write_headers).json()
+    assert curated["design"] == "Randomized Controlled Trial" and curated["design_source"] == "curated"
+    none = client.get(f"/user-scenarios/{SID}/articles/8604/pico", headers=write_headers).json()
+    assert none["pico"] is None and none["design"] is None and none["design_source"] is None

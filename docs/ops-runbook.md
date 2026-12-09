@@ -2874,6 +2874,14 @@ P/I/C/O keys stay the same, the framing says how to label them).
   The articles that held a card before are marked stale ONCE at startup, behind it
   (`schema_migration`: `document_concepts_read_the_study_card`), not the whole library.
 
+- **The interface** calls it a reading card ("Fiche de lecture") wherever a reviewer reads it. The
+  article row (`ReadingCard.tsx`) labels the question in its framing (PECO says Exposure, SPIDER
+  has no comparator), says where the design comes from (`design_source` of
+  `GET /user-scenarios/{id}/articles/{article_id}/pico`: indexed by PubMed, refined on reading,
+  or read by the AI), and shows the study countries apart from the record's country (the
+  `country` column, often the authors' or the journal's). The study card panel draws the
+  setting, the funding and the risk of bias, each from its own field.
+
 **After the deploy, once, when idle** (free, no LLM): recompute the scores with the curated design
 first, after the publication types are caught up (section 36), by pages of 5,000 with
 `only_missing=false` and `after_id=next_after_id` until `scanned` is under `limit`.
