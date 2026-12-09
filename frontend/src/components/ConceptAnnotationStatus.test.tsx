@@ -75,18 +75,21 @@ describe("ConceptAnnotationStatus", () => {
     expect(screen.getByText(A.missing.replace("{n}", "7"))).toBeInTheDocument();
     expect(screen.getByText(A.unannotatable.replace("{n}", "3").replace("{given_up}", "2").replace("{no_text}", "1")))
       .toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();                     // showing the counts costs nothing
+    // The price beside the button is read from the server (a user key has the seven steps,
+    // hence the price hint); only the annotate calls cost anything.
+    const annotate = () => fetchMock.mock.calls.filter(([u]) => String(u).includes("/concept-graph/annotate"));
+    expect(annotate()).toHaveLength(0);                           // showing the counts costs nothing
 
     fireEvent.click(screen.getByRole("button", { name: A.run.replace("{n}", "7") }));
     await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1));
-    const [url, init] = fetchMock.mock.calls[0];
+    const [url, init] = annotate()[0];
     expect(url).toBe("/api/user-scenarios/usr-abc/concept-graph/annotate");
     expect((init as RequestInit).method).toBe("POST");
     expect((init as RequestInit).headers).toEqual({ "X-API-Key": "secret", "X-LiteRev-Lang": "en" });
 
     fireEvent.click(screen.getByRole("button", { name: A.retry }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/usr-abc/concept-graph/annotate?retry_given_up=true");
+    await waitFor(() => expect(annotate()).toHaveLength(2));
+    expect(annotate()[1][0]).toBe("/api/user-scenarios/usr-abc/concept-graph/annotate?retry_given_up=true");
   });
 
   it("says why nothing started when no call can be made", async () => {

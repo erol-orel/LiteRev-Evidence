@@ -28,13 +28,14 @@ function answer(body: unknown, status = 200) {
 }
 
 function stubServer(previews: string[] | undefined, capabilities: string[] = [],
-                    more: (url: string) => Response | null = () => null) {
+                    more: (url: string) => Response | null = () => null,
+                    role: "master" | "user" | "read_only" = "user") {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     const extra = more(url);
     if (extra) return extra;
     if (url.includes("/access/me")) {
-      return answer({ role: "user", kind: "user", read_only: false, name: "Uma",
+      return answer({ role, kind: role === "master" ? "master" : "user", read_only: role === "read_only", name: "Uma",
         ...(previews === undefined ? {} : { previews }) });
     }
     if (url.includes("/detail")) {
@@ -87,11 +88,31 @@ describe("the previews a key has", () => {
 
 describe("the review page of a key without the preview", () => {
   it("keeps its tabs and offers no switch", async () => {
-    stubServer([]);
+    // The read-only demo key: its tour films the tabs.
+    stubServer([], [], () => null, "read_only");
     page();
     expect(await screen.findByRole("tablist", { name: en.a11y.scenarioSections })).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("button", { name: T.previewOn })).not.toBeInTheDocument());
     expect(screen.queryByRole("navigation", { name: T.railLabel })).not.toBeInTheDocument();
+  });
+});
+
+describe("the review page of a user key", () => {
+  it("has the seven steps alone, without the preview and without a way back to the tabs", async () => {
+    stubServer([]);
+    page();
+    expect(await screen.findByRole("navigation", { name: T.railLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: en.a11y.scenarioSections })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: T.previewOff })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: T.previewOn })).not.toBeInTheDocument();
+  });
+
+  it("ignores a choice of the tabs this browser remembers from another key", async () => {
+    localStorage.setItem("literev.preview.review_steps", "classic");
+    stubServer([]);
+    page();
+    expect(await screen.findByRole("navigation", { name: T.railLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: en.a11y.scenarioSections })).not.toBeInTheDocument();
   });
 });
 
@@ -120,7 +141,8 @@ describe("the review page of a key with the preview", () => {
   });
 
   it("goes back to the tabs, and the browser remembers it", async () => {
-    stubServer(["review_steps"]);
+    // The master key keeps the switch; a user key has the steps alone.
+    stubServer(["review_steps"], [], () => null, "master");
     const first = page();
     fireEvent.click(await screen.findByRole("button", { name: T.previewOff }));
     expect(await screen.findByRole("tablist", { name: en.a11y.scenarioSections })).toBeInTheDocument();
@@ -225,7 +247,8 @@ describe("the steps", () => {
 describe("the admin panel", () => {
   it("switches the preview on for one key", async () => {
     setAdminKey("k".repeat(40));
-    const user = { id: "usk-1", name: "Uma", email: null, key_prefix: "lrk_abcdef", read_only: false, previews: [],
+    // The switch is offered to the read-only key alone: a writing user key has the steps anyway.
+    const user = { id: "usk-1", name: "Uma", email: null, key_prefix: "lrk_abcdef", read_only: true, previews: [],
       created_at: null, last_used_at: null, revoked_at: null, scenarios: 2 };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -244,5 +267,43 @@ describe("the admin panel", () => {
     await waitFor(() => expect(screen.getByRole("checkbox", { name: en.admin.users.previewSteps })).toBeChecked());
     const put = fetchMock.mock.calls.find(([, i]) => (i as RequestInit | undefined)?.method === "PUT");
     expect(JSON.parse(String((put?.[1] as RequestInit).body))).toEqual({ previews: ["review_steps"] });
+  });
+
+  it("gives a writing key the One Health template, and switches one review's profile", async () => {
+    setAdminKey("k".repeat(40));
+    const user = { id: "usk-2", name: "Ida", email: null, key_prefix: "lrk_ghijkl", read_only: false, previews: [],
+      created_at: null, last_used_at: null, revoked_at: null, scenarios: 1 };
+    const review = { id: "usr-1", name: "Ida's review", owner_user_id: "usk-2", extraction_profile: "generic" };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/admin/users")) {
+        return answer({ users: [user], known_previews: ["review_steps", "forecast", "one_health"] });
+      }
+      if (url.endsWith("/admin/scenario-owners")) return answer({ scenarios: [review] });
+      if (url.endsWith("/admin/users/usk-2/previews") && init?.method === "PUT") {
+        return answer({ user: { ...user, previews: JSON.parse(String(init.body)).previews } });
+      }
+      if (url.endsWith("/admin/scenario-profiles/usr-1") && init?.method === "PUT") {
+        return answer({ scenario_id: "usr-1", extraction_profile: JSON.parse(String(init.body)).profile });
+      }
+      return answer({ detail: "not here" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<LanguageProvider><AdminUsers /></LanguageProvider>);
+    const box = await screen.findByRole("checkbox", { name: en.admin.users.oneHealth });
+    // A writing key has the seven steps anyway: no switch for them.
+    expect(screen.queryByRole("checkbox", { name: en.admin.users.previewSteps })).not.toBeInTheDocument();
+    fireEvent.click(box);
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: en.admin.users.oneHealth })).toBeChecked());
+    const profile = screen.getByRole("combobox", { name: en.admin.users.profileOf.replace("{name}", review.name) });
+    expect(profile).toHaveValue("generic");
+    fireEvent.change(profile, { target: { value: "one_health" } });
+    await waitFor(() => expect(profile).toHaveValue("one_health"));
+    const sent = fetchMock.mock.calls.filter(([, i]) => (i as RequestInit | undefined)?.method === "PUT")
+      .map(([u, i]) => [String(u).replace(/^.*\/admin/, "/admin"), JSON.parse(String((i as RequestInit).body))]);
+    expect(sent).toEqual([
+      ["/admin/users/usk-2/previews", { previews: ["one_health"] }],
+      ["/admin/scenario-profiles/usr-1", { profile: "one_health" }],
+    ]);
   });
 });

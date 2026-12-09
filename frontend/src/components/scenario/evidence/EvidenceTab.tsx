@@ -6,7 +6,7 @@ import { ExtractionSection } from "../../ExtractionSection";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { Table2, BookOpen, ClipboardList, ListTree } from "lucide-react";
-import type { ScenarioDetail } from "../../../lib/api";
+import { hasOneHealth, type ScenarioDetail } from "../../../lib/api";
 import { SubTabs } from "../shared";
 import { EpidemicParametersPanel } from "./EpidemicParametersPanel";
 import { EvidencesSection } from "./EvidencesSection";
@@ -35,7 +35,7 @@ export function EvidenceTab({ scenarioId, detail }: { scenarioId: string; detail
         </>
       )}
       {sub === "pico" && <PicoSection scenarioId={scenarioId} />}
-      {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} />}
+      {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} oneHealth={hasOneHealth(detail)} />}
       {sub === "register" && <VariablesOfInterestPanel key={scenarioId} scenarioId={scenarioId} />}
       </ErrorBoundary>
     </div>

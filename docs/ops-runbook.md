@@ -1751,6 +1751,35 @@ is kept in that browser. A preview changes what the interface shows, never what 
 on the server: a read-only key with a preview is still refused every write
 (`tests/test_a_preview_is_switched_on_per_key.py`).
 
+**A user key has one review process: the seven steps** (9 December 2026). A key that works in
+the app (every writing user key, an invited one included) sees the review page as the seven
+steps alone, with no "Classic view" and no switch in the admin panel: two ways of doing one
+review was one too many. The master key keeps the preview and its way back to the tabs; the
+read-only demo key keeps the tabs (its tour films them) unless "Seven-step review (preview)" is
+ticked on its line, the only key that box is still offered for (`useReviewSteps`,
+`frontend/src/lib/preview.ts`).
+
+**How a review extracts: One Health or the study card** (9 December 2026). Each review has an
+**extraction profile** (`user_scenarios.extraction_profile`):
+
+- `one_health`: the T2.4 / T4.5 template (five covariate sheets, its codebook, the coverage
+  cards, the place map, the extracted variables of the register), as before. Every review made
+  before this date reads as `one_health` (the column is NULL there);
+- `generic`: the common study card and the review's own grid (codebook). The One Health
+  extraction is not offered: its button answers 409 with a sentence saying so, a pipeline skips
+  the step with that reason, a stored request is dropped at the next resume, the brief and the
+  assistant leave its digest out, the register lists no template variable, and the outputs say
+  "not applicable" instead of "missing".
+
+The profile is fixed at creation by the key that creates the review: the master key, or a key
+with "One Health extraction" ticked on its line in "Users and keys" (the preview `one_health`,
+`PUT /admin/users/{id}/previews`), creates `one_health` reviews; any other key, every new one by
+default, creates `generic` ones. A duplicate takes the profile of whoever duplicates. A review's
+profile is changed in "Hand a scenario over", the select beside its owner
+(`PUT /admin/scenario-profiles/{id}`); switching to `generic` stops an extraction in flight and
+deletes nothing, so switching back finds every reading where it was
+(`tests/test_a_review_has_an_extraction_profile.py`).
+
 **Roles in a review, and invitations** (13 November 2026, delivery 2). A review has an
 **owner** (the key that made it; the master key acts as the owner of every review),
 **reviewers** and **viewers** (`scenario_members`, `api/core.py` `scenario_role`):

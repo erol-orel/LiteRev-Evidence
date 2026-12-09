@@ -48,10 +48,10 @@ from .knowledge_graph import concepts_annotatable_sql
 from . import relevance as _rel
 from .relevance import rerank_scorable_sql, semantic_scorable_sql
 from .variables import epi_has_value_sql
-from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
+from .scenario_store import (CAP_MODEL, CAP_ONE_HEALTH, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
-                             capabilities_for, fulltext_settled_sql, has_fulltext_chunk_sql,
-                             normalise_kind, relevant_gate_sql)
+                             fulltext_settled_sql, has_fulltext_chunk_sql, normalise_kind,
+                             relevant_gate_sql, scenario_capabilities)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The vocabulary of the contract
@@ -256,6 +256,9 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "extraction", ONE_PASS,
               "Extraction of each paper", "Extraction de chaque article",
               "POST /user-scenarios/{id}/extraction/run", "evidence",
+              # The One Health template's: a generic review (scenario_store, PROFILES) has none
+              # to make, and is never told it is missing.
+              needs=CAP_ONE_HEALTH,
               done=f"jsonb_typeof(d.extraction_json) = 'object'"
                    f" OR NOT ({extraction_possible_sql('d')})"),
     _coverage("concepts", "jsonb_typeof(d.concepts_json->'concepts') = 'array'",
@@ -291,6 +294,7 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               OF_RELEVANT, "extraction", ONE_PASS,
               "Place of each study", "Lieu de chaque étude",
               "POST /user-scenarios/{id}/extraction/run", "evidence",
+              needs=CAP_ONE_HEALTH,
               done="jsonb_typeof(d.extraction_json) = 'object'"),
 )
 
@@ -435,7 +439,7 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     missing output becomes a fact on a screen instead of a surprise in a meeting."""
     row = _get_user_scenario_or_404(scenario_id)
     kind = normalise_kind(row.get("kind") if isinstance(row, dict) else None)
-    caps = capabilities_for(kind)
+    caps = frozenset(scenario_capabilities(kind, row.get("extraction_profile") if isinstance(row, dict) else None))
     english = _norm_lang(lang).startswith("en")
 
     # Chaque lecture peut échouer sans emporter les autres : un panneau de complétude qui

@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-315 routes (one per method and path), in the modules of the `api` package
+316 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -53,8 +53,9 @@ key, or a user key on its own scenario*. Without a key, or with a wrong or revok
 | GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned, reviews joined (`member_of`), and for a key made by an invitation (`guest`) who invited it |
 | POST | `/admin/users` | admin | `{name, email?, read_only?}`: issues a key, returned **once**; a read-only key is refused 403 on every request but a read |
 | POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
-| PUT | `/admin/users/{user_id}/previews` | admin | `{previews: [...]}`: the parts of the interface this key tries before everyone (`review_steps`: the review page as seven steps); `[]` switches them off; an unknown preview answers 422, an unknown user 404. The master key sees every preview; `GET /access/me` names a key's previews. Nothing the key may do on the server changes |
-| GET | `/admin/scenario-owners` | admin | every user scenario and its owner (null: the master key's) |
+| PUT | `/admin/users/{user_id}/previews` | admin | `{previews: [...]}`: the parts of the interface this key tries before everyone (`review_steps`: the review page as seven steps, for the read-only key, since a writing user key always has them; `forecast`: the forecast workspace; `one_health`: the reviews this key creates extract with the One Health template); `[]` switches them off; an unknown preview answers 422, an unknown user 404. The master key sees every preview; `GET /access/me` names a key's previews. Nothing the key may do on the server changes |
+| GET | `/admin/scenario-owners` | admin | every user scenario, its owner (null: the master key's) and its `extraction_profile` |
+| PUT | `/admin/scenario-profiles/{scenario_id}` | admin | `{profile: "one_health" \| "generic"}`: how a review extracts, the One Health template or the common study card and its own grid (runbook section 22); `generic` stops an extraction in flight and deletes nothing; an unknown profile answers 422, an unknown scenario 404 |
 | PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back to the master key alone; an unknown scenario or user answers 404 or 422 |
 
 *admin* = the `X-Admin-Key` header (`ADMIN_API_KEY`), as for `/admin/monitor`.

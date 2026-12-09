@@ -58,7 +58,7 @@ from .pico_map import ARTICLES_ARE_DATA
 from .digest import _rows
 from .exports import ARTICLE_ID_COLUMN, ARTICLE_ID_PREFIX, article_ref
 from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _get_scenario_threshold,
-                             _get_user_scenario_or_404,
+                             _get_user_scenario_or_404, is_one_health, profile_refusal,
                              corpus_moved_at, cross_encoder_enabled, fulltext_settled_sql,
                              has_fulltext_chunk_sql, relevant_gate_sql, scenario_scope_sql,
                              scores_stale_sql, screening_status_sql)
@@ -2137,6 +2137,12 @@ def resume_requested_extractions(force: bool = False) -> dict[str, int]:
         except Exception as e:                               # noqa: BLE001 - one scenario never stops the others
             logger.warning(f"resume_requested_extractions {sid}: {e}")
             continue
+        if got.get("status") == "not_in_profile":
+            # A review switched to the generic profile after its request was written: the
+            # One Health extraction is no longer its own, and the request goes with it.
+            _store_request(sid, None)
+            out["cleared"] += 1
+            continue
         if got.get("status") in ("started", "running"):
             out["started"] += 1
             logger.info(f"extraction {sid}: request resumed (last stop: {rec.get('stop') or 'cut by a restart'}, "
@@ -2194,7 +2200,13 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     in between and whoever waits for the job waits for it too. An article that became
     readable after the running pass last listed the subset (the pipeline's full-text step
     settling a newcomer while a run started earlier reads) was otherwise left to nobody: the
-    pipeline waited for the old run and recorded its step done with that article pending."""
+    pipeline waited for the old run and recorded its step done with that article pending.
+
+    `not_in_profile`: the review extracts with the common study card and its own grid
+    (scenario_store, PROFILES): the One Health template is not its own, and nothing is paid or
+    recorded, whoever asks (the button, the pipeline, a resume, the follow-up of full texts)."""
+    if not is_one_health(scenario_id):
+        return {"status": "not_in_profile", "message": profile_refusal()}
     if not os.getenv("OPENAI_API_KEY"):
         return {"status": "no_llm"}
     request = {"disease_hint": disease_hint, "max_articles": int(max_articles or 0),
@@ -3156,6 +3168,10 @@ def run_scenario_extraction(scenario_id: str, max_articles: int = 0, retry_given
     `request` in the answer (and in the status) says why it waits and when it resumes; POST
     `extraction/stop` ends it."""
     scenario = _get_user_scenario_or_404(scenario_id)
+    if not is_one_health(scenario_id):
+        # Before anything is written: a generic review's articles are not reset for a template
+        # that is not its own.
+        raise HTTPException(status_code=409, detail=profile_refusal())
     n_reset = reset_given_up(scenario_id) if retry_given_up else 0
     before = extraction_status(scenario_id) if reread_fulltext else None
     out = start_extraction(scenario_id, scenario.get("name"), max(0, int(max_articles or 0)),

@@ -91,16 +91,20 @@ def _scenario_digest_blocks(scenario_id: str, threshold: float) -> tuple[dict, s
     recomputed a dozen aggregates over the whole relevant subset before its first token
     (audit A7-05). Returns (corpus digest, block)."""
     from .clustering import clusters_to_prompt
-    from .digest import corpus_digest, corpus_state, digest_to_prompt, memo_digest
+    from .digest import corpus_digest, corpus_state, digest_to_prompt, memo_digest, state_profile
     from .extraction import extraction_digest, extraction_to_prompt
+    from .scenario_store import PROFILE_ONE_HEALTH
     state = corpus_state(scenario_id)
     digest = memo_digest("corpus", scenario_id, threshold, state,
                          lambda: corpus_digest(scenario_id, threshold))
     block = digest_to_prompt(digest)
     # Ce que l'extraction structuree a trouve (sexe, age, CAP, EPI...), compte sur TOUS
     # les articles pertinents deja extraits, avec son denominateur.
-    extraction = extraction_to_prompt(memo_digest("extraction", scenario_id, threshold, state,
-                                                  lambda: extraction_digest(scenario_id, threshold)))
+    # Not for a generic review (scenario_store, PROFILES): the One Health template is not its own.
+    # Its profile comes with the state, read in the same statement.
+    extraction = (extraction_to_prompt(memo_digest("extraction", scenario_id, threshold, state,
+                                                   lambda: extraction_digest(scenario_id, threshold)))
+                  if state_profile(scenario_id, state) == PROFILE_ONE_HEALTH else "")
     if extraction:
         block = f"{block}\n\n{extraction}" if block else extraction
     # Les groupes thematiques, par leur nom et leur taille : sans eux une question sur un

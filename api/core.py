@@ -524,7 +524,7 @@ def client_ip(request: Request) -> str:
 #: snapshot), with any method or trailing part:
 #: the middleware gates them before the router (`admin_refusal`). The older /admin/*
 #: maintenance routes take the write key and are not matched.
-ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits|memory|users|scenario-owners)(?:/.*)?$")
+ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits|memory|users|scenario-owners|scenario-profiles)(?:/.*)?$")
 
 
 def _route_path(request: Request) -> str:
@@ -1151,7 +1151,14 @@ PREVIEW_REVIEW_STEPS = "review_steps"
 #:   forecast      the forecast workspace (api/forecasts.py): Today, Season, Decisions, Data,
 #:                 Model and Setup, and the light Operations entry (#ops) for the services.
 PREVIEW_FORECAST = "forecast"
-KNOWN_PREVIEWS: tuple[str, ...] = (PREVIEW_REVIEW_STEPS, PREVIEW_FORECAST)
+#:   one_health    not a preview of what is coming but a capability kept for some keys: the
+#:                 reviews this key CREATES extract with the One Health template (T2.4 / T4.5:
+#:                 five covariate sheets, its codebook, its coverage cards; api/extraction.py).
+#:                 A review made by any other key extracts with the common study card and its
+#:                 own grid (`scenario_store.new_scenario_profile`). It decides the profile of a
+#:                 new review, never what the key may do in an existing one.
+PREVIEW_ONE_HEALTH = "one_health"
+KNOWN_PREVIEWS: tuple[str, ...] = (PREVIEW_REVIEW_STEPS, PREVIEW_FORECAST, PREVIEW_ONE_HEALTH)
 
 
 def caller_previews(caller: Caller) -> tuple[str, ...]:

@@ -501,19 +501,33 @@ _digest_cache_lock = threading.Lock()
 
 def corpus_state(scenario_id: str) -> tuple:
     """What dates the relevant subset of a scenario and its extraction: one row of its
-    settings, plus the cross-encoder switch the gate reads. The key of the digest cache."""
-    from .scenario_store import cross_encoder_enabled
+    settings, plus the cross-encoder switch the gate reads, and the review's extraction
+    profile (read in the same statement: switching it is a new key, and a generic review's
+    question reads no One Health digest). The key of the digest cache."""
+    from .scenario_store import cross_encoder_enabled, normalise_profile
     try:
         with engine.connect() as conn:
             row = conn.execute(text(
-                "SELECT corpus_moved_at, extraction_started_at, extraction_finished_at "
-                "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+                "SELECT s.corpus_moved_at, s.extraction_started_at, s.extraction_finished_at, "
+                "(SELECT u.extraction_profile FROM user_scenarios u WHERE u.id = :sid) "
+                "FROM (SELECT 1) k LEFT JOIN scenario_settings s ON s.scenario_id = :sid"),
+                {"sid": scenario_id}).first()
     except Exception as e:                                   # noqa: BLE001 - never blocks an answer
         # Unreadable: a key no later call shares, so nothing is served from the cache.
         logger.warning(f"corpus_state {scenario_id}: {e}")
         return ("unreadable", time.time())
-    stamps = tuple(t.isoformat() if t else None for t in (row or (None, None, None)))
-    return (*stamps, bool(cross_encoder_enabled()))
+    row = tuple(row) if row else (None, None, None, None)
+    stamps = tuple(t.isoformat() if t else None for t in row[:3])
+    return (*stamps, bool(cross_encoder_enabled()), normalise_profile(row[3]))
+
+
+def state_profile(scenario_id: str, state: tuple) -> str:
+    """The extraction profile a `corpus_state` read; asked of the database only when the state
+    could not be read."""
+    from .scenario_store import PROFILES, scenario_profile
+    if len(state) == 5 and state[4] in PROFILES:
+        return state[4]
+    return scenario_profile(scenario_id)
 
 
 def memo_digest(kind: str, scenario_id: str, threshold: float, state: tuple,

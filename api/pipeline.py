@@ -6296,8 +6296,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("extraction", "running")
             try:
                 from .extraction import extraction_status, start_extraction
-                _ex0 = extraction_status(scenario_id)
-                if _enrich_waits:
+                from .scenario_store import is_one_health, profile_refusal
+                # A generic review (scenario_store, PROFILES) has no One Health extraction to
+                # make: its common study card and its own grid are read elsewhere.
+                _one_health = is_one_health(scenario_id)
+                _ex0 = extraction_status(scenario_id) if _one_health else {}
+                if not _one_health:
+                    update_step("extraction", "skipped", reason=profile_refusal())
+                elif _enrich_waits:
                     update_step("extraction", "skipped", reason=_WAIT_REASON)
                 elif not os.getenv("OPENAI_API_KEY"):
                     update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
