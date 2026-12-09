@@ -2553,7 +2553,7 @@ class FederationRun:
                     source=source, title=_d["title"], abstract=_d.get("abstract"),
                     year=_d.get("year"), url=_d.get("url"), external_id=_d["external_id"],
                     doi=_d.get("doi"), source_type=_d.get("source_type", "article"),
-                    language=_d.get("language"),
+                    language=_d.get("language"), publication_type=_d.get("publication_type"),
                 )
                 self.link(_doc_id, boolean_native=boolean_native, source=source)
                 if _new:
@@ -2741,7 +2741,7 @@ def _fetch_pubmed(run: FederationRun) -> tuple[str, int]:
                         year=rec["year"], url=rec["url"], external_id=rec["external_id"], doi=rec["doi"],
                         # tous les auteurs, pas les six premiers
                         authors=stored_authors(rec["authors"]), journal=rec["journal"],
-                        language=rec.get("language"),
+                        language=rec.get("language"), publication_type=rec.get("publication_type"),
                     )
                     run.link(doc_id, boolean_native=True, source="pubmed")   # source-union
                     if _new:

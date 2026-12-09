@@ -436,11 +436,91 @@ _DESIGN_PLACEHOLDERS = (
 )
 
 
+#: The publication types of PubMed (and of Europe PMC for a MEDLINE record) that name a
+#: design, most specific first, each with the name `classify` reads. Indexers at the NLM
+#: assign them from the full text: a curated design, where the PICO's is a model's reading of
+#: an abstract. "Review", "Journal Article", "Comparative Study" or "Multicenter Study" name
+#: no design and are not here: for those, the model's reading stands. Nor "Letter" and
+#: "Comment": a research letter (original data in a few hundred words) is a "Letter" too.
+CURATED_DESIGNS: tuple[tuple[str, str], ...] = (
+    ("meta-analysis", "Meta-Analysis"),
+    ("systematic review", "Systematic Review"),
+    ("scoping review", "Scoping Review"),
+    ("randomized controlled trial", "Randomized Controlled Trial"),
+    ("controlled clinical trial", "Controlled Clinical Trial"),
+    ("clinical trial", "Clinical Trial"),
+    ("observational study", "Observational Study"),
+    ("case reports", "Case Reports"),
+    ("practice guideline", "Practice Guideline"),
+    ("guideline", "Guideline"),
+    ("consensus development conference", "Consensus Development Conference"),
+    ("editorial", "Editorial"),
+)
+
+#: The curated types that a model's reading may make more precise, and the vocabulary keys
+#: it must then fall in: a systematic review the PICO says is "of cohort studies" (its level
+#: depends on it), a clinical trial the PICO says is randomised or single-arm, an
+#: observational study the PICO says is a cohort or a case-control study. Anywhere else, or
+#: when the PICO says another family, the curated type stands.
+_REFINABLE: dict[str, tuple[str, ...]] = {
+    "Meta-Analysis": ("synthesis",),
+    "Systematic Review": ("synthesis",),
+    "Scoping Review": ("synthesis",),
+    "Controlled Clinical Trial": ("rct", "nonrandomised_trial", "clinical_trial"),
+    "Clinical Trial": ("rct", "nonrandomised_trial", "clinical_trial"),
+    "Observational Study": ("cohort", "case_control", "cross_sectional", "surveillance",
+                            "observational"),
+}
+
+
+def curated_design(publication_type: str | None) -> str | None:
+    """The design a curated publication type names (`CURATED_DESIGNS`), None when it names
+    none. PURE: `curated_design_sql` is the same rule in SQL."""
+    blob = _norm(publication_type)
+    for needle, name in CURATED_DESIGNS:
+        if needle in blob:
+            return name
+    return None
+
+
+def curated_design_sql(doc: str = "d") -> str:
+    """`curated_design` in SQL, on `{doc}.publication_type`: the design's name, or NULL."""
+    col = f"lower(coalesce({doc}.publication_type, ''))"
+    whens = " ".join(f"WHEN {col} LIKE {_sql_literal('%' + needle + '%')} THEN {_sql_literal(name)}"
+                     for needle, name in CURATED_DESIGNS)
+    return f"(CASE {whens} ELSE NULL END)"
+
+
+def _refines(pico: str | None, curated: str) -> bool:
+    keys = _REFINABLE.get(curated)
+    return bool(keys) and classify(pico) in keys
+
+
+def raw_design(publication_type: str | None, pico_design: str | None,
+               column_design: str | None) -> str:
+    """`raw_design_sql` in Python, for a test and a reader: the same precedence. PURE."""
+    def meaningful(v: str | None) -> str | None:
+        t = (v or "").strip()
+        return None if t.lower() in _DESIGN_PLACEHOLDERS else t
+    pico, column = meaningful(pico_design), meaningful(column_design)
+    curated = curated_design(publication_type)
+    if curated is None:
+        return pico or column or ""
+    if pico and _refines(pico, curated):
+        return pico
+    return curated
+
+
 def raw_design_sql(doc: str = "d") -> str:
     """L'expression SQL du devis BRUT d'un article, écrite UNE fois.
 
-    Deux extractions indépendantes écrivent un devis depuis le même résumé : la passe
-    PICO (`pico_json.study_design`) et la passe métadonnées (`study_design`). Aucune
+    D'abord le type de publication CURÉ (`curated_design_sql`) : PubMed, et Europe PMC pour
+    une notice MEDLINE, nomment le devis que les indexeurs de la NLM ont lu dans le texte
+    intégral. Le PICO ne le remplace que pour le préciser dans la même famille
+    (`_REFINABLE`) : une revue systématique « d'études de cohorte », dont le niveau en dépend.
+
+    À défaut, deux extractions indépendantes écrivent un devis depuis le même résumé : la
+    passe PICO (`pico_json.study_design`) et la passe métadonnées (`study_design`). Aucune
     n'est meilleure que l'autre, mais chacune se tait parfois, et chacune écrit alors
     un marqueur plutôt que rien.
 
@@ -456,7 +536,22 @@ def raw_design_sql(doc: str = "d") -> str:
                 f" THEN NULL ELSE trim({expr}) END")
     pico = _meaningful(f"{doc}.pico_json->>'study_design'")
     column = _meaningful(f"{doc}.study_design")
-    return f"COALESCE({pico}, {column}, '')"
+    curated = curated_design_sql(doc)
+    pairs = ", ".join(f"({_sql_literal(name)}, {_sql_literal(key)})"
+                      for name, keys in _REFINABLE.items() for key in keys)
+    pico_key = key_case(f"lower(coalesce({doc}.pico_json->>'study_design', ''))")
+    return (f"(CASE WHEN {curated} IS NULL THEN COALESCE({pico}, {column}, '')"
+            f" WHEN {pico} IS NOT NULL AND ({curated}, {pico_key}) IN ({pairs}) THEN {pico}"
+            f" ELSE {curated} END)")
+
+
+def key_case(column: str = "d") -> str:
+    """CASE mapping a lowercased raw design to its vocabulary KEY (`classify` in SQL)."""
+    parts = [f"CASE WHEN {column} = '' THEN 'not_stated'"]
+    for key, any_of in _RULES:
+        parts.append(f"WHEN {_like(column, any_of)} THEN {_sql_literal(key)}")
+    parts.append("ELSE 'not_stated' END")
+    return " ".join(parts)
 
 
 def _like(column: str, keywords) -> str:
