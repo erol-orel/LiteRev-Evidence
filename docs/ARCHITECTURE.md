@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  73,000 lines of Python in the `api` package, 66 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 318 routes (one per method and path of `main.app.routes`),
+  73,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 319 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -606,6 +606,7 @@ for the scripts, tools and tests.
 | `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, the request's language (`say`, from `api/messages.py`), `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
 | `languages` | a record's language as ISO 639-1: the source's own word (`eng`, `fr`, `English`) normalised, else a deterministic stop-word detector on its title and abstract (seven languages, no model, no dependency), else unknown; pure, read by the ingestion and the corpus filters |
 | `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
+| `eligibility` | a review's eligibility criteria from the creation wizard (period, languages, study designs, closed lists of `languages` and `study_design`), normalised for storage on the scenario, and `POST /search/estimate`: PubMed's count for a strategy not yet run, the search budget and the measured reading pace |
 | `pico_map` | the per-article map of the house rule: what each article is asked for its PICO, main finding and study card, what is kept, which text the model reads |
 | `param_terms` | the terms that measure an epidemiological parameter, and the per-article flag (`document_param_terms`) the threshold curve and the candidate scan join |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
