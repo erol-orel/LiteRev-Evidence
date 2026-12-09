@@ -142,16 +142,16 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-1.5">
             <h5 className="text-[11px] font-semibold uppercase tracking-wider text-white/60">{T("countries")}</h5>
-            {countries.length ? <Bars rows={countries} label={T("countries")} /> : <p className="text-[11px] text-white/40">{T("none")}</p>}
-            {moreCountries > 0 && <p className="text-[11px] text-white/40">{fill("more", { n: moreCountries })}</p>}
-            <p className="text-[11px] text-white/40">
+            {countries.length ? <Bars rows={countries} label={T("countries")} /> : <p className="text-[11px] text-muted">{T("none")}</p>}
+            {moreCountries > 0 && <p className="text-[11px] text-muted">{fill("more", { n: moreCountries })}</p>}
+            <p className="text-[11px] text-muted">
               {fill("countryNote", { multi: data.n_multi_country ?? 0, none: data.n_no_country ?? 0 })}
             </p>
           </div>
           <div className="space-y-1.5">
             <h5 className="text-[11px] font-semibold uppercase tracking-wider text-white/60">{T("regions")}</h5>
-            {regions.length ? <Bars rows={regions} label={T("regions")} /> : <p className="text-[11px] text-white/40">{T("none")}</p>}
-            {moreRegions > 0 && <p className="text-[11px] text-white/40">{fill("more", { n: moreRegions })}</p>}
+            {regions.length ? <Bars rows={regions} label={T("regions")} /> : <p className="text-[11px] text-muted">{T("none")}</p>}
+            {moreRegions > 0 && <p className="text-[11px] text-muted">{fill("more", { n: moreRegions })}</p>}
           </div>
           <div className="space-y-1.5">
             <h5 className="text-[11px] font-semibold uppercase tracking-wider text-white/60">{T("period")}</h5>
@@ -162,14 +162,14 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
                 </p>
                 <Bars rows={decades} label={T("period")} />
               </>
-            ) : <p className="text-[11px] text-white/40">{T("none")}</p>}
+            ) : <p className="text-[11px] text-muted">{T("none")}</p>}
           </div>
           <div className="space-y-1.5">
             <h5 className="text-[11px] font-semibold uppercase tracking-wider text-white/60">{T("sample")}</h5>
             {(data.by_unit ?? []).length ? (
               <table className="w-full text-[11px] text-white/70">
                 <thead>
-                  <tr className="text-left text-white/45">
+                  <tr className="text-left text-muted">
                     <th className="font-normal">{T("unit")}</th><th className="font-normal">{T("papers")}</th>
                     <th className="font-normal">{T("median")}</th><th className="font-normal">{T("range")}</th>
                   </tr>
@@ -185,7 +185,7 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
                   ))}
                 </tbody>
               </table>
-            ) : <p className="text-[11px] text-white/40">{T("none")}</p>}
+            ) : <p className="text-[11px] text-muted">{T("none")}</p>}
           </div>
         </div>
       )}

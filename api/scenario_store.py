@@ -1936,6 +1936,8 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "extraction_request": "never",
     # Likewise for a pending concept annotation request.
     "concept_request": "never",
+    # Likewise for a pending study card pass.
+    "study_card_request": "never",
 }
 
 

@@ -66,7 +66,7 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  73,000 lines of Python in the `api` package, 65 modules (`api.MODULES`, §5) plus
+  73,000 lines of Python in the `api` package, 66 modules (`api.MODULES`, §5) plus
   `api/umap_projection.py`, 318 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by

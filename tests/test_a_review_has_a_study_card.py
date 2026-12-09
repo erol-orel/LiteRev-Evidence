@@ -199,9 +199,9 @@ def test_the_prompt_says_nothing_of_a_card_nobody_read_and_says_a_failed_count()
 # ── The request, carried to its end ───────────────────────────────────────────
 def test_a_request_is_kept_while_papers_are_left_and_cleared_when_none_is(seeded, monkeypatch):
     from llm_usage import COST_CEILING_MARKER
-    SC._record_request(SID)
-    SC._settle_request(SID, {"done": 0, "paused": f"{COST_CEILING_MARKER} (test)", "error": None})
-    rec = SC._load_request(SID)
+    SC._record_card_request(SID)
+    SC._settle_card_request(SID, {"done": 0, "paused": f"{COST_CEILING_MARKER} (test)", "error": None})
+    rec = SC._load_card_request(SID)
     assert rec["stop"] == "ceiling" and rec["remaining"] == 1 and rec["resume_at"] and not rec["gave_up"]
     view = SC.study_card_view(SID)
     assert view["request"]["stop"] == "ceiling" and view["n_pending"] == 1
@@ -210,15 +210,15 @@ def test_a_request_is_kept_while_papers_are_left_and_cleared_when_none_is(seeded
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(SC, "start_card_pass", lambda sid, **k: started.append(sid) or {"status": "started"})
     rec["resume_at"] = None
-    SC._store_request(SID, rec)
+    SC._store_card_request(SID, rec)
     _calls_allowed(monkeypatch)
     assert SC.resume_requested_card_passes(force=True)["started"] == 1 and started == [SID]
 
     with seeded.cursor() as cur:
         cur.execute("UPDATE literature_document SET pico_json = pico_json || "
                     "'{\"study_card\": {\"countries\": []}}'::jsonb WHERE id = 9902")
-    SC._settle_request(SID, {"done": 1, "paused": None, "error": None})
-    assert SC._load_request(SID) is None
+    SC._settle_card_request(SID, {"done": 1, "paused": None, "error": None})
+    assert SC._load_card_request(SID) is None
 
 
 def test_the_pipeline_and_the_worker_run_the_pass():

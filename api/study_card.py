@@ -132,7 +132,7 @@ def _count_card_attempt(article_id: int) -> None:
 
 
 def _fill_cards(scenario_id: str, max_articles: int = 0) -> dict[str, Any]:
-    """The pass itself, the scenario already claimed (`_claim`)."""
+    """The pass itself, the scenario already claimed (`_claim_card`)."""
     import json
     rows = _card_rows(scenario_id)
     cap = int(max_articles or CARD_MAX_ARTICLES or 0)
@@ -208,7 +208,7 @@ def _fill_cards(scenario_id: str, max_articles: int = 0) -> dict[str, Any]:
         return {k: job[k] for k in ("total", "done", "failed")} | {"paused": job.get("paused")}
 
 
-def _claim(scenario_id: str) -> bool:
+def _claim_card(scenario_id: str) -> bool:
     """One pass at a time per scenario: two at once would pay twice for the same articles."""
     with _card_lock:
         if _card_jobs.get(scenario_id, {}).get("running"):
@@ -218,7 +218,7 @@ def _claim(scenario_id: str) -> bool:
         return True
 
 
-def _release(scenario_id: str, error: str | None = None) -> None:
+def _release_card(scenario_id: str, error: str | None = None) -> None:
     with _card_lock:
         job = _card_jobs.setdefault(scenario_id, {})
         job["running"] = False
@@ -231,13 +231,13 @@ def _pass(scenario_id: str, max_articles: int, persist: str | None) -> dict[str,
     try:
         out = _fill_cards(scenario_id, max_articles)
     except Exception as e:
-        _release(scenario_id, str(e))
+        _release_card(scenario_id, str(e))
         if persist:
-            _settle_request(scenario_id, {"done": 0, "paused": None, "error": str(e)})
+            _settle_card_request(scenario_id, {"done": 0, "paused": None, "error": str(e)})
         raise
-    _release(scenario_id)
+    _release_card(scenario_id)
     if persist:
-        _settle_request(scenario_id, out)
+        _settle_card_request(scenario_id, out)
     return out
 
 
@@ -246,7 +246,7 @@ def run_card_pass(scenario_id: str, max_articles: int = 0) -> dict[str, Any]:
     cut by a restart resumes from its first unfinished step, this one included."""
     if not os.getenv("OPENAI_API_KEY"):
         return {"status": "no_llm"}
-    if not _claim(scenario_id):
+    if not _claim_card(scenario_id):
         return {"status": "running"}
     return {"status": "done", **_pass(scenario_id, max_articles, None)}
 
@@ -260,8 +260,8 @@ def start_card_pass(scenario_id: str, max_articles: int = 0, persist: str | None
     if not os.getenv("OPENAI_API_KEY"):
         return {"status": "no_llm"}
     if persist == "new":
-        _record_request(scenario_id)
-    if not _claim(scenario_id):
+        _record_card_request(scenario_id)
+    if not _claim_card(scenario_id):
         return {"status": "running"}
 
     def _run():
@@ -275,7 +275,7 @@ def start_card_pass(scenario_id: str, max_articles: int = 0, persist: str | None
 
 
 # ── The request, carried to its end ────────────────────────────────────────────
-def _load_request(scenario_id: str) -> dict | None:
+def _load_card_request(scenario_id: str) -> dict | None:
     """The scenario's unfinished request, or None. Never raises."""
     try:
         with engine.connect() as conn:
@@ -287,7 +287,7 @@ def _load_request(scenario_id: str) -> dict | None:
         return None
 
 
-def _store_request(scenario_id: str, rec: dict | None) -> None:
+def _store_card_request(scenario_id: str, rec: dict | None) -> None:
     """Write the record, or clear it (None). Never raises."""
     import json
     try:
@@ -304,26 +304,26 @@ def _store_request(scenario_id: str, rec: dict | None) -> None:
         logger.warning(f"study card request {scenario_id}: not written ({e})")
 
 
-def _record_request(scenario_id: str) -> None:
+def _record_card_request(scenario_id: str) -> None:
     """Someone asked: a fresh record (a request that had given up starts over)."""
     from .extraction import _now_utc                         # lazy: extraction is loaded after this module
-    _store_request(scenario_id, {"requested_at": _now_utc().isoformat(), "resumes": 0, "stop": None,
+    _store_card_request(scenario_id, {"requested_at": _now_utc().isoformat(), "resumes": 0, "stop": None,
                                  "reason": None, "gave_up": False, "resume_at": None})
 
 
-def _settle_request(scenario_id: str, out: dict[str, Any]) -> None:
+def _settle_card_request(scenario_id: str, out: dict[str, Any]) -> None:
     """At the end of a pass run for the request: cleared when nothing is left to read;
     otherwise kept, with why the pass stopped, what is left and when it resumes. A pass that
     read nothing, EXTRACTION_MAX_RESUMES times in a row, for a cause of its own (not the
     ceiling or the brake, which lift by themselves), gives up until the next click. Never
     raises."""
     try:
-        rec = _load_request(scenario_id)
+        rec = _load_card_request(scenario_id)
         if rec is None:
             return
         remaining = card_counts(scenario_id)["n_pending"]
         if remaining <= 0:
-            _store_request(scenario_id, None)
+            _store_card_request(scenario_id, None)
             logger.info(f"study card {scenario_id}: request complete, nothing left to read")
             return
         from .extraction import _STOPS_THAT_LIFT, EXTRACTION_MAX_RESUMES, _now_utc, _resume_at, _stop_of
@@ -335,14 +335,14 @@ def _settle_request(scenario_id: str, out: dict[str, Any]) -> None:
                     "remaining": remaining, "resumes": resumes, "gave_up": gave_up,
                     "resume_at": None if gave_up else _resume_at(stop, resumes),
                     "stopped_at": _now_utc().isoformat()})
-        _store_request(scenario_id, rec)
+        _store_card_request(scenario_id, rec)
         logger.info(f"study card {scenario_id}: {remaining} articles left ({stop}); "
                     + ("gave up resuming by itself" if gave_up else f"resumes at {rec['resume_at'] or 'the next look'}"))
     except Exception as e:                                   # noqa: BLE001 - the pass is over
         logger.warning(f"study card {scenario_id}: request not settled ({e})")
 
 
-def request_view(rec: dict | None) -> dict | None:
+def card_request_view(rec: dict | None) -> dict | None:
     """What the page reads of a request: None when there is none. Pure."""
     if not isinstance(rec, dict):
         return None
@@ -387,7 +387,7 @@ def resume_requested_card_passes(force: bool = False) -> dict[str, int]:
         try:
             _get_user_scenario_or_404(sid)
         except HTTPException:
-            _store_request(sid, None)
+            _store_card_request(sid, None)
             out["cleared"] += 1
             continue
         except Exception as e:                               # noqa: BLE001 - the next look
@@ -398,11 +398,11 @@ def resume_requested_card_passes(force: bool = False) -> dict[str, int]:
             if probe.preflight("study_card"):
                 rec.update({"stop": _stop_of(probe.reason), "reason": str(probe.reason)[:300]})
                 rec["resume_at"] = _resume_at(rec["stop"], int(rec.get("resumes") or 0))
-                _store_request(sid, rec)
+                _store_card_request(sid, rec)
                 out["waiting"] += 1
                 continue
             rec["resumes"] = int(rec.get("resumes") or 0) + 1
-            _store_request(sid, rec)
+            _store_card_request(sid, rec)
             if start_card_pass(sid, persist="resume").get("status") == "started":
                 out["started"] += 1
                 logger.info(f"study card {sid}: request resumed (last stop: {rec.get('stop') or 'cut by a restart'}, "
@@ -426,7 +426,7 @@ def study_card_view(scenario_id: str) -> dict[str, Any]:
         logger.warning(f"study card counts {scenario_id}: {e}")
         out["complete"] = False
     out.update(_job_view(scenario_id))
-    out["request"] = request_view(_load_request(scenario_id))
+    out["request"] = card_request_view(_load_card_request(scenario_id))
     out["max_articles"] = CARD_MAX_ARTICLES
     return out
 
