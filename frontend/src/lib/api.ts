@@ -1394,6 +1394,25 @@ export interface ScenarioPrisma {
   };
 }
 
+/** The framing of the question a paper answers (api/pico_map.py `FRAMINGS`): the P/I/C/O keys
+ *  stay the same, the framing says how to label them. */
+export type Framing = "pico" | "peco" | "spider";
+
+/** One paper's study card (api/pico_map.py `normalise_card`): where, when and on how many units
+ *  its data were collected; since version 2 its setting, its funding and its risk of bias. */
+export interface PaperStudyCard {
+  countries: string[];
+  region: string;
+  period_start: number | null;
+  period_end: number | null;
+  sample_size: number | null;
+  sample_unit: SampleUnit;
+  setting?: string;
+  funding?: string;
+  bias_risk?: string;
+  v?: number;
+}
+
 export interface PicoData {
   P: string | null;
   I: string | null;
@@ -1402,7 +1421,15 @@ export interface PicoData {
   study_design: string | null;
   pico_confidence: number | null;
   pico_notes: string | null;
+  framing?: Framing;
+  key_finding?: string;
+  finding_direction?: string;
+  study_card?: PaperStudyCard;
 }
+
+/** Where the design a reading card shows comes from: the type an indexer curated, that type
+ *  refined by the card within its family, or the card alone. */
+export type DesignSource = "curated" | "refined" | "read";
 
 export async function fetchScenarioDetail(scenarioId: string): Promise<ScenarioDetail> {
   const base = scenarioBase(scenarioId);
@@ -2153,7 +2180,8 @@ export async function screenArticle(
 export async function fetchArticlePico(
   scenarioId: string,
   articleId: number
-): Promise<{ article_id: number; pico: PicoData | null; extracted_at: string | null }> {
+): Promise<{ article_id: number; pico: PicoData | null; extracted_at: string | null;
+              design?: string | null; design_source?: DesignSource | null }> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(
     `${base}/${scenarioId}/articles/${articleId}/pico`
