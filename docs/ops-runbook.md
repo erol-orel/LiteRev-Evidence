@@ -2887,3 +2887,54 @@ first, after the publication types are caught up (section 36), by pages of 5,000
 `only_missing=false` and `after_id=next_after_id` until `scanned` is under `limit`.
 
 `tests/test_the_reading_card_carries_the_appraisal.py` pins all of this.
+
+## 38. The database server ran out of memory, and PostgreSQL stayed stopped (9 December 2026)
+
+**What happened.** On 9 December at 16:04:14 UTC the kernel of `literev-db-01` (32 GB, no swap)
+ran out of memory and killed a PostgreSQL backend of the API's pool (`journalctl -k -g killed`:
+`anon-rss:6588596kB`, `shmem-rss:394376kB`). That backend was running nothing (the PostgreSQL
+log says `Failed process was running:` followed by nothing): it was an idle connection holding
+6.6 GB of private memory left by earlier requests, next to others of 3 to 7 GB. PostgreSQL still
+ran on its packaged defaults (`shared_buffers` 128 MB, `work_mem` 4 MB, `jit` on). systemd's
+default `OOMPolicy=stop` then stopped the whole `postgresql@14-main` unit cleanly, so the
+backends saw `terminating connection due to administrator command` and nothing restarted it:
+the site answered 500 on every data route for 3 h 10, until PostgreSQL was started by hand at
+19:14. Nothing was lost (a clean stop), the machine itself never rebooted (`last -x`), and its
+disk was at 79 % (169 of 225 GB).
+
+**What was done on `literev-db-01`.**
+
+- `systemctl restart postgresql` brought it back; the API reconnected by itself (`pool_pre_ping`).
+- A drop-in, `/etc/systemd/system/postgresql@.service.d/oom.conf`, holds `[Service]`,
+  `OOMPolicy=continue` and `Restart=on-failure`: a backend killed for memory now costs the
+  crash recovery PostgreSQL does on its own (seconds), and a postmaster that dies is started
+  again. Read it with `systemctl show postgresql@14-main -p OOMPolicy -p Restart`.
+
+**What changed in the API.** Every connection opens with `-c jit=off` (`DB_SESSION_OPTIONS`,
+`api/core.py`): LLVM's compilation is the one allocation of a backend `work_mem` does not bound,
+and it already cost 5 to 6 s per page open where it was left on (section on the page-open counts,
+5 November). A backend lives at most 10 minutes in the pool (`DB_POOL_RECYCLE_S`, 30 before), so
+whatever a heavy request leaves in its memory goes back to the server at its next checkout.
+`tests/test_the_api_connections_run_without_jit.py` pins both.
+
+**Watch it.** On `literev-db-01`, `ps -C postgres -o pid,rss,etime,args` gives each backend's
+memory in KB; the API's own connections come from the app server's private address. Right
+after a start they weigh about 220 MB each. If they grow again into gigabytes with JIT off, the
+next suspects are the queries that build one large value in memory (`jsonb_agg`, `array_agg`,
+`string_agg` over a whole relevant subset), which `work_mem` does not bound either.
+
+**The Hetzner console types like a US keyboard and drops Shift on symbols.** From a Swiss
+keyboard, `@` arrives as `2`, `&` as `7`, `>` as `.`, `|` as `\` and `_` as `-`, and a long
+pasted line is cut. Unshifted symbols arrive whole (`- = [ ] \ ; ' , . /` and the backquote),
+so: one short command per line, `printf '\100'` between backquotes for an `@`, `cd` into a
+folder rather than a long path, and `sed -n 's/<hostname>/<text>/w <file>' /etc/hostname` to
+write a small file without `>`. An SSH session from a workstation has none of these limits.
+
+**Still to do, at a quiet moment.**
+
+- Size PostgreSQL for 32 GB (`shared_buffers`, `effective_cache_size`; a restart of about ten
+  seconds) and add a swap file, so that a peak slows the server instead of killing a backend.
+- SSH on `literev-db-01` accepts passwords from the whole Internet: robots try the `postgres`
+  account several times a day (`journalctl -g postgres`). Keys only, or port 22 limited to the
+  owner's network and the app server in the Hetzner firewall.
+- `*** System restart required ***`: a kernel update waits for a reboot of `literev-db-01`.
