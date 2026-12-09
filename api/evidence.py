@@ -741,12 +741,14 @@ _PDF_TEXT = {
 }
 
 
-def _pdf_articles_from_where() -> str:
+def _pdf_articles_from_where(lateral: str = "") -> str:
     """The articles the brief's PDF can list: the relevant ones of the `literev` context that
-    carry an abstract."""
+    carry an abstract. `lateral`, a join the select list reads (the design, computed once per
+    row)."""
     return f"""
         FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id
+        {lateral}
         WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
           AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
@@ -765,8 +767,8 @@ def pdf_articles_sql(limit: int = BRIEF_PDF_MAX_ARTICLES) -> str:
     brut d'une source n'a pas de libellé anglais."""
     return f"""
         SELECT d.id, d.title, d.year, d.journal, d.authors,
-               {design_case(f"lower({_raw_design_d})")} AS design
-        {_pdf_articles_from_where()}
+               {design_case("_rd.rd")} AS design
+        {_pdf_articles_from_where(f"CROSS JOIN LATERAL (SELECT lower({_raw_design_d}) AS rd) _rd")}
         ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
         LIMIT {max(1, int(limit))}
     """

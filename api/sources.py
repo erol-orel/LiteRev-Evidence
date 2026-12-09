@@ -686,6 +686,18 @@ def pubmed_efetch(ids: list[str], *, send=None, timeout: float = 90):
     return r
 
 
+def publication_types_text(types) -> str | None:
+    """The publication types a source gives (PubMed's PublicationTypeList, Europe PMC's
+    pubTypeList), as one "; "-separated string, in their order, each once; None when there
+    is none. PURE."""
+    seen: list[str] = []
+    for t in types or ():
+        name = re.sub(r"\s+", " ", str(t or "")).strip()
+        if name and name.lower() not in (x.lower() for x in seen):
+            seen.append(name)
+    return "; ".join(seen)[:500] or None
+
+
 def parse_pubmed(xml) -> list[dict]:
     """PubMed efetch XML → records. `external_id` is `pmid:<PMID>`, the convention of every
     source (`s2:`, `nct:`...); the title and the abstract read whole, inline markup
@@ -732,9 +744,87 @@ def pubmed_page(xml) -> SourcePage:
             # element each: kept as PubMed says them, normalised at ingestion.
             "language": "; ".join(e.text.strip() for e in article_elem.findall(".//Article/Language")
                                   if e.text and e.text.strip()) or None,
+            # The types NLM's indexers gave the article ("Randomized Controlled Trial",
+            # "Systematic Review", "Journal Article"...): the design a reader curated, which
+            # `study_design.raw_design_sql` reads before the one a model wrote.
+            "publication_type": publication_types_text(
+                e.text for e in article_elem.findall(".//PublicationTypeList/PublicationType")),
         })
     held = len(root.findall(".//PubmedArticle")) + len(root.findall(".//PubmedBookArticle"))
     return SourcePage(out, None, None, held)
+
+
+def pubmed_publication_types(xml) -> dict[str, str]:
+    """PMID -> its publication types (`publication_types_text`), for each article of an
+    efetch answer that has any. PURE."""
+    import xml.etree.ElementTree as _ET
+    out: dict[str, str] = {}
+    for article_elem in _ET.fromstring(xml).findall(".//PubmedArticle"):
+        pmid = (article_elem.findtext(".//MedlineCitation/PMID") or article_elem.findtext(".//PMID") or "").strip()
+        types = publication_types_text(
+            e.text for e in article_elem.findall(".//PublicationTypeList/PublicationType"))
+        if pmid and types:
+            out[pmid] = types
+    return out
+
+
+#: PMIDs per efetch of the publication-type catch-up: the size of the populate's batches.
+PUBTYPE_BATCH = 200
+
+
+def backfill_publication_types(*, apply: bool = False, after_id: int = 0, limit: int = 2000,
+                               batch: int = PUBTYPE_BATCH, fetch=None) -> dict:
+    """The publication types of PubMed records stored before they were read at ingestion.
+
+    The populate downloads only the PMIDs the library does not hold, so a record ingested
+    before `publication_type` was read never gets it on its own. One page: up to `limit`
+    records with a PMID and no type, after `after_id`, asked of efetch `batch` at a time
+    (`fetch`, `pubmed_efetch` by default, spaced by its NCBI throttle). A dry run (the
+    default) counts what it would write; `apply` writes each type where the row has none
+    (never replaces one). Returns the counts, the curated designs found (what
+    `study_design.raw_design_sql` now reads first) and `next_after_id` (None at the end)."""
+    from .study_design import curated_design
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT id, btrim(pmid) AS pmid FROM literature_document
+            WHERE btrim(coalesce(pmid, '')) ~ '^[0-9]+$'
+              AND NULLIF(btrim(coalesce(publication_type, '')), '') IS NULL
+              AND id > :after
+            ORDER BY id LIMIT :n
+        """), {"after": int(after_id), "n": max(1, int(limit))}).mappings().all()
+    ids_of: dict[str, list[int]] = {}
+    for r in rows:
+        ids_of.setdefault(str(r["pmid"]), []).append(int(r["id"]))
+    pmids = list(ids_of)
+    out = {"dry_run": not apply, "records": len(rows), "pmids": len(pmids), "typed": 0,
+           "written": 0, "not_returned": 0, "errors": 0, "curated": {},
+           "next_after_id": (int(rows[-1]["id"]) if len(rows) >= max(1, int(limit)) else None)}
+    get = fetch or (lambda ids: pubmed_efetch(ids, timeout=120))
+    for i in range(0, len(pmids), max(1, int(batch))):
+        chunk = pmids[i:i + max(1, int(batch))]
+        try:
+            found = pubmed_publication_types(get(chunk).content)
+        except Exception as e:                               # noqa: BLE001 - one batch, counted
+            logger.warning(f"publication types batch {i // max(1, int(batch))}: {redact_keys(e)[:160]}")
+            out["errors"] += 1
+            continue
+        out["not_returned"] += sum(1 for p in chunk if p not in found)
+        writes = []
+        for pmid, types in found.items():
+            for doc_id in ids_of.get(pmid, []):
+                out["typed"] += 1
+                design = curated_design(types)
+                if design:
+                    out["curated"][design] = out["curated"].get(design, 0) + 1
+                writes.append({"id": doc_id, "pt": types})
+        if apply and writes:
+            with engine.begin() as c:
+                for w in writes:
+                    out["written"] += c.execute(text("""
+                        UPDATE literature_document SET publication_type = :pt
+                        WHERE id = :id AND NULLIF(btrim(coalesce(publication_type, '')), '') IS NULL
+                    """), w).rowcount or 0
+    return out
 
 
 def fetch_pubmed(query: str, cursor: int = 0, size: int = 20, *, send=None, ncbi_get=None,
@@ -1044,6 +1134,10 @@ def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
             "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
             "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
             "language": res.get("language") or None,
+            # For a MEDLINE record, the same types as PubMed's (`publication_types_text`).
+            "publication_type": publication_types_text(
+                ((res.get("pubTypeList") or {}).get("pubType") or [])
+                if isinstance(res.get("pubTypeList"), dict) else []),
         })
     return out
 
@@ -1551,7 +1645,8 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                     year=year, url=rec.get("url"), external_id=ext_id, doi=doi,
                     authors=authors or None, journal=rec.get("journal") or None,
                     # Le type que la recherche écrit pour la facette des préprints.
-                    source_type="preprint" if _src == "preprint" else "article")
+                    source_type="preprint" if _src == "preprint" else "article",
+                    publication_type=rec.get("publication_type") or None)
             except Exception as e:                               # noqa: BLE001 - une notice, dite
                 logger.warning(f"ingest_live_records {scenario_id}: {e}")
                 failed += 1
@@ -2386,6 +2481,7 @@ def _ingest_doc_direct(
     source_type: str = "article",
     project_context: str = "literev",
     language: Any = None,
+    publication_type: str | None = None,
 ) -> tuple[int | None, bool]:
     """INSERT SQL direct d'un document + chunk title_abstract.
 
@@ -2408,6 +2504,7 @@ def _ingest_doc_direct(
     abstract = sanitize_db_text(abstract)
     authors = sanitize_db_text(authors)
     journal = sanitize_db_text(journal)
+    publication_type = sanitize_db_text(publication_type) or None
     doi = _normalize_doi(doi)
     title_norm = _normalize_title(title)
     content_text = f"{title}\n\n{abstract or ''}".strip()
@@ -2483,7 +2580,7 @@ def _ingest_doc_direct(
         # corpus » l'écartait de toutes les recherches à venir, alors qu'Europe PMC ou
         # Crossref venaient précisément de le fournir dans la même fédération.
         # On ne REMPLACE rien : on ne comble que les champs vides.
-        if any((abstract, year, authors, journal, doi, _pmid)) or lang_src == SOURCE_GIVEN:
+        if any((abstract, year, authors, journal, doi, _pmid, publication_type)) or lang_src == SOURCE_GIVEN:
             try:
                 with engine.begin() as _uc:
                     _uc.execute(text("""
@@ -2494,6 +2591,8 @@ def _ingest_doc_direct(
                             journal  = COALESCE(NULLIF(TRIM(COALESCE(journal, '')), ''), :journal),
                             doi      = COALESCE(NULLIF(TRIM(COALESCE(doi, '')), ''), :doi),
                             pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid),
+                            publication_type = COALESCE(NULLIF(TRIM(COALESCE(publication_type, '')), ''),
+                                                        :ptype),
                             -- The language a source GIVES replaces one that was detected,
                             -- undetermined, or stored before it was classified (an archived
                             -- backfill wrote "en" for every record without one).
@@ -2509,7 +2608,7 @@ def _ingest_doc_direct(
                         WHERE id = :id
                     """), {"id": existing, "abstract": abstract, "year": year,
                            "authors": authors, "journal": journal, "doi": doi,
-                           "pmid": _pmid, **_lang_params})
+                           "pmid": _pmid, "ptype": publication_type, **_lang_params})
                     # Résumé enfin présent : le chunk title_abstract doit exister, sinon
                     # le document reste invisible au scoring sémantique.
                     if abstract:
@@ -2541,11 +2640,11 @@ def _ingest_doc_direct(
             INSERT INTO literature_document (
                 source, title, abstract, year, url, external_id,
                 project_context, source_type, doi, authors, journal, title_norm, pmid,
-                language, language_iso, language_source
+                language, language_iso, language_source, publication_type
             ) VALUES (
                 :source, :title, :abstract, :year, :url, :external_id,
                 :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid,
-                :language, :liso, :lsrc
+                :language, :liso, :lsrc, :ptype
             )
             ON CONFLICT DO NOTHING
             RETURNING id
@@ -2554,7 +2653,8 @@ def _ingest_doc_direct(
             "year": year, "url": url, "external_id": external_id,
             "project_context": project_context, "source_type": source_type,
             "doi": doi, "authors": authors, "journal": journal,
-            "title_norm": (title_norm or None), "pmid": _pmid, **_lang_params,
+            "title_norm": (title_norm or None), "pmid": _pmid, "ptype": publication_type,
+            **_lang_params,
         }).scalar()
         is_new = doc_id is not None
         if doc_id is None:

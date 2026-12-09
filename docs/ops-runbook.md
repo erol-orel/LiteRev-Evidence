@@ -2816,3 +2816,31 @@ are.
 
 `tests/test_a_review_has_a_study_card.py` pins all of this.
 
+
+## 36. The design an indexer curated comes first (9 December 2026)
+
+**What changed.** PubMed gives every MEDLINE record its publication types, assigned by NLM's
+indexers from the full text ("Randomized Controlled Trial", "Systematic Review", "Case Reports",
+"Observational Study"...); Europe PMC repeats them for those records. No fetcher kept them, so the
+design LiteRev charted and graded was a model's reading of the abstract (the PICO's, else the
+metadata pass's). The search now stores them (`literature_document.publication_type`, written by
+`_ingest_doc_direct`, a gap filled on a record found again), and `study_design.raw_design_sql`
+reads them first: a curated type that names a design (`CURATED_DESIGNS`) wins, the PICO refines it
+only within the same family (a systematic review "of cohort studies", a clinical trial the PICO
+says is randomised, an observational study it says is a cohort), and where no curated type names
+a design ("Journal Article", "Review", "Letter", which a research letter carries too) the PICO
+decides as before.
+
+**The records stored before.** The populate downloads only the PMIDs the library does not hold,
+so these never get their types on their own. Once, when production is idle (free, no LLM: efetch,
+200 PMIDs a call, spaced by the NCBI throttle):
+
+```bash
+.venv/bin/python3 scripts/backfill_publication_types.py                 # dry run: counts, the first page
+.venv/bin/python3 scripts/backfill_publication_types.py --apply --all   # writes where the row has none
+```
+
+It writes a type only where the row has none and prints counts only. The quality score still reads
+the metadata pass's design until its recompute is moved onto the same expression.
+
+`tests/test_a_curated_design_comes_first.py` pins all of this.
