@@ -29,6 +29,16 @@ export function SourceQueryTable({ plan, onRerun, running, className }: {
   const [copied, setCopied] = useState<string | null>(null);
   if (!plan.plan?.length) return null;
 
+  /** The server's note in the reader's language, by its code; its English text when the
+   *  code is one this page does not know (a newer server). */
+  function noteText(row: SourcePlanRow): string {
+    if (!row.note_code) return row.note ?? "";
+    const key = `scenarioDetail.queries.sourceQueryNotes.${row.note_code}`;
+    const said = t(key);
+    if (said === key) return row.note ?? "";
+    return said.replace("{detail}", row.note_detail ?? "");
+  }
+
   function copy(key: string, text: string) {
     try {
       void navigator.clipboard?.writeText(text);
@@ -99,7 +109,7 @@ export function SourceQueryTable({ plan, onRerun, running, className }: {
                 )}
               </div>
               {row.note && (
-                <p className="mt-1 text-[10px] text-muted leading-4">{row.note}</p>
+                <p className="mt-1 text-[10px] text-muted leading-4">{noteText(row)}</p>
               )}
               {!isOpen && first && (
                 <code className="mt-1 block truncate font-mono text-[10px] text-muted">{first}</code>

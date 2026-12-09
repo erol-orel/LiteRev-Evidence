@@ -38,7 +38,7 @@ import type { DetailView, SearchResult, SearchSort } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
 import { InvitePage } from "./components/InvitePage";
 import { AccessKeyButton } from "./components/AccessKeyButton";
-import { forgetKeyAccess, loadKeyAccess, useHasPreview, useIsGuest, useIsReadOnly } from "./lib/access";
+import { forgetKeyAccess, loadKeyAccess, useHasPreview, useIsGuest, useIsReadOnly, useKeyAccess } from "./lib/access";
 import { PREVIEW_FORECAST } from "./lib/preview";
 import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
@@ -210,7 +210,14 @@ export default function App() {
     });
     return () => { alive = false; };
   }, []);
-  const terrainShown = terrainTab === "banner";
+  // Its data are illustrative, and the master's demonstration: a user key, which comes for its
+  // own reviews, is not shown the tab (decided on 9 December 2026, lot A of the walk-through).
+  const keyAccess = useKeyAccess();
+  const userKey = keyAccess.status === "known" && keyAccess.role === "user";
+  const terrainShown = terrainTab === "banner" && !userKey;
+  useEffect(() => {
+    if (userKey) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
+  }, [userKey]);
   // L'interrupteur du cross-encoder, lu dans la même réponse (lib/crossEncoder.ts). Éteint,
   // la page ne dit rien d'un rerank : ni l'étape d'affinage, ni l'avis d'un classement
   // encore affiné, ni le score de rerank d'un article, même stocké avant l'extinction.

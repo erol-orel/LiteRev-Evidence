@@ -255,14 +255,16 @@ export function ScenariosView({
       <div key={scenario.id} data-testid="scenario-card" data-scenario-id={scenario.id} className={`rounded-3xl border p-5 shadow-xl transition ${
         hasArticles ? "border-white/10 bg-white/5" : "border-white/5 bg-white/2 opacity-60"
       }`}>
-        {/* The whole header opens the card for a mouse; the keyboard and a screen reader use
-            the chevron button at its end, which says what it does and whether it is open. */}
+        {/* The whole header opens the review for a mouse, as a card in a list is expected to:
+            it only unfolded the card, and the review sat behind a small "Detail page" button.
+            The keyboard and a screen reader use that button, now "Open"; the chevron at the
+            end still unfolds the card. */}
         {/* On a phone the actions go under the title: eight buttons beside it scrolled the
             page sideways at 390 px once Rename and Duplicate joined them. */}
-        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
+        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the Open button below */}
         <div
           className="flex flex-wrap sm:flex-nowrap items-start gap-3 cursor-pointer"
-          onClick={() => setExpandedId(isExpanded ? null : scenario.id)}
+          onClick={() => { setDetailInitialTab(undefined); setDetailScenarioId(scenario.id); }}
         >
           <div className="mt-1 rounded-xl border border-brand-500/20 bg-brand-500/10 p-2 shrink-0">
             <Activity size={14} className="text-brand-400" />

@@ -8,7 +8,7 @@ import {
   errorText, getLivingReviewStatus, subscribeAlerts, triggerLivingReview, unsubscribeAlerts,
   type LivingReviewStatus, type ScheduledRun,
 } from "../../lib/api";
-import { useCanWrite, useIsKnownNotMaster, useIsMaster, useIsReadOnly } from "../../lib/access";
+import { useCanWrite, useIsMaster, useIsReadOnly } from "../../lib/access";
 import { DATE_TIME, formatDate } from "../../lib/formatDate";
 import { SectionHeader } from "./shared";
 
@@ -166,7 +166,6 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
   // The notes about a missing button wait for the server's answer: never shown to a key
   // that may write while its role is still being asked.
   const readOnly = useIsReadOnly();
-  const notMaster = useIsKnownNotMaster();
   const [email, setEmail] = React.useState('');
   const [frequency, setFrequency] = React.useState<'daily'|'weekly'|'immediate'>('weekly');
   const [subscribed, setSubscribed] = React.useState(false);
@@ -306,7 +305,11 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
       {/* The daily watch: the last run, the next, what it found, any error. */}
       <DailyWatchPanel scenarioId={scenarioId} version={watchVersion} />
 
-      {/* Living Review */}
+      {/* Living Review: how the server's watch works, and its dry run. Both are the master
+          key's (POST /living-review/trigger serves every scenario of the server): a user key
+          read a description of workers and "only the master key runs the watch", which it
+          could do nothing with. It keeps its alerts and the daily watch above. */}
+      {master && (
       <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Rss size={13} className="text-brand-400"/>
@@ -335,16 +338,12 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
         </div>
         {/* POST /living-review/trigger acts on the server's watch: the master key's,
             even for a dry run of this scenario. */}
-        {master ? (
-          <button onClick={handleDryRun} disabled={lrLoading}
-            className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
-          >
-            {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
-            {t("scenarioDetail.alerts.simulateDryRun")}
-          </button>
-        ) : notMaster ? (
-          <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.dryRunMasterOnly")}</p>
-        ) : null}
+        <button onClick={handleDryRun} disabled={lrLoading}
+          className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+        >
+          {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
+          {t("scenarioDetail.alerts.simulateDryRun")}
+        </button>
         <ActionError error={dryRunError} className="block" />
         {lrStatus && (
           <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 text-xs text-brand-300 space-y-1">
@@ -355,6 +354,7 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
