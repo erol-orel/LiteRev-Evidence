@@ -1473,6 +1473,8 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("POST", r"^/ask/stream/filtered$"),
     ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
     ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
+    # The PubMed count of a strategy, for the summary of the creation wizard (api/eligibility.py).
+    ("POST", r"^/search/estimate$"),
     ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),
     ("GET", r"^/codebook/templates$"), ("GET", r"^/corpus/year-bounds$"), ("GET", r"^/corpus/stats$"),
     ("GET", r"^/study-design-vocabulary$"), ("GET", r"^/documents/[^/]+$"),
@@ -1615,6 +1617,7 @@ _GUEST_REFUSED = tuple((m, re.compile(p)) for m, p in (
     ("DELETE", r"^/user-scenario-folders/[^/]+$"),
     ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
     ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
+    ("POST", r"^/search/estimate$"),
     ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),
     ("POST", r"^/forecasts$"),
 ))

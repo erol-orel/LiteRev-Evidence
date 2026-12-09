@@ -1,0 +1,214 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n/LanguageProvider";
+import { en } from "../i18n/locales/en";
+import type { CallPrices, SearchEstimate, SearchStrategy } from "../lib/api";
+import { forgetCallPrices } from "../lib/costs";
+import { articlesToRead, LARGE_VOLUME, parseYear, questionIsUsable, reviewCostUsd } from "../lib/newReview";
+import { NewReviewWizard } from "./NewReviewWizard";
+
+// Lot B of the walk-through (9 December 2026): a review is created in three screens, the
+// question and the strategy LiteRev proposes for it, the criteria, then a summary with the
+// expected volume, duration and cost before « Lancer ».
+
+const { fetchSearchStrategy, estimateSearch } = vi.hoisted(() => ({
+  fetchSearchStrategy: vi.fn(),
+  estimateSearch: vi.fn(),
+}));
+vi.mock("../lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/api")>()),
+  fetchSearchStrategy,
+  estimateSearch,
+}));
+
+const N = en.newReview;
+const QUESTION = "Does measles vaccination reduce child hospitalisations?";
+const STRATEGY: SearchStrategy = {
+  general: '("measles vaccine" OR MMR) AND (hospitalization OR hospitalisation) AND child*',
+  pubmed: '("Measles Vaccine"[Mesh] OR MMR[tiab]) AND hospitali*[tiab]',
+  explanation: "Vaccine, outcome and population.",
+  synonyms: [],
+  input_kind: "natural",
+};
+const ESTIMATE: SearchEstimate = {
+  pubmed: 1200, pubmed_error: null, per_source: 2000, budget_s: 600,
+  read_per_minute: 60, read_basis: "measured",
+};
+const PRICES: CallPrices = {
+  provider: "openai", window_days: 60,
+  kinds: {
+    pico: { usd: 0.001, basis: "measured", calls_measured: 5000, model: "m", role: "bulk" },
+    concepts: { usd: 0.004, basis: "measured", calls_measured: 500, model: "m", role: "bulk" },
+    cluster_summary: { usd: 0.01, basis: "measured", calls_measured: 50, model: "m", role: "write" },
+    brief: { usd: 0.2, basis: "typical", calls_measured: 3, model: "m", role: "write" },
+    variables: { usd: 0.05, basis: "typical", calls_measured: 3, model: "m", role: "write" },
+    actions: { usd: 0.02, basis: "measured", calls_measured: 80, model: "m", role: "write" },
+  },
+};
+
+function wrap(ui: React.ReactNode) {
+  localStorage.setItem("literev-lang", "en");
+  return render(<LanguageProvider>{ui}</LanguageProvider>);
+}
+
+async function toStrategy() {
+  fireEvent.change(screen.getByLabelText(N.questionLabel), { target: { value: QUESTION } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.propose })); });
+  await screen.findByLabelText(N.strategyLabel);
+}
+
+beforeEach(() => {
+  fetchSearchStrategy.mockReset();
+  estimateSearch.mockReset();
+  forgetCallPrices(PRICES);
+  localStorage.clear();
+});
+afterEach(() => forgetCallPrices());
+
+describe("the arithmetic of the summary", () => {
+  it("wants a sentence, a plausible year, and reads at most what one source brings", () => {
+    expect(questionIsUsable("measles")).toBe(false);
+    expect(questionIsUsable("measles vaccine")).toBe(false);
+    expect(questionIsUsable(QUESTION)).toBe(true);
+    expect(parseYear("")).toBeNull();
+    expect(parseYear("15")).toBeNull();
+    expect(parseYear("1700")).toBeNull();
+    expect(parseYear(" 2015 ")).toBe(2015);
+    expect(parseYear(String(new Date().getFullYear() + 2))).toBeNull();
+    expect(articlesToRead(null)).toBeNull();
+    expect(articlesToRead({ ...ESTIMATE, pubmed: null })).toBeNull();
+    expect(articlesToRead(ESTIMATE)).toBe(1200);
+    expect(articlesToRead({ ...ESTIMATE, pubmed: 50_000 })).toBe(2000);
+  });
+
+  it("prices one reading per article, the concepts in batches of eight, and the syntheses", () => {
+    // 1200 x 0.001 + 150 x 0.004 + 10 x 0.01 + 0.2 + 0.05 + 0.02
+    expect(reviewCostUsd(PRICES, 1200)).toBeCloseTo(1.2 + 0.6 + 0.1 + 0.27, 6);
+    expect(reviewCostUsd(PRICES, 0)).toBeNull();
+    expect(reviewCostUsd({ ...PRICES, kinds: { ...PRICES.kinds, pico: { ...PRICES.kinds.pico!, usd: null } } }, 10)).toBeNull();
+  });
+});
+
+describe("NewReviewWizard", () => {
+  it("asks for a sentence before proposing anything", async () => {
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    fireEvent.change(screen.getByLabelText(N.questionLabel), { target: { value: "measles" } });
+    fireEvent.click(screen.getByRole("button", { name: N.propose }));
+    expect(screen.getByRole("alert").textContent).toBe(N.questionTooShort);
+    expect(fetchSearchStrategy).not.toHaveBeenCalled();
+  });
+
+  it("goes from the question to the summary and hands over the question, the strategy and the criteria", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    const onLaunch = vi.fn(async () => {});
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={onLaunch} />);
+    expect(screen.getByRole("dialog").textContent).toContain(N.stepOf.replace("{n}", "1"));
+    await toStrategy();
+    expect((screen.getByLabelText(N.strategyLabel) as HTMLTextAreaElement).value).toBe(STRATEGY.general);
+    expect(fetchSearchStrategy).toHaveBeenCalledWith(QUESTION);
+
+    // The strategy kept as proposed: no second call.
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    expect(fetchSearchStrategy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog").textContent).toContain(N.stepOf.replace("{n}", "2"));
+
+    fireEvent.change(screen.getByLabelText(N.yearFrom), { target: { value: "2020" } });
+    fireEvent.change(screen.getByLabelText(N.yearTo), { target: { value: "2015" } });
+    fireEvent.click(screen.getByLabelText(N.languages.fr));
+    fireEvent.click(screen.getByLabelText(N.languages.en));
+    fireEvent.click(screen.getByLabelText(N.designs.rct));
+    fireEvent.click(screen.getByLabelText(N.excludePreprints));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+
+    // The bounds typed upside down are read the right way round, for the count as for the review.
+    await screen.findByText(N.volumePubmed.replace("{n}", "1,200"));
+    expect(estimateSearch).toHaveBeenCalledWith(expect.objectContaining({
+      general: STRATEGY.general, pubmed: STRATEGY.pubmed, input_kind: "natural",
+      year_min: 2015, year_max: 2020, exclude_preprints: true,
+    }), expect.anything());
+    expect(screen.getByText(N.durationSearch.replace("{minutes}", "10"))).toBeTruthy();
+    expect(screen.getByText(N.durationReading.replace("{minutes}", "20").replace("{n}", "1,200"))).toBeTruthy();
+    expect(screen.getByText(N.costLine.replace("{usd}", "$2.17"))).toBeTruthy();
+    // The criteria are said in a line, in the order of the lists.
+    expect(screen.getByText(`${N.periodBetween.replace("{from}", "2015").replace("{to}", "2020")} · ${N.languages.en}, ${N.languages.fr} · ${N.designs.rct}`)).toBeTruthy();
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.launch })); });
+    expect(onLaunch).toHaveBeenCalledWith({
+      question: QUESTION,
+      strategy: STRATEGY,
+      eligibility: { year_min: 2015, year_max: 2020, languages: ["en", "fr"], study_designs: ["rct"] },
+      excludePreprints: true,
+    });
+  });
+
+  it("checks a strategy the reviewer edited, and proposes a correction rather than applying it", async () => {
+    const edited = '("measles vaccine" OR MMR AND hospitali*';
+    fetchSearchStrategy.mockResolvedValueOnce(STRATEGY).mockResolvedValueOnce({
+      general: edited, pubmed: edited, explanation: "", synonyms: [], input_kind: "boolean",
+      entered_query: edited, proposed_query: '("measles vaccine" OR MMR) AND hospitali*',
+      proposal_reason: "An opening parenthesis is not closed.",
+    });
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    fireEvent.change(screen.getByLabelText(N.strategyLabel), { target: { value: edited } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    expect(fetchSearchStrategy).toHaveBeenLastCalledWith(edited);
+    expect(screen.getByText(N.proposalTitle.replace("{reason}", "An opening parenthesis is not closed."))).toBeTruthy();
+    expect(screen.getByRole("dialog").textContent).toContain(N.stepOf.replace("{n}", "1"));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.proposalAccept })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await waitFor(() => expect(estimateSearch).toHaveBeenCalledWith(expect.objectContaining({
+      general: '("measles vaccine" OR MMR) AND hospitali*', input_kind: "boolean",
+    }), expect.anything()));
+  });
+
+  it("says a question is too large, or finds nothing, before launching", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValueOnce({ ...ESTIMATE, pubmed: LARGE_VOLUME + 1 });
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await screen.findByText(N.volumeLarge);
+    estimateSearch.mockResolvedValueOnce({ ...ESTIMATE, pubmed: 0 });
+    fireEvent.click(screen.getByRole("button", { name: N.back }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await screen.findByText(N.volumeNone);
+    expect(screen.getByText(N.costUnknown)).toBeTruthy();
+  });
+
+  it("goes on with the question as typed when no strategy could be written", async () => {
+    fetchSearchStrategy.mockRejectedValue(new Error("model unavailable"));
+    estimateSearch.mockResolvedValue({ ...ESTIMATE, pubmed: null, pubmed_error: "PubMed did not answer." });
+    const onLaunch = vi.fn(async () => {});
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={onLaunch} />);
+    await toStrategy();
+    expect(screen.getByText(N.strategyFailed.replace("{reason}", "model unavailable"))).toBeTruthy();
+    expect((screen.getByLabelText(N.strategyLabel) as HTMLTextAreaElement).value).toBe(QUESTION);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await screen.findByText("PubMed did not answer.");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.launch })); });
+    expect(onLaunch).toHaveBeenCalledWith(expect.objectContaining({ question: QUESTION, strategy: null }));
+  });
+
+  it("keeps the dialog open with the reason when the creation is refused", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => { throw new Error("quota reached"); }} />);
+    await toStrategy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.launch })); });
+    expect(screen.getByText(N.launchFailed.replace("{reason}", "quota reached"))).toBeTruthy();
+  });
+
+  it("closes with Escape", () => {
+    const onClose = vi.fn();
+    wrap(<NewReviewWizard onClose={onClose} onLaunch={async () => {}} />);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalled();
+  });
+});

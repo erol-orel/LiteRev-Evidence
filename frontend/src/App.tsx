@@ -44,6 +44,8 @@ import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
 import { type SavedSearch, type ScenarioListError, ScenariosView } from "./components/ScenariosView";
+import { NewReviewWizard, type NewReviewDraft } from "./components/NewReviewWizard";
+import { eligibilityPayload } from "./lib/eligibility";
 import { readUrlParam, writeUrlParam } from "./lib/urlParams";
 import { SearchProgress } from "./components/search/SearchProgress";
 import { SearchResults } from "./components/search/SearchResults";
@@ -218,6 +220,17 @@ export default function App() {
   useEffect(() => {
     if (userKey) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
   }, [userKey]);
+  // A user key comes for its reviews: it lands on « Mes revues », where « Nouvelle revue »
+  // starts one (lot B of the walk-through), unless a link names a tab or a review. Once: a
+  // user who then opens the search stays there.
+  const landedRef = useRef(false);
+  useEffect(() => {
+    if (!userKey || landedRef.current) return;
+    landedRef.current = true;
+    if (!readUrlParam("tab") && !readUrlParam("scenario")) {
+      setActiveTab((tab) => (tab === "search" ? "scenarios" : tab));
+    }
+  }, [userKey]);
   // L'interrupteur du cross-encoder, lu dans la même réponse (lib/crossEncoder.ts). Éteint,
   // la page ne dit rien d'un rerank : ni l'étape d'affinage, ni l'avis d'un classement
   // encore affiné, ni le score de rerank d'un article, même stocké avant l'extinction.
@@ -268,6 +281,8 @@ export default function App() {
   const [userScenarios, setUserScenarios] = useState<UserScenario[]>([]);
   const [saveSearchName, setSaveSearchName] = useState("");
   const [showSaveDialog, setShowSaveDialog] = useState(false);
+  // The creation of a review in three screens (components/NewReviewWizard.tsx).
+  const [showNewReview, setShowNewReview] = useState(false);
   const [pipelineStatuses, setPipelineStatuses] = useState<Record<string, UserScenarioPipelineStatus>>({});
   const pipelinePollRef = useRef<Record<string, PollHandle<UserScenarioPipelineStatus>>>({});
 
@@ -1112,6 +1127,49 @@ export default function App() {
     setSaveSearchName("");
   }
 
+  // A review created by the wizard: pinned, so the server starts its whole pipeline (search
+  // included, with its period and its preprints) at once; the page follows it and opens it.
+  // The question typed is the one the scores judge on: the reviewer wrote it.
+  async function launchNewReview(d: NewReviewDraft) {
+    // The question is the scenario's query, as on the search screen; the strategy shown
+    // (and maybe edited) travels with it and is what the search runs.
+    const created = await createUserScenario({
+      name: compactQueryText({ query: d.question }),
+      query: d.question,
+      mode: "boolean",
+      filters: {
+        ...SEARCH_FILTERS,
+        ...(d.excludePreprints ? { exclude_preprints: true } : {}),
+        ...(d.eligibility.year_min !== null ? { year_min: d.eligibility.year_min } : {}),
+        ...(d.eligibility.year_max !== null ? { year_max: d.eligibility.year_max } : {}),
+      },
+      result_count: 0,
+      pinned: true,
+      kind: "review",
+      search_strategy: d.strategy ?? undefined,
+      scoring_question: d.question,
+      scoring_question_by: "reviewer",
+      eligibility: eligibilityPayload(d.eligibility),
+    });
+    setUserScenarios(prev => [created, ...prev.filter(s => s.id !== created.id)]);
+    setSavedSearches(prev => [{
+      id: created.id,
+      query: created.query,
+      mode: created.mode,
+      timestamp: created.created_at ? new Date(created.created_at).getTime() : Date.now(),
+      resultCount: 0,
+      name: created.title,
+      pinned: true,
+      subQueries: null,
+      combinator: null,
+      excludePreprints: d.excludePreprints,
+    }, ...prev.filter(s => s.id !== created.id)]);
+    _pollPipelineStatus(created.id);
+    setShowNewReview(false);
+    setRequestedScenarioId(created.id);
+    setActiveTab("scenarios");
+  }
+
   function handleReplaySearch(s: SavedSearch) {
     // Recherche multi-facettes : restaurer TOUTES les facettes avec leurs opérateurs
     // (le ET/OU fait partie de la recherche) - pas seulement la requête principale.
@@ -1223,7 +1281,8 @@ export default function App() {
 
   const tabs: Array<{ id: AppTab; label: string; icon: React.ReactNode }> = [
     { id: "search", label: t("nav.search"), icon: <BookOpen size={14} /> },
-    { id: "scenarios", label: t("nav.scenarios"), icon: <Activity size={14} /> },
+    // A user key sees its own reviews there, and lands there (lot B).
+    { id: "scenarios", label: t(userKey ? "nav.myReviews" : "nav.scenarios"), icon: <Activity size={14} /> },
     ...(terrainShown
       ? [{ id: "terrain" as const, label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> }]
       : []),
@@ -1367,6 +1426,9 @@ export default function App() {
           browser (set by opening the app with #admin). Fixed in the bottom-right corner. */}
       <AdminMonitor />
 
+      {showNewReview && (
+        <NewReviewWizard onClose={() => setShowNewReview(false)} onLaunch={launchNewReview} />
+      )}
       {showDemo && (
         <Backdrop onClose={() => setShowDemo(false)}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
@@ -1477,6 +1539,8 @@ export default function App() {
             pipelineStatuses={pipelineStatuses}
             openScenarioId={requestedScenarioId}
             onOpenedScenario={() => setRequestedScenarioId(null)}
+            // A key that may search may create a review; a read-only or invited key may not.
+            onNewReview={searchReadOnly || searchGuest ? undefined : () => setShowNewReview(true)}
             folders={folders}
             onCreateFolder={async (name: string, color: string) => {
               const f = await createFolder(name, color);

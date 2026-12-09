@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 import type { SearchResult } from "../types/search";
+import type { Eligibility } from "./eligibility";
 import { currentLang, tStandalone } from "../i18n/LanguageProvider";
 import { pollJob } from "./poll";
 import { scenarioQueryText } from "./searchText";
@@ -3854,6 +3855,8 @@ function scenarioBase(_scenarioId: string): string {
 
 export interface UserScenario extends ScenarioCard {
   query: string;
+  /** The eligibility criteria the creation wizard asked (api/eligibility.py), or null. */
+  eligibility?: Eligibility | null;
   // Multi-facet search: the saved facets and combinator, so that a replay can restore
   // them; absent on single-query searches. The full expression "(A) AND (B)" shown on the
   // card is composed from them (`scenarioQueryText`): the list no longer sends it.
@@ -3977,6 +3980,36 @@ export interface UserScenarioCreatePayload {
   /** The nature of a NEW scenario; absent, the server makes it a literature review (since
    *  6 November 2026). A scenario the creation finds and returns keeps its own. */
   kind?: ScenarioKind;
+  /** The eligibility criteria of the creation wizard (lib/eligibility.ts), or null. */
+  eligibility?: Eligibility | null;
+}
+
+/** What the search of a review not yet created would find in PubMed (`POST /search/estimate`):
+ *  `pubmed` is null, with `pubmed_error` saying why, when PubMed did not answer. */
+export interface SearchEstimate {
+  pubmed: number | null;
+  pubmed_error: string | null;
+  per_source: number;
+  budget_s: number;
+  /** How many articles a pipeline reads a minute, measured over 60 days or typical. */
+  read_per_minute: number;
+  read_basis: "measured" | "typical";
+}
+
+/** The PubMed count of a strategy, the very term the search will send (years and preprints
+ *  included), for the summary of the creation wizard. */
+export async function estimateSearch(body: {
+  general: string; pubmed?: string | null; input_kind?: string | null;
+  year_min?: number | null; year_max?: number | null; exclude_preprints?: boolean;
+}, signal?: AbortSignal): Promise<SearchEstimate> {
+  const r = await safeFetch(`${API_BASE_URL}/search/estimate`, {
+    method: 'POST',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 export interface PipelineStepStatus {

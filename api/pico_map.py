@@ -300,7 +300,9 @@ _NO_REGION = {"", "none", "n/a", "na", "null", "nil", "-", "not stated", "not re
 _MAX_REGION_CHARS = 160
 #: The years a study's data can be from: before is a misreading, after is the future.
 _FIRST_YEAR, _LAST_YEAR = 1800, 2100
-_MAX_SAMPLE = 2_000_000_000
+#: A study's sample above this is a misreading (a figure, a phone number, a DOI's digits); it is
+#: also what the INTEGER column `literature_document.sample_size` can hold, with room to spare.
+MAX_SAMPLE = 2_000_000_000
 
 
 def _card_year(v: Any) -> int | None:
@@ -328,7 +330,7 @@ def _card_size(v: Any) -> int | None:
         if not re.fullmatch(r"\d+", digits):
             return None
         n = int(digits)
-    return n if 0 < n < _MAX_SAMPLE else None
+    return n if 0 < n < MAX_SAMPLE else None
 
 
 def normalise_card(raw: Any, source: str | None = None) -> dict | None:

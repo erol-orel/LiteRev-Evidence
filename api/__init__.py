@@ -9,6 +9,10 @@ MODULES = (
     # by the ingestion (sources), the corpus filters and the bulk exclusion.
     "languages",
     "study_design",
+    # The eligibility criteria of a review (period, languages, designs) and the PubMed count of
+    # its strategy before it exists: the creation wizard (lot B). Reads languages and
+    # study_design; search, sources and pipeline lazily.
+    "eligibility",
     "pico_map",
     # The terms of measure of an epidemiological parameter, and the flag kept per article
     # (WP-18): read by schema_boot (its DDL), relevance (the threshold curve) and variables.
