@@ -2770,6 +2770,10 @@ SCHEMA_MIGRATION_DDL = """CREATE TABLE IF NOT EXISTS schema_migration (
 #: Le nom sous lequel la recopie des décisions globales est inscrite une fois passée.
 ARS_SCREENING_MIGRATION = "ars_screening_from_document"
 
+#: Le nom sous lequel la relecture des concepts des articles qui portaient déjà une fiche
+#: d'étude est inscrite (`_restale_articles_with_a_card`).
+CONCEPTS_READ_THE_CARD_MIGRATION = "document_concepts_read_the_study_card"
+
 #: Ce que le registre inscrit, à sa naissance, pour une migration que l'ancien code passait
 #: déjà à chaque démarrage : elle n'y a pas tourné, la base l'avait reçue avant lui.
 LEDGER_SEEDED_DETAIL = "déjà passée à chaque démarrage, avant le registre"
@@ -3445,6 +3449,31 @@ def document_concepts_ddl() -> list[str]:
         trigger("trg_concepts_doc_del", "AFTER DELETE ON literature_document FOR EACH ROW",
                 "literev_concepts_forget"),
     ]
+
+
+def _restale_articles_with_a_card(conn) -> str:
+    """The concept reading (api/knowledge_graph, `_article_concepts`) reads the study card
+    since the card carries the countries and the setting the metadata pass used to say: the
+    articles that held a card before are marked stale ONCE, and the worker reads them again.
+    Only them, where a new CONCEPT_TABLE_VERSION would have the whole library read again."""
+    ready = conn.execute(text("SELECT to_regclass('document_concepts_state') IS NOT NULL"
+                              " AND to_regclass('literature_document') IS NOT NULL")).scalar()
+    if not ready:
+        return "no table yet"
+    n = conn.execute(text("""
+        UPDATE document_concepts_state s SET stale = TRUE
+        FROM literature_document d
+        WHERE d.id = s.document_id AND NOT s.stale
+          AND jsonb_typeof(d.pico_json->'study_card') = 'object'
+    """)).rowcount
+    return f"{int(n or 0)} articles marked stale"
+
+
+def _restale_articles_with_a_card_quietly() -> None:
+    try:
+        run_once(CONCEPTS_READ_THE_CARD_MIGRATION, _restale_articles_with_a_card)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"_restale_articles_with_a_card: {e}")
 
 
 def _ensure_document_concepts() -> None:
@@ -4337,6 +4366,9 @@ def ensure_startup_schema() -> None:
         run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"_backfill_ars_screening_from_document: {e}")
+    # Behind the startup, not before it: its scan of the PICOs must not hold a restart.
+    threading.Thread(target=_restale_articles_with_a_card_quietly, daemon=True,
+                     name="concepts-read-the-card").start()
     # Le drapeau du texte intégral détenu, ses triggers, puis sa mise d'accord par lots : après
     # le registre des migrations, où son premier passage complet est inscrit
     # (`fulltext_chunk_flag_v1`), et avant que l'application serve, pour que les prédicats qui

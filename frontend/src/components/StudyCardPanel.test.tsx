@@ -94,4 +94,30 @@ describe("the study card", () => {
     expect(await screen.findByText(S.coverage.replace("{n}", "0").replace("{total}", "40"))).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: S.countries })).not.toBeInTheDocument();
   });
+
+  it("draws the setting, the funding and the risk of bias each from its own field, on the cards that say them", async () => {
+    primeKeyAccess("read_only");
+    show({
+      n_with_appraisal: 12,
+      by_setting: [{ value: "hospital", n: 8 }, { value: "community", n: 4 }],
+      by_funding: [{ value: "public", n: 10 }],
+      by_bias_risk: [{ value: "low", n: 5 }, { value: "high", n: 7 }],
+    });
+    const setting = await screen.findByRole("list", { name: S.setting });
+    expect(within(setting).getByText(S.settings.hospital)).toBeInTheDocument();
+    expect(within(setting).getByText(S.settings.community)).toBeInTheDocument();
+    const funding = screen.getByRole("list", { name: S.funding });
+    expect(within(funding).getByText(S.fundings.public)).toBeInTheDocument();
+    const bias = screen.getByRole("list", { name: S.biasRisk });
+    expect(within(bias).getByText(S.biasRisks.high)).toBeInTheDocument();
+    expect(within(bias).queryByText(S.settings.hospital)).not.toBeInTheDocument();
+    expect(screen.getAllByText(S.appraisalNote.replace("{n}", "12"))).toHaveLength(3);
+  });
+
+  it("draws no appraisal for cards read before it was asked", async () => {
+    primeKeyAccess("read_only");
+    show({ n_with_appraisal: 0, by_setting: [], by_funding: [], by_bias_risk: [] });
+    await screen.findByRole("list", { name: S.countries });
+    expect(screen.queryByTestId("study-card-setting")).not.toBeInTheDocument();
+  });
 });

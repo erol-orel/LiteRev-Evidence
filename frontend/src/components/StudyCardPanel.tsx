@@ -99,6 +99,12 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
   const moreCountries = (data.countries_total ?? 0) - countries.length;
   const moreRegions = (data.regions_total ?? 0) - regions.length;
   const num = (n: number | null) => (n === null ? "?" : n.toLocaleString(lang));
+  // Each chart reads its own field of the cards, a closed word: the label is the panel's.
+  const appraisal = ([["setting", "settings"], ["funding", "fundings"], ["biasRisk", "biasRisks"]] as const)
+    .map(([title, words]) => {
+      const rows = title === "setting" ? data.by_setting : title === "funding" ? data.by_funding : data.by_bias_risk;
+      return { title, rows: (rows ?? []).map((r) => ({ key: r.value, text: T(`${words}.${r.value}`), n: r.n })) };
+    });
 
   return (
     <section className="space-y-3 rounded-2xl border border-white/10 bg-white/3 p-4" data-testid="study-card">
@@ -187,6 +193,13 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
               </table>
             ) : <p className="text-[11px] text-muted">{T("none")}</p>}
           </div>
+          {(data.n_with_appraisal ?? 0) > 0 && appraisal.map(({ title, rows }) => (
+            <div key={title} className="space-y-1.5" data-testid={`study-card-${title}`}>
+              <h5 className="text-[11px] font-semibold uppercase tracking-wider text-white/60">{T(title)}</h5>
+              {rows.length ? <Bars rows={rows} label={T(title)} /> : <p className="text-[11px] text-muted">{T("none")}</p>}
+              <p className="text-[11px] text-muted">{fill("appraisalNote", { n: data.n_with_appraisal ?? 0 })}</p>
+            </div>
+          ))}
         </div>
       )}
     </section>

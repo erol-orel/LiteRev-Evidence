@@ -489,9 +489,14 @@ def _llm_lang_directive(lang: str | None) -> str:
 _SYNTHESIS_TIERS = {LEVEL_HIGH: 1.00, LEVEL_MODERATE: 0.68, LEVEL_LOW: 0.62, LEVEL_VERY_LOW: 0.28}
 
 
-#: Le devis brut que le recalcul lit, en SQL : la colonne, puis le type de l'extraction.
-_RAW_DESIGN_FOR_QUALITY = ("lower(coalesce(study_design, '') || ' ' || "
-                           "coalesce(metadata_json->>'study_type', ''))")
+def _raw_design_for_quality() -> str:
+    """Le devis que le recalcul lit, en SQL : le devis brut de toute l'application
+    (`raw_design_sql`, le type de publication curé d'abord), puis la colonne et le type de
+    l'extraction de métadonnées, qu'un ancien palier a pu lire."""
+    from .study_design import raw_design_sql
+    return (f"lower(coalesce({raw_design_sql('literature_document')}, '') || ' ' || "
+            "coalesce(literature_document.study_design, '') || ' ' || "
+            "coalesce(literature_document.metadata_json->>'study_type', ''))")
 
 #: Les mots des deux paliers de FORME qu'A5-14 a retirés (méta-analyse 1.00, revue
 #: systématique 0.92). Un devis qui les portait a pu changer de palier sans se lire comme
@@ -623,6 +628,85 @@ def _metadata_update_params(article_id: int, metadata: dict, row: Any) -> dict:
     return {"meta": json.dumps(metadata), "study_design": study_design,
             "sample_size": sample_size, "quality_score": quality_score,
             "article_id": article_id}
+
+
+#: The columns the reading card feeds (`pico_json`, its `study_card` since version 2), and
+#: the quality score it allows. `COALESCE`: what the card does not say leaves the row as it was.
+READING_CARD_COLUMNS_SQL = """
+    UPDATE literature_document
+    SET study_design = COALESCE(:study_design, study_design),
+        sample_size = COALESCE(:sample_size, sample_size),
+        quality_score = COALESCE(:quality_score, quality_score)
+    WHERE id = :article_id
+"""
+
+#: What `reading_card_params` reads of a row, for the writers that fetch it themselves.
+READING_CARD_ROW_SQL = """
+    SELECT id, publication_type, study_design, sample_size, year, citation_count, open_access,
+           pico_json, metadata_json
+    FROM literature_document WHERE id = ANY(:ids)
+"""
+
+
+def _json_dict(value: Any) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def reading_card_params(article_id: int, row: Any) -> dict:
+    """The parameters of `READING_CARD_COLUMNS_SQL` for an article whose reading card is
+    written. PURE.
+
+    The reading card (the PICO and its study card) now says what the metadata pass used to
+    ask in a call of its own: the design, the size, the risk of bias. The score is computed
+    on it, by the same rule as before (`_compute_quality_score`):
+
+    - the design is the raw design of the whole application (`study_design.raw_design`): the
+      type of publication an indexer curated first, then the PICO's, then the column's (or
+      the metadata's, for an article read before);
+    - the size is the card's, unless it counts studies (a review: 25 studies are not 25
+      participants), then the row's, then the metadata's;
+    - the risk of bias is the card's, then the metadata's.
+
+    `row` carries publication_type, study_design, sample_size, year, citation_count,
+    open_access, pico_json and metadata_json; a missing key reads as None."""
+    from .study_design import raw_design
+    _get = row.get if hasattr(row, "get") else (lambda k: None)
+    pico = _json_dict(_get("pico_json"))
+    meta = _json_dict(_get("metadata_json"))
+    card = pico.get("study_card") if isinstance(pico.get("study_card"), dict) else {}
+    design = raw_design(_get("publication_type"), pico.get("study_design"),
+                        _get("study_design") or meta.get("study_type")) or None
+    card_size = _coerce_int(card.get("sample_size")) if card.get("sample_unit") != "studies" else None
+    sample_size = card_size or _coerce_int(_get("sample_size")) or _coerce_int(meta.get("sample_size"))
+    bias_risk = card.get("bias_risk") or meta.get("bias_risk")
+    quality_score = _compute_quality_score(
+        study_design=design,
+        year=_get("year"),
+        sample_size=sample_size,
+        citation_count=_get("citation_count"),
+        open_access=_get("open_access"),
+        bias_risk=bias_risk,
+    )
+    return {"study_design": design, "sample_size": card_size,
+            "quality_score": quality_score, "article_id": int(article_id)}
+
+
+def refresh_reading_card_columns(conn, article_ids) -> int:
+    """The columns and the quality score of these articles, recomputed from their reading
+    card, in the caller's transaction. Rend le nombre d'articles relus."""
+    ids = sorted({int(i) for i in article_ids})
+    if not ids:
+        return 0
+    rows = conn.execute(text(READING_CARD_ROW_SQL), {"ids": ids}).mappings().all()
+    batch = [reading_card_params(r["id"], r) for r in rows]
+    if batch:
+        conn.execute(text(READING_CARD_COLUMNS_SQL), batch)
+    return len(batch)
 
 
 class DocumentIn(BaseModel):
@@ -972,8 +1056,10 @@ def recompute_quality_scores(
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
-    (Re)calcule le quality_score déterministe sur le corpus existant à partir des
-    colonnes structurées et de metadata_json (study_type, sample_size, bias_risk).
+    (Re)calcule le quality_score déterministe sur le corpus existant, par la règle de la
+    fiche de lecture (`reading_card_params`) : le type de publication curé, le PICO et sa
+    fiche d'étude, puis les colonnes structurées et metadata_json (study_type,
+    sample_size, bias_risk) d'un article lu avant.
     Idempotent. `only_missing=True` ne traite que les documents sans score
     (quality_score NULL ou 0). À appeler par lots (`limit`) pour le backfill.
     `scenario_id` borne le calcul aux articles d'un scénario, pour réparer celui-là
@@ -996,13 +1082,14 @@ def recompute_quality_scores(
     where_missing = "AND (quality_score IS NULL OR quality_score = 0)" if only_missing else ""
     where_scenario = ("AND id IN (SELECT document_id FROM article_scenarios WHERE scenario_id = :sid)"
                       if scenario_id else "")
-    where_design = (f"AND ({synthesis_design_sql(_RAW_DESIGN_FOR_QUALITY)}"
-                    f" OR {design_words_sql(_RAW_DESIGN_FOR_QUALITY, _FORMER_SYNTHESIS_TIER_WORDS)})"
+    _raw = _raw_design_for_quality()
+    where_design = (f"AND ({synthesis_design_sql(_raw)}"
+                    f" OR {design_words_sql(_raw, _FORMER_SYNTHESIS_TIER_WORDS)})"
                     if designs == "synthesis" else "")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT id, year, citation_count, open_access, study_design, sample_size,
-                   metadata_json
+                   publication_type, pico_json, metadata_json
             FROM literature_document
             WHERE project_context = 'literev'
               AND id > :after
@@ -1018,22 +1105,17 @@ def recompute_quality_scores(
     skipped_no_signal = 0
     batch: list[dict] = []
     for r in rows:
-        meta = r["metadata_json"] if isinstance(r["metadata_json"], dict) else {}
-        study_design = r["study_design"] or (meta.get("study_type") if meta else None)
-        sample_size = r["sample_size"] or _coerce_int(meta.get("sample_size") if meta else None)
-        score = _compute_quality_score(
-            study_design=study_design,
-            year=r["year"],
-            sample_size=sample_size,
-            citation_count=r["citation_count"],
-            open_access=r["open_access"],
-            bias_risk=(meta.get("bias_risk") if meta else None),
-        )
-        if score is None:
+        # The rule of the reading card (`reading_card_params`): the curated type of
+        # publication first, the card's risk of bias, then what the metadata pass wrote.
+        p = reading_card_params(r["id"], r)
+        if p["quality_score"] is None:
             skipped_no_signal += 1
             continue
-        batch.append({"score": score, "study_design": study_design,
-                      "sample_size": sample_size, "id": r["id"]})
+        meta = _json_dict(r["metadata_json"])
+        batch.append({"score": p["quality_score"], "study_design": p["study_design"],
+                      "sample_size": (p["sample_size"] or _coerce_int(r["sample_size"])
+                                      or _coerce_int(meta.get("sample_size"))),
+                      "id": r["id"]})
         updated += 1
     if batch:
         with engine.begin() as conn:

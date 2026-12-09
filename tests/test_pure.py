@@ -846,5 +846,18 @@ def test_a_failing_step_of_the_startup_does_not_stop_the_next(monkeypatch):
     _boom.__name__ = "_ensure_boom"
     monkeypatch.setattr(SB, "STARTUP_SCHEMA", (_boom, lambda: ran.append("next")))
     monkeypatch.setattr(SB, "run_once", lambda name, fn: ran.append(name))
+    # What the startup hands to a thread is noted, not run: run here, it would race this
+    # assertion (the re-read of the concepts behind a study card calls `run_once` too).
+    started = []
+
+    class _Thread:
+        def __init__(self, target=None, name=None, **_kw):
+            self.name = name
+
+        def start(self):
+            started.append(self.name)
+    monkeypatch.setattr(SB.threading, "Thread", _Thread)
     SB.ensure_startup_schema()
     assert ran == ["next", SB.ARS_SCREENING_MIGRATION]
+    # The concepts behind a study card are read again behind the startup, not before it.
+    assert "concepts-read-the-card" in started

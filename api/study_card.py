@@ -37,6 +37,7 @@ from sqlalchemy import text
 
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
                    register_job_registry, require_api_key)
+from .documents import refresh_reading_card_columns
 from .pico_map import PicoUnreadable, extract_card, pico_fulltext_chunks
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, has_fulltext_chunk_sql,
                              relevance_order_sql, relevant_gate_sql)
@@ -191,6 +192,9 @@ def _fill_cards(scenario_id: str, max_articles: int = 0) -> dict[str, Any]:
                     SET pico_json = pico_json || jsonb_build_object('study_card', CAST(:c AS jsonb))
                     WHERE id = :id AND pico_json IS NOT NULL
                 """), {"id": aid, "c": json.dumps(card, ensure_ascii=False)})
+                # Its size and its risk of bias feed the columns and the quality score, as
+                # the PICO writer's card does (api/enrichment.pico_one).
+                refresh_reading_card_columns(conn, [aid])
         except Exception as e:                               # noqa: BLE001
             logger.warning(f"study card article {aid}: {e}")
             return "failed"

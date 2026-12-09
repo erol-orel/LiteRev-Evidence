@@ -6229,12 +6229,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("pico", "error", error=str(e))
 
         # ── Étape 7 : Extraction métadonnées ─────────────────────────────────
+        # Un rattrapage seulement : la fiche de lecture que l'étape PICO vient d'écrire porte
+        # le contexte, le financement et le risque de biais, et le score de qualité se
+        # calcule dessus (`metadata_todo_sql` écarte ces articles). Restent ceux dont le
+        # PICO a été lu avant, ou a échoué.
         update_step("metadata", "running")
         try:
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key and not _enrich_waits:
                 from llm_usage import MeteredOpenAI as _OAI2, ProviderWatch as _MetaWatch
-                from .enrichment import metadata_one, metadata_system_prompt, metadata_todo_sql
+                from .enrichment import metadata_done_sql, metadata_one, metadata_system_prompt, metadata_todo_sql
                 # Un délai, comme tous les autres appels : sans lui, une requête pendue
                 # bloquait l'étape, et le pipeline avec elle.
                 _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata", background=True)
@@ -6279,7 +6283,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     _time.sleep(0.05)
                 # Total coverage from DB (includes previously extracted articles)
                 _meta_total_in_scenario, _meta_total_with = _enrich_coverage(
-                    scenario_id, "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb")
+                    scenario_id, metadata_done_sql("ld"))
                 update_step("metadata", "done",
                             extracted_this_run=meta_extracted,
                             total_with_metadata=_meta_total_with,

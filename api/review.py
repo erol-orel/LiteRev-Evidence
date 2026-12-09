@@ -1446,16 +1446,23 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
                 pico_attempts = COALESCE(pico_attempts, 0) + 1
             WHERE id = :aid
         """), {"pico": json.dumps(pico), "ts": datetime.now(timezone.utc), "aid": article_id})
+        # The columns and the quality score follow the reading card, as for every PICO writer.
+        from .documents import refresh_reading_card_columns
+        refresh_reading_card_columns(conn, [article_id])
     return {"article_id": article_id, "pico": pico, "extracted": True, "pico_source": pico_source}
 
 
 @app.get("/user-scenarios/{scenario_id}/articles/{article_id}/pico")
 def get_user_scenario_article_pico(scenario_id: str, article_id: int) -> dict[str, Any]:
-    """PICO d'un article dans un scénario utilisateur (lecture)."""
+    """La fiche de lecture d'un article dans un scénario utilisateur (lecture) : son PICO,
+    sa fiche d'étude, et le devis que toute l'application lui lit (`raw_design`, le type de
+    publication qu'un indexeur a curé d'abord), avec sa provenance."""
+    from .study_design import curated_design, raw_design
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         row = conn.execute(text("""
-            SELECT ld.id, ld.title, ld.pico_json, ld.pico_extracted_at
+            SELECT ld.id, ld.title, ld.pico_json, ld.pico_extracted_at, ld.publication_type,
+                   ld.study_design
             FROM literature_document ld
             JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
             WHERE ld.id = :aid
@@ -1465,10 +1472,17 @@ def get_user_scenario_article_pico(scenario_id: str, article_id: int) -> dict[st
         raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
                                                         "Article non trouvé dans ce scénario"))
     pico = row["pico_json"] if isinstance(row["pico_json"], dict) else None
+    design = raw_design(row.get("publication_type"), (pico or {}).get("study_design"), row.get("study_design"))
+    curated = curated_design(row.get("publication_type"))
     return {
         "article_id": article_id,
         "title": row["title"],
         "pico": pico,
+        "design": design or None,
+        # "curated" when the indexer's type stands, "refined" when the reading card refines it
+        # within its family, "read" when the card (or the column) alone says it.
+        "design_source": (None if not design else "curated" if curated and design == curated
+                          else "refined" if curated else "read"),
         "extracted": pico is not None,
         "pico_extracted_at": row["pico_extracted_at"].isoformat() if row.get("pico_extracted_at") else None,
     }

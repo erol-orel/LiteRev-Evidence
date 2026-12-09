@@ -33,7 +33,8 @@ def test_a_card_keeps_iso_countries_plausible_years_and_a_closed_unit():
                               "sample_size": "1,234", "sample_unit": "Rodents"}, "abstract")
     assert card == {"countries": ["FR", "GB", "IT"], "region": "Lombardy, Piedmont",
                     "period_start": 2019, "period_end": 2021, "sample_size": 1234,
-                    "sample_unit": "animals", "v": PM.CARD_VERSION, "source": "abstract"}
+                    "sample_unit": "animals", "setting": "not_stated", "funding": "not_reported",
+                    "bias_risk": "unclear", "v": PM.CARD_VERSION, "source": "abstract"}
 
 
 def test_what_an_article_does_not_say_is_left_empty_never_guessed():

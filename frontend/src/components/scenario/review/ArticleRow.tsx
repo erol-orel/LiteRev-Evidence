@@ -7,13 +7,14 @@ import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { useAction } from "../../../lib/useAction";
 import { ActionError } from "../../ActionError";
 import {
-  ChevronDown, ChevronUp, ExternalLink, Globe, CheckCircle2, AlertCircle, Microscope, Loader2, Network,
+  ChevronDown, ChevronUp, ExternalLink, CheckCircle2, AlertCircle, Loader2, Network,
 } from "lucide-react";
 import {
-  fetchDocumentDetail, screenArticle, fetchArticlePico, type CorpusArticle, type PicoData,
+  fetchDocumentDetail, screenArticle, fetchArticlePico, type CorpusArticle, type DesignSource, type PicoData,
 } from "../../../lib/api";
 import { MoreList } from "../shared";
 import { ArticleIdChip } from "../../ArticleIdChip";
+import { ReadingCard } from "./ReadingCard";
 
 /** One article of the corpus list. Memoized (WP-26, audit A8-12): the list hands it the same
  *  callbacks at every render, and the counts poll or a keystroke in the search no longer draw
@@ -69,6 +70,7 @@ export const ArticleRow = React.memo(function ArticleRow({
   });
   const screeningLoading = screening.busy;
   const [pico, setPico] = React.useState<PicoData | null>(null);
+  const [picoDesign, setPicoDesign] = React.useState<{ design?: string | null; design_source?: DesignSource | null } | null>(null);
   const [picoLoading, setPicoLoading] = React.useState(false);
   const [picoLoaded, setPicoLoaded] = React.useState(false);
   // La liste ne porte qu'un extrait du résumé (abstract_cut) : le résumé entier est lu
@@ -98,6 +100,7 @@ export const ArticleRow = React.memo(function ArticleRow({
     try {
       const res = await fetchArticlePico(scenarioId, article.id);
       setPico(res.pico);
+      setPicoDesign({ design: res.design, design_source: res.design_source });
       setPicoLoaded(true);
     } catch (e) {
       console.error('PICO error:', e);
@@ -308,34 +311,17 @@ export const ArticleRow = React.memo(function ArticleRow({
           </div>
           )}
 
-          {/* PICO */}
+          {/* The reading card: the PICO, its framing, its design and its study card */}
           {picoLoading ? (
             <div className="flex items-center gap-2 text-faint">
               <Loader2 size={12} className="animate-spin" />
-              <span>{t("scenarioDetail.articleRow.loadingPico")}</span>
+              <span>{t("scenarioDetail.readingCard.loading")}</span>
             </div>
           ) : pico ? (
-            <div className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-2">
-              <p className="text-[10px] font-semibold text-white/50 uppercase tracking-wider flex items-center gap-1">
-                <Microscope size={10} />PICO
-                {pico.pico_confidence != null && (
-                  <span className="ml-auto font-mono text-faint">{t("scenarioDetail.articleRow.confidence")} {Math.round(pico.pico_confidence * 100)}%</span>
-                )}
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {[['P', t("scenarioDetail.articleRow.populationLabel"), pico.P], ['I', t("scenarioDetail.articleRow.interventionLabel"), pico.I], ['C', t("scenarioDetail.articleRow.comparatorLabel"), pico.C], ['O', t("scenarioDetail.articleRow.outcomeLabel"), pico.O]].map(([key, label, val]) => val && (
-                  <div key={key} className="rounded-lg bg-white/3 border border-white/5 p-2">
-                    <span className="text-[9px] font-bold text-brand-400 uppercase">{key} : {label}</span>
-                    <p className="text-white/70 mt-0.5 leading-4">{val as string}</p>
-                  </div>
-                ))}
-              </div>
-              {pico.study_design && (
-                <p className="text-[10px] text-faint">{t("scenarioDetail.articleRow.studyType")} <span className="text-white/70">{pico.study_design}</span></p>
-              )}
-            </div>
+            <ReadingCard pico={pico} design={picoDesign?.design} designSource={picoDesign?.design_source}
+              recordCountry={article.country} />
           ) : picoLoaded ? (
-            <p className="text-[10px] text-faint italic">{t("scenarioDetail.articleRow.picoNotExtracted")}</p>
+            <p className="text-[10px] text-faint italic">{t("scenarioDetail.readingCard.notExtracted")}</p>
           ) : null}
 
           {abstractShown && (
@@ -368,11 +354,6 @@ export const ArticleRow = React.memo(function ArticleRow({
               >
                 {t("scenarioDetail.articleRow.directLink")} <ExternalLink size={10} />
               </a>
-            )}
-            {article.country && (
-              <span className="text-[10px] text-faint border border-white/5 rounded px-1.5 py-0.5">
-                <Globe size={9} className="inline mr-0.5" />{article.country}
-              </span>
             )}
             {article.keywords && (
               <div className="flex flex-wrap gap-1">

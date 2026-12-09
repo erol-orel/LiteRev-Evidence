@@ -38,9 +38,11 @@ def test_every_writer_asks_for_the_finding_and_its_direction():
         assert direction in prompt
     assert "em dash" in prompt                       # the house rule, asked of the model
     assert chr(0x2014) not in prompt
-    # The interface language reaches the prose, never the two identifiers the code counts.
+    # The interface language reaches the prose, never the identifiers the code counts.
     localised = pico_map.pico_system_prompt("\n\nRESPOND ENTIRELY IN ENGLISH.")
-    assert 'keep "study_design" and "finding_direction" in English' in localised
+    kept = localised.split("Exception: keep ")[1].split(" in English")[0]
+    for identifier in ("study_design", "finding_direction", "framing", "setting", "bias_risk"):
+        assert f'"{identifier}"' in kept, identifier
     assert "em dash" in pico_map.FINDING_SYSTEM_PROMPT
 
 
