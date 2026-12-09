@@ -148,3 +148,51 @@ def test_every_allowed_exception_still_exists():
     """An exception whose line is gone would allow the next one silently."""
     for (path, snippet), why in ALLOWED.items():
         assert snippet in (ROOT / path).read_text(encoding="utf-8"), f"{path}: {why}"
+
+
+# ── Coloured text: the shades a label is written in ─────────────────────────────────────
+
+#: The shades the code writes its coloured labels in (`text-amber-400`, `text-brand-300`...).
+#: Above 500 a text sits on a solid fill, not on the page, and keeps its plain shade.
+TEXT_SHADES = (50, 100, 200, 300, 400, 500)
+
+
+def text_backgrounds(mode: str) -> dict[str, tuple[int, int, int]]:
+    """Every background a coloured label sits on: the page, the two ends of the shell's
+    gradient, the opaque surfaces (a light card is the surface's white), and a hovered row
+    (10 % of ink on a surface). The same list as `textBackgrounds` in scripts/gen-theme.mjs."""
+    block = _block(mode)
+    every = backgrounds(mode)
+    surface = _triplet(block, "surface")
+    return {name: every[name] for name in ("page", "surface", "surface-deep", "shell top",
+                                           "shell bottom")} | {
+        "hovered row": _over(_triplet(block, "ink"), surface, 0.10)}
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_every_coloured_text_reaches_4_5_to_1_on_every_background(mode: str):
+    """A label in amber, emerald or sky kept its plain shade: 2:1 to 3:1 on the light page,
+    washed out and under the WCAG minimum. Text colours now read their own variables
+    (`--t-<hue>-<shade>`), stepped to the nearest shade of the same hue that reads."""
+    block = _block(mode)
+    low: dict[str, float] = {}
+    for hue, shade, r, g, b in re.findall(r"--t-([a-z]+)-(\d+):\s*(\d+)\s+(\d+)\s+(\d+);", block):
+        if int(shade) not in TEXT_SHADES:
+            continue
+        worst = min(contrast((int(r), int(g), int(b)), bg) for bg in text_backgrounds(mode).values())
+        if worst < MINIMUM:
+            low[f"{hue}-{shade}"] = round(worst, 2)
+    assert low == {}, (f"coloured text under {MINIMUM}:1 in the {mode} theme: {low}; "
+                       "textHex in scripts/gen-theme.mjs should have stepped it")
+
+
+def test_text_colours_read_their_own_variables():
+    """`text-<hue>-<shade>` reads `--t-…`, while the fill and the line of the same shade keep
+    `--c-…`: darkening a label must not darken a badge's background."""
+    config = CONFIG.read_text(encoding="utf-8")
+    assert "textColor: Object.fromEntries(HUES.map(h => [h, themedText(h)]))" in config
+    assert "rgb(var(--t-${hue}-${s}) / <alpha-value>)" in config
+    css = THEME.read_text(encoding="utf-8")
+    for mode, block in (("dark", _block("dark")), ("light", _block("light"))):
+        assert re.search(r"--t-brand-300:\s*\d+", block), f"no text variables in the {mode} block"
+    assert css.count("--t-amber-400:") == 2

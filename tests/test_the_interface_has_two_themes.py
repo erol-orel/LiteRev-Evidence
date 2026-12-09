@@ -244,3 +244,27 @@ def test_the_inline_checks_see_what_they_forbid():
     assert not SOLID_BG.findall("bg-brand-500/20 text-white")
     assert INK_TEXT.search("bg-teal-600 text-white font-semibold")
     assert not INK_TEXT.search("bg-teal-600 text-white/70")
+
+
+#: Tailwind 3's opacity scale, every 5 from 0 to 100: a modifier outside it (`/3`, `/8`)
+#: generates no class at all, unless `opacity` in tailwind.config.js names it.
+TAILWIND_OPACITY = set(range(0, 101, 5))
+#: `bg-white/3`, `border-brand-500/8`, `hover:bg-white/8`... The number is group 1.
+ALPHA_MODIFIER = re.compile(rf"\b{PREFIX}-[a-z]+(?:-(?:50|[1-9]00|950))?/(\d+)\b")
+
+
+def test_every_opacity_modifier_in_use_generates_a_class():
+    """`bg-white/3` and `border-white/8` were written about 170 times and generated nothing:
+    a panel had no fill, and a line took Tailwind's default grey (#e5e7eb), bright on the dark
+    theme. Every integer modifier in use is on Tailwind's scale or named in `opacity`."""
+    config = CONFIG.read_text(encoding="utf-8")
+    block = re.search(r"opacity:\s*\{(.*?)\}", config, re.S)
+    assert block, "tailwind.config.js no longer extends the opacity scale"
+    extended = {int(k) for k in re.findall(r"(\d+):\s*'0\.\d+'", block.group(1))}
+    missing: dict[int, str] = {}
+    for f in _tsx_files():
+        for n in ALPHA_MODIFIER.findall(f.read_text(encoding="utf-8")):
+            if int(n) not in TAILWIND_OPACITY | extended:
+                missing.setdefault(int(n), str(f.relative_to(ROOT)))
+    assert not missing, (f"these opacity modifiers generate no class: {missing}; add them to "
+                         "`opacity` in tailwind.config.js")

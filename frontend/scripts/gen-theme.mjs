@@ -72,8 +72,20 @@ for (const hue of BUILT_IN) {
 
 /** L'encre et le fond de page de chaque thème, une seule fois : le gabarit plus bas les
  *  écrit, et les encres secondaires en sont tirées. */
-const INK = { dark: [255, 255, 255], light: [9, 24, 17] }
-const PAGE = { dark: [10, 20, 16], light: [247, 250, 248] }
+//  Sombre : un gris vert et non un quasi-noir (#0a1410 auparavant), comme le gris #121212 que
+//  recommande Material, pour que les surfaces se détachent par leur clarté ; et une encre
+//  légèrement en dessous du blanc pur, qui scintille moins sur fond sombre.
+//  Clair : une toile vert-de-gris et non un blanc qui éblouit, sur laquelle les panneaux sont
+//  des cartes blanches (index.css), le schéma de GitHub, Linear ou Radix.
+const INK = { dark: [232, 239, 235], light: [9, 24, 17] }
+const PAGE = { dark: [18, 28, 24], light: [238, 242, 239] }
+/** Les deux bouts du dégradé de la coque, et les surfaces opaques. */
+const SHELL = { dark: ['#131e19', '#1a2520'], light: ['#eef2ef', '#e6ebe7'] }
+const SURFACE = { dark: [22, 33, 28], light: [255, 255, 255] }
+const SURFACE_DEEP = { dark: [15, 24, 20], light: [248, 250, 249] }
+/** Le gain des filets (`border-white/10`) : leurs alphas sont réglés pour le sombre, où
+ *  10 % d'encre se voit ; sur une carte blanche il en faut davantage pour tracer un bord. */
+const LINE_GAIN = { dark: 1, light: 1.6 }
 
 /** L'encre posée à `alpha` sur le fond de page, en couleur pleine : ce que donnait
  *  `text-white/<alpha>` sur la page, sans la transparence, donc un contraste qui se calcule. */
@@ -88,14 +100,68 @@ const inkOver = (mode, alpha) =>
  *  plus d'encre que le sombre pour le même contraste. Le calcul est refait par
  *  tests/test_secondary_ink_reads_in_both_themes.py, qui échoue si une valeur passe sous 4,5:1. */
 const SECONDARY = {
-  dark: { muted: 0.60, faint: 0.56 },
-  light: { muted: 0.70, faint: 0.66 },
+  dark: { muted: 0.66, faint: 0.62 },
+  light: { muted: 0.72, faint: 0.68 },
 }
 
 const mirror = (shade) => {
   const m = { 50: 950, 100: 900, 200: 800, 300: 700, 400: 600, 500: 500,
               600: 400, 700: 300, 800: 200, 900: 100, 950: 50 }
   return m[shade]
+}
+
+const hexOf = (shade, scale) => scale[shade]
+const rgbOf = (hex) => hexToRgb(hex)
+const lin = (c) => { const v = c / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+const luminance = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+const contrast = (a, b) => {
+  const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p)
+  return (x + 0.05) / (y + 0.05)
+}
+const over = (fg, bg, alpha) => fg.map((c, i) => Math.round(alpha * c + (1 - alpha) * bg[i]))
+
+/** Les fonds sur lesquels se pose un libellé de couleur : la page, les deux bouts du
+ *  dégradé, les surfaces, et une ligne survolée (10 % d'encre sur une surface). Le test
+ *  tests/test_secondary_ink_reads_in_both_themes.py refait ce calcul depuis theme.css. */
+const textBackgrounds = (mode) => [
+  PAGE[mode], ...SHELL[mode].map(rgbOf), SURFACE[mode], SURFACE_DEEP[mode],
+  over(INK[mode], SURFACE[mode], 0.10),
+]
+
+/** La couleur d'un TEXTE de teinte (`text-amber-400`), qui peut différer du fond et du filet
+ *  de la même nuance (`bg-amber-400/20`). Le code écrit ses libellés de couleur dans les
+ *  nuances 50 à 500 ; reprises telles quelles (sombre) ou en miroir (clair), un ambre, un
+ *  émeraude ou un ciel 600 restaient à 2:1 à 3:1 sur la toile claire : ternes et sous le seuil
+ *  WCAG. Donc, pour ces nuances : en sombre, la nuance elle-même, éclaircie d'un cran tant
+ *  qu'elle n'atteint pas 4,5:1 sur chaque fond ; en clair, la 500 de la teinte, foncée d'un
+ *  cran tant qu'elle n'y arrive pas, la plus vive qui se lise. Au-delà de 500, rien ne change :
+ *  ces textes se posent sur des aplats, pas sur la page. */
+const TEXT_MIN = 4.5
+const textHex = (mode, hue, shade) => {
+  const scale = scales[hue]
+  const base = mode === 'light' ? mirror(shade) : shade
+  if (shade > 500) return scale[base] ?? scale[shade]
+  const bgs = textBackgrounds(mode)
+  const reads = (hex) => bgs.every(bg => contrast(rgbOf(hex), bg) >= TEXT_MIN)
+  const order = mode === 'light'
+    ? SHADES.filter(s => s >= 500)
+    : SHADES.filter(s => s <= base).reverse()
+  const steps = order.filter(s => scale[s])
+  for (const s of steps) if (reads(scale[s])) return scale[s]
+  return scale[steps[steps.length - 1]] ?? scale[shade]
+}
+
+const textBlock = (mode) => {
+  const out = []
+  for (const [hue, scale] of Object.entries(scales)) {
+    const line = []
+    for (const s of SHADES) {
+      if (!scale[s] && !scale[mirror(s)]) continue
+      line.push(`  --t-${hue}-${s}: ${toTriplet(textHex(mode, hue, s))};`)
+    }
+    if (line.length) out.push(`  /* ${hue}, texte */\n${line.join('\n')}`)
+  }
+  return out.join('\n')
 }
 
 const block = (mode) => {
@@ -113,12 +179,38 @@ const block = (mode) => {
   return out.join('\n')
 }
 
+/** Thème clair : un panneau TEINTÉ (`bg-gold-500/5`, la carte d'un article inclus en
+ *  `bg-brand-500/3`) est, comme un panneau neutre (index.css), une carte blanche, ici à peine
+ *  teintée de sa couleur. Posé tel quel, son voile de 3 à 5 % sur la toile vert-de-gris
+ *  donnait un gris sale. La teinte est précalculée : le voile de la nuance, un peu renforcé,
+ *  sur le blanc de la carte. Les survols (`hover:bg-…`) ne sont pas touchés. theme.css est lu
+ *  AVANT les utilitaires de Tailwind : la règle porte donc la spécificité d'une classe et d'un
+ *  attribut, qui bat la classe de base, et les survols, de même poids mais écrits après, gardent
+ *  la main. */
+const TINT_SHADES = [400, 500]
+const TINT_ALPHAS = { 3: 0.03, 5: 0.05 }
+const TINT_GAIN = 1.4
+const tintedCards = () => {
+  const out = []
+  for (const [hue, scale] of Object.entries(scales)) {
+    for (const s of TINT_SHADES) {
+      const hex = scale[mirror(s)] ?? scale[s]
+      if (!hex) continue
+      for (const [name, alpha] of Object.entries(TINT_ALPHAS)) {
+        const rgb = over(rgbOf(hex), SURFACE.light, alpha * TINT_GAIN)
+        out.push(`:where(:root)[data-theme='light'] .bg-${hue}-${s}\\/${name} { background-color: rgb(${rgb.join(' ')}); }`)
+      }
+    }
+  }
+  return out.join('\n')
+}
+
 const header = `/* Fichier GÉNÉRÉ par scripts/gen-theme.mjs. Ne pas modifier à la main :
    relancer "node scripts/gen-theme.mjs" depuis frontend/.
 
-   Une variable par teinte et par nuance. Le jeu sombre reprend exactement les couleurs
-   d'avant le mode clair, donc le mode sombre est l'interface telle qu'elle a toujours été.
-   Le jeu clair prend, pour chaque nuance, la nuance opposée de la même teinte. */
+   Une variable par teinte et par nuance (--c-…) pour les fonds et les filets, et une pour
+   le TEXTE de la même nuance (--t-…), réglée à 4,5:1 au moins sur chaque fond. Le jeu clair
+   prend, pour chaque nuance, la nuance opposée de la même teinte. */
 `
 
 const text = `${header}
@@ -130,7 +222,11 @@ const text = `${header}
   --ink-faint: ${inkOver('dark', SECONDARY.dark.faint)};
   /* Le fond de page et les surfaces, pour ce que le CSS pose hors de Tailwind. */
   --page: ${PAGE.dark.join(' ')};
-  --chart-surface: 7 15 10;
+  /* La carte d'un panneau : seul le thème clair la peint (index.css), le sombre éclaire
+     les panneaux d'un voile d'encre. */
+  --card: ${SURFACE.dark.join(' ')};
+  --line-gain: ${LINE_GAIN.dark};
+  --chart-surface: ${SURFACE_DEEP.dark.join(' ')};
   --chart-ink: 255 255 255;
   --chart-edge: 155 231 196;
   --chart-noise: 148 163 184;
@@ -140,16 +236,17 @@ const text = `${header}
   --shadow-gold: 0 4px 20px rgba(227, 172, 59, 0.25);
   --shadow-green: 0 4px 20px rgba(10, 54, 33, 0.40);
   /* Le fond de l'application, posé une fois sur la coque. */
-  --app-shell: radial-gradient(circle at top, rgba(10, 54, 33, 0.18), transparent 35%),
-               linear-gradient(180deg, #0a1410 0%, #121e19 100%);
+  --app-shell: radial-gradient(circle at top, rgba(45, 122, 82, 0.16), transparent 38%),
+               linear-gradient(180deg, ${SHELL.dark[0]} 0%, ${SHELL.dark[1]} 100%);
   /* Les surfaces opaques : barre du haut, boîtes de dialogue, fond des graphiques. */
-  --surface: 10 20 16;
-  --surface-deep: 7 15 10;
+  --surface: ${SURFACE.dark.join(' ')};
+  --surface-deep: ${SURFACE_DEEP.dark.join(' ')};
   /* La pastille sélectionnée (onglet actif, langue, thème) : vert foncé et or dans les
      DEUX thèmes. Inversée, elle donnerait de l'or moyen sur vert pâle, illisible. */
   --pill: 10 54 33;
   --on-pill: 227 172 59;
 ${block('dark')}
+${textBlock('dark')}
 }
 
 :root[data-theme='light'] {
@@ -159,21 +256,30 @@ ${block('dark')}
   --ink-muted: ${inkOver('light', SECONDARY.light.muted)};
   --ink-faint: ${inkOver('light', SECONDARY.light.faint)};
   --page: ${PAGE.light.join(' ')};
+  --card: 255 255 255;
+  --line-gain: ${LINE_GAIN.light};
   --chart-surface: 255 255 255;
   --chart-ink: 9 24 17;
   --chart-edge: 45 122 82;
   --chart-noise: 100 116 139;
-  --shadow-panel: 0 8px 28px rgba(9, 24, 17, 0.10);
-  --shadow-gold: 0 4px 18px rgba(176, 118, 18, 0.18);
-  --shadow-green: 0 4px 18px rgba(9, 24, 17, 0.12);
-  --app-shell: radial-gradient(circle at top, rgba(45, 122, 82, 0.10), transparent 40%),
-               linear-gradient(180deg, #ffffff 0%, #eef3f0 100%);
-  --surface: 255 255 255;
-  --surface-deep: 250 252 251;
+  /* Une ombre courte et nette plus un halo large et léger : la carte se pose sur la toile
+     sans la salir de gris. */
+  --shadow-panel: 0 1px 2px rgba(9, 24, 17, 0.06), 0 6px 20px rgba(9, 24, 17, 0.06);
+  --shadow-gold: 0 4px 16px rgba(138, 90, 14, 0.16);
+  --shadow-green: 0 1px 2px rgba(9, 24, 17, 0.08), 0 4px 14px rgba(31, 92, 60, 0.12);
+  --app-shell: radial-gradient(circle at top, rgba(45, 122, 82, 0.08), transparent 40%),
+               linear-gradient(180deg, ${SHELL.light[0]} 0%, ${SHELL.light[1]} 100%);
+  --surface: ${SURFACE.light.join(' ')};
+  --surface-deep: ${SURFACE_DEEP.light.join(' ')};
   --pill: 10 54 33;
   --on-pill: 239 201 106;
 ${block('light')}
+${textBlock('light')}
 }
+
+/* Les panneaux teintés du thème clair : des cartes blanches à peine teintées (voir
+   tintedCards dans scripts/gen-theme.mjs). */
+${tintedCards()}
 `
 
 const here = dirname(fileURLToPath(import.meta.url))
