@@ -48,7 +48,8 @@ from .geography import geography
 from .pico_map import FINDING_DIRECTIONS
 from .pooling import display_names, display_path
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             has_fulltext_chunk_sql, relevant_gate_sql, screening_status_sql)
+                             has_fulltext_chunk_sql, is_one_health, relevant_gate_sql,
+                             screening_status_sql)
 from .study_design import design_label, level_label
 from .subsets import _cluster_membership, _design_membership
 from .variables import epi_has_value_sql
@@ -418,6 +419,12 @@ def variables_of_interest(scenario_id: str, lang: str = "en",
     lang = _norm_lang(lang) or "en"
     out: dict[str, Any] = {"scenario_id": scenario_id, "lang": lang, "threshold": thr,
                            "families": list(FAMILIES), "incomplete": {}, "notes": {}}
+    # A generic review (scenario_store, PROFILES) holds no One Health extraction of its own:
+    # the variables counted over the extracted papers (the place, the study period, the
+    # quantities, the codebook's covariates) are that template's, and are left out of its
+    # register rather than shown at zero or counted from another review's reading.
+    one_health = is_one_health(scenario_id)
+    out["extraction_profile"] = "one_health" if one_health else "generic"
 
     head: dict[str, int] = {}
     values: dict[str, list[dict[str, Any]]] = {}
@@ -433,7 +440,8 @@ def variables_of_interest(scenario_id: str, lang: str = "en",
         out["incomplete"]["record"] = str(e)[:200]
 
     n_relevant = int(head.get("n_relevant") or 0)
-    n_extracted = int(head.get("n_extracted") or 0)
+    # Another review's One Health reading of a shared article is not this generic review's.
+    n_extracted = int(head.get("n_extracted") or 0) if one_health else 0
     out.update({"n_relevant": n_relevant, "n_extracted": n_extracted, "n_corpus": n_corpus})
 
     # Les trois dimensions qui demandent plus qu'une colonne. Chacune dans son propre
@@ -454,7 +462,7 @@ def variables_of_interest(scenario_id: str, lang: str = "en",
     countries: list[dict[str, Any]] = []
     n_placed = n_europe = n_eu_no_country = n_nuts = n_geo_papers = 0
     try:
-        geo = geography(scenario_id)
+        geo = geography(scenario_id) if one_health else {}
         n_geo_papers = int(geo.get("n_papers") or 0)
         n_placed = int(geo.get("n_resolved") or 0)
         n_europe = int(geo.get("n_in_europe") or 0)
@@ -525,6 +533,8 @@ def variables_of_interest(scenario_id: str, lang: str = "en",
 
     variables: list[dict[str, Any]] = []
     for spec in STANDARD:
+        if not one_health and spec["denominator_of"] == OF_EXTRACTED:
+            continue
         key = spec["key"]
         shown, n_values = _cut(list(computed.get(key) or values.get(key) or []))
         n_with = overrides.get(key, head.get(key))
@@ -537,8 +547,9 @@ def variables_of_interest(scenario_id: str, lang: str = "en",
     own_totals: dict[str, int] = {"n_declared": 0, "n_unmapped": 0, "n_unmapped_shown": 0,
                                   "n_papers_unmapped": 0}
     try:
-        with engine.connect() as conn:
-            own, own_totals = _own_variables(conn, scenario_id, thr, lang)
+        if one_health:
+            with engine.connect() as conn:
+                own, own_totals = _own_variables(conn, scenario_id, thr, lang)
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"variables_of_interest own {scenario_id}: {e}")
         out["incomplete"]["own"] = str(e)[:200]
@@ -556,7 +567,7 @@ def variables_of_interest(scenario_id: str, lang: str = "en",
     out["n_papers_unmapped"] = own_totals["n_papers_unmapped"]
     # Le nombre d'articles que la géographie a pu lire, pour que « 503 sur 818 » se vérifie.
     out["n_with_place_read"] = n_geo_papers
-    out["coverage_keys"] = list(COVERAGE_KEYS)
+    out["coverage_keys"] = list(COVERAGE_KEYS) if one_health else []
     out["finding_directions"] = list(FINDING_DIRECTIONS)
     out["complete"] = not out["incomplete"]
     return out

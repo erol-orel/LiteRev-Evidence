@@ -425,12 +425,18 @@ export interface ApiUser {
   member_of?: number;
 }
 
+/** How a review extracts (api/scenario_store.py, PROFILES): the One Health template of the
+ *  T2.4 / T4.5 reviews, or the common study card and the review's own grid. */
+export type ExtractionProfile = "one_health" | "generic";
+
 export interface ScenarioOwnerRow {
   id: string;
   name: string;
   /** null: the master key alone sees it. */
   owner_user_id: string | null;
   created_at: string | null;
+  /** Absent from an older server: One Health, like every review made before the profiles. */
+  extraction_profile?: ExtractionProfile;
 }
 
 export const fetchApiUsers = () => adminFetch<{ users: ApiUser[]; known_previews?: string[] }>("/admin/users");
@@ -451,6 +457,14 @@ export const setScenarioOwner = (scenarioId: string, userId: string | null) =>
   adminFetch<{ scenario_id: string; owner_user_id: string | null }>(
     `/admin/scenario-owners/${encodeURIComponent(scenarioId)}`,
     { method: "PUT", body: JSON.stringify({ user_id: userId }) },
+  );
+
+/** Switches how a review extracts. Nothing stored is deleted: its One Health extractions stay
+ *  on its articles and show again if it is switched back. */
+export const setScenarioProfile = (scenarioId: string, profile: ExtractionProfile) =>
+  adminFetch<{ scenario_id: string; extraction_profile: ExtractionProfile }>(
+    `/admin/scenario-profiles/${encodeURIComponent(scenarioId)}`,
+    { method: "PUT", body: JSON.stringify({ profile }) },
   );
 
 /** The per-setting errors of a refused change (422 `detail.errors`), or null. */

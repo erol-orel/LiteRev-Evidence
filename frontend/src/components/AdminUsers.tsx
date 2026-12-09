@@ -12,10 +12,12 @@ import {
   revokeApiUser,
   setApiUserPreviews,
   setScenarioOwner,
+  setScenarioProfile,
   type ApiUser,
+  type ExtractionProfile,
   type ScenarioOwnerRow,
 } from "../lib/adminMonitor";
-import { PREVIEW_FORECAST, PREVIEW_REVIEW_STEPS } from "../lib/preview";
+import { PREVIEW_FORECAST, PREVIEW_ONE_HEALTH, PREVIEW_REVIEW_STEPS } from "../lib/preview";
 
 /** Users and their keys, in the admin panel.
  *
@@ -98,6 +100,17 @@ export function AdminUsers() {
     }
   };
 
+  // How a review extracts: One Health (the T2.4 / T4.5 template) or the common study card and
+  // its own grid. Nothing stored is deleted either way.
+  const switchProfile = async (scenarioId: string, profile: ExtractionProfile) => {
+    try {
+      await setScenarioProfile(scenarioId, profile);
+      setScenarios((list) => list.map((x) => (x.id === scenarioId ? { ...x, extraction_profile: profile } : x)));
+    } catch (e) {
+      say(e);
+    }
+  };
+
   const handOver = async (scenarioId: string, userId: string) => {
     try {
       await setScenarioOwner(scenarioId, userId || null);
@@ -161,7 +174,9 @@ export function AdminUsers() {
               )}
               <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
               {(u.member_of ?? 0) > 0 && <span className="text-white/50">{U("memberOf", { n: u.member_of ?? 0 })}</span>}
-              {!u.revoked_at && (
+              {/* A key that works in the app always has the seven steps: the switch is left for
+                  the read-only key of the demo tour, which films the tabs unless given them. */}
+              {!u.revoked_at && u.read_only && (
                 <label className="inline-flex items-center gap-1 text-white/70" title={U("previewStepsHint")}>
                   <input type="checkbox" className="accent-brand-500"
                     checked={(u.previews ?? []).includes(PREVIEW_REVIEW_STEPS)}
@@ -175,6 +190,16 @@ export function AdminUsers() {
                     checked={(u.previews ?? []).includes(PREVIEW_FORECAST)}
                     onChange={(e) => void togglePreview(u, PREVIEW_FORECAST, e.target.checked)} />
                   {U("previewForecast")}
+                </label>
+              )}
+              {/* The reviews a key creates: One Health or the common study card. A read-only
+                  key and an invited one create none. */}
+              {!u.revoked_at && !u.read_only && !u.guest && (
+                <label className="inline-flex items-center gap-1 text-white/70" title={U("oneHealthHint")}>
+                  <input type="checkbox" className="accent-brand-500"
+                    checked={(u.previews ?? []).includes(PREVIEW_ONE_HEALTH)}
+                    onChange={(e) => void togglePreview(u, PREVIEW_ONE_HEALTH, e.target.checked)} />
+                  {U("oneHealth")}
                 </label>
               )}
               <span className="text-muted">
@@ -204,6 +229,13 @@ export function AdminUsers() {
                 className="rounded border border-white/15 bg-white/5 px-1 py-0.5 text-white">
                 <option value="">{U("masterOnly")}</option>
                 {active.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+              </select>
+              <select aria-label={U("profileOf", { name: s.name })} title={U("profileHint")}
+                value={s.extraction_profile ?? "one_health"}
+                onChange={(e) => void switchProfile(s.id, e.target.value as ExtractionProfile)}
+                className="rounded border border-white/15 bg-white/5 px-1 py-0.5 text-white">
+                <option value="one_health">{U("profileOneHealth")}</option>
+                <option value="generic">{U("profileGeneric")}</option>
               </select>
             </li>
           ))}

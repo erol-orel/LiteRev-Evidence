@@ -24,7 +24,8 @@ import { ExtractionSection } from "../../ExtractionSection";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
 import {
-  fetchScenarioOutputs, getLivingReviewStatus, type LivingReviewStatus, type ScenarioDetail, type ScenarioOutput,
+  fetchScenarioOutputs, getLivingReviewStatus, hasOneHealth, type LivingReviewStatus, type ScenarioDetail,
+  type ScenarioOutput,
 } from "../../../lib/api";
 import { DATE_TIME, formatDate } from "../../../lib/formatDate";
 import { useScenarioCounts } from "../../../lib/scenarioCounts";
@@ -80,7 +81,7 @@ function ScreeningStep({ scenarioId }: { scenarioId: string }) {
   );
 }
 
-function ExtractionStep({ scenarioId }: { scenarioId: string }) {
+function ExtractionStep({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
   const { t } = useI18n();
   const [sub, setSub] = useState<"extraction" | "pico" | "register" | "automatic">("extraction");
   return (
@@ -93,7 +94,7 @@ function ExtractionStep({ scenarioId }: { scenarioId: string }) {
         { key: "automatic", label: t("scenarioDetail.steps.automaticExtraction"), icon: <Zap size={12} /> },
       ]} />
       <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
-        {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} />}
+        {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} oneHealth={hasOneHealth(detail)} />}
         {sub === "pico" && <PicoSection scenarioId={scenarioId} />}
         {sub === "register" && <VariablesOfInterestPanel key={scenarioId} scenarioId={scenarioId} />}
         {sub === "automatic" && <EnrichmentSection scenarioId={scenarioId} />}
@@ -115,7 +116,7 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading }: {
       </ScreeningModeContext.Provider>
     );
     case "screening": return <ScreeningStep scenarioId={scenarioId} />;
-    case "extraction": return <ExtractionStep scenarioId={scenarioId} />;
+    case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
     case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
     case "parameters": return <EpidemicParametersPanel scenarioId={scenarioId} />;
     case "updates": return <AlertsSection scenarioId={scenarioId} />;

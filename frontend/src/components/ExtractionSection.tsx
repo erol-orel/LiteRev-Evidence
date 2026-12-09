@@ -39,7 +39,35 @@ const RESUME_LOOK_MAX_MS = 30 * 60_000;
 
 /** Structured extraction: what each relevant paper reports, in the review template's shape,
  *  with the exact quote behind every value. Counts always say out of how many papers. */
-export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
+/** The Extraction of a review, by its profile (api/scenario_store.py, PROFILES): the One Health
+ *  template of the T2.4 / T4.5 reviews, or, for every other review, its own grid beside the
+ *  common study card (the PICO table). A generic review asks nothing of the One Health
+ *  extraction: its routes are not even called. `oneHealth` absent: an older server, whose
+ *  reviews are all One Health. */
+export function ExtractionSection({ scenarioId, oneHealth = true }: { scenarioId: string; oneHealth?: boolean }) {
+  return oneHealth ? <OneHealthExtraction scenarioId={scenarioId} /> : <GenericExtraction scenarioId={scenarioId} />;
+}
+
+function GenericExtraction({ scenarioId }: { scenarioId: string }) {
+  const { t } = useI18n();
+  const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
+  return (
+    <div className="space-y-5" data-testid="generic-extraction">
+      <div className="flex items-center gap-3 mb-4">
+        <div className="rounded-xl border border-white/10 bg-white/5 p-2 shrink-0">
+          <Table2 size={14} className="text-brand-400" />
+        </div>
+        <div>
+          <h3 className="text-sm font-semibold text-white uppercase tracking-wider">{T("genericTitle")}</h3>
+          <p className="text-xs text-white/50 mt-0.5">{T("genericSubtitle")}</p>
+        </div>
+      </div>
+      <ExtractionTemplatePanel scenarioId={scenarioId} />
+    </div>
+  );
+}
+
+function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
   // Starting, stopping and rechecking write: a user key on its own scenario, or the master key;
   // never a read-only key (lib/access.ts). Reading and downloading need no more than a key.

@@ -99,8 +99,11 @@ def _scenario_digest_blocks(scenario_id: str, threshold: float) -> tuple[dict, s
     block = digest_to_prompt(digest)
     # Ce que l'extraction structuree a trouve (sexe, age, CAP, EPI...), compte sur TOUS
     # les articles pertinents deja extraits, avec son denominateur.
-    extraction = extraction_to_prompt(memo_digest("extraction", scenario_id, threshold, state,
-                                                  lambda: extraction_digest(scenario_id, threshold)))
+    # Not for a generic review (scenario_store, PROFILES): the One Health template is not its own.
+    from .scenario_store import is_one_health
+    extraction = (extraction_to_prompt(memo_digest("extraction", scenario_id, threshold, state,
+                                                   lambda: extraction_digest(scenario_id, threshold)))
+                  if is_one_health(scenario_id) else "")
     if extraction:
         block = f"{block}\n\n{extraction}" if block else extraction
     # Les groupes thematiques, par leur nom et leur taille : sans eux une question sur un

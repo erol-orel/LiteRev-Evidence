@@ -64,6 +64,7 @@ from .core import (
     require_admin_key,
     say,
 )
+from .scenario_store import PROFILE_GENERIC, PROFILES, normalise_profile
 from .scheduled_jobs import overview as _scheduled_overview
 
 #: Seconds the assembled monitor payload is served again before it is rebuilt.
@@ -1093,12 +1094,47 @@ def list_scenario_owners() -> dict[str, Any]:
     list."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT id, name, owner_user_id, created_at FROM user_scenarios
+            SELECT id, name, owner_user_id, created_at, extraction_profile FROM user_scenarios
             ORDER BY created_at DESC
         """)).mappings().all()
     return {"scenarios": [{"id": r["id"], "name": r["name"], "owner_user_id": r["owner_user_id"],
-                           "created_at": r["created_at"].isoformat() if r["created_at"] else None}
-                          for r in rows]}
+                           "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                           "extraction_profile": normalise_profile(r["extraction_profile"])}
+                          for r in rows],
+            "profiles": list(PROFILES)}
+
+
+@app.put("/admin/scenario-profiles/{scenario_id}", dependencies=[Depends(require_admin_key)],
+         include_in_schema=False)
+async def set_scenario_profile(scenario_id: str, request: Request) -> dict[str, Any]:
+    """{profile: "one_health" | "generic"}: switch how a review extracts (scenario_store,
+    PROFILES). Nothing stored is deleted: its One Health extractions stay on its articles and
+    show again if it is switched back. Switched to generic, a One Health extraction running for
+    it stops, and its request is dropped, so nothing more is paid for the template."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    profile = (body or {}).get("profile") if isinstance(body, dict) else None
+    if profile not in PROFILES:
+        raise HTTPException(status_code=422, detail=say(
+            f"profile must be one of: {', '.join(PROFILES)}",
+            f"profile doit valoir : {', '.join(PROFILES)}"))
+
+    def _set():
+        with engine.begin() as conn:
+            return conn.execute(text("UPDATE user_scenarios SET extraction_profile = :p WHERE id = :id"),
+                                {"p": profile, "id": scenario_id}).rowcount
+    if not await run_in_threadpool(_set):
+        raise HTTPException(status_code=404, detail=say("Unknown scenario", "Scénario inconnu"))
+    if profile == PROFILE_GENERIC:
+        from .extraction import stop_extraction          # lazy: extraction loads after this module
+        try:
+            await run_in_threadpool(stop_extraction, scenario_id)
+        except Exception as e:                           # noqa: BLE001 - the switch is made
+            logger.warning(f"admin: profile of {scenario_id}: stopping its extraction: {e}")
+    logger.info(f"admin: scenario {scenario_id} extracts as {profile}")
+    return {"scenario_id": scenario_id, "extraction_profile": profile}
 
 
 @app.put("/admin/scenario-owners/{scenario_id}", dependencies=[Depends(require_admin_key)],

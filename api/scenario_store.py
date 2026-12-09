@@ -27,7 +27,7 @@ def _get_user_scenario_or_404(scenario_id: str) -> dict[str, Any]:
             SELECT id, name, query, mode, filters, result_count, pinned, folder_id, created_at, updated_at,
                    search_strategy, populate_status, pipeline_status, pipeline_step,
                    pipeline_progress, pipeline_started_at, article_count,
-                   sub_queries, combinator, kind, duplicated_from
+                   sub_queries, combinator, kind, duplicated_from, extraction_profile
             FROM user_scenarios WHERE id = :id
         """), {"id": scenario_id}).mappings().first()
     if not row:
@@ -810,6 +810,84 @@ def scenario_kind(scenario_id: str, conn=None) -> str:
 
 def scenario_can(scenario_id: str, capability: str, conn=None) -> bool:
     return kind_has(scenario_kind(scenario_id, conn=conn), capability)
+
+
+# ── The extraction profile of a review (9 December 2026) ─────────────────────
+# Two ways to extract, decided ONCE, when the review is created, by the key that creates it:
+#
+#   one_health  the One Health template of the T2.4 / T4.5 reviews (api/extraction.py): a REF
+#               row and five covariate sheets (human susceptibility and exposure, environment,
+#               animal or reservoir, vector), its five-sheet codebook, its coverage cards, its
+#               pooled covariates. Written for one group's questions, and kept for them: the
+#               master key's reviews, and those of a key the admin panel gives `one_health`.
+#   generic     every other review: the common study card that every review wants whatever
+#               its subject (the PICO, the study design, the main finding), and the review's
+#               own grid (api/extraction_templates.py) for the rest.
+#
+# A review created before the profiles (`extraction_profile` NULL) is One Health: that is what
+# it was, and nothing it holds changes. The admin panel switches a review either way
+# (`PUT /admin/scenarios/{id}/profile`); its stored extractions are kept, only shown or not.
+# The profile is a door, not a curtain: a generic review never pays for the One Health
+# extraction (`extraction.start_extraction`), and its brief and assistant never read it.
+PROFILE_ONE_HEALTH = "one_health"
+PROFILE_GENERIC = "generic"
+PROFILES = (PROFILE_ONE_HEALTH, PROFILE_GENERIC)
+#: The capability a One Health review adds to its kind's (`scenario_capabilities`): what the
+#: interface reads to show the template's screens.
+CAP_ONE_HEALTH = "one_health"
+
+
+def normalise_profile(value: Optional[str]) -> str:
+    """The profile of a review, NULL and unknown being the One Health of the reviews made
+    before the profiles."""
+    text_value = (value or "").strip().lower()
+    return text_value if text_value in PROFILES else PROFILE_ONE_HEALTH
+
+
+def new_scenario_profile(caller) -> str:
+    """The profile of a review this key creates (or duplicates): One Health for a key that has
+    the capability (the master key has them all, `core.caller_previews`), generic otherwise.
+    Pure."""
+    from .core import PREVIEW_ONE_HEALTH, caller_previews
+    return PROFILE_ONE_HEALTH if PREVIEW_ONE_HEALTH in caller_previews(caller) else PROFILE_GENERIC
+
+
+def scenario_profile(scenario_id: str, conn=None) -> str:
+    """The stored profile of a review. A scenario absent from `user_scenarios` (the shared
+    library's) is One Health, like a review made before the profiles."""
+    sql = text("SELECT extraction_profile FROM user_scenarios WHERE id = :sid")
+    try:
+        if conn is not None:
+            row = conn.execute(sql, {"sid": scenario_id}).mappings().first()
+        else:
+            with engine.connect() as c:
+                row = c.execute(sql, {"sid": scenario_id}).mappings().first()
+    except Exception as e:                                   # noqa: BLE001 - a column not there yet
+        logger.warning(f"scenario_profile {scenario_id}: {e}")
+        return PROFILE_ONE_HEALTH
+    return normalise_profile(row["extraction_profile"] if row else None)
+
+
+def is_one_health(scenario_id: str, conn=None) -> bool:
+    """Whether this review extracts with the One Health template."""
+    return scenario_profile(scenario_id, conn=conn) == PROFILE_ONE_HEALTH
+
+
+def scenario_capabilities(kind: Optional[str], profile: Optional[str]) -> list[str]:
+    """What the interface reads of a review: its kind's capabilities, and the One Health
+    template's when it extracts with it. Pure."""
+    caps = set(capabilities_for(kind))
+    if normalise_profile(profile) == PROFILE_ONE_HEALTH:
+        caps.add(CAP_ONE_HEALTH)
+    return sorted(caps)
+
+
+def profile_refusal() -> str:
+    """The sentence a generic review answers when asked for the One Health extraction."""
+    return say("This review extracts with the common study card and its own grid: the One Health "
+               "template is not part of it. The admin panel can switch it.",
+               "Cette revue extrait avec la fiche d'étude commune et sa propre grille : le gabarit "
+               "One Health n'en fait pas partie. Le panneau d'administration peut la basculer.")
 
 
 def capability_refusal(scenario_id: str, capability: str) -> dict[str, Any]:

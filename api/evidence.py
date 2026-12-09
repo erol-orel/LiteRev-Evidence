@@ -1032,8 +1032,12 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
     # Ce que l'extraction structurée a trouvé (sexe, âge, profession, CAP, EPI...), compté
     # sur TOUS les articles pertinents déjà extraits, avec son dénominateur : l'assistant le
     # recevait, le brief non. Bloc vide tant que rien n'est extrait.
+    # A generic review (scenario_store, PROFILES) reads no One Health template: its articles
+    # may carry one, made for another review, that is not this review's to report.
     from .extraction import extraction_digest, extraction_to_prompt
-    _extraction_block = extraction_to_prompt(extraction_digest(scenario_id, threshold))
+    from .scenario_store import is_one_health
+    _extraction_block = (extraction_to_prompt(extraction_digest(scenario_id, threshold))
+                         if is_one_health(scenario_id) else "")
     _extraction_part = f"\n{_extraction_block}\n" if _extraction_block else ""
 
     # Stats corpus (sur TOUS les articles pertinents : `has_pico` est renseigné pour

@@ -68,15 +68,21 @@ describe("CostHint", () => {
     expect(hint.getAttribute("title")).toContain("typical call");
   });
 
-  it("shows nothing when nothing would be called, a price is unknown, or the key does not try delivery 2", () => {
+  it("shows nothing when nothing would be called, a price is unknown, or the key has no seven steps", () => {
     act(() => primeKeyAccess("master", ["review_steps"]));
     const { rerender } = wrap(<CostHint kind="extraction" calls={0} />);
     expect(screen.queryByTestId("cost-hint")).toBeNull();
     rerender(<LanguageProvider><CostHint parts={[{ kind: "brief", calls: 1 }, { kind: "variables", calls: 1 }]} /></LanguageProvider>);
     expect(screen.queryByTestId("cost-hint")).toBeNull();
-    act(() => primeKeyAccess("user"));
+    act(() => primeKeyAccess("read_only"));
     rerender(<LanguageProvider><CostHint kind="extraction" calls={10} /></LanguageProvider>);
     expect(screen.queryByTestId("cost-hint")).toBeNull();
+  });
+
+  it("shows the price to a user key, which always has the seven steps", async () => {
+    act(() => primeKeyAccess("user"));
+    wrap(<CostHint kind="extraction" calls={10} />);
+    expect(await screen.findByTestId("cost-hint")).toBeTruthy();
   });
 
   it("asks the server for the prices only for a key that sees them", async () => {
@@ -84,7 +90,7 @@ describe("CostHint", () => {
     const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => PRICES,
                                           text: async () => "", headers: new Headers() }) as unknown as Response);
     vi.stubGlobal("fetch", fetchMock);
-    act(() => primeKeyAccess("user"));
+    act(() => primeKeyAccess("read_only"));
     const { rerender } = wrap(<CostHint kind="extraction" calls={10} />);
     expect(fetchMock).not.toHaveBeenCalled();
     act(() => primeKeyAccess("master", ["review_steps"]));

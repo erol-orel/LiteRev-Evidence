@@ -32,7 +32,6 @@ from .scenario_store import (
     NEW_SCENARIO_KIND,
     STEP_ORDER,
     _get_user_scenario_or_404,
-    capabilities_for,
     corpus_search_ids_sql,
     corpus_search_terms,
     corpus_filter_conditions,
@@ -42,12 +41,15 @@ from .scenario_store import (
     has_fulltext_chunk_sql,
     human_work_sql,
     mark_scenario_deleted,
+    new_scenario_profile,
     normalise_kind,
+    normalise_profile,
     pending_embedding_sql,
     pending_steps,
     pipeline_enrich_gate,
     relevance_order_sql,
     relevant_gate_sql,
+    scenario_capabilities,
     scenario_counts,
     scenario_threshold_info,
     screening_status_sql,
@@ -240,6 +242,12 @@ def _ensure_user_scenarios_table() -> None:
             # NULL = l'ancien comportement, tout est disponible : aucune ligne
             # existante ne change, et rien n'est caché sur la foi d'une devinette.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS kind VARCHAR(20)",
+            # Le profil d'extraction (scenario_store, PROFILES) : one_health, le gabarit
+            # T2.4 / T4.5 du groupe qui l'a demandé, ou generic, la fiche d'étude commune
+            # et la grille de la revue. Fixé à la création par la clé qui crée ; NULL pour
+            # les revues d'avant, qui restent One Health : rien de ce qu'elles tiennent
+            # ne change.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS extraction_profile VARCHAR(16)",
             # Provenance d'une recherche enregistrée : l'adresse du poste qui l'a
             # créée, à côté de la date et de l'heure que porte déjà created_at.
             # 45 signes : la plus longue écriture d'une adresse IPv6. NULL pour tout
@@ -1111,10 +1119,13 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     new_id = "usr-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id, kind)
-            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id, :kind)
+            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id, kind, extraction_profile)
+            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id, :kind, :profile)
         """), {
             "id": new_id,
+            # One Health for a key that keeps the template, the common study card otherwise
+            # (scenario_store, PROFILES): fixed now, by the key that creates the review.
+            "profile": new_scenario_profile(caller_of(request)),
             # A new search is a literature review unless the caller says otherwise: the paid
             # steps that only serve a forecast wait until the scenario is made predictive.
             "kind": payload.kind or NEW_SCENARIO_KIND,
@@ -1428,6 +1439,9 @@ SCENARIO_ROW_COPY: dict[str, str] = {
     "folder_id": ":folder", "duplicated_from": "src.id",
     # A saved scenario: never purged nor hidden as a recent search, whatever the original is.
     "pinned": "TRUE",
+    # The copy is a review the caller creates: its profile is the caller's, like a new one
+    # (`new_scenario_profile`), never the original's by inheritance.
+    "extraction_profile": ":profile",
     "query": "copy", "mode": "copy", "filters": "copy", "kind": "copy", "sub_queries": "copy",
     "combinator": "copy", "search_strategy": "copy", "search_mode": "copy",
     "scoring_question": "copy", "scoring_question_by": "copy",
@@ -1501,7 +1515,8 @@ def duplicate_user_scenario(scenario_id: str, payload: ScenarioDuplicateIn | Non
         folder = folder if owner == caller.user_id else None
     new_id = "usr-" + uuid.uuid4().hex[:12]
     params = {"src": scenario_id, "dst": new_id, "name": name, "owner": caller.user_id, "folder": folder,
-              "ip": client_ip(request) if request is not None else None}
+              "ip": client_ip(request) if request is not None else None,
+              "profile": new_scenario_profile(caller)}
     with engine.connect() as conn:
         conn.execution_options(isolation_level="REPEATABLE READ")
         with conn.begin():
@@ -1724,7 +1739,8 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None),
         "combinator": _combinator if _sub else None,
         "mode": row["mode"],
         "kind": normalise_kind(row.get("kind")),
-        "capabilities": sorted(capabilities_for(row.get("kind"))),
+        "capabilities": scenario_capabilities(row.get("kind"), row.get("extraction_profile")),
+        "extraction_profile": normalise_profile(row.get("extraction_profile")),
         # This key's role in the review (api/core.py, `scenario_role`): what the page shows it.
         "my_role": scenario_role(caller_of(request), scenario_id) or SCENARIO_OWNER,
         "filters": row.get("filters") or {},

@@ -20,7 +20,7 @@ import {
 } from "../lib/api";
 import { ScenarioRoleContext, useCanWrite } from "../lib/access";
 import { MembersPanel } from "./scenario/MembersPanel";
-import { PREVIEW_REVIEW_STEPS, usePreview } from "../lib/preview";
+import { useReviewSteps } from "../lib/preview";
 import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
@@ -184,9 +184,10 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   useEffect(() => { currentScenario.current = scenarioId; }, [scenarioId]);
   // initialTab="model" ouvre directement l'onglet Variables & Modèle (sous-tab Modèle prédictif).
   const [activeSection, setActiveSection] = useState<SectionKey>(initialTab === "model" ? "variables" : "review");
-  // The seven-step review, for a key that tries it (lib/preview.ts) and has not gone back to
-  // the tabs in this browser: the place open in its rail, the counterpart of `activeSection`.
-  const stepsPreview = usePreview(PREVIEW_REVIEW_STEPS);
+  // The seven-step review (lib/preview.ts, `useReviewSteps`): the only way through a review
+  // for a key that works in the app; for the master key, a preview it can leave for the tabs
+  // in this browser. The place open in its rail is the counterpart of `activeSection`.
+  const stepsPreview = useReviewSteps();
   const [activePlace, setActivePlace] = useState<PlaceKey>(initialTab === "model" ? "forecast" : "records");
   // Les capacités du scénario. Tant que le détail n'est pas chargé, on ne retire
   // rien : mieux vaut un onglet qui apparaît qu'un onglet qui clignote.
@@ -468,7 +469,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               </button>
             )}
           </div>
-          {stepsPreview.offered && (
+          {stepsPreview.offered && !stepsPreview.forced && (
             <div className="mt-2 flex flex-wrap items-center gap-2" title={t("scenarioDetail.steps.previewHint")}>
               <span className="rounded-full border border-gold-500/40 px-2 py-0.5 text-[10px] uppercase tracking-wide text-gold-300">
                 {t("scenarioDetail.steps.previewBadge")}

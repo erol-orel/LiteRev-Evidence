@@ -879,16 +879,26 @@ export interface VariableDetail {
  *  c'est-a-dire tout, comme avant. */
 export type ScenarioKind = 'review' | 'predictive';
 
-/** La seule capacité qui retire quelque chose à un scénario : la moitié modèle.
- *  Tout le reste, y compris la littérature grise des rapports de situation, est une
- *  source de littérature que les deux natures lisent. */
-export type ScenarioCapability = 'model_spec';
+/** Ce qu'un scénario fait. `model_spec` : la moitié modèle, que seule la nature prédictive
+ *  porte ; tout le reste, y compris la littérature grise des rapports de situation, est une
+ *  source de littérature que les deux natures lisent. `one_health` : la revue extrait avec le
+ *  gabarit One Health des revues T2.4 / T4.5 (api/scenario_store.py, PROFILES) ; sans elle,
+ *  avec la fiche d'étude commune et sa propre grille. */
+export type ScenarioCapability = 'model_spec' | 'one_health';
+
+/** Whether a review extracts with the One Health template. A detail from a server older than
+ *  the profiles carries no `extraction_profile`: its reviews are all One Health. */
+export function hasOneHealth(detail: Pick<ScenarioDetail, 'extraction_profile'> | null | undefined): boolean {
+  return (detail?.extraction_profile ?? 'one_health') === 'one_health';
+}
 
 export interface ScenarioDetail {
   id: string;
   title: string;
   kind?: ScenarioKind;
   capabilities?: ScenarioCapability[];
+  /** How the review extracts (api/scenario_store.py, PROFILES); absent from an older server. */
+  extraction_profile?: 'one_health' | 'generic';
   /** This key's role in the review (api/core.py, `scenario_role`); absent from an older
    *  server: the owner. */
   my_role?: ScenarioRole;

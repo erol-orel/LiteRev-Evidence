@@ -53,7 +53,7 @@ from api.outputs import (
     WHY_NOT_MEASURED,
     scenario_outputs,
 )
-from api.scenario_store import CAP_MODEL
+from api.scenario_store import CAP_MODEL, CAP_ONE_HEALTH
 from conftest import WRITE_HEADERS as HDR
 
 SID = "usr-outputs-test"
@@ -74,7 +74,7 @@ def test_every_output_is_well_formed():
             "forgotten")
         assert o["tab"], o["key"]
         assert o["rebuild"].startswith("POST "), o["key"]
-        assert o["needs"] in (None, CAP_MODEL), o["key"]
+        assert o["needs"] in (None, CAP_MODEL, CAP_ONE_HEALTH), o["key"]
         if o["shape"] == ARTEFACT:
             assert o["column"].endswith("_json") and o["stamp"], o["key"]
         else:
