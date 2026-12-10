@@ -607,6 +607,33 @@ def human_work_sql(us: str = "us") -> str:
             f" AND (_hw_s.similarity_threshold_set_at IS NOT NULL OR _hw_s.codebook_by IS NOT NULL)))")
 
 
+def above_threshold_sql(doc: str = "d", link: str = "ars", thr: str = ":thr") -> str:
+    """"Above the similarity threshold": a score at or over `thr`, and an abstract. Pure.
+
+    Not the relevance gate (`relevant_gate_sql`): it ignores the decisions and the rerank,
+    and a record not scored is not above any threshold. It is the counter shown beside
+    "relevant" (`scenario_counts_sql`), so that the screen can say what the threshold
+    keeps out, and the half of the screening queue the threshold sets (`to_screen_sql`)."""
+    return f"({link}.similarity_score >= {thr} AND {has_abstract_sql(doc)})"
+
+
+def undecided_sql(doc: str = "d", link: str = "ars") -> str:
+    """Decided by nobody in this review: neither included nor excluded ("pending" and no
+    status at all are both undecided). Pure."""
+    status = screening_status_sql(doc, link)
+    return f"({status} IS DISTINCT FROM 'included' AND {status} IS DISTINCT FROM 'excluded')"
+
+
+def to_screen_sql(doc: str = "d", link: str = "ars", thr: str = ":thr") -> str:
+    """The records left to screen at the threshold `thr` (Lot C, 10 December 2026): above
+    it and decided by nobody. The screening queue lists them (`to_screen=true` on the
+    corpus), the next action counts them ("screen 48 records": `above_threshold` less those
+    decided among them, from `scenario_counts_sql`), and the edge of the threshold says how
+    many a move of the slider adds or takes out (`/threshold-edge`). One definition for the
+    three, so that the number the page says is the length of the queue it opens. Pure."""
+    return f"({above_threshold_sql(doc, link, thr)} AND {undecided_sql(doc, link)})"
+
+
 def relevant_gate_sql(doc: str = "d", link: str = "ars", thr: str = ":thr") -> str:
     """Le prédicat SQL du sous-ensemble pertinent, à mettre dans un WHERE.
 
@@ -1107,8 +1134,8 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
     # - above_rerank_cut + included_below. Excluded by a reviewer; still to screen and under
     # the cross-encoder's cut (0 while it is off); included by hand without being above. The
     # cheap test of each comes first: the abstract's length is read for the few rows left.
-    above = f"(ars.similarity_score >= s.thr AND {has_abs})"
-    undecided = f"({status} IS DISTINCT FROM 'included' AND {status} IS DISTINCT FROM 'excluded')"
+    above = above_threshold_sql("d", "ars", "s.thr")
+    undecided = undecided_sql("d", "ars")
     rthr = scenario_rerank_threshold_sql("ars.scenario_id")
     return f"""
         WITH s AS (
@@ -1119,8 +1146,7 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
         SELECT
             MIN(s.thr)                                                        AS threshold,
             COUNT(*)                                                          AS total,
-            COUNT(*) FILTER (WHERE ars.similarity_score >= s.thr AND {has_abs})
-                                                                              AS above_threshold,
+            COUNT(*) FILTER (WHERE {above})                                   AS above_threshold,
             COUNT(*) FILTER (WHERE ars.similarity_score IS NOT NULL
                                AND ars.similarity_score < s.thr AND {has_abs}) AS below_threshold,
             COUNT(*) FILTER (WHERE ars.similarity_score IS NULL AND {has_abs}) AS unscored,

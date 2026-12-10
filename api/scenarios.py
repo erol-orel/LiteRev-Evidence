@@ -54,6 +54,7 @@ from .scenario_store import (
     scenario_counts,
     scenario_threshold_info,
     screening_status_sql,
+    to_screen_sql,
     set_scenario_exclude_preprints,
     unmark_scenario_deleted,
 )
@@ -1952,10 +1953,7 @@ def get_user_scenario_corpus(
     if relevant_only:
         conditions.append(relevant_gate_sql(doc="d", link="ars", thr=":threshold"))
     if to_screen:
-        _status = screening_status_sql("d", "ars")
-        conditions.append(f"(ars.similarity_score >= :threshold AND {has_abstract_sql('d')}"
-                          f" AND {_status} IS DISTINCT FROM 'included'"
-                          f" AND {_status} IS DISTINCT FROM 'excluded')")
+        conditions.append(to_screen_sql("d", "ars", ":threshold"))
     # The concepts a record carries, in the concept table, brought up to date first for the
     # scenario's relevant records at the threshold of the view.
     concepts_pending = None
