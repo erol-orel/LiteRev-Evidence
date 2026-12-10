@@ -10,17 +10,24 @@
 //   2 Records              the ranked list and its threshold              (Corpus & Review, Corpus)
 //   3 Screening            title and abstract decisions, double-blind and full text, the PRISMA flow
 //                                                                         (Corpus & Review)
-//   4 Extraction           codebook and observations, PICO table, register, automatic extraction
+//   4 Extraction           reading cards, codebook and observations, register, automatic extraction
 //                                                                         (PICO & Evidence, LLM Enrichment)
-//   5 Synthesis            the evidence, the meta-analyses, the brief     (PICO & Evidence)
-//   6 Parameters           the epidemiological parameters, pooled         (PICO & Evidence)
+//   5 Analysis             the meta-analyses and the epidemiological parameters, pooled
+//                                                                         (PICO & Evidence)
+//   6 Evidence brief       written last, over the extraction and the analysis (PICO & Evidence)
 //   7 Living updates       what is new, the schedule, the alerts          (Alerts)
+//
+// Steps 5 and 6 were the brief, then the parameters (10 December 2026): the brief came before
+// the analysis it should report, and the meta-analyses sat in the extraction while the rail
+// placed them in the brief's step. The brief now reads the analysis (api/pooling.py,
+// `analysis_prompt_block`) and comes after it.
 //   tools                  Ask the corpus, Map the field, Situation reports, and Forecast for a
 //                          predictive scenario (Variables & Model), until it has its own workspace.
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Circle, ClipboardList, HelpCircle, ListChecks, ListTree, RefreshCw, Shield, Table2, Users, Zap } from "lucide-react";
+import { BarChart3, BookOpen, Check, Circle, ClipboardList, HelpCircle, ListChecks, ListTree, RefreshCw, Shield, Sigma, Users, Zap } from "lucide-react";
 import { ErrorBoundary } from "../../ErrorBoundary";
 import { ExtractionSection } from "../../ExtractionSection";
+import { PooledPanel } from "../../PooledPanel";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
 import {
@@ -129,21 +136,53 @@ function ScreeningStep({ scenarioId, focus, onPlace }: {
 
 function ExtractionStep({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
   const { t } = useI18n();
-  const [sub, setSub] = useState<"extraction" | "pico" | "register" | "automatic">("extraction");
+  // The reading cards first: one per relevant paper, made for every review; then the codebook and
+  // its observations, which the analysis (step 5) pools.
+  const [sub, setSub] = useState<"pico" | "extraction" | "register" | "automatic">("pico");
   return (
     <div className="space-y-4">
       <SubTabs label={t("scenarioDetail.steps.extraction")} current={sub} onSelect={setSub} items={[
-        { key: "extraction", label: t("scenarioDetail.evidenceTab.subExtraction"), icon: <ClipboardList size={12} /> },
-        { key: "pico", label: t("scenarioDetail.evidenceTab.subPicoTable"), icon: <Table2 size={12} /> },
+        { key: "pico", label: t("scenarioDetail.steps.readingCards"), icon: <BookOpen size={12} /> },
+        { key: "extraction", label: t("scenarioDetail.steps.codebookObservations"), icon: <ClipboardList size={12} /> },
         { key: "register", label: t("scenarioDetail.evidenceTab.subRegister"), icon: <ListTree size={12} /> },
         // The paid extraction runs inside the step that needs it, not in a tab of its own.
         { key: "automatic", label: t("scenarioDetail.steps.automaticExtraction"), icon: <Zap size={12} /> },
       ]} />
+      <p className="max-w-3xl text-[11px] leading-5 text-muted" data-testid="extraction-intro">
+        {t("scenarioDetail.steps.extractionIntro")}
+      </p>
       <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
-        {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} oneHealth={hasOneHealth(detail)} />}
+        {/* The pooled estimates are step 5's, the analysis: not repeated here. */}
+        {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} oneHealth={hasOneHealth(detail)} pooled={false} />}
         {sub === "pico" && <PicoSection scenarioId={scenarioId} />}
         {sub === "register" && <VariablesOfInterestPanel key={scenarioId} scenarioId={scenarioId} />}
         {sub === "automatic" && <EnrichmentSection scenarioId={scenarioId} />}
+      </ErrorBoundary>
+    </div>
+  );
+}
+
+/** Step 5: what the studies say together. The pooled proportions and odds ratios of a One Health
+ *  review's observations (PooledPanel, which the extraction showed at its foot), and the
+ *  epidemiological parameters pooled for any review. A review without observations has the
+ *  parameters alone. */
+function AnalysisStep({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
+  const { t } = useI18n();
+  const oneHealth = hasOneHealth(detail);
+  const [sub, setSub] = useState<"meta" | "params">(oneHealth ? "meta" : "params");
+  return (
+    <div className="space-y-4" data-testid="analysis-step">
+      {oneHealth && (
+        <SubTabs label={t("scenarioDetail.steps.analysis")} current={sub} onSelect={setSub} items={[
+          { key: "meta", label: t("scenarioDetail.steps.metaAnalyses"), icon: <Sigma size={12} /> },
+          { key: "params", label: t("scenarioDetail.steps.epiParameters"), icon: <BarChart3 size={12} /> },
+        ]} />
+      )}
+      <p className="max-w-3xl text-[11px] leading-5 text-muted">{t("scenarioDetail.steps.analysisIntro")}</p>
+      <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
+        {oneHealth && sub === "meta"
+          ? <PooledPanel scenarioId={scenarioId} tick={0} />
+          : <EpidemicParametersPanel scenarioId={scenarioId} />}
       </ErrorBoundary>
     </div>
   );
@@ -166,8 +205,8 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, on
     );
     case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} onPlace={onPlace} />;
     case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
+    case "analysis": return <AnalysisStep scenarioId={scenarioId} detail={detail} />;
     case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
-    case "parameters": return <EpidemicParametersPanel scenarioId={scenarioId} />;
     case "updates": return <AlertsSection scenarioId={scenarioId} />;
     case "ask": return <RagSection scenarioId={scenarioId} detail={detail} />;
     case "map": return <VizTab scenarioId={scenarioId} />;

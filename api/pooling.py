@@ -605,3 +605,120 @@ def export_pooled_estimates(scenario_id: str, reviewed_only: bool = Query(False)
     return Response(content=pooled_csv(res).encode("utf-8-sig"), media_type="text/csv; charset=utf-8", headers={
         "Content-Disposition": f'attachment; filename="pooled_{re.sub(r"[^A-Za-z0-9_-]", "_", scenario_id)}.csv"',
         "X-Labels": str(len(res["pooled"])), "X-Comparisons": str(len(res["comparisons"]))})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The analysis, for the evidence brief (step 6 writes over step 5)
+# ─────────────────────────────────────────────────────────────────────────────
+#: The longest the analysis block of the brief's prompt may be, cut by whole lines.
+ANALYSIS_PROMPT_CHARS = 5000
+
+
+def _prompt_pct(v: float) -> str:
+    return f"{100 * v:.1f} %"
+
+
+def _prompt_num(v: Any) -> str:
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or v != v:
+        return "?"
+    return f"{v:.3g}"
+
+
+def pooled_to_prompt(p: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """The pooled proportions and odds ratios of `pooled_estimates` as prompt sections, one per
+    estimate, each with its interval, its number of studies and its heterogeneity. Only the
+    groups that HAVE a pooled value (at least `min_studies` studies): a lone study is no pooled
+    estimate and is not offered as one. [] when nothing is pooled. PURE."""
+    if not p:
+        return []
+    groups = [g for g in (p.get("pooled") or []) if g.get("pooled")]
+    comps = [c for c in (p.get("comparisons") or []) if c.get("pooled")]
+    out: list[tuple[str, str]] = []
+    for g in groups:
+        pl, het = g["pooled"], g.get("heterogeneity") or {}
+        disease = f" [{g['disease']}]" if g.get("disease") else ""
+        note = (" ; part de ce groupe parmi les personnes etudiees, pas une frequence de cas"
+                if g.get("k_composition") and g["k_composition"] == g["k"] else "")
+        out.append((f"proportion {g.get('label_display') or g.get('label')}",
+                    f"- Proportion {g.get('label_display') or g.get('label')}{disease} : {_prompt_pct(pl['p'])} "
+                    f"(IC95 {_prompt_pct(pl['ci_low'])} a {_prompt_pct(pl['ci_high'])}), k={g['k']} etudes, "
+                    f"n={g.get('n_total', 0)}, I2={het.get('I2', 0):.0f} %{note}"))
+    for c in comps:
+        pl, het = c["pooled"], c.get("heterogeneity") or {}
+        disease = f" [{c['disease']}]" if c.get("disease") else ""
+        a = c.get("a_display") or c.get("a")
+        b = c.get("b_display") or c.get("b")
+        out.append((f"rapport de cotes {a}/{b}",
+                    f"- Rapport de cotes {a} contre {b} ({c.get('group_display') or c.get('group')}){disease} : "
+                    f"{pl['or']:.2f} (IC95 {pl['ci_low']:.2f} a {pl['ci_high']:.2f}), k={c['k']} etudes, "
+                    f"I2={het.get('I2', 0):.0f} %"))
+    return out
+
+
+def epi_params_to_prompt(block: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """The epidemiological parameters pooled over the corpus (`model_spec.epidemic_parameters`)
+    as prompt sections: value, interval, unit, studies and how they were pooled. A parameter
+    without a value is left out. [] when there is none. PURE."""
+    params = (block or {}).get("params") or {}
+    out: list[tuple[str, str]] = []
+    for name, v in sorted(params.items()):
+        if not isinstance(v, dict) or not isinstance(v.get("value"), (int, float)):
+            continue
+        ci = (f" (IC95 {_prompt_num(v.get('ci_low'))} a {_prompt_num(v.get('ci_high'))})"
+              if v.get("ci_low") is not None and v.get("ci_high") is not None else "")
+        method = v.get("method") or (v.get("pooling") or {}).get("method")
+        het = ((v.get("pooling") or {}).get("heterogeneity") or {}).get("I2")
+        out.append((f"parametre {name}",
+                    f"- {name} : {_prompt_num(v['value'])}{(' ' + v['unit']) if v.get('unit') else ''}{ci}, "
+                    f"{v.get('n_studies') or '?'} etude(s)" + (f", methode {method}" if method else "")
+                    + (f", I2={het:.0f} %" if isinstance(het, (int, float)) else "")))
+    return out
+
+
+def analysis_to_prompt(pooled: dict[str, Any] | None, epi_block: dict[str, Any] | None,
+                       max_chars: int = ANALYSIS_PROMPT_CHARS) -> str:
+    """The analysis (step 5 of the review) as one block of the brief's prompt, or "" when it has
+    nothing pooled. The instructions come first and always pass; the estimates follow, cut by
+    whole lines, and the ones that do not fit are named on a last line. The numbers are
+    computed over EVERY extracted and verified row of the relevant corpus, never a sample: the
+    brief cites them, it does not recompute them. PURE."""
+    from .digest import fit_prompt_sections              # the same whole-line cut as the digest
+    rows = pooled_to_prompt(pooled)
+    params = epi_params_to_prompt(epi_block)
+    if not rows and not params:
+        return ""
+    head = [("Analyse", "ANALYSE DE LA REVUE (meta-analyses a effets aleatoires, calculees sur TOUTES les "
+                        "observations extraites et verifiees des articles pertinents"
+                        + (f", {pooled.get('n_rows_used', 0)} lignes" if pooled else "") + ") :"),
+            ("Consigne", "Ces estimations combinees sont les resultats chiffres de la revue : les citer telles "
+                         "quelles, avec leur intervalle a 95 %, leur nombre d'etudes (k) et leur heterogeneite "
+                         "(I2). Au-dela de I2 = 75 %, dire que les etudes divergent et ne pas presenter le chiffre "
+                         "comme une valeur commune. Ne jamais presenter une etude seule comme une estimation "
+                         "combinee, ni recalculer ces chiffres.")]
+    sections = head + (rows if rows else []) + (
+        [("Parametres", "PARAMETRES EPIDEMIOLOGIQUES COMBINES :")] + params if params else [])
+    return fit_prompt_sections(sections, max_chars, mandatory=len(head))
+
+
+def analysis_prompt_block(scenario_id: str, one_health: bool) -> str:
+    """The analysis block of the brief, read from the database: the pooled estimates of a One
+    Health review's extraction, and the epidemiological parameters pooled for any review that
+    has them. "" when there is nothing, or when a read fails: an analysis that cannot be read
+    must assert nothing, and the brief is written without it."""
+    pooled = None
+    if one_health:
+        try:
+            pooled = pooled_estimates(scenario_id, full=True, lang="fr")
+        except Exception as e:                                   # noqa: BLE001
+            logger.warning(f"analysis block, pooled {scenario_id}: {e}")
+    epi = None
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("""
+                SELECT variables_json -> 'model_spec' -> 'epidemic_parameters' AS epi
+                FROM scenario_settings WHERE scenario_id = :sid
+            """), {"sid": scenario_id}).mappings().first()
+        epi = row["epi"] if row and isinstance(row["epi"], dict) else None
+    except Exception as e:                                       # noqa: BLE001
+        logger.warning(f"analysis block, parameters {scenario_id}: {e}")
+    return analysis_to_prompt(pooled, epi)

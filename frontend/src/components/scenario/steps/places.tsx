@@ -2,12 +2,15 @@
 // classic page leads among them.
 import React from "react";
 import {
-  BarChart3, Bell, BookOpen, ClipboardList, Filter, Layers, MessageSquare, Radio, Search, Sigma,
+  Bell, BookOpen, ClipboardList, FileText, Filter, Layers, MessageSquare, Radio, Search, Sigma,
   TrendingUp,
 } from "lucide-react";
 import type { ScenarioCapability } from "../../../lib/api";
 
-export type StepKey = "search" | "records" | "screening" | "extraction" | "synthesis" | "parameters" | "updates";
+// The order of a review: the evidence brief comes last, written over the extraction and over the
+// analysis that pools it (10 December 2026; the parameters were a step after the brief, and the
+// meta-analyses sat in the brief's step while their figures never reached it).
+export type StepKey = "search" | "records" | "screening" | "extraction" | "analysis" | "synthesis" | "updates";
 export type ToolKey = "ask" | "map" | "reports" | "forecast";
 export type PlaceKey = StepKey | ToolKey;
 
@@ -16,8 +19,8 @@ export const STEPS: ReadonlyArray<{ key: StepKey; icon: React.ReactNode }> = [
   { key: "records",    icon: <BookOpen size={13} /> },
   { key: "screening",  icon: <Filter size={13} /> },
   { key: "extraction", icon: <ClipboardList size={13} /> },
-  { key: "synthesis",  icon: <Sigma size={13} /> },
-  { key: "parameters", icon: <BarChart3 size={13} /> },
+  { key: "analysis",   icon: <Sigma size={13} /> },
+  { key: "synthesis",  icon: <FileText size={13} /> },
   { key: "updates",    icon: <Bell size={13} /> },
 ];
 

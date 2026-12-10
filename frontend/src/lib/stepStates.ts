@@ -28,14 +28,14 @@ export interface PlaceState {
 export const OUTPUTS_OF: Readonly<Record<string, readonly string[]>> = {
   records: ["scores", "rerank"],
   extraction: ["fulltext", "pico", "extraction", "place"],
+  analysis: ["epi_params"],
   synthesis: ["brief_portrait", "brief_report"],
-  parameters: ["epi_params"],
   map: ["clustering", "knowledge_graph", "concept_graph", "concepts"],
   forecast: ["actions", "variables", "seir"],
 };
 
 /** The steps a "next" can point to, in the order a review is done. */
-export const STEP_ORDER = ["search", "records", "screening", "extraction", "synthesis", "parameters", "updates"] as const;
+export const STEP_ORDER = ["search", "records", "screening", "extraction", "analysis", "synthesis", "updates"] as const;
 
 const WORST: Record<StepState, number> = { todo: 4, partial: 3, stale: 2, unknown: 1, done: 0 };
 

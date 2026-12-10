@@ -12,7 +12,8 @@ import { screeningState, type PlaceState } from "./stepStates";
 // Nothing is asked of the server for it alone. Pure.
 //
 // The order is the order of a review: the search, the ranking of the records, the threshold,
-// the screening, the reading of the papers, the brief, the parameters. Not a to-do:
+// the screening, the reading of the papers, the analysis (the parameters), the brief, written
+// last over them. Not a to-do:
 //   - a step done, or whose state could not be measured;
 //   - the parameters never asked for: an extraction on demand, not a step every review takes;
 //   - the living updates while they run, or while they cannot run for a reason the reviewer
@@ -20,7 +21,7 @@ import { screeningState, type PlaceState } from "./stepStates";
 //   - the tools (the maps, the concepts): they are not steps of the review.
 
 /** The places a to-do leads to (scenario/steps/places.tsx). */
-export type TodoPlace = "search" | "records" | "screening" | "extraction" | "synthesis" | "parameters" | "updates";
+export type TodoPlace = "search" | "records" | "screening" | "extraction" | "analysis" | "synthesis" | "updates";
 
 export interface ReviewTodo {
   /** What to say: `scenarioDetail.next.todo.<key>`, with its values. */
@@ -94,22 +95,22 @@ export function reviewTodos(input: {
     }
   }
 
-  // 6. The brief.
+  // 6. The analysis: the parameters, once asked for.
+  const par = st("analysis");
+  if (par) {
+    if (par.state === "partial" && par.of) {
+      out.push({ key: "params", vars: { n: par.n ?? 0, of: par.of }, place: "analysis", go: "analysis" });
+    } else if (par.state === "stale") {
+      out.push({ key: "paramsStale", place: "analysis", go: "analysis" });
+    }
+  }
+
+  // 7. The brief, written last, over the reading and the analysis.
   const syn = st("synthesis");
   if (syn) {
     if (syn.state === "todo") out.push({ key: "brief", place: "synthesis", go: "synthesis" });
     else if (syn.state === "stale" || syn.state === "partial") {
       out.push({ key: "briefStale", place: "synthesis", go: "synthesis" });
-    }
-  }
-
-  // 7. The parameters, once asked for.
-  const par = st("parameters");
-  if (par) {
-    if (par.state === "partial" && par.of) {
-      out.push({ key: "params", vars: { n: par.n ?? 0, of: par.of }, place: "parameters", go: "parameters" });
-    } else if (par.state === "stale") {
-      out.push({ key: "paramsStale", place: "parameters", go: "parameters" });
     }
   }
 
