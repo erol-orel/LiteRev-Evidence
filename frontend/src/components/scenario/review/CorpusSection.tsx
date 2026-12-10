@@ -1184,7 +1184,8 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             that fail one, listed by a click, then excluded by the bar below if the reviewer
             wishes. Nothing for a review created without criteria. */}
         <PrescreenPanel scenarioId={scenarioId} value={filters.eligibility ?? null}
-          onPick={(c) => setFilters((f) => ({ ...f, eligibility: c }))} refreshNonce={facetsNonce} />
+          onPick={(c) => setFilters((f) => ({ ...f, eligibility: c }))} refreshNonce={facetsNonce}
+          canExclude={decide} />
         {/* The concepts of the relevant papers, counted in SQL over all of them; the list,
             the bulk exclusion and the export below follow the concepts picked. Every scenario
             has them. */}
