@@ -88,7 +88,7 @@ auth=(-H "X-API-Key: $KEY")                          # used by the examples belo
 | GET | `/corpus/stats` | open | global corpus counts |
 | GET | `/corpus/fulltext-stats` | open | full-text vs abstract-only breakdown |
 | GET | `/enrichment/status` | open | PICO / metadata / full-text backfill progress |
-| GET | `/library/overview` | master | the owner's Library page: the relevant papers of every review, each counted once, with their reading cards (done, to do, unreadable) and full texts (held, none in open access, never looked for, to try again); each review where something waits, and whether its threshold was chosen; the library's records, those in no review, the links to a review that no longer exists, the chunks waiting for their embedding; the background full-text pass (its last pass since the start, its pace). Kept 10 minutes in memory |
+| GET | `/library/overview` | open | the master key's only (`access_refusal`, as the other library-wide reads): the owner's Library page: the relevant papers of every review, each counted once, with their reading cards (done, to do, unreadable) and full texts (held, none in open access, never looked for, to try again); each review where something waits, and whether its threshold was chosen; the library's records, those in no review, the links to a review that no longer exists, the chunks waiting for their embedding; the background full-text pass (its last pass since the start, its pace). Kept 10 minutes in memory |
 
 ```bash
 curl -s "${auth[@]}" "$BASE/sources/health" | jq .
