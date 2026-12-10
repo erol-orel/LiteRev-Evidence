@@ -503,6 +503,45 @@ export interface ScenarioCard {
   excluded_count?: number;
 }
 
+// ─── The owner's overview of the library (GET /library/overview, master key) ──
+/** The relevant papers of the reviews, counted once however many reviews share them. */
+export interface LibraryRelevantCounts {
+  relevant: number;
+  card_done: number;
+  card_todo: number;
+  ft_held: number;
+  ft_none: number;
+  ft_never: number;
+  ft_retry: number;
+}
+
+export interface LibraryOverview {
+  relevant: LibraryRelevantCounts & { card_unreadable: number };
+  /** The reviews where something still waits, the most full texts never looked for first. */
+  reviews: Array<LibraryRelevantCounts & { scenario_id: string; name: string; threshold_chosen: boolean }>;
+  library: {
+    documents: number;
+    in_a_review: number;
+    in_no_review: number;
+    links_to_no_review: number;
+    reviews: number;
+    chunks_pending_embedding: number;
+  };
+  fulltext_worker: {
+    last_pass: { at: string; asked: number; rechecked: number; fetched: number; reviews: number; left: number } | null;
+    every_s: number;
+    per_pass: number;
+    recheck_after_days: number;
+  };
+  computed_at: string;
+}
+
+export async function fetchLibraryOverview(signal?: AbortSignal): Promise<LibraryOverview> {
+  const response = await safeFetch(`${API_BASE_URL}/library/overview`, { signal });
+  if (!response.ok) throw await fail(response);
+  return response.json();
+}
+
 // ─── Fulltext Stats ───────────────────────────────────────────────────────────
 export interface FulltextStats {
   corpus: {
@@ -610,18 +649,6 @@ export async function fetchCorpusStats(): Promise<CorpusStats> {
     bySource: data.by_source,
     byYear: data.by_year,
   };
-}
-
-export interface HeatmapScenarioEntry {
-  name: string;
-  sources: Record<string, { total: number; fulltext: number }>;
-}
-
-export interface CorpusStatsByYear {
-  byYear: Record<string, number>;
-  scenarioByYear: Record<string, Record<string, number>>;
-  // Clé = scenario_id ; valeur = nom + par source {total, texte intégral}.
-  heatmapScenarioSource: Record<string, HeatmapScenarioEntry>;
 }
 
 // Actions recommandées (génération LLM paresseuse + cache côté serveur).
@@ -6226,21 +6253,6 @@ export async function validateSpecProposal(
   });
   if (!r.ok) throw await fail(r);
   return r.json();
-}
-
-// ─── Heatmap avec vrais noms ──────────────────────────────────────────────────
-// The one route of the Stats tab's year series and matrices: the plain by-year route,
-// which it absorbed, is gone (WP-16).
-
-export async function fetchCorpusStatsByYearNamed(): Promise<CorpusStatsByYear> {
-  const r = await safeFetch(`${API_BASE_URL}/corpus/stats/by-year/named`);
-  if (!r.ok) throw await fail(r);
-  const data = await r.json();
-  return {
-    byYear: data.by_year,
-    scenarioByYear: data.scenario_by_year,
-    heatmapScenarioSource: data.heatmap_scenario_source,
-  };
 }
 
 // ─── Assistant IA filtre par seuil ───────────────────────────────────────────

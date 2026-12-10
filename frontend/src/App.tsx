@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import {
   fetchDocumentDetail, fetchCorpusStats, getYearBounds, getReadableExcerpt,
-  fetchFulltextStats, fetchCorpusStatsByYearNamed, type CorpusStats, type CorpusStatsByYear,
+  fetchFulltextStats, type CorpusStats,
   type DocumentDetailResponse, type FilterOptions, type FulltextStats,
   fetchSearchStrategy, type SearchStrategy, fetchSourceQueryPlanFor, type SourceQueryPlan,
   populateUserScenario, fetchSearchLimits, type SearchLimits, fetchUserScenarioPopulateStatus,
@@ -277,8 +277,7 @@ export default function App() {
   const [page, setPage] = useState(1);
   const [corpusStats, setCorpusStats] = useState<CorpusStats | null>(null);
   const [fulltextStats, setFulltextStats] = useState<FulltextStats | null>(null);
-  const [corpusStatsByYear, setCorpusStatsByYear] = useState<CorpusStatsByYear | null>(null);
-  // When the Stats tab last asked for its five payloads, and in which language: shown
+  // When the Stats tab last asked for its payloads, and in which language: shown
   // again within the minute, they are not asked again (lib/keptFor.ts).
   const statsKeptRef = useRef<Kept | null>(null);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
@@ -563,7 +562,6 @@ export default function App() {
       };
       fetchCorpusStats().then(setCorpusStats).catch(failed);
       fetchFulltextStats().then(setFulltextStats).catch(failed);
-      fetchCorpusStatsByYearNamed().then(setCorpusStatsByYear).catch(failed);
       // Scénarios nécessaires au compteur "Scénarios" + "Par scénario" du tableau
       // de bord (sinon ils ne sont chargés que sur l'onglet Scénarios → 0).
       fetchUserScenarios().then(setUserScenarios).catch(failed);
@@ -1505,7 +1503,7 @@ export default function App() {
         {activeTab === "stats" && libraryShown && (
           <ErrorBoundary resetKey="stats" label="nav.stats">
             <Suspense fallback={<div className="text-sm text-forest-400">{t("stats.loading")}</div>}>
-            <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={userScenarios} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
+            <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={userScenarios} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
             </Suspense>
           </ErrorBoundary>
         )}

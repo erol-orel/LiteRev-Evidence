@@ -718,3 +718,132 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     if error:
         out["error"] = error
     return out
+
+
+# ── The owner's overview of the library (10 December 2026) ───────────────────
+# The Library page counted the whole library, 2.58 million records of which a quarter belong to an
+# existing review, and its coverage bars said "14 %" of reading cards when every relevant paper of
+# every review had its card. What the owner needs is what the reviews read: their relevant papers
+# (above each review's threshold or kept by hand, never excluded nor a duplicate), counted once
+# however many reviews share them, and where each stands, the reading card, the full text, and
+# for each review what still waits and why; then the library itself, and the automatic work.
+
+def library_overview_sql() -> str:
+    """One statement: the relevant papers of every existing review, their flags read ONCE a paper
+    (`docs`), then counted over all the reviews together (`scenario_id` NULL, each paper once) and
+    per review. The reading card is done (`pico_done_sql` and nothing to redo), to do
+    (`pico_todo_sql`), or neither (no abstract to read); the full text is held, settled with none
+    (`fulltext_settled_sql`), never looked for, or waiting for another attempt. PURE."""
+    from .enrichment import pico_done_sql, pico_todo_sql
+    from .scenario_store import fulltext_settled_sql, scenario_scope_sql, scenario_threshold_chosen_sql
+    gate = scenario_scope_sql("relevant", doc="ld", link="asn", sid="asn.scenario_id")
+    settled = fulltext_settled_sql("ld")
+    held = has_fulltext_chunk_sql("ld")
+    flags = ", ".join([
+        f"({pico_done_sql('ld')} AND NOT {pico_todo_sql('ld')}) AS card_done",
+        f"({pico_todo_sql('ld')}) AS card_todo",
+        f"({held}) AS ft_held",
+        f"(NOT {held} AND {settled}) AS ft_none",
+        f"(NOT {settled} AND ld.fulltext_checked_at IS NULL) AS ft_never",
+        f"(NOT {settled} AND ld.fulltext_checked_at IS NOT NULL) AS ft_retry",
+    ])
+    sums = """COUNT(*) AS relevant,
+               COUNT(*) FILTER (WHERE x.card_done) AS card_done,
+               COUNT(*) FILTER (WHERE x.card_todo) AS card_todo,
+               COUNT(*) FILTER (WHERE x.ft_held) AS ft_held,
+               COUNT(*) FILTER (WHERE x.ft_none) AS ft_none,
+               COUNT(*) FILTER (WHERE x.ft_never) AS ft_never,
+               COUNT(*) FILTER (WHERE x.ft_retry) AS ft_retry"""
+    return f"""
+        WITH rel AS MATERIALIZED (
+            SELECT asn.scenario_id, asn.document_id
+            FROM article_scenarios asn
+            JOIN literature_document ld ON ld.id = asn.document_id
+            WHERE asn.scenario_id IN (SELECT id FROM user_scenarios)
+              AND ({gate})
+        ), docs AS MATERIALIZED (
+            SELECT ld.id, {flags}
+            FROM (SELECT DISTINCT document_id FROM rel) r
+            JOIN literature_document ld ON ld.id = r.document_id
+        )
+        SELECT NULL::text AS scenario_id, NULL::boolean AS chosen, {sums}
+        FROM docs x
+        UNION ALL
+        SELECT rel.scenario_id, {scenario_threshold_chosen_sql('rel.scenario_id')} AS chosen, {sums}
+        FROM rel JOIN docs x ON x.id = rel.document_id
+        GROUP BY rel.scenario_id
+    """
+
+
+#: The library itself: its records, those an existing review holds, and the links that name a
+#: review that no longer exists.
+LIBRARY_SHAPE_SQL = """
+    SELECT (SELECT COUNT(*) FROM literature_document) AS documents,
+           (SELECT COUNT(DISTINCT document_id) FROM article_scenarios
+             WHERE scenario_id IN (SELECT id FROM user_scenarios)) AS in_a_review,
+           (SELECT COUNT(*) FROM article_scenarios
+             WHERE scenario_id NOT IN (SELECT id FROM user_scenarios)) AS links_to_no_review,
+           (SELECT COUNT(*) FROM user_scenarios) AS reviews
+"""
+
+_COUNTS = ("relevant", "card_done", "card_todo", "ft_held", "ft_none", "ft_never", "ft_retry")
+
+
+def shape_overview(rows: Iterable[Any], names: dict[str, str]) -> dict[str, Any]:
+    """The payload's `relevant` (all the reviews together, each paper once) and `reviews` (each
+    review with a paper still waiting: a reading card to write, a full text never looked for or
+    to try again), from the rows of `library_overview_sql`. A review is said to wait for its
+    threshold when none was chosen. PURE."""
+    def counts(r: Any) -> dict[str, int]:
+        return {k: int(r[k] or 0) for k in _COUNTS}
+    total = {k: 0 for k in _COUNTS}
+    reviews = []
+    for r in rows:
+        if r["scenario_id"] is None:
+            total = counts(r)
+            continue
+        c = counts(r)
+        if c["card_todo"] or c["ft_never"] or c["ft_retry"]:
+            sid = str(r["scenario_id"])
+            reviews.append({"scenario_id": sid, "name": names.get(sid) or sid,
+                            "threshold_chosen": bool(r["chosen"]), **c})
+    reviews.sort(key=lambda x: (-x["ft_never"], -x["card_todo"], -x["ft_retry"], x["name"]))
+    total["card_unreadable"] = max(0, total["relevant"] - total["card_done"] - total["card_todo"])
+    return {"relevant": total, "reviews": reviews}
+
+
+def _compute_library_overview() -> dict[str, Any]:
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL jit = off"))
+        rows = [dict(r) for r in conn.execute(text(library_overview_sql())).mappings().all()]
+        shape = dict(conn.execute(text(LIBRARY_SHAPE_SQL)).mappings().first() or {})
+        pending = int(conn.execute(text(
+            f"SELECT COUNT(*) FROM document_chunk c WHERE {pending_embedding_sql('c')}")).scalar() or 0)
+        names = {str(r["id"]): r["name"] for r in conn.execute(
+            text("SELECT id, name FROM user_scenarios")).mappings().all()}
+    documents, in_a_review = int(shape.get("documents") or 0), int(shape.get("in_a_review") or 0)
+    return {
+        **shape_overview(rows, names),
+        "library": {"documents": documents, "in_a_review": in_a_review,
+                    "in_no_review": max(0, documents - in_a_review),
+                    "links_to_no_review": int(shape.get("links_to_no_review") or 0),
+                    "reviews": int(shape.get("reviews") or 0),
+                    "chunks_pending_embedding": pending},
+        "computed_at": _computed_at(),
+    }
+
+
+@app.get("/library/overview")
+def get_library_overview() -> dict[str, Any]:
+    """The owner's overview of the library (the master key's only, like the maintenance): the
+    relevant papers of every review, each counted once, with their reading cards and full texts,
+    the reviews where something still waits and why, the library's records and the links that
+    name no review, and the automatic work on the full texts (its last pass since the start, its
+    pace). Served from memory (DASHBOARD_TTL_S): about 15 s to compute on production."""
+    from .pipeline import (FULLTEXT_BACKFILL_EVERY_S, FULLTEXT_BACKFILL_PER_PASS,
+                           FULLTEXT_RECHECK_NOT_FOUND_DAYS, fulltext_backfill_last_pass)
+    stats = DASHBOARD_CACHE.get("overview", _compute_library_overview)
+    return {**stats, "fulltext_worker": {"last_pass": fulltext_backfill_last_pass(),
+                                         "every_s": FULLTEXT_BACKFILL_EVERY_S,
+                                         "per_pass": FULLTEXT_BACKFILL_PER_PASS,
+                                         "recheck_after_days": FULLTEXT_RECHECK_NOT_FOUND_DAYS}}
