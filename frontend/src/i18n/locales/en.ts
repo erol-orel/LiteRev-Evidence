@@ -1003,6 +1003,8 @@ export const en: Translations = {
     about: "about {usd}",
     titleMeasured: "An estimate: {calls} model call(s) at about {each} each, the average of such calls over the last {days} days on {model}.",
     titleTypical: "An estimate: {calls} model call(s) at about {each} each, a typical call priced on {model} (too few were made to measure).",
+    confirmAbout: "Estimated cost: about {usd} in model calls.",
+    confirmGeneric: "This action costs about {usd} in model calls. Continue?",
   },
   newReview: {
     button: "New review",
@@ -3999,7 +4001,13 @@ copyQuery: "Copy",
       then: "Then:",
       upToDate: "The review is up to date: nothing is left to do for now.",
       expert: "Expert mode",
-      expertHint: "Shows the technical details: the completeness of every output, the relevance scores, the sources and the years of the corpus. The choice is kept in this browser.",
+      expertHint: "Shows the technical details: the completeness of every output, the relevance scores, the sources, the years of the corpus and the estimated cost of every paid button. The choice is kept in this browser.",
+      cost: {
+        total: "Estimated cost of this review: about {total} in model calls.",
+        left: "Estimated cost of this review: about {total}, of which {left} is left to spend.",
+        spent: "Estimated cost of this review: about {total}, already spent.",
+        hint: "An estimate, at the price of calls on the model in service. An action asks for confirmation only from {limit}; the expert mode shows the cost of every button.",
+      },
       todo: {
         searching: "The search is running: the records are coming in.",
         searchEmpty: "The search found no record: read the question and the strategy again.",

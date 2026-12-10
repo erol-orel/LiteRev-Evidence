@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n/LanguageProvider";
 import type { CallKind } from "../lib/api";
 import { estimateUsd, formatUsdEstimate, useCallPrices } from "../lib/costs";
+import { useExpertMode } from "../lib/expertMode";
 import { useReviewSteps } from "../lib/preview";
 
 /** Calls of one kind a paid action makes. */
@@ -10,14 +11,17 @@ export interface CostPart { kind: CallKind; calls: number }
  *  calls of `kind` (or the sum of `parts`, for an action that makes calls of several kinds),
  *  priced from what such calls cost over 30 days on the model in force (lib/costs.ts). Nothing
  *  when nothing would be called or a price is unknown. For a key that has the seven-step
- *  review (lib/preview.ts, `useReviewSteps`). */
+ *  review (lib/preview.ts, `useReviewSteps`), in the expert mode: outside it, the review says
+ *  its cost once, under its next action, and an action from CONFIRM_ABOVE_USD up says its own
+ *  in its confirmation (Lot D). */
 export function CostHint({ kind, calls = 0, parts, className = "" }: {
   kind?: CallKind; calls?: number; parts?: readonly CostPart[]; className?: string;
 }) {
   const { t } = useI18n();
   const offered = useReviewSteps().offered;
-  const prices = useCallPrices(offered);
-  if (!offered) return null;
+  const expert = useExpertMode().on;
+  const prices = useCallPrices(offered && expert);
+  if (!offered || !expert) return null;
   const all = (parts ?? (kind ? [{ kind, calls }] : [])).filter((p) => p.calls > 0);
   if (all.length === 0) return null;
   let usd = 0;

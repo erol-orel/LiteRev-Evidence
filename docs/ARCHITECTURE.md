@@ -668,7 +668,7 @@ for the scripts, tools and tests.
 | `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
 | `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
 | `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |
-| `costs` | what one call of each paid action costs before it is made (`GET /costs/per-call`): the average prompt and answer of that kind's calls over 30 days in `llm_usage` on the model its role answers with now, priced from the ceiling's table, or a typical call when fewer than 20 were metered; the interface multiplies it by the calls a button makes and shows the estimate beside it (`CostHint`) |
+| `costs` | what one call of each paid action costs before it is made (`GET /costs/per-call`): the average prompt and answer of that kind's calls over 30 days in `llm_usage` on the model its role answers with now, priced from the ceiling's table, or a typical call when fewer than 20 were metered; the interface prices the review's paid outputs once, under its next action (`lib/reviewCost.ts`), multiplies it by the calls a button makes to show the estimate beside it in the expert mode (`CostHint`), and asks before an action only from 1 $ up (`lib/spendConfirm.ts`) |
 | `admin` | the owner's monitor, limits and memory snapshot (`/admin/monitor`, `/admin/limits`, `/admin/memory/tracemalloc`), the users and their keys, the owners of the scenarios, behind the admin key |
 
 Two rules keep the package cycle-free: a module only imports **from the modules

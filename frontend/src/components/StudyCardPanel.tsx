@@ -8,6 +8,7 @@ import { conceptRequestSentence } from "../lib/conceptMap";
 import { countryName } from "../lib/countries";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { CostHint } from "./CostHint";
+import { useSpendConfirm } from "../lib/spendConfirm";
 
 /** How often the panel reads the card again while a pass runs or a request waits. */
 const POLL_MS = 5000;
@@ -35,6 +36,7 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.studyCard.${k}`);
   const mayWrite = useCanWrite();
+  const confirmSpend = useSpendConfirm();
   const readOnly = useIsReadOnly();
   const [data, setData] = React.useState<StudyCardData | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -76,7 +78,7 @@ export function StudyCardPanel({ scenarioId }: { scenarioId: string }) {
     Object.entries(v).reduce((s, [key, val]) => s.replace(`{${key}}`, String(val)), T(k));
 
   const run = async () => {
-    if (!window.confirm(fill("confirm", { n: pending }))) return;
+    if (!confirmSpend([{ kind: "study_card", calls: pending }], fill("confirm", { n: pending }))) return;
     setBusy(true);
     setMsg(null);
     try {

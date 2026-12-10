@@ -1004,6 +1004,8 @@ export const fr = {
     about: "environ {usd}",
     titleMeasured: "Une estimation : {calls} appel(s) au modèle à environ {each} chacun, la moyenne de tels appels sur les {days} derniers jours avec {model}.",
     titleTypical: "Une estimation : {calls} appel(s) au modèle à environ {each} chacun, un appel typique au prix de {model} (trop peu ont été faits pour le mesurer).",
+    confirmAbout: "Coût estimé : environ {usd} en appels au modèle.",
+    confirmGeneric: "Cette action coûte environ {usd} en appels au modèle. Continuer ?",
   },
   newReview: {
     button: "Nouvelle revue",
@@ -4000,7 +4002,13 @@ copyQuery: "Copier",
       then: "Ensuite :",
       upToDate: "La revue est à jour : il ne reste rien à faire pour l'instant.",
       expert: "Mode expert",
-      expertHint: "Montre les détails techniques : la complétude de chaque résultat, les scores de pertinence, les sources et les années du corpus. Le choix est gardé dans ce navigateur.",
+      expertHint: "Montre les détails techniques : la complétude de chaque résultat, les scores de pertinence, les sources, les années du corpus et le coût estimé de chaque bouton payant. Le choix est gardé dans ce navigateur.",
+      cost: {
+        total: "Coût estimé de cette revue : environ {total} en appels au modèle.",
+        left: "Coût estimé de cette revue : environ {total}, dont {left} restent à dépenser.",
+        spent: "Coût estimé de cette revue : environ {total}, déjà dépensé.",
+        hint: "Une estimation, au prix des appels sur le modèle en service. Une action ne demande confirmation qu'à partir de {limit} ; le mode expert montre le coût de chaque bouton.",
+      },
       todo: {
         searching: "La recherche est en cours : les notices arrivent.",
         searchEmpty: "La recherche n'a trouvé aucune notice : relisez la question et la stratégie.",

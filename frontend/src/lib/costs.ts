@@ -60,3 +60,31 @@ export function formatUsdEstimate(usd: number): string {
   if (usd < 100) return `$${usd.toFixed(1)}`;
   return `$${Math.round(usd).toLocaleString("en")}`;
 }
+
+/** Calls of one kind an action makes. */
+export interface CallPart { kind: CallKind; calls: number }
+
+/** The amount from which a paid action asks before it starts (Lot D, 10 December 2026). Below
+ *  it, the action runs at once: a confirmation for every few cents taught to click "OK"
+ *  without reading, and the one that mattered was read like the others. */
+export const CONFIRM_ABOVE_USD = 1;
+
+/** What the calls of `parts` cost together, in dollars: 0 when nothing would be called, null
+ *  when a price is unknown. Pure. */
+export function sumUsd(p: CallPrices | null | undefined, parts: readonly CallPart[]): number | null {
+  let usd = 0;
+  for (const part of parts) {
+    if (!(part.calls > 0)) continue;
+    const one = estimateUsd(p, part.kind, part.calls);
+    if (one === null) return null;
+    usd += one;
+  }
+  return usd;
+}
+
+/** Whether an action that costs `usd` asks first. An action that already asked asks when its
+ *  cost is unknown, as it did; one that never asked does not start asking for it. Pure. */
+export function asksBeforeSpending(usd: number | null, hadQuestion: boolean): boolean {
+  if (usd === null) return hadQuestion;
+  return usd >= CONFIRM_ABOVE_USD;
+}

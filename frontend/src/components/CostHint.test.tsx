@@ -5,11 +5,13 @@ import { en } from "../i18n/locales/en";
 import { forgetKeyAccess, primeKeyAccess } from "../lib/access";
 import type { CallPrices } from "../lib/api";
 import { estimateUsd, forgetCallPrices, formatUsdEstimate } from "../lib/costs";
+import { forgetExpertChoice, setExpertMode } from "../lib/expertMode";
 import { CostHint } from "./CostHint";
 
 // Nothing paid without its cost first (delivery 2, 13 November 2026): beside each button that
 // calls a model, the calls it makes times what one such call costs on the model in force,
-// measured over 30 days (api/costs.py). For a key that tries delivery 2, like the seven steps.
+// measured over 30 days (api/costs.py). For a key that tries delivery 2, like the seven steps,
+// in the expert mode: outside it the review says its cost once (Lot D, 10 December 2026).
 
 const PRICES: CallPrices = {
   provider: "openai", window_days: 30,
@@ -30,6 +32,7 @@ beforeEach(() => {
   forgetKeyAccess();
   forgetCallPrices(PRICES);
   localStorage.clear();
+  forgetExpertChoice();
 });
 afterEach(() => {
   forgetCallPrices();
@@ -79,9 +82,12 @@ describe("CostHint", () => {
     expect(screen.queryByTestId("cost-hint")).toBeNull();
   });
 
-  it("shows the price to a user key, which always has the seven steps", async () => {
+  it("shows the price to a user key in the expert mode only: outside it the review says its cost once", async () => {
     act(() => primeKeyAccess("user"));
-    wrap(<CostHint kind="extraction" calls={10} />);
+    const { rerender } = wrap(<CostHint kind="extraction" calls={10} />);
+    expect(screen.queryByTestId("cost-hint")).toBeNull();
+    act(() => setExpertMode(true));
+    rerender(<LanguageProvider><CostHint kind="extraction" calls={10} /></LanguageProvider>);
     expect(await screen.findByTestId("cost-hint")).toBeTruthy();
   });
 
