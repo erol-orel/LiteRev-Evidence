@@ -224,6 +224,13 @@ describe("the next action of a user key", () => {
           ] });
       }
       if (url.includes("/settings")) return answer({ scenario_id: SID, similarity_threshold: 0.45, threshold_chosen: chosen });
+      if (url.includes("/corpus") && url.includes("to_screen=true")) {
+        return answer({ scenario_id: SID, total: 1200, filtered_total: 280, year_distribution: [], source_distribution: [],
+          articles: [{ id: 77, title: "Mpox vaccine uptake among contacts", abstract: "A cohort of contacts.", year: 2024,
+            source: "pubmed", url: null, authors: "Doe J", doi: null, journal: null, keywords: null, language: "en",
+            study_design: null, sample_size: null, country: null, citation_count: null, open_access: null,
+            has_fulltext: false, similarity_score: 0.7, screening_status: "pending" }] });
+      }
       if (url.includes("/counts")) return answer(counts);
       return null;
     });
@@ -244,6 +251,13 @@ describe("the next action of a user key", () => {
     fireEvent.click(within(head).getByTestId("next-action-go"));
     await waitFor(() => expect(within(rail).getByRole("button", { name: new RegExp(`^${T.screening}`) }))
       .toHaveAttribute("aria-current", "step"));
+    // Step 3 opens on the queue, one record at a time; the list is one click away.
+    const queue = await screen.findByTestId("screening-queue");
+    expect(await within(queue).findByText("Mpox vaccine uptake among contacts")).toBeInTheDocument();
+    expect(within(queue).getByTestId("queue-left")).toHaveTextContent(
+      en.scenarioDetail.queue.leftMany.replace("{n}", "280"));
+    fireEvent.click(screen.getByRole("button", { name: en.scenarioDetail.queue.viewList }));
+    await waitFor(() => expect(screen.queryByTestId("screening-queue")).not.toBeInTheDocument());
   });
 
   it("asks for the threshold first while nobody chose it and nothing is decided", async () => {

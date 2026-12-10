@@ -1799,6 +1799,7 @@ def get_user_scenario_corpus(
     concepts: str | None = None,
     concept_mode: str = "any",
     ids_only: bool = False,
+    to_screen: bool = False,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1827,6 +1828,12 @@ def get_user_scenario_corpus(
     reads the same condition. The scenario's relevant records are indexed before the list is
     read; `concepts_pending` says how many of its other records wait for the background
     worker.
+
+    `to_screen=true` keeps the records left to screen: above the threshold of the view (a
+    score at or over it, and an abstract) and decided by nobody in this review, in the order
+    of relevance. The screening queue reads them one at a time (Lot C), and their number is
+    the one the next action says: the candidates of `screeningState`, `above_threshold`,
+    less those already included or excluded.
 
     `ids_only=true` answers the ids of the whole filtered view, in its order, instead of a
     page (at most CORPUS_IDS_MAX, `truncated` beyond): the export of exactly the records the
@@ -1880,6 +1887,7 @@ def get_user_scenario_corpus(
     concept_refs = parse_concept_param(concepts if isinstance(concepts, str) else None)
     concept_mode = check_concept_mode(concept_mode)
     ids_only = ids_only is True
+    to_screen = to_screen is True
     row = _get_user_scenario_or_404(scenario_id)
     # Endpoint ouvert : la page est bornée par `Query(..., le=CORPUS_PAGE_MAX)`, donc un
     # `?limit=100000` répond 422 avant d'arriver ici. L'ancienne borne (100 000, « couvre
@@ -1943,6 +1951,11 @@ def get_user_scenario_corpus(
     params["threshold"] = eff_threshold
     if relevant_only:
         conditions.append(relevant_gate_sql(doc="d", link="ars", thr=":threshold"))
+    if to_screen:
+        _status = screening_status_sql("d", "ars")
+        conditions.append(f"(ars.similarity_score >= :threshold AND {has_abstract_sql('d')}"
+                          f" AND {_status} IS DISTINCT FROM 'included'"
+                          f" AND {_status} IS DISTINCT FROM 'excluded')")
     # The concepts a record carries, in the concept table, brought up to date first for the
     # scenario's relevant records at the threshold of the view.
     concepts_pending = None
@@ -1961,7 +1974,8 @@ def get_user_scenario_corpus(
     _term_params = {f"cq_{_i}": _term for _i, _term in enumerate(_terms)}
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
-                     or no_abstract or with_abstract or language or no_fulltext or concept_refs)
+                     or no_abstract or with_abstract or language or no_fulltext or concept_refs
+                     or to_screen)
     # The whole answer, unless a later page asks for its articles only (`page_only`). A
     # direct caller gets the plain default, False.
     whole = not (offset > 0 and page_only is True)

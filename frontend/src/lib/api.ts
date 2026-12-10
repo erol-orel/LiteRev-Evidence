@@ -1477,6 +1477,9 @@ export async function fetchScenarioCorpus(
      *  canonical English one), any of them or all (`conceptMode`): api/concept_table.py. */
     concepts?: string[];
     conceptMode?: ConceptMode;
+    /** Only the records left to screen: above the threshold of the view and decided by
+     *  nobody in this review, in the order of relevance (the screening queue). */
+    toScreen?: boolean;
   }
 ): Promise<ScenarioCorpus> {
   const base = scenarioBase(scenarioId);
@@ -1509,6 +1512,7 @@ function corpusParams(options?: Parameters<typeof fetchScenarioCorpus>[1]): URLS
   if (options?.abstractChars != null) params.set('abstract_chars', String(options.abstractChars));
   if (options?.concepts?.length) params.set('concepts', options.concepts.join('|'));
   if (options?.concepts?.length && options.conceptMode === 'all') params.set('concept_mode', 'all');
+  if (options?.toScreen) params.set('to_screen', 'true');
   return params;
 }
 

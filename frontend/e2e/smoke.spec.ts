@@ -165,8 +165,18 @@ test("shows the review in seven steps to a key with the preview, and the tabs on
   await page.getByRole("button", { name: S.goToScreening, exact: true }).click();
   await expect(rail.getByRole("button", { name: new RegExp(`^${S.screening}`) })).toHaveAttribute("aria-current", "step");
   await expect(page.getByRole("tab", { name: S.titleAbstract, exact: true })).toHaveAttribute("aria-selected", "true");
-  // Step 2's list stays mounted, hidden: read the one step 3 shows.
+  // Step 3 opens on the queue, one record at a time (Lot C): I includes it and moves on, Z
+  // undoes it, so that the seeded review stays as it was for the tests after this one.
   const screeningStep = page.locator('[data-section="screening"]');
+  const queue = screeningStep.getByTestId("screening-queue");
+  const first = await queue.getByTestId("queue-article").getByRole("heading").textContent();
+  await page.keyboard.press("i");
+  await expect(queue.getByTestId("queue-last")).toBeVisible();
+  await expect(queue.getByTestId("queue-article").getByRole("heading")).not.toHaveText(first ?? "");
+  await page.keyboard.press("z");
+  await expect(queue.getByTestId("queue-article").getByRole("heading")).toHaveText(first ?? "");
+  await page.getByRole("button", { name: en.scenarioDetail.queue.viewList, exact: true }).click();
+  // Step 2's list stays mounted, hidden: read the one step 3 shows.
   await expect(screeningStep.getByText(/Benchmark article \d+/).first()).toBeVisible();
   await expect(screeningStep.getByTestId("decisions-in-screening")).toHaveCount(0);
   await page.getByRole("tab", { name: S.prismaFlow, exact: true }).click();

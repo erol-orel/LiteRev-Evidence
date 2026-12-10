@@ -40,6 +40,8 @@ import { QueriesSection } from "../QueriesSection";
 import { RagSection } from "../RagSection";
 import { SituationReportsSection } from "../SituationReportsSection";
 import { CorpusSection } from "../review/CorpusSection";
+import { ScreeningQueue } from "../review/ScreeningQueue";
+import { useCanWrite } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
 import { EvidencesSection } from "../evidence/EvidencesSection";
@@ -64,6 +66,12 @@ function ScreeningStep({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
   const page = useScenarioCounts();
   const [sub, setSub] = useState<"decide" | "screening" | "prisma">("decide");
+  // The records are screened one at a time (ScreeningQueue), or in the list, which holds the
+  // bulk exclusions and the import of decisions made elsewhere. A key that cannot decide here
+  // reads the list.
+  const mayDecide = useCanWrite();
+  const [view, setView] = useState<"queue" | "list">("queue");
+  const queue = mayDecide && view === "queue";
   return (
     <div className="space-y-4">
       <SubTabs label={t("scenarioDetail.steps.screening")} current={sub} onSelect={setSub} items={[
@@ -72,10 +80,26 @@ function ScreeningStep({ scenarioId }: { scenarioId: string }) {
         { key: "prisma", label: t("scenarioDetail.steps.prismaFlow"), icon: <Shield size={12} /> },
       ]} />
       {sub === "decide" ? (
-        <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
-          <ScreeningModeContext.Provider value={DECIDING}>
-            <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
-          </ScreeningModeContext.Provider>
+        <ErrorBoundary resetKey={`${sub}:${view}`} label="scenarioDetail.page.errorBoundaryLabel">
+          {mayDecide && (
+            <div role="group" aria-label={t("scenarioDetail.queue.viewLabel")}
+              className="flex w-fit items-center gap-1 rounded-xl border border-white/8 bg-white/3 p-0.5">
+              {(["queue", "list"] as const).map((v) => (
+                <button key={v} type="button" aria-pressed={view === v} onClick={() => setView(v)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] transition ${
+                    view === v ? "bg-pill text-onpill font-semibold" : "text-muted hover:text-white hover:bg-white/8"}`}>
+                  {t(v === "queue" ? "scenarioDetail.queue.viewQueue" : "scenarioDetail.queue.viewList")}
+                </button>
+              ))}
+            </div>
+          )}
+          {queue ? (
+            <ScreeningQueue scenarioId={scenarioId} onDecided={page.refresh} />
+          ) : (
+            <ScreeningModeContext.Provider value={DECIDING}>
+              <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
+            </ScreeningModeContext.Provider>
+          )}
         </ErrorBoundary>
       ) : (
         <ReviewTab scenarioId={scenarioId} only={sub} />
