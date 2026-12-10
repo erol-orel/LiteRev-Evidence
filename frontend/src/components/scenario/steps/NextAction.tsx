@@ -3,7 +3,9 @@
 // is doing on its own (the search, the ranking) is said beside them, without a button to act.
 import { ArrowRight, Check, Loader2 } from "lucide-react";
 import { useI18n } from "../../../i18n/LanguageProvider";
+import { CONFIRM_ABOVE_USD, formatUsdEstimate } from "../../../lib/costs";
 import type { ReviewTodo } from "../../../lib/nextActions";
+import type { ReviewCost } from "../../../lib/reviewCost";
 import type { PlaceKey } from "./places";
 
 function said(t: (k: string) => string, todo: ReviewTodo): string {
@@ -12,10 +14,26 @@ function said(t: (k: string) => string, todo: ReviewTodo): string {
     t(`scenarioDetail.next.todo.${todo.key}`));
 }
 
-export function NextAction({ todos, onPlace }: {
+/** The review's cost, said once (Lot D): what all of it costs, and what is left to spend. */
+function CostLine({ cost }: { cost: ReviewCost }) {
+  const { t } = useI18n();
+  const total = formatUsdEstimate(cost.total);
+  // Under a cent left, or nothing spent yet: one figure says it all.
+  const key = cost.left < 0.005 ? "spent" : cost.left >= cost.total * 0.98 ? "total" : "left";
+  return (
+    <p className="text-[11px] text-muted" data-testid="review-cost"
+      title={t("scenarioDetail.next.cost.hint").replace("{limit}", formatUsdEstimate(CONFIRM_ABOVE_USD))}>
+      {t(`scenarioDetail.next.cost.${key}`).replace("{total}", total).replace("{left}", formatUsdEstimate(cost.left))}
+    </p>
+  );
+}
+
+export function NextAction({ todos, onPlace, cost = null }: {
   /** Null while what the review holds is still being read: nothing is said yet. */
   todos: ReviewTodo[] | null;
   onPlace: (place: PlaceKey) => void;
+  /** The review's cost (lib/reviewCost.ts); null when a price is unknown. */
+  cost?: ReviewCost | null;
 }) {
   const { t } = useI18n();
   if (todos === null) return null;
@@ -63,6 +81,7 @@ export function NextAction({ todos, onPlace }: {
           ))}
         </div>
       )}
+      {cost && <CostLine cost={cost} />}
     </section>
   );
 }

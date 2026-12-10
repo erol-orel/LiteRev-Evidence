@@ -32,6 +32,8 @@ import { useScenarioCounts } from "../../../lib/scenarioCounts";
 import { ScreeningModeContext, type ScreeningModeValue } from "../../../lib/screeningMode";
 import { placeStates, type PlaceState } from "../../../lib/stepStates";
 import { reviewTodos } from "../../../lib/nextActions";
+import { useCallPrices } from "../../../lib/costs";
+import { reviewCost } from "../../../lib/reviewCost";
 import { onApiWrite, urlNamesScenario } from "../../../lib/scenarioResource";
 import { LoadingSpinner, SubTabs } from "../shared";
 import { AlertsSection } from "../AlertsSection";
@@ -273,6 +275,10 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
       : null),
     [outputs, scenarioId, counts, states, chosen]);
   const next = (todos ?? []).find((x) => !x.waiting)?.place ?? null;
+  // The review's cost, said once, under its next action (Lot D).
+  const prices = useCallPrices();
+  const cost = useMemo(() => (outputs?.for === scenarioId ? reviewCost(outputs.list, prices) : null),
+    [outputs, scenarioId, prices]);
 
   const railButton = (key: PlaceKey, icon: React.ReactNode, label: string, hint: string | null, n: number | null) => {
     const active = key === place;
@@ -312,7 +318,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   const places: PlaceKey[] = [...STEPS.map((s) => s.key), ...tools.map((x) => x.key)];
   return (
     <div className="space-y-4">
-    <NextAction todos={todos} onPlace={onPlace} />
+    <NextAction todos={todos} onPlace={onPlace} cost={cost} />
     <div className="flex flex-col gap-4 md:flex-row md:items-start" data-testid="review-steps">
       <nav aria-label={t("scenarioDetail.steps.railLabel")}
         className="md:sticky md:top-4 md:w-60 md:shrink-0">

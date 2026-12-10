@@ -30,6 +30,7 @@ import { ArticleIdChip } from "./ArticleIdChip";
 import { ItemExportMenu } from "./ItemExportMenu";
 import { pollJob } from "../lib/poll";
 import { CostHint } from "./CostHint";
+import { useSpendConfirm } from "../lib/spendConfirm";
 
 const PAGE = 100;
 const POLL_MS = 4000;
@@ -71,6 +72,7 @@ function GenericExtraction({ scenarioId }: { scenarioId: string }) {
 
 function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  const confirmSpend = useSpendConfirm();
   // Starting, stopping and rechecking write: a user key on its own scenario, or the master key;
   // never a read-only key (lib/access.ts). Reading and downloading need no more than a key.
   const mayWrite = useCanWrite();
@@ -190,7 +192,10 @@ function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
     const question = waiting > 0
       ? T("confirmRunUpTo").replace("{waiting}", String(waiting)).replace("{n}", String(n))
       : T("confirmRun").replace("{n}", String(n));
-    if (!window.confirm(question)) return;
+    // Asked only from CONFIRM_ABOVE_USD up (Lot D); a reread with the full text is priced by the
+    // server, which knows the length of each text.
+    const spend = rereadFulltext ? (status.upgrade_estimate_usd ?? null) : [{ kind: "extraction" as const, calls: n }];
+    if (!confirmSpend(spend, question)) return;
     setNotice(null);
     try {
       const r = await startExtraction(scenarioId, retryGivenUp, rereadFulltext);

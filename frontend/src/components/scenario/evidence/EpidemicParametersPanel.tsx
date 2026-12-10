@@ -11,6 +11,7 @@ import {
 import { useCanWrite } from "../../../lib/access";
 import { unitLabel } from "../sharedValues";
 import { CostHint } from "../../CostHint";
+import { useSpendConfirm } from "../../../lib/spendConfirm";
 
 /** How a parameter was pooled, said beside its value: a random-effects meta-analysis (its
  *  studies, scale, heterogeneity, prediction interval and the quality sensitivity analysis),
@@ -89,6 +90,7 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
   const { t } = useI18n();
   // The extraction writes and pays: a user key on its own scenario, the master key.
   const mayWrite = useCanWrite();
+  const confirmSpend = useSpendConfirm();
   const [cands, setCands] = React.useState<EpidemicParameterCandidates | null>(null);
   const [pooled, setPooled] = React.useState<Record<string, PooledEpidemicParameter> | null>(null);
   const [running, setRunning] = React.useState(false);
@@ -111,6 +113,8 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
   }, [scenarioId]);
 
   const run = async () => {
+    // One call per candidate article, asked only from CONFIRM_ABOVE_USD up (Lot D).
+    if (!confirmSpend([{ kind: "epi_parameters", calls: cands?.n_candidates ?? 0 }])) return;
     setRunning(true); setNote(null);
     try {
       const out = await extractEpidemicParameters(scenarioId);

@@ -15,6 +15,7 @@ import { SelectionBar } from "./SelectionBar";
 import { CrosstabPanel } from "./CrosstabPanel";
 import { ExportButton } from "./ExportButton";
 import { CostHint } from "./CostHint";
+import { useSpendConfirm } from "../lib/spendConfirm";
 
 /** Le registre des variables d'intérêt : ce que cette revue demande à CHAQUE article, en une
  *  seule liste, compté sur tout le sous-ensemble pertinent.
@@ -33,6 +34,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
   const { t, lang } = useI18n();
   // A reading pass writes and pays: never offered to a read-only key.
   const mayWrite = useCanWrite();
+  const confirmSpend = useSpendConfirm();
   const T = (k: string) => t(`scenarioDetail.register.${k}`);
   const [reg, setReg] = React.useState<VoiRegister | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -91,6 +93,8 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
   }, [scenarioId, lang, reload]);
 
   const askNewVariables = async () => {
+    // A reading pass over the papers that miss a variable, asked only from CONFIRM_ABOVE_USD up.
+    if (!confirmSpend([{ kind: "extraction", calls: gap?.n_calls_estimate ?? 0 }])) return;
     setAsking(true);
     setAskNote(null);
     try {

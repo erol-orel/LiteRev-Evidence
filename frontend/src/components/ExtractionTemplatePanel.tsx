@@ -21,6 +21,7 @@ import { pollJob } from "../lib/poll";
 import { useAction } from "../lib/useAction";
 import { ActionError } from "./ActionError";
 import { CostHint } from "./CostHint";
+import { useSpendConfirm } from "../lib/spendConfirm";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
 
 /** How many papers the trial reads. */
@@ -169,6 +170,7 @@ function PaperRow({ p, sheets }: { p: TemplatePaper; sheets: TemplateSheet[] }) 
 
 export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  const confirmSpend = useSpendConfirm();
   const T = (k: string) => t(`scenarioDetail.extractionTemplate.${k}`);
   const mayWrite = useCanWrite();
   const [st, setSt] = React.useState<TemplateStatus | null>(null);
@@ -217,6 +219,12 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
     setDrafts({});
   });
   const run = useAction(async (opts: { maxArticles?: number; includeStale?: boolean; retryGivenUp?: boolean }) => {
+    // One call per paper, asked only from CONFIRM_ABOVE_USD up (Lot D): the papers not read,
+    // those an older version read, or those given up, which the run reads with the others.
+    const counts = st?.counts ?? null;
+    const all = papersToRead(counts, !!opts.includeStale) + (opts.retryGivenUp ? counts?.given_up ?? 0 : 0);
+    const calls = opts.maxArticles ? Math.min(opts.maxArticles, all) : all;
+    if (!confirmSpend([{ kind: "template_extraction", calls }])) return;
     setSt(await runExtractionTemplate(scenarioId, opts));
   });
   const stop = useAction(async () => setSt(await stopExtractionTemplate(scenarioId)));

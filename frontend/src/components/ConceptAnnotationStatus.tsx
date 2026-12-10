@@ -8,6 +8,7 @@ import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import { conceptRequestSentence } from "../lib/conceptMap";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { CostHint } from "./CostHint";
+import { useSpendConfirm } from "../lib/spendConfirm";
 
 /** Where the concept annotation stands: how many relevant articles are not annotated yet, how many
  *  cannot be, and a button to run the pass. Reading the map never starts it: it is paid, and it
@@ -21,6 +22,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
   const [msg, setMsg] = React.useState<string | null>(null);
   // A user key annotates its own scenario; a read-only key reads the counts only.
   const mayWrite = useCanWrite();
+  const confirmSpend = useSpendConfirm();
   const readOnly = useIsReadOnly();
   const missing = data.n_missing_concepts ?? 0;
   const unannotatable = data.n_unannotatable ?? 0;
@@ -36,7 +38,8 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
 
   const run = async (retryGivenUp: boolean) => {
     const n = retryGivenUp ? givenUp + missing : missing;
-    if (!window.confirm(T("confirm").replace("{n}", String(n)))) return;
+    // Eight articles per call (api/knowledge_graph.py); asked only from CONFIRM_ABOVE_USD up.
+    if (!confirmSpend([{ kind: "concepts", calls: Math.ceil(n / 8) }], T("confirm").replace("{n}", String(n)))) return;
     setBusy(true);
     setMsg(null);
     try {
