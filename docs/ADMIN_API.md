@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-321 routes (one per method and path), in the modules of the `api` package
+322 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -210,7 +210,8 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/invitations/preview` | open (invitation token) | `{token}`: the review's name, the role and who invited, before accepting; a used, expired or withdrawn one says only that; a wrong token is a 404 counted against the address like a wrong key |
 | POST | `/invitations/accept` | open (invitation token) | `{token, name?}`: with a user key in `X-API-Key`, the review joins that key's list; without one, `name` is required and the answer carries a new key, **once**, that works only in the reviews it is invited to (`guest`); 409 for the master key and the review's owner, 410 for an invitation used, expired or withdrawn |
 | POST | `/scenarios/{id}/model/monitor/run?lang=` | ✅ | compute the monitor of the scenario's active model now and store it (`model_monitor_runs`; the worker does it once a day at `MODEL_MONITOR_SCHEDULE_AT`); the model tab's read serves the latest stored one with its `computed_at` and the last 30 as `history` |
-| GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
+| GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus; each record carries its `eligibility` against the review's criteria, and `eligibility=period\|language\|design` lists those that fail it |
+| GET | `/user-scenarios/{id}/eligibility-prescreen` | open | the eligibility pre-screen: the review's criteria, and its records still to decide (all of them, and those in the queue) counted by verdict (meets, fails, uncertain) and by check, with no model; `criteria: null` for a review created without |
 | GET | `/user-scenarios/{id}/prisma/export?format=svg\|png\|docx&lang=en\|fr` | open | the PRISMA 2020 flow diagram as a file, drawn from this scenario's `/prisma` answer at the same `threshold`: SVG (each number names its field, `data-field`), PNG (matplotlib; 501 `png_unavailable` without it), Word (the picture and the table of its figures) |
 | GET | `/scenarios/{id}/model/data/template?format=csv\|xlsx&lang=en\|fr` | key | the blank data template: the exact headers of the spec's `data_template`, and each column's role, type, unit and meaning (a block of `#` lines above the CSV header, which the upload reads past; a second Excel sheet) |
 

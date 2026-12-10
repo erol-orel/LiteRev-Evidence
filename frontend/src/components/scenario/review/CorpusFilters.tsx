@@ -204,6 +204,7 @@ export function BulkExcludeDialog({ scenarioId, filters, concepts, onClose, onDo
             {preview.relevant_now > 0 && <p className="text-gold-300">{fill(k("bulkDialogRelevant"), { n: preview.relevant_now })}</p>}
             {preview.criteria.includes("no_abstract") && <p>{k("bulkDialogNoAbstractNote")}</p>}
             {filters.language != null && <p>{fill(k("bulkDialogLanguageNote"), { n: preview.language_detected })}</p>}
+            {filters.eligibility && <p>{k("bulkDialogEligibilityNote")}</p>}
             {preview.double_blind && <p className="text-violet-300">{k("bulkDialogDoubleBlind")}</p>}
             {preview.blocked === "languages_pending" && (
               <p className="text-gold-300">{fill(k("bulkDialogLanguagesPending"), { n: preview.languages_pending })}</p>
