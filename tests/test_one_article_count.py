@@ -12,8 +12,6 @@ them": every count the interface shows comes from a single SQL statement, hence 
 snapshot, and the endpoints that display them report exactly that statement's output.
 A number computed anywhere else is free to drift again, and did.
 """
-import re
-
 import main
 
 from api.scenario_store import scenario_counts, scenario_counts_sql
@@ -26,10 +24,13 @@ def test_every_counter_lives_in_the_same_statement():
     """One SELECT. Not one function running several SELECTs: a single statement is what
     makes the snapshot shared, whatever the isolation level."""
     sql = scenario_counts_sql()
-    assert sql.count(" FROM article_scenarios ") == 1
-    # The WITH clause reads the threshold and the creation date in that same statement;
-    # the only other SELECTs are its two scalar sub-queries and the EXISTS tests.
-    assert len(re.findall(r"\bSELECT\b", sql)) == len(re.findall(r"\bSELECT\b", sql))
+    # Three readings of the links, all in this one statement (10 December 2026): the grouped
+    # counters, the documents without a chunk (`nc`), the journals (`jn`). One statement, so
+    # one snapshot: no semicolon, one WITH, and the two side readings are its own CTEs.
+    assert sql.count(" FROM article_scenarios ") == 3
+    assert ";" not in sql and sql.count("WITH ") == 1
+    assert "nc AS (SELECT COUNT(*) AS chunkless" in sql and "jn AS (SELECT COUNT(DISTINCT d.journal)" in sql
+    # The WITH clause reads the threshold and the creation date in that same statement.
     assert sql.strip().startswith("WITH s AS")
 
 
