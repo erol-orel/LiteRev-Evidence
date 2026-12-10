@@ -43,7 +43,7 @@ import { RagSection } from "../RagSection";
 import { SituationReportsSection } from "../SituationReportsSection";
 import { CorpusSection } from "../review/CorpusSection";
 import { ScreeningQueue } from "../review/ScreeningQueue";
-import { useCanWrite } from "../../../lib/access";
+import { useCanWrite, useIsMaster } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
 import { EvidencesSection } from "../evidence/EvidencesSection";
@@ -275,10 +275,12 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
       : null),
     [outputs, scenarioId, counts, states, chosen]);
   const next = (todos ?? []).find((x) => !x.waiting)?.place ?? null;
-  // The review's cost, said once, under its next action (Lot D).
-  const prices = useCallPrices();
-  const cost = useMemo(() => (outputs?.for === scenarioId ? reviewCost(outputs.list, prices) : null),
-    [outputs, scenarioId, prices]);
+  // The review's cost, said once, under its next action (Lot D), to the master key only: LiteRev
+  // is free for a user key, which is never shown a cost.
+  const seesCost = useIsMaster();
+  const prices = useCallPrices(seesCost);
+  const cost = useMemo(() => (seesCost && outputs?.for === scenarioId ? reviewCost(outputs.list, prices) : null),
+    [seesCost, outputs, scenarioId, prices]);
 
   const railButton = (key: PlaceKey, icon: React.ReactNode, label: string, hint: string | null, n: number | null) => {
     const active = key === place;

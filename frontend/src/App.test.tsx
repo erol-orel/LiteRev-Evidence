@@ -299,8 +299,9 @@ describe("a page that throws while rendering (A9-17)", () => {
     // A malformed payload: the Stats page reads `total_documents` and finds nothing there.
     stubApi((url) => (/\/corpus\/stats$/.test(url) ? answer({}) : undefined));
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    primeKeyAccess("master");
     showApp();
-    fireEvent.click(tab(en.nav.stats));
+    fireEvent.click(await screen.findByRole("tab", { name: en.nav.stats }));
     expect(await screen.findByText(
       `${en.errorBoundary.title} ${en.errorBoundary.ofSection} « ${en.nav.stats} ».`)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: en.errorBoundary.retry })).toBeInTheDocument();
@@ -361,12 +362,16 @@ describe("a user key lands on its reviews and creates one there", () => {
     expect(await screen.findByText(en.newReview.homeEmpty)).toBeInTheDocument();
   });
 
-  it("stays on the page a link names", async () => {
+  // A link to the library, the one page a user key had besides its reviews and the search, used
+  // to keep it there: the library is the owner's since 10 December 2026.
+  it("is not shown the library, the owner's page, even by a link", async () => {
     window.history.replaceState({}, "", "/?tab=stats");
     primeKeyAccess("user");
-    stubApi(() => undefined, []);
+    const fetchMock = stubApi(() => undefined, []);
     showApp();
-    await waitFor(() => expect(tab(en.nav.stats)).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(tab(en.nav.myReviews)).toHaveAttribute("aria-selected", "true"));
+    expect(screen.queryByRole("tab", { name: en.nav.stats })).not.toBeInTheDocument();
+    expect(calls(fetchMock, "GET", "/corpus/fulltext-stats")).toHaveLength(0);
   });
 
   it("a master key keeps the search page, and no wizard of its own on an empty list", async () => {
@@ -376,6 +381,7 @@ describe("a user key lands on its reviews and creates one there", () => {
     expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
     expect(tab(en.nav.search)).toHaveAttribute("aria-selected", "true");
     expect(tab(en.nav.scenarios)).toBeInTheDocument();
+    expect(tab(en.nav.stats)).toBeInTheDocument();
   });
 
   it("creates the review pinned, with its criteria and its question, and opens it", async () => {

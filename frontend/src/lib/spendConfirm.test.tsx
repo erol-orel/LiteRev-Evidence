@@ -10,7 +10,7 @@ import { useSpendConfirm } from "./spendConfirm";
 
 // Lot D (10 December 2026): a paid action asks before it starts only from one dollar up, with
 // its estimated cost in its question; below, it runs at once. The review says its own cost once,
-// under its next action.
+// under its next action. The same day: to the master key only, LiteRev being free for a user key.
 
 const PRICES = {
   window_days: 30,
@@ -44,7 +44,7 @@ describe("useSpendConfirm", () => {
   });
 
   it("asks from one dollar up, with the cost after the action's own question", () => {
-    act(() => primeKeyAccess("user"));
+    act(() => primeKeyAccess("master"));
     const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
     const { result } = renderHook(() => useSpendConfirm(), { wrapper });
     expect(result.current([{ kind: "extraction", calls: 380 }], "Read 380 papers?")).toBe(false);
@@ -55,13 +55,23 @@ describe("useSpendConfirm", () => {
   });
 
   it("takes an amount the server estimated", () => {
-    act(() => primeKeyAccess("user"));
+    act(() => primeKeyAccess("master"));
     const ask = vi.spyOn(window, "confirm").mockReturnValue(true);
     const { result } = renderHook(() => useSpendConfirm(), { wrapper });
     expect(result.current(0.3, "Read again?")).toBe(true);
     expect(ask).not.toHaveBeenCalled();
     expect(result.current(2.5, "Read again?")).toBe(true);
     expect(ask).toHaveBeenCalledTimes(1);
+  });
+
+  it("never asks a user key, whatever the action costs: LiteRev is free for it", () => {
+    act(() => primeKeyAccess("user"));
+    const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { result } = renderHook(() => useSpendConfirm(), { wrapper });
+    expect(result.current([{ kind: "extraction", calls: 380 }], "Read 380 papers?")).toBe(true);
+    expect(result.current(25, "Read again?")).toBe(true);
+    expect(result.current(null, "Read again?")).toBe(true);
+    expect(ask).not.toHaveBeenCalled();
   });
 
   it("asks the question of an action that asked, as before, when no price is known", () => {

@@ -3,13 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import type { CallPrices, SearchEstimate, SearchStrategy } from "../lib/api";
+import { forgetKeyAccess, primeKeyAccess } from "../lib/access";
 import { forgetCallPrices } from "../lib/costs";
 import { articlesToRead, LARGE_VOLUME, parseYear, questionIsUsable, reviewCostUsd } from "../lib/newReview";
 import { NewReviewWizard } from "./NewReviewWizard";
 
 // Lot B of the walk-through (9 December 2026): a review is created in three screens, the
 // question and the strategy LiteRev proposes for it, the criteria, then a summary with the
-// expected volume, duration and cost before « Lancer ».
+// expected volume, duration and cost before « Lancer ». The cost to the master key only: LiteRev
+// is free for a user key (10 December 2026).
 
 const { fetchSearchStrategy, estimateSearch } = vi.hoisted(() => ({
   fetchSearchStrategy: vi.fn(),
@@ -62,8 +64,9 @@ beforeEach(() => {
   estimateSearch.mockReset();
   forgetCallPrices(PRICES);
   localStorage.clear();
+  primeKeyAccess("master");
 });
-afterEach(() => forgetCallPrices());
+afterEach(() => { forgetCallPrices(); forgetKeyAccess(); });
 
 describe("the arithmetic of the summary", () => {
   it("wants a sentence, a plausible year, and reads at most what one source brings", () => {
@@ -177,6 +180,20 @@ describe("NewReviewWizard", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
     await screen.findByText(N.volumeNone);
     expect(screen.getByText(N.costUnknown)).toBeTruthy();
+  });
+
+  it("shows a user key the volume and the duration, never a cost: LiteRev is free for it", async () => {
+    act(() => primeKeyAccess("user"));
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await screen.findByText(N.volumePubmed.replace("{n}", "1,200"));
+    expect(screen.getByText(N.durationSearch.replace("{minutes}", "10"))).toBeTruthy();
+    expect(screen.queryByText(N.costTitle)).toBeNull();
+    expect(screen.queryByTestId("new-review-cost")).toBeNull();
   });
 
   it("goes on with the question as typed when no strategy could be written", async () => {
