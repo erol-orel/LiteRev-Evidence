@@ -18,7 +18,8 @@ from sqlalchemy import text
 from .core import actor_of, app, coded, engine, logger, require_api_key, say
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
-                             relevant_gate_sql, relevant_gate_tail_sql, screening_status_sql)
+                             relevant_gate_sql, relevant_gate_tail_sql, screening_by_threshold_at,
+                             screening_status_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .double_blind import _write_ars_screening
 from .fulltext_stage import fulltext_prisma
@@ -57,6 +58,7 @@ def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
     excluded = int(stats["excluded"] or 0)
     screened = included + excluded
     pct = round(screened / unique * 100, 1) if unique > 0 else 0
+    by_threshold = unique > 0 and screening_by_threshold_at(scenario_id) is not None
     return {
         "scenario_id": scenario_id,
         "total_in_db": total,
@@ -69,7 +71,10 @@ def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
         "awaiting": unique - screened,
         "pending": unique - screened,
         "progress_pct": pct,
-        "screening_complete": pct >= 100,
+        # Complete once every record is judged, or once the threshold was declared the
+        # screening (scenario_store.screening_by_threshold_at), as PRISMA reads it.
+        "screening_complete": pct >= 100 or by_threshold,
+        "screening_by_threshold": by_threshold,
     }
 
 
@@ -335,7 +340,11 @@ def get_user_scenario_prisma(
     # disant que 6 563 articles restaient en attente disparaissait. Un partenaire lisant
     # le diagramme y voyait une revue achevée.
     screened        = man_included + man_excluded
-    screening_done  = unique > 0 and pending == 0
+    # A reviewer may declare that the threshold IS the screening (scenario_store,
+    # `screening_by_threshold_at`): the records it keeps are the evidence set without a manual
+    # decision, and the screening is then complete, by the threshold, not under way.
+    by_threshold_at = screening_by_threshold_at(scenario_id)
+    screening_done  = unique > 0 and (pending == 0 or by_threshold_at is not None)
     screening_started = screened > 0
 
     # ── Identification : chiffres de la RECHERCHE quand ils existent ─────────
@@ -588,6 +597,9 @@ def get_user_scenario_prisma(
             "screening_started": screening_started,
             "screened": screened,
             "to_screen": unique,
+            # The screening declared done by the threshold, and since when (None: by hand).
+            "screening_by_threshold": by_threshold_at is not None,
+            "screening_by_threshold_at": by_threshold_at,
             "manually_rescued": _ta_rescued,
             "manually_vetoed": man_vetoed,
             # Le détail des motifs : sans lui, une restriction de portée appliquée en un
@@ -652,9 +664,13 @@ def get_user_scenario_prisma(
             "screening_started": screening_started,
             "screened": screened,
             "to_screen": unique,
-            "note": "" if screening_done
-                    else say(f"Manual screening under way: {screened} judged out of {unique}.",
-                             f"Screening manuel en cours : {screened} jugés sur {unique}."),
+            "note": (say("Title and abstract screening by the relevance threshold: the records above it "
+                         "are kept without a manual decision.",
+                         "Sélection sur titre et résumé par le seuil de pertinence : les notices au-dessus "
+                         "sont gardées sans décision manuelle.") if by_threshold_at is not None
+                     else "" if screening_done
+                     else say(f"Manual screening under way: {screened} judged out of {unique}.",
+                              f"Screening manuel en cours : {screened} jugés sur {unique}.")),
         },
     }
 
@@ -724,6 +740,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "auto_selected": "Selected by the relevance gate",
         "rescued": "Rescued by a reviewer",
         "in_progress": "Screening in progress: {screened} of {total} records judged.",
+        "by_threshold": "Title and abstract screening by the relevance threshold: the records above it were kept without a manual decision ({screened} judged by hand).",
         "footer": "{scenario} · {date} · LiteRev, from the figures of the PRISMA card",
         "table_title": "The figures of the diagram",
         "col_stage": "Stage", "col_item": "Box and line", "col_n": "n",
@@ -770,6 +787,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "auto_selected": "Retenues par la porte de pertinence",
         "rescued": "Repêchées par un relecteur",
         "in_progress": "Sélection en cours : {screened} enregistrements jugés sur {total}.",
+        "by_threshold": "Sélection sur titre et résumé par le seuil de pertinence : les enregistrements au-dessus ont été gardés sans décision manuelle ({screened} jugés à la main).",
         "footer": "{scenario} · {date} · LiteRev, d'après les chiffres de la carte PRISMA",
         "table_title": "Les chiffres du diagramme",
         "col_stage": "Étape", "col_item": "Cadre et ligne", "col_n": "n",
@@ -920,7 +938,9 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
            line(T["rescued"], ev, "manually_rescued", "evidence", 1)]),
     )
     notes = []
-    if not mc.get("screening_complete") and _prisma_n(mc.get("to_screen")):
+    if mc.get("screening_by_threshold"):
+        notes.append(T["by_threshold"].format(screened=_prisma_fmt(_prisma_n(mc.get("screened")) or 0, lang)))
+    elif not mc.get("screening_complete") and _prisma_n(mc.get("to_screen")):
         notes.append(T["in_progress"].format(screened=_prisma_fmt(_prisma_n(mc.get("screened")) or 0, lang),
                                              total=_prisma_fmt(_prisma_n(mc.get("to_screen")) or 0, lang)))
     return {

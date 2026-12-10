@@ -51,10 +51,13 @@ function stateOf(o: ScenarioOutput): StepState | null {
 }
 
 /** Screening: the records above the threshold are the ones a reviewer decides on; those
- *  decided among them (excluded, or included) over all of them. */
-export function screeningState(c: CorpusCounts): PlaceState | null {
+ *  decided among them (excluded, or included) over all of them. Done, in words of its own,
+ *  once a reviewer declared that the threshold IS the screening (`screening_by_threshold`):
+ *  the records it keeps go on to the reading without a manual decision. */
+export function screeningState(c: CorpusCounts, byThreshold = false): PlaceState | null {
   const candidates = c.above_threshold ?? 0;
   if (candidates <= 0) return null;
+  if (byThreshold) return { state: "done", words: { key: "screenedByThreshold" } };
   const includedAbove = Math.max(0, (c.included ?? 0) - (c.included_below ?? 0));
   const decided = Math.min(candidates, (c.above_excluded ?? 0) + includedAbove);
   return { state: decided >= candidates ? "done" : decided > 0 ? "partial" : "todo", n: decided, of: candidates };
@@ -77,13 +80,14 @@ export function updatesState(s: LivingReviewStatus | null | undefined): PlaceSta
 /** The state of each step and tool that has one. Pure. */
 export function placeStates(outputs: readonly ScenarioOutput[] | null | undefined,
                             counts: CorpusCounts | null | undefined,
-                            updates?: LivingReviewStatus | null): Record<string, PlaceState> {
+                            updates?: LivingReviewStatus | null,
+                            screeningByThreshold = false): Record<string, PlaceState> {
   const states: Record<string, PlaceState> = {};
   const u = updatesState(updates);
   if (u) states.updates = u;
   if (counts) {
     states.search = { state: (counts.total ?? 0) > 0 ? "done" : "todo" };
-    const s = screeningState(counts);
+    const s = screeningState(counts, screeningByThreshold);
     if (s) states.screening = s;
   }
   if (outputs) {

@@ -43,6 +43,7 @@ import { RagSection } from "../RagSection";
 import { SituationReportsSection } from "../SituationReportsSection";
 import { CorpusSection } from "../review/CorpusSection";
 import { ScreeningQueue } from "../review/ScreeningQueue";
+import { ThresholdScreening } from "../review/ThresholdScreening";
 import { useCanWrite, useIsMaster } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
@@ -64,7 +65,12 @@ const KEPT_ALIVE: ReadonlySet<PlaceKey> = new Set<PlaceKey>(["records", "map"]);
 // text; then the PRISMA flow that counts it all.
 const DECIDING: ScreeningModeValue = { mode: "screening" };
 
-function ScreeningStep({ scenarioId }: { scenarioId: string }) {
+function ScreeningStep({ scenarioId, focus, onPlace }: {
+  scenarioId: string;
+  /** Changes when the next action asks for this step while it is open: back to the queue. */
+  focus: number;
+  onPlace: (place: PlaceKey) => void;
+}) {
   const { t } = useI18n();
   const page = useScenarioCounts();
   const [sub, setSub] = useState<"decide" | "screening" | "prisma">("decide");
@@ -74,8 +80,19 @@ function ScreeningStep({ scenarioId }: { scenarioId: string }) {
   const mayDecide = useCanWrite();
   const [view, setView] = useState<"queue" | "list">("queue");
   const queue = mayDecide && view === "queue";
+  // "Screen" pressed while on this step: the records to decide, one at a time. It did nothing,
+  // since the step was already open.
+  useEffect(() => {
+    if (focus === 0) return;
+    setSub("decide");
+    setView("queue");
+  }, [focus]);
   return (
     <div className="space-y-4">
+      {/* The screening can also be the threshold's: said, or offered, first. */}
+      <ThresholdScreening scenarioId={scenarioId} kept={page.counts?.counts?.relevant ?? null}
+        onChanged={page.refresh} onChooseThreshold={() => onPlace("records")}
+        onNext={() => onPlace("extraction")} />
       <SubTabs label={t("scenarioDetail.steps.screening")} current={sub} onSelect={setSub} items={[
         { key: "decide", label: t("scenarioDetail.steps.titleAbstract"), icon: <ListChecks size={12} /> },
         { key: "screening", label: t("scenarioDetail.steps.doubleBlind"), icon: <Users size={12} /> },
@@ -132,10 +149,13 @@ function ExtractionStep({ scenarioId, detail }: { scenarioId: string; detail: Sc
   );
 }
 
-function PlaceContent({ place, scenarioId, detail, openModel, reading }: {
+function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, onPlace }: {
   place: PlaceKey; scenarioId: string; detail: ScenarioDetail; openModel: boolean;
   /** Step 2's mode: the list without its decisions, and a way to step 3. */
   reading: ScreeningModeValue;
+  /** Changes when the next action asks for the place already open. */
+  focus: number;
+  onPlace: (place: PlaceKey) => void;
 }) {
   switch (place) {
     case "search": return <QueriesSection detail={detail} scenarioId={scenarioId} />;
@@ -144,7 +164,7 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading }: {
         <ReviewTab scenarioId={scenarioId} only="corpus" />
       </ScreeningModeContext.Provider>
     );
-    case "screening": return <ScreeningStep scenarioId={scenarioId} />;
+    case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} onPlace={onPlace} />;
     case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
     case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
     case "parameters": return <EpidemicParametersPanel scenarioId={scenarioId} />;
@@ -236,7 +256,8 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   const { counts } = useScenarioCounts();
   const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[] } | null>(null);
   const [watch, setWatch] = useState<{ for: string; status: LivingReviewStatus } | null>(null);
-  const [chosen, setChosen] = useState<{ for: string; chosen: boolean | null } | null>(null);
+  // Whether a person set the threshold, and whether a reviewer declared it the screening.
+  const [chosen, setChosen] = useState<{ for: string; chosen: boolean | null; byThreshold: boolean } | null>(null);
   const [written, setWritten] = useState(0);
   useEffect(() => {
     let timer: number | undefined;
@@ -256,24 +277,30 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
       .then((d) => { if (read.current.for === key) setOutputs({ for: scenarioId, list: d.outputs ?? [] }); })
       .catch(() => {});
     getScenarioSettings(scenarioId)
-      .then((s) => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: s.threshold_chosen ?? null }); })
-      .catch(() => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: null }); });
+      .then((s) => {
+        if (read.current.for === key) {
+          setChosen({ for: scenarioId, chosen: s.threshold_chosen ?? null, byThreshold: !!s.screening_by_threshold });
+        }
+      })
+      .catch(() => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: null, byThreshold: false }); });
     getLivingReviewStatus(scenarioId)
       .then((st) => { if (read.current.for === key) setWatch({ for: scenarioId, status: st }); })
       .catch(() => {});
   }, [scenarioId, generation, place, written]);
+  const byThreshold = chosen?.for === scenarioId && chosen.byThreshold;
   const states = useMemo(
     () => placeStates(outputs?.for === scenarioId ? outputs.list : null, counts?.counts,
-                      watch?.for === scenarioId ? watch.status : null),
-    [outputs, scenarioId, counts, watch]);
+                      watch?.for === scenarioId ? watch.status : null, byThreshold),
+    [outputs, scenarioId, counts, watch, byThreshold]);
   // What to do next, in plain words (lib/nextActions.ts): said once the outputs and the counts
   // are read, never from half of them. The rail marks the step of the first thing to do.
   const todos = useMemo(
     () => (outputs?.for === scenarioId && counts
       ? reviewTodos({ states, counts: counts.counts, inProgress: counts.in_progress,
-                      thresholdChosen: chosen?.for === scenarioId ? chosen.chosen : null })
+                      thresholdChosen: chosen?.for === scenarioId ? chosen.chosen : null,
+                      screeningByThreshold: byThreshold })
       : null),
-    [outputs, scenarioId, counts, states, chosen]);
+    [outputs, scenarioId, counts, states, chosen, byThreshold]);
   const next = (todos ?? []).find((x) => !x.waiting)?.place ?? null;
   // The review's cost, said once, under its next action (Lot D), to the master key only: LiteRev
   // is free for a user key, which is never shown a cost.
@@ -317,10 +344,21 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
     );
   };
 
+  // The next action's button on the step already open: the step is shown again from its start
+  // (`focus`), and the page scrolls to it. It changed nothing before, so "Screen" on step 3,
+  // Screening, read as broken.
+  const [focus, setFocus] = useState(0);
+  const content = useRef<HTMLDivElement>(null);
+  const go = (to: PlaceKey) => {
+    if (to !== place) { onPlace(to); return; }
+    setFocus((n) => n + 1);
+    content.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  };
+
   const places: PlaceKey[] = [...STEPS.map((s) => s.key), ...tools.map((x) => x.key)];
   return (
     <div className="space-y-4">
-    <NextAction todos={todos} onPlace={onPlace} cost={cost} />
+    <NextAction todos={todos} onPlace={go} here={place} cost={cost} />
     <div className="flex flex-col gap-4 md:flex-row md:items-start" data-testid="review-steps">
       <nav aria-label={t("scenarioDetail.steps.railLabel")}
         className="md:sticky md:top-4 md:w-60 md:shrink-0">
@@ -343,7 +381,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
           ))}
         </ul>
       </nav>
-      <div className="min-w-0 flex-1 space-y-4">
+      <div ref={content} className="min-w-0 flex-1 space-y-4 scroll-mt-4">
         <React.Fragment key={generation}>
           {places.map((key) => {
             const open = key === place;
@@ -353,7 +391,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
                 <HoldLanguage hold={!open}>
                   <ErrorBoundary resetKey={`${generation}:${open}`} label="scenarioDetail.page.errorBoundaryLabel">
                     <PlaceContent place={key} scenarioId={scenarioId} detail={detail} openModel={openModel}
-                      reading={reading} />
+                      reading={reading} focus={focus} onPlace={onPlace} />
                   </ErrorBoundary>
                 </HoldLanguage>
               </div>

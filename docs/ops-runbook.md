@@ -1751,6 +1751,16 @@ is kept in that browser. A preview changes what the interface shows, never what 
 on the server: a read-only key with a preview is still refused every write
 (`tests/test_a_preview_is_switched_on_per_key.py`).
 
+**The threshold can be the screening** (10 December 2026). A review whose threshold a person
+chose may declare that the threshold is its screening: step 3 offers it ("Le seuil fait le tri"),
+`PATCH /scenarios/{id}/settings` with `screening_by_threshold: true` records it in
+`scenario_settings.screening_by_threshold_at` (409 on a threshold nobody chose, the first date kept
+when declared again, `false` withdraws it). Step 3 then reads done, the next action goes to the
+reading, `/screening-progress` says `screening_complete`, and the PRISMA flow says the screening
+was made by the relevance threshold. Nothing is rebuilt and no decision is written: the records
+stay undecided, and a reviewer can still decide them one by one. A duplicate takes the declaration
+only with the decisions (`copy_decisions`).
+
 **A user key has one review process: the seven steps** (9 December 2026). A key that works in
 the app (every writing user key, an invited one included) sees the review page as the seven
 steps alone, with no "Classic view" and no switch in the admin panel: two ways of doing one

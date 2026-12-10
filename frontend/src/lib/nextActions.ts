@@ -43,8 +43,10 @@ export function reviewTodos(input: {
   inProgress?: boolean;
   /** Whether a person set the threshold; null while it is not known. */
   thresholdChosen?: boolean | null;
+  /** A reviewer declared that the threshold IS the screening: nothing is left to screen. */
+  screeningByThreshold?: boolean;
 }): ReviewTodo[] {
-  const { states, counts, inProgress = false, thresholdChosen = null } = input;
+  const { states, counts, inProgress = false, thresholdChosen = null, screeningByThreshold = false } = input;
   const out: ReviewTodo[] = [];
   const st = (k: string) => states[k];
 
@@ -66,13 +68,14 @@ export function reviewTodos(input: {
 
   // 3. The threshold, the decision that makes the candidates. Once the screening has begun,
   //    the reviewer has chosen to work with it as it is: it is no longer asked first.
-  const scr = counts ? screeningState(counts) : null;
+  const scr = counts ? screeningState(counts, screeningByThreshold) : null;
   const decided = scr?.n ?? 0;
   if (thresholdChosen === false && decided === 0) {
     out.push({ key: "threshold", place: "records", go: "threshold" });
   }
 
-  // 4. The screening of the records above the threshold.
+  // 4. The screening of the records above the threshold, unless the threshold was declared
+  //    the screening (then `scr` is done).
   if (scr && (scr.state === "todo" || scr.state === "partial")) {
     const left = Math.max(0, (scr.of ?? 0) - decided);
     if (left > 0) out.push({ key: left === 1 ? "screenOne" : "screen", vars: { n: left }, place: "screening", go: "screening" });

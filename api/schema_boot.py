@@ -3572,6 +3572,10 @@ def _ensure_scenario_settings_table():
         # l'extraction ne paie rien (`scenario_store.scores_stale_sql`, `mark_scoring_question`).
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_question_sha VARCHAR(40)",
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_stale_since TIMESTAMP",
+        # When a reviewer declared that the relevance threshold IS the title and abstract
+        # screening (api/scenario_store.py, `screening_by_threshold_at`): NULL while the
+        # records are to be screened by hand.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS screening_by_threshold_at TIMESTAMP",
     ], "_ensure_scenario_settings_table")
     logger.info("Table scenario_settings vérifiée/créée.")
 
