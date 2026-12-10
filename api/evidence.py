@@ -5,6 +5,7 @@ tools and tests.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Callable
 
 from fastapi import Depends, Query
@@ -963,9 +964,22 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
     # v4 : le prompt porte désormais le digest du corpus COMPLET (et plus seulement les
     # 30 articles reproduits). Le suffixe invalide une fois les briefs écrits sans lui.
     _brief_fp = _evidence_fingerprint([a["id"] for a in articles], threshold, lang, BRIEF_CONTEXT_VERSION)
+    # The analysis the brief is written over (step 5: pooled estimates and parameters), read
+    # BEFORE the cache: a brief written before the analysis, or before it changed, is not this
+    # analysis's brief. Its print is kept BESIDE the corpus's, never in it: the page's reader
+    # (`get_llm_evidence_brief`) judges a brief fresh on the corpus alone, without paying for
+    # the pooling on every read, and a print folded into the corpus's would have made every
+    # brief written over an analysis read as stale forever. "" without an analysis, as the
+    # briefs written before it carry, so a review without one keeps its brief.
+    from .pooling import analysis_prompt_block
+    from .scenario_store import is_one_health
+    _analysis_block = analysis_prompt_block(scenario_id, is_one_health(scenario_id))
+    _analysis_fp = (hashlib.sha256(_analysis_block.encode("utf-8")).hexdigest()[:16]
+                    if _analysis_block else "")
     if not force:
         _cached = stored_llm_brief(scenario_id)
-        if _cached and _cached.get("_corpus_fingerprint") == _brief_fp:
+        if (_cached and _cached.get("_corpus_fingerprint") == _brief_fp
+                and (_cached.get("_analysis_fingerprint") or "") == _analysis_fp):
             # Confirmé : ce rapport est bien celui que ce corpus produit, et on vient de le
             # vérifier. La date le dit, sans appel de modèle.
             #
@@ -1041,6 +1055,11 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
     _extraction_block = (extraction_to_prompt(extraction_digest(scenario_id, threshold))
                          if is_one_health(scenario_id) else "")
     _extraction_part = f"\n{_extraction_block}\n" if _extraction_block else ""
+    # The analysis (step 5 of the review, read above): what the studies say TOGETHER, the pooled
+    # proportions and odds ratios of the extraction and the pooled epidemiological parameters,
+    # computed over every extracted and verified row. The brief comes after it and cites it; it
+    # was written without it, so its figures were the model's reading of a few abstracts.
+    _analysis_part = f"\n{_analysis_block}\n" if _analysis_block else ""
 
     # Stats corpus (sur TOUS les articles pertinents : `has_pico` est renseigné pour
     # chaque ligne, `pico_json` seulement pour les 30 du contexte).
@@ -1082,7 +1101,7 @@ Ne pas utiliser de tiret cadratin (em dash). Utiliser des tirets simples (-) si 
 
 {_digest_block or f"Corpus : {total} articles ({year_range}), {with_pico} avec PICO extrait, {included} validés humainement."}
 Designs d'étude principaux : {', '.join(f'{d} ({n})' for d, n in top_designs)}.
-{_extraction_part}
+{_extraction_part}{_analysis_part}
 {_coverage}
 
 Articles reproduits ({len(context_articles)} les plus proches de la question du scénario, dans l'ordre de pertinence du corpus ; pour citer et illustrer, pas pour conclure) :
@@ -1241,6 +1260,8 @@ Retourne UNIQUEMENT le JSON valide."""
         # Empreinte du corpus : sert de clé de cache « ne pas régénérer si inchangé »
         # (relue en tête de fonction). Stockée DANS le brief pour éviter une colonne.
         brief["_corpus_fingerprint"] = _brief_fp
+        # And the analysis it cites, read with the key above (empty without one).
+        brief["_analysis_fingerprint"] = _analysis_fp
         # Ce SUR QUOI il a été écrit, pour pouvoir le servir daté quand le corpus a bougé
         # plutôt que de le jeter : « écrit le 18 octobre sur 1 019 articles » se lit, une
         # page vide ne se lit pas.

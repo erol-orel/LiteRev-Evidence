@@ -46,8 +46,14 @@ const RESUME_LOOK_MAX_MS = 30 * 60_000;
  *  common study card (the PICO table). A generic review asks nothing of the One Health
  *  extraction: its routes are not even called. `oneHealth` absent: an older server, whose
  *  reviews are all One Health. */
-export function ExtractionSection({ scenarioId, oneHealth = true }: { scenarioId: string; oneHealth?: boolean }) {
-  return oneHealth ? <OneHealthExtraction scenarioId={scenarioId} /> : <GenericExtraction scenarioId={scenarioId} />;
+export function ExtractionSection({ scenarioId, oneHealth = true, pooled = true }: {
+  scenarioId: string; oneHealth?: boolean;
+  /** The pooled estimates at the foot of the One Health extraction: the classic tab shows them,
+   *  the seven steps show them in step 5, the analysis. */
+  pooled?: boolean;
+}) {
+  return oneHealth ? <OneHealthExtraction scenarioId={scenarioId} pooled={pooled} />
+    : <GenericExtraction scenarioId={scenarioId} />;
 }
 
 function GenericExtraction({ scenarioId }: { scenarioId: string }) {
@@ -70,7 +76,7 @@ function GenericExtraction({ scenarioId }: { scenarioId: string }) {
   );
 }
 
-function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
+function OneHealthExtraction({ scenarioId, pooled = true }: { scenarioId: string; pooled?: boolean }) {
   const { t, lang } = useI18n();
   const confirmSpend = useSpendConfirm();
   // Starting, stopping and rechecking write: a user key on its own scenario, or the master key;
@@ -636,7 +642,7 @@ function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
         <ReviewSummaryCard scenarioId={scenarioId} reviewer={reviewer} onReviewer={setReviewer} tick={reviewTick} />
       )}
 
-      {extracted > 0 && <PooledPanel scenarioId={scenarioId} tick={reviewTick} />}
+      {pooled && extracted > 0 && <PooledPanel scenarioId={scenarioId} tick={reviewTick} />}
 
       {/* Controls */}
       <div className="flex flex-wrap gap-2 items-center">

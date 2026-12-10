@@ -126,8 +126,8 @@ describe("the review page of a key with the preview", () => {
     const steps = within(rail).getAllByRole("listitem").slice(0, 7);
     expect(steps.map((li) => li.textContent)).toEqual([
       `1${T.search}${T.searchHint}`, `2${T.records}${T.recordsHint}`, `3${T.screening}${T.screeningHint}`,
-      `4${T.extraction}${T.extractionHint}`, `5${T.synthesis}${T.synthesisHint}`,
-      `6${T.parameters}${T.parametersHint}`, `7${T.updates}${T.updatesHint}`,
+      `4${T.extraction}${T.extractionHint}`, `5${T.analysis}${T.analysisHint}`,
+      `6${T.synthesis}${T.synthesisHint}`, `7${T.updates}${T.updatesHint}`,
     ]);
     expect(within(rail).getByRole("button", { name: T.ask })).toBeInTheDocument();
     expect(within(rail).getByRole("button", { name: T.map })).toBeInTheDocument();
@@ -195,7 +195,7 @@ describe("the rail says where each step stands", () => {
     expect(step(T.screening)).toHaveTextContent("30%");
     expect(step(T.extraction)).toHaveTextContent(T.state.partial.replace("{n}", "190").replace("{of}", "380"));
     expect(step(T.synthesis)).toHaveTextContent(T.state.done);
-    expect(step(T.parameters)).toHaveTextContent(T.state.todo);
+    expect(step(T.analysis)).toHaveTextContent(T.state.todo);
     // The first step not finished, in the order of the review.
     expect(within(rail).getByTestId("next-step").closest("button")).toBe(step(T.screening));
   });
@@ -369,7 +369,7 @@ describe("the decisions on the records", () => {
 describe("the steps", () => {
   it("are seven, and every tab of the classic page leads to one of them or to a tool", () => {
     expect(STEPS.map((s) => s.key)).toEqual(
-      ["search", "records", "screening", "extraction", "synthesis", "parameters", "updates"]);
+      ["search", "records", "screening", "extraction", "analysis", "synthesis", "updates"]);
     for (const tab of ["review", "evidence", "reports", "assistant", "viz", "variables", "queries", "enrichment", "alerts"]) {
       expect(placeOfSection(tab), tab).not.toBeNull();
     }
@@ -441,5 +441,51 @@ describe("the admin panel", () => {
       ["/admin/users/usk-2/previews", { previews: ["one_health"] }],
       ["/admin/scenario-profiles/usr-1", { profile: "one_health" }],
     ]);
+  });
+});
+
+describe("steps 4 to 6: the extraction, the analysis over it, the brief written last", () => {
+  const openStep = async (name: string) => {
+    const rail = await screen.findByRole("navigation", { name: T.railLabel });
+    fireEvent.click(within(rail).getByRole("button", { name: new RegExp(`^${name}`) }));
+  };
+  const called = (fetchMock: ReturnType<typeof stubServer>, part: string) =>
+    fetchMock.mock.calls.some(([u]) => String(u).includes(part));
+
+  it("opens the extraction on the reading cards, and says what a card and an observation are", async () => {
+    stubServer(["review_steps"]);
+    page();
+    await openStep(T.extraction);
+    expect(await screen.findByTestId("extraction-intro")).toHaveTextContent(T.extractionIntro);
+    const tabs = screen.getByRole("tablist", { name: T.extraction });
+    expect(within(tabs).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(
+      [T.readingCards, T.codebookObservations, en.scenarioDetail.evidenceTab.subRegister, T.automaticExtraction]);
+    expect(within(tabs).getByRole("tab", { name: T.readingCards })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("pools a One Health review's observations in the analysis, its parameters one tab away", async () => {
+    const fetchMock = stubServer(["review_steps"]);
+    page();
+    await openStep(T.analysis);
+    const step = await screen.findByTestId("analysis-step");
+    expect(step).toHaveTextContent(T.analysisIntro);
+    await waitFor(() => expect(called(fetchMock, "/extraction/pooled?")).toBe(true));
+    fireEvent.click(within(step).getByRole("tab", { name: T.epiParameters }));
+    await waitFor(() => expect(called(fetchMock, "/epidemic-parameters/candidates")).toBe(true));
+  });
+
+  it("gives a review without observations its parameters alone", async () => {
+    const fetchMock = stubServer(["review_steps"], [], (url) => (url.includes("/detail") ? answer({
+      id: SID, title: "Mpox review", kind: "review", description: "", cluster: "user", query: "mpox",
+      capabilities: [], recommended_actions: [], boolean_queries: [], nl_queries: [],
+      evidence_extraction_prompt: "", keywords: [], extraction_profile: "generic",
+      corpus_stats: { total: 3, with_fulltext: 0, years_covered: 1, journals_count: 0 },
+    }) : null));
+    page();
+    await openStep(T.analysis);
+    const step = await screen.findByTestId("analysis-step");
+    await waitFor(() => expect(called(fetchMock, "/epidemic-parameters/candidates")).toBe(true));
+    expect(within(step).queryByRole("tablist")).not.toBeInTheDocument();
+    expect(called(fetchMock, "/extraction/pooled?")).toBe(false);
   });
 });

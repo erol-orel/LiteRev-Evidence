@@ -35,7 +35,7 @@ describe("the state of each step", () => {
     expect(states.records).toEqual({ state: "done" });
     expect(states.extraction).toEqual({ state: "partial", n: 150, of: 380 });
     expect(states.synthesis).toEqual({ state: "stale" });
-    expect(states.parameters).toEqual({ state: "todo" });
+    expect(states.analysis).toEqual({ state: "todo" });
     expect(states.map).toEqual({ state: "unknown" });
     // Not applicable to a literature review: no state at all.
     expect(states.forecast).toBeUndefined();
@@ -79,6 +79,6 @@ describe("the state of each step", () => {
                        extraction: { state: "todo" } })).toBe("screening");
     expect(nextPlace({ search: { state: "done" }, synthesis: { state: "stale" } })).toBe("synthesis");
     // A tool is never the next step, and a measure that failed is not work to do.
-    expect(nextPlace({ search: { state: "done" }, map: { state: "todo" }, parameters: { state: "unknown" } })).toBeNull();
+    expect(nextPlace({ search: { state: "done" }, map: { state: "todo" }, analysis: { state: "unknown" } })).toBeNull();
   });
 });

@@ -1769,6 +1769,19 @@ read-only demo key keeps the tabs (its tour films them) unless "Seven-step revie
 ticked on its line, the only key that box is still offered for (`useReviewSteps`,
 `frontend/src/lib/preview.ts`).
 
+**Steps 4 to 6: the extraction, the analysis, the brief written last** (10 December 2026).
+Step 4, Extraction, opens on the reading cards (one per relevant paper), then the codebook and
+its observations (one value taken from a paper with its exact quote, for a reviewer to accept or
+correct). Step 5, Analysis, holds what the studies say together: the pooled proportions and odds
+ratios of a One Health review's observations, and the pooled epidemiological parameters of any
+review. Step 6, the evidence brief, comes last and its prompt carries the analysis
+(`analysis_prompt_block`, `api/pooling.py`), with the instruction to cite each pooled figure as it
+is, with its interval, its number of studies and its heterogeneity. The brief keeps the
+analysis's print beside the corpus's (`_analysis_fingerprint`): one written before the analysis,
+or before it moved, is written again at the next generation that is not forced (a pipeline, a
+rebuild); the page still judges it fresh on the corpus alone, so reading it never pays for the
+pooling.
+
 **How a review extracts: One Health or the study card** (9 December 2026). Each review has an
 **extraction profile** (`user_scenarios.extraction_profile`):
 

@@ -66,12 +66,22 @@ describe("the next action of a review", () => {
         records: { state: "done" },
         extraction: { state: "partial", n: 10, of: 48 },
         synthesis: { state: "todo" },
-        parameters: { state: "partial", n: 2, of: 48 },
+        analysis: { state: "partial", n: 2, of: 48 },
       },
       counts: counts(), thresholdChosen: false,
     });
     expect(todos).toHaveLength(MAX_TODOS);
     expect(keys(todos)).toEqual(["threshold", "screen", "read"]);
+  });
+
+  it("puts the analysis before the brief, written last over it", () => {
+    const todos = reviewTodos({
+      states: { extraction: { state: "done" }, synthesis: { state: "todo" }, analysis: { state: "partial", n: 2, of: 48 } },
+      counts: counts({ above_excluded: 20, included: 28 }), thresholdChosen: true,
+    });
+    expect(keys(todos)).toEqual(["params", "brief"]);
+    expect(todos[0]).toMatchObject({ place: "analysis", go: "analysis" });
+    expect(todos[1]).toMatchObject({ place: "synthesis", go: "synthesis" });
   });
 
   it("reads, then writes the brief, once the screening is done", () => {
@@ -85,7 +95,7 @@ describe("the next action of a review", () => {
 
   it("never asks for parameters nobody asked for, nor for a tool, nor for a state not measured", () => {
     const todos = reviewTodos({
-      states: { parameters: { state: "todo" }, map: { state: "todo" }, synthesis: { state: "unknown" } },
+      states: { analysis: { state: "todo" }, map: { state: "todo" }, synthesis: { state: "unknown" } },
       counts: counts({ above_excluded: 48 }), thresholdChosen: true,
     });
     expect(todos).toEqual([]);
