@@ -21,7 +21,8 @@ from .core import (SCENARIO_OWNER, _msg, _norm_lang, app, caller_of, client_ip, 
                    redact_keys, require_api_key, register_job_registry, say, scenario_role,
                    visible_scenarios_sql)
 from .documents import _strategy_is_degraded
-from .eligibility import normalise_eligibility
+from .eligibility import (ELIGIBILITY_CHECKS, design_key_sql, eligibility_checks_sql,
+                          eligibility_filter_sql, normalise_eligibility, record_eligibility)
 from .scenario_store import (
     CORPUS_IDS_MAX,
     CORPUS_LANGUAGE_FILTERS,
@@ -1778,6 +1779,14 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None),
 
 # ── Corpus (compatible fetchScenarioCorpus frontend) ──────────────────────────
 
+
+def _with_eligibility(article: dict[str, Any], checks: tuple[str, ...]) -> dict[str, Any]:
+    """A corpus record with its eligibility (`record_eligibility`) in place of the columns it
+    was read from; null for a review without criteria."""
+    row = {k: article.pop(k) for k in [k for k in article if k.startswith("el_")]}
+    article["eligibility"] = record_eligibility(row, checks)
+    return article
+
 @app.get("/user-scenarios/{scenario_id}/corpus")
 def get_user_scenario_corpus(
     scenario_id: str,
@@ -1801,6 +1810,7 @@ def get_user_scenario_corpus(
     concept_mode: str = "any",
     ids_only: bool = False,
     to_screen: bool = False,
+    eligibility: str | None = None,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1890,6 +1900,7 @@ def get_user_scenario_corpus(
                                        "s'excluent l'un l'autre"))
     concept_refs = parse_concept_param(concepts if isinstance(concepts, str) else None)
     concept_mode = check_concept_mode(concept_mode)
+    eligibility = eligibility if isinstance(eligibility, str) and eligibility else None
     ids_only = ids_only is True
     to_screen = to_screen is True
     row = _get_user_scenario_or_404(scenario_id)
@@ -1966,6 +1977,18 @@ def get_user_scenario_corpus(
             concept_refs, concept_mode, synonyms=scenario_synonyms(scenario_id))
         conditions.append(_concept_sql)
         params.update(_concept_params)
+    # The eligibility pre-screen (api/eligibility.py): each record carries its verdict against
+    # the review's criteria, and `eligibility=<check>` keeps the records that fail that check,
+    # the condition the bulk exclusion of that criterion reads.
+    _el_checks, _el_params = eligibility_checks_sql(row.get("eligibility"))
+    _el_names = tuple(c for c in ELIGIBILITY_CHECKS if c in _el_checks)
+    _el_cols = "".join(f", {_el_checks[c]} AS el_{c}" for c in _el_names)
+    if "design" in _el_names:
+        _el_cols += f", {design_key_sql()} AS el_design_key"
+    if eligibility:
+        _el_cond, _el_cond_params = eligibility_filter_sql(row.get("eligibility"), eligibility)
+        conditions.append(_el_cond)
+        params.update(_el_cond_params)
     # Recherche DANS le corpus : tous les termes doivent apparaître. Les articles qui les
     # portent sont trouvés UNE fois, parmi ceux du scénario qui passent déjà les filtres
     # ci-dessus, puis les quatre requêtes de la vue les lisent par identifiant
@@ -1976,7 +1999,7 @@ def get_user_scenario_corpus(
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
                      or no_abstract or with_abstract or language or no_fulltext or concept_refs
-                     or to_screen)
+                     or to_screen or eligibility)
     # The whole answer, unless a later page asks for its articles only (`page_only`). A
     # direct caller gets the plain default, False.
     whole = not (offset > 0 and page_only is True)
@@ -2052,6 +2075,7 @@ def get_user_scenario_corpus(
                 -- Donne un sens au badge "Nouveau" vs "Base locale" côté UI.
                 (:screated IS NOT NULL AND d.created_at >= :screated) AS is_new,
                 {has_fulltext_chunk_sql('d')} AS has_fulltext
+                {_el_cols}
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
             WHERE {where}
@@ -2060,7 +2084,7 @@ def get_user_scenario_corpus(
             -- par année, il départage les années égales.
             ORDER BY {_year_order}{relevance_order_sql('d', 'ars', ':threshold')}
             LIMIT :limit OFFSET :offset
-        """), {**params, 'threshold': eff_threshold, 'screated': _screated,
+        """), {**params, **_el_params, 'threshold': eff_threshold, 'screated': _screated,
                **({'abstract_chars': int(abstract_chars)} if abstract_chars is not None else {})}).mappings().all()
         if counting:
             year_dist, source_dist, source_breakdown = _corpus_distributions(
@@ -2083,7 +2107,7 @@ def get_user_scenario_corpus(
         "offset": offset,
         "limit": limit,
         "abstract_truncated": abstract_chars is not None,
-        "articles": [dict(a) for a in articles],
+        "articles": [_with_eligibility(dict(a), _el_names) for a in articles],
         "page_only": not whole,
         "is_user_scenario": True,
     }

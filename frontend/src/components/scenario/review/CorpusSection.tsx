@@ -28,6 +28,7 @@ import { ArticleRow } from "./ArticleRow";
 import { ArticleNeighboursDrawer } from "../NeighbourList";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { BulkExclusionBar, CorpusFilterBar, RelevanceExplanation } from "./CorpusFilters";
+import { PrescreenPanel } from "./Eligibility";
 import { decisionsShownIn, useScreeningMode } from "../../../lib/screeningMode";
 import { useExpertMode } from "../../../lib/expertMode";
 import { corpusFilterQuery, hasCorpusFilter } from "../../../lib/corpusFilters";
@@ -1179,6 +1180,11 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         {/* The filters on a record's own properties, counted, and the bulk exclusion of the
             records they hold: the same conditions on the server for both. */}
         <CorpusFilterBar facets={facets} value={filters} onChange={setFilters} />
+        {/* The review's own criteria (the eligibility pre-screen): the records still to decide
+            that fail one, listed by a click, then excluded by the bar below if the reviewer
+            wishes. Nothing for a review created without criteria. */}
+        <PrescreenPanel scenarioId={scenarioId} value={filters.eligibility ?? null}
+          onPick={(c) => setFilters((f) => ({ ...f, eligibility: c }))} refreshNonce={facetsNonce} />
         {/* The concepts of the relevant papers, counted in SQL over all of them; the list,
             the bulk exclusion and the export below follow the concepts picked. Every scenario
             has them. */}

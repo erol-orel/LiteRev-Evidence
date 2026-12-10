@@ -1005,6 +1005,49 @@ export interface CorpusArticle {
   /** True when `abstract` is an excerpt (the list asked for `abstract_chars`): the full
    *  text is read through /documents/{id} when the row is expanded. */
   abstract_cut?: boolean;
+  /** The record against the review's criteria (the eligibility pre-screen, api/eligibility.py),
+   *  null for a review created without criteria. */
+  eligibility?: RecordEligibility | null;
+}
+
+/** A check of the eligibility pre-screen: the period, the language, the study design. */
+export type EligibilityCheck = "period" | "language" | "design";
+export const ELIGIBILITY_CHECKS: readonly EligibilityCheck[] = ["period", "language", "design"];
+
+/** One record against the review's criteria: each criterion the review set passes, fails, or
+ *  cannot be read ("unknown": a year, a language or a design nobody stated, never a failure). */
+export interface RecordEligibility {
+  verdict: "meets" | "fails" | "uncertain" | null;
+  checks: Partial<Record<EligibilityCheck, "pass" | "fail" | "unknown" | null>>;
+  /** The design's key in the vocabulary (api/study_design.py), when the review sets designs. */
+  design: string | null;
+}
+
+/** The records still to decide (and those of the screening queue) counted by verdict and by
+ *  check: `GET .../eligibility-prescreen`. */
+export interface EligibilityTally {
+  total: number;
+  meets: number;
+  fails: number;
+  uncertain: number;
+  by_check: Partial<Record<EligibilityCheck, { fail: number; unknown: number }>>;
+}
+
+export interface EligibilityPrescreen {
+  scenario_id: string;
+  criteria: Eligibility | null;
+  checks: EligibilityCheck[];
+  undecided?: EligibilityTally;
+  queue?: EligibilityTally;
+  /** Records whose language is still being classified: unknown until then. */
+  languages_pending?: number;
+  languages_classifying?: boolean;
+}
+
+export async function fetchEligibilityPrescreen(scenarioId: string, signal?: AbortSignal): Promise<EligibilityPrescreen> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/eligibility-prescreen`, { signal });
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 export interface ScenarioCorpus {
@@ -1510,6 +1553,8 @@ export async function fetchScenarioCorpus(
     /** Only the records left to screen: above the threshold of the view and decided by
      *  nobody in this review, in the order of relevance (the screening queue). */
     toScreen?: boolean;
+    /** Only the records that fail this criterion of the review (the eligibility pre-screen). */
+    eligibility?: EligibilityCheck;
   }
 ): Promise<ScenarioCorpus> {
   const base = scenarioBase(scenarioId);
@@ -1543,6 +1588,7 @@ function corpusParams(options?: Parameters<typeof fetchScenarioCorpus>[1]): URLS
   if (options?.concepts?.length) params.set('concepts', options.concepts.join('|'));
   if (options?.concepts?.length && options.conceptMode === 'all') params.set('concept_mode', 'all');
   if (options?.toScreen) params.set('to_screen', 'true');
+  if (options?.eligibility) params.set('eligibility', options.eligibility);
   return params;
 }
 
@@ -1998,6 +2044,8 @@ export interface CorpusFilterState {
   language: CorpusLanguageFilter | null;
   /** true: a full text is held; false: none is. */
   fulltext: boolean | null;
+  /** The records that fail this criterion of the review (the eligibility pre-screen). */
+  eligibility?: EligibilityCheck | null;
 }
 
 export const NO_CORPUS_FILTER: CorpusFilterState = { abstract: null, language: null, fulltext: null };
@@ -2095,6 +2143,7 @@ function bulkParams(f: CorpusFilterState, concepts?: CorpusConceptFilter | null)
   if (f.abstract != null) p.set("abstract", String(f.abstract));
   if (f.language) p.set("language", f.language);
   if (f.fulltext != null) p.set("fulltext", String(f.fulltext));
+  if (f.eligibility) p.set("eligibility", f.eligibility);
   const refs = conceptRefs(concepts);
   if (refs.length) {
     p.set("concepts", refs.join("|"));

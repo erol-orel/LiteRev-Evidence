@@ -21,6 +21,20 @@ when that one finds more, as `_fetch_pubmed` does). PubMed alone is counted befo
 other databases receive the strategy in pieces (OpenAlex) or without the years (Europe
 PMC), and a sum of their totals would count the same record several times. One esearch
 with `retmax=0`, through the shared NCBI throttle: free, no model.
+
+The eligibility pre-screen (10 December 2026): each record of the review against its
+criteria, "meets", "fails" (and which criterion) or "uncertain" (and which one cannot be
+read), with no model and no cost. Three checks, each `pass`, `fail` or `unknown`, written once
+in SQL (`eligibility_checks_sql`) over what every record already carries: its year, its
+language (`language_iso`, api/languages.py) and its study design (`raw_design_sql`: the
+curated publication type first, then the reading card, then the metadata), and one verdict
+over the three, written once in Python (`eligibility_verdict`). A criterion the review did
+not set is not checked. The pre-screen SUGGESTS: the screening queue shows it beside each
+record, the Records step counts it over the whole review (`GET .../eligibility-prescreen`),
+and a reviewer may exclude, in one gesture, the records that fail one criterion, through the
+bulk exclusion and its PRISMA reason (api/bulk_screening.py), never a record a reviewer
+decided, and undone in one gesture. An unknown is never a failure: a record whose year,
+language or design nobody stated stays for the reviewer to judge.
 """
 from __future__ import annotations
 
@@ -35,7 +49,7 @@ from sqlalchemy import text
 from .core import app, engine, logger, require_api_key
 from .languages import DETECTED_LANGUAGES
 from .messages import say
-from .study_design import STUDY_TYPES
+from .study_design import STUDY_TYPES, key_case, raw_design_sql
 
 #: The languages a criterion may name: those the detector reads in a title and an abstract,
 #: so that a record whose source says nothing can still be compared.
@@ -182,3 +196,191 @@ def post_search_estimate(payload: SearchEstimateIn, _: None = Depends(require_ap
             "per_source": limits["per_source"], "budget_s": limits["budget_s"],
             # How fast the pipeline reads the relevant articles, for the duration.
             "read_per_minute": pace, "read_basis": basis}
+
+
+# ── The eligibility pre-screen ───────────────────────────────────────────────
+#: The checks of the pre-screen, in the order the interface names them.
+ELIGIBILITY_CHECKS: tuple[str, ...] = ("period", "language", "design")
+
+
+def design_key_sql(raw: str | None = None) -> str:
+    """The vocabulary key of a design (`key_case`, a long CASE that repeats its input in every
+    WHEN). Over `raw`, a lower-cased raw design a grouping already read; by default over the
+    record `d`, whose raw design (`raw_design_sql`, itself several CASEs) is read ONCE in a
+    fenced sub-select (`OFFSET 0` keeps the planner from writing it back into every WHEN).
+    PURE."""
+    if raw is not None:
+        return key_case(raw)
+    return (f"(SELECT {key_case('el_d.raw')}"
+            f" FROM (SELECT lower({raw_design_sql('d')}) AS raw OFFSET 0) el_d)")
+
+
+def eligibility_checks_sql(criteria: dict[str, Any] | None, *, year: str = "d.year",
+                           language: str = "d.language_iso",
+                           design: str | None = None) -> tuple[dict[str, str], dict[str, Any]]:
+    """({check: SQL that reads 'pass', 'fail' or 'unknown'}, the parameters they bind), for
+    the criteria the review set: none for a criterion it left open. `year`, `language` and
+    `design` are the expressions to read (`design`: a LOWER-CASED raw design, by default the
+    record's, `design_key_sql`), so that the corpus reads them on its rows and the pre-screen
+    on its groups. The position of the design's key in the criterion's list (the list, then
+    'not_stated') says pass, unknown or fail. PURE."""
+    crit = normalise_eligibility(criteria) or {}
+    checks: dict[str, str] = {}
+    params: dict[str, Any] = {}
+    lo, hi = crit.get("year_min"), crit.get("year_max")
+    if lo is not None or hi is not None:
+        inside = " AND ".join([*([f"{year} >= :el_year_min"] if lo is not None else []),
+                               *([f"{year} <= :el_year_max"] if hi is not None else [])])
+        checks["period"] = (f"(CASE WHEN {year} IS NULL THEN 'unknown'"
+                            f" WHEN {inside} THEN 'pass' ELSE 'fail' END)")
+        params.update({k: v for k, v in (("el_year_min", lo), ("el_year_max", hi)) if v is not None})
+    langs = list(crit.get("languages") or [])
+    if langs:
+        params["el_languages"] = [*langs, "?"]
+        checks["language"] = (f"(CASE COALESCE(array_position(CAST(:el_languages AS text[]),"
+                              f" COALESCE({language}, '?')), 0)"
+                              f" WHEN 0 THEN 'fail' WHEN {len(langs) + 1} THEN 'unknown' ELSE 'pass' END)")
+    designs = list(crit.get("study_designs") or [])
+    if designs:
+        params["el_designs"] = [*designs, "not_stated"]
+        checks["design"] = (f"(CASE COALESCE(array_position(CAST(:el_designs AS text[]),"
+                            f" {design_key_sql(design)}), 0)"
+                            f" WHEN 0 THEN 'fail' WHEN {len(designs) + 1} THEN 'unknown' ELSE 'pass' END)")
+    return checks, params
+
+
+def eligibility_verdict(checks: dict[str, str | None]) -> str | None:
+    """'fails' when a check fails, else 'uncertain' when one could not be read, else 'meets';
+    None when nothing was checked (a review without criteria). PURE."""
+    values = [v for v in checks.values() if v is not None]
+    if not values:
+        return None
+    if "fail" in values:
+        return "fails"
+    return "uncertain" if "unknown" in values else "meets"
+
+
+def record_eligibility(row: dict[str, Any], checks: tuple[str, ...]) -> dict[str, Any] | None:
+    """What the corpus says of one record: its verdict, each check's answer, and the design's
+    key, from the `el_<check>` and `el_design_key` columns of its row. None without criteria.
+    PURE."""
+    if not checks:
+        return None
+    answers = {c: row.get(f"el_{c}") for c in checks}
+    return {"verdict": eligibility_verdict(answers), "checks": answers,
+            "design": row.get("el_design_key") if "design" in checks else None}
+
+
+def eligibility_filter_sql(criteria: dict[str, Any] | None, check: str) -> tuple[str, dict[str, Any]]:
+    """(the condition "this record fails `check`", its parameters): the corpus filter and the
+    bulk exclusion's criterion. 422 for a check the pre-screen does not know, or one the
+    review did not set."""
+    from fastapi import HTTPException
+    if check not in ELIGIBILITY_CHECKS:
+        raise HTTPException(status_code=422, detail=f"eligibility must be one of {', '.join(ELIGIBILITY_CHECKS)}")
+    checks, params = eligibility_checks_sql(criteria)
+    if check not in checks:
+        raise HTTPException(status_code=422, detail=say(
+            f"This review sets no {check} criterion.",
+            {"period": "Cette revue ne fixe pas de période.",
+             "language": "Cette revue ne fixe pas de langue.",
+             "design": "Cette revue ne fixe pas de type d'étude."}[check]))
+    return f"{checks[check]} = 'fail'", params
+
+
+def eligibility_phrase(criteria: dict[str, Any] | None, check: str) -> str:
+    """The review's criterion `check` in the words of the PRISMA reason its bulk exclusion
+    records, in English as PRISMA reports: "2010-2024", "from 2010" or "until 2024"; "en, fr";
+    "Randomized controlled trial, Cohort". Empty for a criterion the review did not set. PURE."""
+    crit = normalise_eligibility(criteria) or {}
+    if check == "period":
+        lo, hi = crit.get("year_min"), crit.get("year_max")
+        if lo is not None and hi is not None:
+            return f"{lo}-{hi}"
+        return f"from {lo}" if lo is not None else f"until {hi}" if hi is not None else ""
+    if check == "language":
+        return ", ".join(crit.get("languages") or [])
+    if check == "design":
+        return ", ".join(STUDY_TYPES[k]["en"] for k in crit.get("study_designs") or [])
+    return ""
+
+
+def eligibility_prescreen_sql(checks: dict[str, str]) -> str:
+    """The records still to decide, counted by the answers of `checks` and by whether they wait
+    in the screening queue (`in_queue`, `to_screen_sql` at the review's threshold). The rows are
+    grouped first by what the checks read (the year, the language, the raw design, read ONCE a
+    row), then the checks run on those groups, so that the design's vocabulary, a long CASE,
+    runs once a group and not once a row. PURE."""
+    from .scenario_store import (not_duplicate_sql, scenario_threshold_sql, to_screen_sql,
+                                 undecided_sql)
+    names = [c for c in ELIGIBILITY_CHECKS if c in checks]
+    cols = ", ".join(f"{checks[c]} AS el_{c}" for c in names)
+    keys = ", ".join(f"el_{c}" for c in names)
+    return f"""
+        SELECT {keys}, g.in_queue, SUM(g.n)::bigint AS n
+        FROM (
+            SELECT d.year, d.language_iso, lower({raw_design_sql('d')}) AS raw_design,
+                   {to_screen_sql('d', 'ars', f"({scenario_threshold_sql(':sid')})")} AS in_queue,
+                   COUNT(*) AS n
+            FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id
+            WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')} AND {undecided_sql('d', 'ars')}
+            GROUP BY 1, 2, 3, 4
+        ) g
+        CROSS JOIN LATERAL (SELECT {cols}) c
+        GROUP BY {keys}, g.in_queue
+    """
+
+
+def tally_prescreen(rows: list[dict[str, Any]], names: list[str]) -> dict[str, Any]:
+    """The counts the Records step shows, from the groups of `eligibility_prescreen_sql`: for
+    the records still to decide and for those in the queue, how many meet the criteria, fail
+    them, or are uncertain, and per check how many fail it and how many it cannot read. PURE."""
+    def empty() -> dict[str, Any]:
+        return {"total": 0, "meets": 0, "fails": 0, "uncertain": 0,
+                "by_check": {c: {"fail": 0, "unknown": 0} for c in names}}
+    out = {"undecided": empty(), "queue": empty()}
+    for r in rows:
+        n = int(r["n"] or 0)
+        answers = {c: r[f"el_{c}"] for c in names}
+        verdict = eligibility_verdict(answers) or "meets"
+        for scope in ("undecided", "queue") if r["in_queue"] else ("undecided",):
+            t = out[scope]
+            t["total"] += n
+            t[verdict] += n
+            for c, a in answers.items():
+                if a in ("fail", "unknown"):
+                    t["by_check"][c][a] += n
+    return out
+
+
+@app.get("/user-scenarios/{scenario_id}/eligibility-prescreen")
+def get_eligibility_prescreen(scenario_id: str) -> dict[str, Any]:
+    """The eligibility pre-screen of a review: its criteria, and its records still to decide,
+    all of them and those in the screening queue, counted by verdict and by check. One grouped
+    statement, no model. `criteria` is null, with nothing counted, for a review created without
+    criteria. A language not classified yet is unknown: the classification is started, as by
+    the corpus filters (`languages_pending` says how many records wait for it)."""
+    from .bulk_screening import _unclassified, languages_classifying, maybe_classify_languages
+    from .core import may_spend
+    from .scenario_store import _get_user_scenario_or_404
+    row = _get_user_scenario_or_404(scenario_id)
+    criteria = normalise_eligibility(row.get("eligibility"))
+    if not criteria:
+        return {"scenario_id": scenario_id, "criteria": None, "checks": []}
+    checks, params = eligibility_checks_sql(criteria, year="g.year", language="g.language_iso",
+                                            design="g.raw_design")
+    names = [c for c in ELIGIBILITY_CHECKS if c in checks]
+    if not names:
+        return {"scenario_id": scenario_id, "criteria": criteria, "checks": []}
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL jit = off"))
+        rows = [dict(r) for r in conn.execute(text(eligibility_prescreen_sql(checks)),
+                                              {"sid": scenario_id, **params}).mappings().all()]
+        pending = _unclassified(conn, scenario_id) if "language" in names else 0
+    if pending and may_spend():
+        maybe_classify_languages(scenario_id)
+    return {"scenario_id": scenario_id, "criteria": criteria, "checks": names,
+            **tally_prescreen(rows, names),
+            "languages_pending": pending,
+            "languages_classifying": bool(pending) and languages_classifying(scenario_id)}

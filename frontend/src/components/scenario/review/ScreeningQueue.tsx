@@ -11,6 +11,7 @@ import { Check, Clock, ExternalLink, Loader2, RotateCcw, X } from "lucide-react"
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { errorText, fetchScenarioCorpus, screenArticle, type CorpusArticle } from "../../../lib/api";
 import { ErrorBox, LoadingSpinner } from "../shared";
+import { EligibilityBadge } from "./Eligibility";
 
 const BATCH = 20;
 
@@ -195,6 +196,7 @@ export function ScreeningQueue({ scenarioId, onDecided }: {
           <p className="text-xs text-muted">
             {[current.year, current.journal, authors].filter(Boolean).join(" · ")}
           </p>
+          <EligibilityBadge article={current} />
           {source && (
             <a href={source} target="_blank" rel="noreferrer noopener"
               className="inline-flex items-center gap-1 text-xs text-brand-300 underline underline-offset-2 hover:text-brand-200">
