@@ -160,6 +160,16 @@ test("shows the review in seven steps to a key with the preview, and the tabs on
   // 2 Records, open first: the corpus list, read only; its decisions are step 3's.
   await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
   await expect(page.getByTestId("decisions-in-screening")).toBeVisible();
+  // The step sets the threshold and says what it moves; its list reads 25 records at a time
+  // (Lot C).
+  await expect(page.getByTestId("threshold-edge-head")).toBeVisible();
+  const CS = en.scenarioDetail.corpus;
+  const range = page.getByTestId("corpus-range");
+  await expect(range).toHaveText(CS.showingRange.replace("{from}", "1").replace("{to}", "25").replace("{total}", String(ARTICLES)));
+  await page.getByRole("button", { name: CS.pageN.replace("{n}", "2"), exact: true }).click();
+  await expect(range).toHaveText(CS.showingRange.replace("{from}", "26").replace("{to}", String(ARTICLES)).replace("{total}", String(ARTICLES)));
+  await page.getByRole("button", { name: CS.pageN.replace("{n}", "1"), exact: true }).click();
+  await expect(range).toHaveText(CS.showingRange.replace("{from}", "1").replace("{to}", "25").replace("{total}", String(ARTICLES)));
   await expect(rail.getByRole("button", { name: new RegExp(`^${S.search}`) })).toContainText(S.state.done);
   // 3 Screening, from the note: the same list with its decisions, then the PRISMA flow.
   await page.getByRole("button", { name: S.goToScreening, exact: true }).click();

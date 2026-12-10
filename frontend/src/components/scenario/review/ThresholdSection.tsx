@@ -7,7 +7,9 @@ import { RefreshCw, Zap, CheckCircle2, Loader2, Target } from "lucide-react";
 import {
   errorText, getScenarioSettings, patchScenarioSettings, fetchThresholdCurve, type ThresholdCurve,
   type CurveScore, triggerRerank, getRerankStatus, type RerankJob,
+  fetchThresholdEdge, type ThresholdEdge, type ThresholdEdgeRecord,
 } from "../../../lib/api";
+import { onApiWrite, urlNamesScenario } from "../../../lib/scenarioResource";
 import { pollJob, type PollHandle } from "../../../lib/poll";
 import { DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
 
@@ -418,6 +420,9 @@ export function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming 
           </button>
         </p>
       )}
+      {savedThresholds !== null && (
+        <ThresholdEdgePreview scenarioId={scenarioId} at={threshold} saved={savedThresholds.similarity} />
+      )}
       <p className="text-[10px] text-faint w-full">
         {t("scenarioDetail.seuil.footerMain")}
         <span className="ml-1 text-faint">{t("scenarioDetail.seuil.footerLegend")}</span>
@@ -448,6 +453,101 @@ export function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming 
         />
       )}
     </div>
+  );
+}
+
+/** The slider said nothing of what it moved (Lot C, 10 December 2026). Under it: the records
+ *  left to screen at the threshold tried, how many enter or leave the screening next to the
+ *  saved threshold, and the records on each side of the edge, the threshold drawn between
+ *  them. Read again a moment after the slider stops, and after a decision on this scenario. */
+const EDGE_DEBOUNCE_MS = 250;
+
+function ThresholdEdgePreview({ scenarioId, at, saved }: { scenarioId: string; at: number; saved: number }) {
+  const { t } = useI18n();
+  const [edge, setEdge] = React.useState<ThresholdEdge | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [written, setWritten] = React.useState(0);
+  React.useEffect(() => {
+    let tid: ReturnType<typeof setTimeout> | undefined;
+    const off = onApiWrite((url) => {
+      if (!urlNamesScenario(url, scenarioId)) return;
+      clearTimeout(tid);
+      tid = setTimeout(() => setWritten((w) => w + 1), 1500);
+    });
+    return () => { off(); clearTimeout(tid); };
+  }, [scenarioId]);
+  React.useEffect(() => {
+    let alive = true;
+    const tid = setTimeout(() => {
+      fetchThresholdEdge(scenarioId, at)
+        .then((e) => { if (alive) { setEdge(e); setError(null); } })
+        .catch((e) => { if (alive) setError(errorText(e)); });
+    }, EDGE_DEBOUNCE_MS);
+    return () => { alive = false; clearTimeout(tid); };
+  }, [scenarioId, at, saved, written]);
+
+  if (error && !edge) {
+    return <p className="w-full text-[11px] text-faint" data-testid="threshold-edge">
+      {t("scenarioDetail.seuil.edge.failed").replace("{reason}", error)}
+    </p>;
+  }
+  if (!edge || typeof edge.to_screen !== "number") return null;
+  const n = (v: number) => v.toLocaleString();
+  const above = edge.just_above ?? [];
+  const below = edge.just_below ?? [];
+  const head = edge.entering > 0
+    ? t(edge.entering === 1 ? "scenarioDetail.seuil.edge.enteringOne" : "scenarioDetail.seuil.edge.entering")
+    : edge.leaving > 0
+      ? t(edge.leaving === 1 ? "scenarioDetail.seuil.edge.leavingOne" : "scenarioDetail.seuil.edge.leaving")
+      : t(edge.to_screen === 1 ? "scenarioDetail.seuil.edge.atSavedOne" : "scenarioDetail.seuil.edge.atSaved");
+  const moved = edge.entering > 0 || edge.leaving > 0;
+  const row = (r: ThresholdEdgeRecord) => (
+    <li key={r.id} className="flex items-baseline gap-2 min-w-0">
+      <span className="font-mono text-[10px] text-faint shrink-0">{fmtThreshold(r.similarity_score)}</span>
+      <span className="truncate text-white/70" title={r.title}>
+        {r.title}{r.year ? <span className="text-faint"> · {r.year}</span> : null}
+      </span>
+      {r.moves && (
+        <span className={`shrink-0 rounded-full px-1.5 text-[9px] font-semibold uppercase tracking-wide ${
+          edge.entering > 0 ? "bg-brand-500/15 text-brand-300" : "bg-gold-400/15 text-gold-300"}`}>
+          {t(edge.entering > 0 ? "scenarioDetail.seuil.edge.enters" : "scenarioDetail.seuil.edge.leaves")}
+        </span>
+      )}
+    </li>
+  );
+  return (
+    <section className="w-full rounded-xl border border-white/8 bg-white/2 px-3 py-2.5 space-y-2"
+      aria-label={t("scenarioDetail.seuil.edge.title")} data-testid="threshold-edge">
+      <p className={`text-xs ${moved ? (edge.entering > 0 ? "text-brand-300" : "text-gold-300") : "text-white/70"}`}
+        role="status" data-testid="threshold-edge-head">
+        {head
+          .replace("{at}", fmtThreshold(edge.threshold))
+          .replace("{n}", n(edge.entering || edge.leaving || edge.to_screen))
+          .replace("{total}", n(edge.to_screen))
+          .replace("{before}", n(edge.to_screen_saved))}
+        {edge.decided_in_band > 0 && (
+          <span className="text-faint"> {t(edge.decided_in_band === 1 ? "scenarioDetail.seuil.edge.decidedHoldOne" : "scenarioDetail.seuil.edge.decidedHold")
+            .replace("{n}", n(edge.decided_in_band))}</span>
+        )}
+      </p>
+      <div className="text-[11px] space-y-1">
+        <p className="text-[10px] uppercase tracking-wide text-faint">{t("scenarioDetail.seuil.edge.above")}</p>
+        {above.length > 0
+          ? <ul className="space-y-0.5" data-testid="threshold-edge-above">{[...above].reverse().map(row)}</ul>
+          : <p className="text-faint">{t("scenarioDetail.seuil.edge.none")}</p>}
+        <div className="flex items-center gap-2 py-0.5" aria-hidden>
+          <span className="h-px flex-1 border-t border-dashed border-brand-400/60" />
+          <span className="font-mono text-[10px] text-brand-300">
+            {t("scenarioDetail.seuil.edge.line").replace("{at}", fmtThreshold(edge.threshold))}
+          </span>
+          <span className="h-px flex-1 border-t border-dashed border-brand-400/60" />
+        </div>
+        <p className="text-[10px] uppercase tracking-wide text-faint">{t("scenarioDetail.seuil.edge.below")}</p>
+        {below.length > 0
+          ? <ul className="space-y-0.5" data-testid="threshold-edge-below">{below.map(row)}</ul>
+          : <p className="text-faint">{t("scenarioDetail.seuil.edge.none")}</p>}
+      </div>
+    </section>
   );
 }
 

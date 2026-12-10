@@ -3,14 +3,15 @@
 // be set from the concept map, which asks for it through the page (lib/corpusConcepts.ts).
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useScoresStatus } from "../../useEmbeddingStatus";
+import { pagerItems } from "../../../lib/pager";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import {
-  ChevronDown, Database, FileText, Search, AlertTriangle, Globe, Upload, CheckCircle2, Loader2,
+  Database, FileText, Search, AlertTriangle, Globe, Upload, CheckCircle2, Loader2,
   Table2, ClipboardList, X, Plus,
 } from "lucide-react";
 import {
-  errorText, fetchScenarioCorpus, appendCorpusPage, importDecisions, previewDecisions,
+  errorText, fetchScenarioCorpus, replaceCorpusPage, importDecisions, previewDecisions,
   undoDecisionImport, uploadScenarioPapers, type ImportDecisionsReport, type ImportDecisionsResult,
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
   type CorpusCounts, fetchCorpusFacets, listBulkExclusions, NO_CORPUS_FILTER,
@@ -40,16 +41,17 @@ import { ConceptFilterBar } from "./ConceptFilter";
 // de Mo, prenait des secondes côté serveur et se soldait par « Failed to fetch »
 // dès que la connexion était coupée (redémarrage de l'API pendant un déploiement,
 // délai dépassé). Les compteurs et distributions restent calculés sur le corpus
-// ENTIER par le serveur ; seule la liste est paginée (« Charger plus »).
-const CORPUS_PAGE_SIZE = 200;
-// La plus grande page que le serveur sert (CORPUS_PAGE_MAX, api/scenario_store.py) :
-// au-dessus il répond 422. Les relectures « des pages déjà affichées » s'y arrêtent.
-const CORPUS_PAGE_MAX = 1000;
+// ENTIER par le serveur ; seule la liste est paginée.
+//
+// Pages of 25, one at a time, with a pager (Lot C, 10 December 2026). The list grew by 200
+// rows at each "load more": a page of 22,000 px where the decision to take was lost.
+const CORPUS_PAGE_SIZE = 25;
 // La liste n'affiche qu'un extrait du résumé ; le résumé entier est lu au dépliage
 // (/documents/{id}) quand l'extrait a été coupé. 200 résumés entiers pesaient 650 Ko
 // à chaque ouverture de la page, pour un texte que personne ne lisait replié.
 const ABSTRACT_EXCERPT_CHARS = 600;
-const pageOf = (shownRows: number) => Math.min(CORPUS_PAGE_MAX, Math.max(CORPUS_PAGE_SIZE, shownRows));
+/** The read of page `p` (0 first) of the list. */
+const pageOpts = (p: number) => ({ limit: CORPUS_PAGE_SIZE, offset: p * CORPUS_PAGE_SIZE });
 // While a scoring pass runs, its light status is read this often (`pollJob`).
 const CORPUS_SCORING_POLL_MS = 4000;
 // The pause in typing (or in moving the threshold slider) after which the list is read.
@@ -556,6 +558,33 @@ const CorpusSearchBar = React.memo(function CorpusSearchBar({
   );
 });
 
+function Pager({ page, pages, busy, onGo }: { page: number; pages: number; busy: boolean; onGo: (p: number) => void }) {
+  const { t } = useI18n();
+  const btn = "min-w-7 rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40";
+  return (
+    <nav aria-label={t("scenarioDetail.corpus.pagesLabel")} className="flex flex-wrap items-center gap-1" data-testid="corpus-pager">
+      <button type="button" onClick={() => onGo(page - 1)} disabled={busy || page === 0}
+        className={`${btn} border-white/10 text-white/70 hover:bg-white/8`}>
+        {t("scenarioDetail.corpus.prevPage")}
+      </button>
+      {pagerItems(page, pages).map((p, i) => p === "gap" ? (
+        <span key={`gap-${i}`} aria-hidden className="px-1 text-faint">…</span>
+      ) : (
+        <button key={p} type="button" onClick={() => onGo(p)} disabled={busy}
+          aria-current={p === page ? "page" : undefined}
+          aria-label={t("scenarioDetail.corpus.pageN").replace("{n}", String(p + 1))}
+          className={`${btn} ${p === page ? "border-transparent bg-pill text-onpill font-semibold" : "border-white/10 text-white/70 hover:bg-white/8"}`}>
+          {p + 1}
+        </button>
+      ))}
+      <button type="button" onClick={() => onGo(page + 1)} disabled={busy || page >= pages - 1}
+        className={`${btn} border-white/10 text-white/70 hover:bg-white/8`}>
+        {busy ? <Loader2 size={11} className="inline animate-spin" /> : t("scenarioDetail.corpus.nextPage")}
+      </button>
+    </nav>
+  );
+}
+
 export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorpusChanged, refreshNonce }:
   { scenarioId: string; threshold?: number; counts?: CorpusCounts;
     /** Change quand des scores ont été recalculés : la liste se relit sur place, sans
@@ -587,6 +616,12 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   const [data, setData] = useState<ScenarioCorpus | null>(kept?.value ?? null);
   const [loading, setLoading] = useState(!kept);
   const [loadingMore, setLoadingMore] = useState(false);
+  // The page of the list on screen (0 first); the reads again of "the page shown" read it.
+  const [page, setPage] = useState(0);
+  const pageRef = useRef(0);
+  const showPage = useCallback((p: number) => { pageRef.current = p; setPage(p); }, []);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const listTop = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   // The article whose nearest neighbours are open in the drawer (api/neighbours.py).
@@ -697,7 +732,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         limit: CORPUS_PAGE_SIZE, abstractChars: ABSTRACT_EXCERPT_CHARS,
         ...(threshold != null ? { threshold } : {}), ...search,
       })
-        .then(d => { if (!cancelled) setData(d); })
+        .then(d => { if (!cancelled) { setData(d); showPage(0); } })
         .catch(() => {})
         .finally(() => { if (!cancelled) setSearching(false); });
     }, sliding ? CORPUS_SEARCH_DEBOUNCE_MS : 0);
@@ -721,11 +756,11 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         .finally(() => { if (alive) setLoading(false); });
       return () => { alive = false; };
     }
-    // Opened again on a list the page kept: it is on screen already. Past its freshness, the
-    // pages it holds are read again behind it, without a spinner.
+    // Opened again on a list the page kept (its first page): it is on screen already. Past its
+    // freshness, it is read again behind it, without a spinner.
     if (opening && kept) {
       if (kept.fresh) return;
-      fetchScenarioCorpus(scenarioId, { ...opts, limit: pageOf(kept.value.articles.length) })
+      fetchScenarioCorpus(scenarioId, { ...opts, limit: CORPUS_PAGE_SIZE })
         .then((d) => { if (alive) setData(d); })
         .catch(() => { /* the kept list stays */ });
       return () => { alive = false; };
@@ -743,11 +778,11 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   }, [scenarioId]);
 
   // The list on screen is the one the page keeps, whenever it is the whole corpus at the saved
-  // threshold (no search, no threshold being tried): a decision made on a row, pages loaded,
-  // scores read again are there when one comes back to it. `threshold` and `search` are those
+  // threshold (no search, no threshold being tried) and its first page: a decision made on a
+  // row, scores read again are there when one comes back to it. `threshold` and `search` are those
   // of the read that brought `data`: both change before it does.
   useEffect(() => {
-    if (!data || threshold != null || Object.keys(search).length > 0) return;
+    if (!data || threshold != null || Object.keys(search).length > 0 || pageRef.current !== 0) return;
     resources.put(corpusKey(), data);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
@@ -764,21 +799,21 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
 
   // Tant qu'un scoring (rerank Cohere) tourne en arrière-plan, les badges de pertinence
   // (⊕ Cohere) et le compteur "auto-sélectionnés" apparaissent en direct, sans refresh
-  // manuel. On recharge exactement les pages déjà affichées (même longueur de liste).
-  // The pages shown were downloaded again every 4 s whether or not a score had been
+  // manuel. On recharge exactement la page affichée.
+  // The page shown was downloaded again every 4 s whether or not a score had been
   // written, and the first failed read ended it (audit A8-10). The pass's light status is
-  // read every 4 s instead (`pollJob`), and the pages only when it has written scores
+  // read every 4 s instead (`pollJob`), and the page only when it has written scores
   // since, then once more at its end.
   const scoringMark = useRef<string | null>(null);
   useEffect(() => {
     if (!data?.rerank_running) { scoringMark.current = null; return; }
-    const shown = pageOf(data.articles.length);
+    const shown = pageOpts(pageRef.current);
     let alive = true;
     let reading = false;
     const reread = () => {
       if (reading) return;
       reading = true;
-      fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+      fetchScenarioCorpus(scenarioId, { ...shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
                                         ...(threshold != null ? { threshold } : {}), ...search })
         .then((d) => { if (alive) setData(d); })
         .catch(() => {})
@@ -799,33 +834,53 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
     return () => { alive = false; job.cancel(); };
   }, [data, scenarioId, threshold, search]);
 
-  // Un recalcul de scores vient de finir : relire exactement les pages affichées (le
+  // Un recalcul de scores vient de finir : relire exactement la page affichée (le
   // statut d'embedding, dont vit la carte des scores, suit `refreshNonce` de lui-même).
   // Pas de remontage : ce qui est à l'écran reste à l'écran.
   const firstNonce = useRef(true);
   useEffect(() => {
     if (firstNonce.current) { firstNonce.current = false; return; }
-    const shown = pageOf(data?.articles.length ?? 0);
     fetchScenarioCorpus(scenarioId, {
-      limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+      ...pageOpts(pageRef.current), abstractChars: ABSTRACT_EXCERPT_CHARS,
       ...(threshold != null ? { threshold } : {}), ...search,
     }).then(setData).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshNonce]);
 
-  const loadMore = () => {
+  // Another page of the list, in place of the one shown.
+  const goToPage = (p: number) => {
     if (!data || loadingMore) return;
     setLoadingMore(true);
+    setPageError(null);
     fetchScenarioCorpus(scenarioId, {
-      limit: CORPUS_PAGE_SIZE, offset: data.articles.length, abstractChars: ABSTRACT_EXCERPT_CHARS,
-      pageOnly: true,
+      ...pageOpts(p), abstractChars: ABSTRACT_EXCERPT_CHARS, pageOnly: true,
       ...(threshold != null ? { threshold } : {}), ...search,
     })
       // Une page suivante demandée avec `pageOnly` ne porte que ses articles : les
       // compteurs et les répartitions de la première restent.
-      .then((next) => setData((prev) => (prev ? appendCorpusPage(prev, next) : next)))
-      .catch((e) => setError(errorText(e)))
+      .then((next) => {
+        setData((prev) => (prev ? replaceCorpusPage(prev, next) : next));
+        showPage(p);
+        setExpandedId(null);
+        listTop.current?.scrollIntoView?.({ block: "start" });
+      })
+      .catch((e) => setPageError(errorText(e)))
       .finally(() => setLoadingMore(false));
+  };
+  // A change to the corpus (decisions imported, papers added, a bulk exclusion): the page
+  // shown is read again, whole; the last one if the list no longer reaches it.
+  const rereadPage = () => {
+    const p = pageRef.current;
+    const read = (q: number) => fetchScenarioCorpus(scenarioId, {
+      ...pageOpts(q), abstractChars: ABSTRACT_EXCERPT_CHARS, ...(threshold != null ? { threshold } : {}), ...search });
+    read(p)
+      .then((d) => {
+        const last = Math.max(0, Math.ceil((d.filtered_total ?? d.total) / CORPUS_PAGE_SIZE) - 1);
+        if (d.articles.length > 0 || p <= last) return d;
+        return read(last).then((dl) => { showPage(last); return dl; });
+      })
+      .then(setData)
+      .catch(() => {});
   };
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.corpus.loadingCorpus")} />;
@@ -849,7 +904,8 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
     newly_fetched: data.newly_fetched ?? 0, from_local: data.from_local ?? 0,
     years_covered: 0, journals_count: 0, year_min: null, year_max: null,
   };
-  const hasMore = data.articles.length < (data.filtered_total ?? n.total);
+  const listed = data.filtered_total ?? data.total;
+  const pages = Math.max(1, Math.ceil(listed / CORPUS_PAGE_SIZE));
 
   return (
     <div className="space-y-4">
@@ -1084,11 +1140,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             scenarioId={scenarioId}
             onClose={() => setShowImport(false)}
             onApplied={() => {
-              const shown = pageOf(data.articles.length);
-              fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
-                                                ...(threshold != null ? { threshold } : {}), ...search })
-                .then(setData)
-                .catch(() => {});
+              rereadPage();
               setFacetsNonce((x) => x + 1);
               onCorpusChanged?.();
             }}
@@ -1103,11 +1155,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             scenarioId={scenarioId}
             onClose={() => setShowAdd(false)}
             onAdded={() => {
-              const shown = pageOf(data.articles.length);
-              fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
-                                                ...(threshold != null ? { threshold } : {}), ...search })
-                .then(setData)
-                .catch(() => {});
+              rereadPage();
               setScoresRefresh((n) => n + 1);
               setFacetsNonce((x) => x + 1);
               onCorpusChanged?.();
@@ -1151,11 +1199,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
           concepts={conceptFilter}
           last={lastBulk}
           onChanged={() => {
-            const shown = pageOf(data.articles.length);
-            fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
-                                              ...(threshold != null ? { threshold } : {}), ...search })
-              .then(setData)
-              .catch(() => {});
+            rereadPage();
             setFacetsNonce((x) => x + 1);
             setBulkNonce((x) => x + 1);
             onCorpusChanged?.();
@@ -1167,7 +1211,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             {data.from_local.toLocaleString()} {t("scenarioDetail.corpus.alreadyInLocal")} · {(data.newly_fetched ?? 0).toLocaleString()} {t("scenarioDetail.corpus.fetchedForScenario")}
           </p>
         )}
-        <div className="space-y-3">
+        <div className="space-y-3 scroll-mt-4" ref={listTop}>
           {data.articles.length > 0 ? data.articles.map((article) => (
             <ArticleRow
               key={article.id}
@@ -1184,27 +1228,17 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             <p className="text-xs text-faint italic">{t("scenarioDetail.corpus.noArticles")}</p>
           )}
           {data.articles.length > 0 && (
-            <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-muted">
-              {/* Les deux nombres comptent la VUE : pendant une recherche dans le corpus,
-                  « 200 sur 6 031 » et « charger 200 de plus » parlaient du corpus entier
-                  alors que la liste n'en retenait que 37. */}
-              <span>
-                {t("scenarioDetail.corpus.showing")
-                  .replace("{shown}", data.articles.length.toLocaleString())
-                  .replace("{total}", (data.filtered_total ?? data.total).toLocaleString())}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px] text-muted">
+              {/* Les nombres comptent la VUE : pendant une recherche dans le corpus, la liste
+                  ne retient que ce qu'elle trouve. */}
+              <span data-testid="corpus-range">
+                {t("scenarioDetail.corpus.showingRange")
+                  .replace("{from}", (page * CORPUS_PAGE_SIZE + 1).toLocaleString())
+                  .replace("{to}", (page * CORPUS_PAGE_SIZE + data.articles.length).toLocaleString())
+                  .replace("{total}", listed.toLocaleString())}
               </span>
-              {hasMore && (
-                <button
-                  type="button"
-                  onClick={loadMore}
-                  disabled={loadingMore}
-                  className="flex items-center gap-1.5 rounded-xl border border-brand-500/20 bg-brand-500/10 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/20 transition disabled:opacity-50"
-                >
-                  {loadingMore ? <Loader2 size={11} className="animate-spin" /> : <ChevronDown size={11} />}
-                  {t("scenarioDetail.corpus.loadMore").replace("{n}", String(Math.min(CORPUS_PAGE_SIZE,
-                    (data.filtered_total ?? data.total) - data.articles.length)))}
-                </button>
-              )}
+              {pages > 1 && <Pager page={page} pages={pages} busy={loadingMore} onGo={goToPage} />}
+              {pageError && <span role="alert" className="w-full text-rose-300">{pageError}</span>}
             </div>
           )}
         </div>

@@ -1013,21 +1013,21 @@ export interface ScenarioCorpus {
   source_distribution: Array<{ source: string; count: number }>;
   is_user_scenario?: boolean;
   scenario_title?: string;
-  /** A later page asked with `pageOnly` ("load more", `offset > 0`): it carries its
+  /** A later page asked with `pageOnly` (the pager, `offset > 0`): it carries its
    *  articles only. The counters, the filtered total and the distributions are the first
-   *  page's, absent here, and kept by `appendCorpusPage`. */
+   *  page's, absent here, and kept by `replaceCorpusPage`. */
   page_only?: boolean;
   /** With a concept filter: the corpus's records whose concepts the background worker has
    *  still to index (never a relevant one: those are indexed before the list is read). */
   concepts_pending?: number;
 }
 
-/** "Load more": the next page's articles after those shown. A later page omits what it
- *  shares with the first (counters, filtered total, distributions: `page_only`), so the
- *  first page's values stay; what it does carry (the scoring flag, the page bounds)
+/** Another page of the list, in place of the one shown. A later page omits what it shares
+ *  with the first (counters, filtered total, distributions: `page_only`), so the first
+ *  page's values stay; what it does carry (its articles, the scoring flag, the page bounds)
  *  replaces the old. */
-export function appendCorpusPage(prev: ScenarioCorpus, next: ScenarioCorpus): ScenarioCorpus {
-  return { ...prev, ...next, articles: [...prev.articles, ...next.articles] };
+export function replaceCorpusPage(prev: ScenarioCorpus, next: ScenarioCorpus): ScenarioCorpus {
+  return { ...prev, ...next, articles: next.articles };
 }
 
 export interface ClusterTopic {
@@ -1471,7 +1471,7 @@ export async function fetchScenarioCorpus(
     /** A later page (`offset > 0`) without what it shares with the first: counters,
      *  filtered total, distributions. Asked for, never assumed, so that a screen loaded
      *  before the server learned it still gets whole pages. Merge the answer over the
-     *  first page with `appendCorpusPage`. */
+     *  first page with `replaceCorpusPage`. */
     pageOnly?: boolean;
     /** Only the records carrying these concepts (`type:label`, the label the map's
      *  canonical English one), any of them or all (`conceptMode`): api/concept_table.py. */
@@ -4950,6 +4950,41 @@ export async function fetchEvidenceGaps(
   if (cols) qs.set('cols', cols);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/evidence-gaps${suffix}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** One record at the edge of the threshold: `moves` when the move from the saved threshold to
+ *  the one tried takes it into the screening, or out of it. */
+export interface ThresholdEdgeRecord {
+  id: number;
+  title: string;
+  year: number | null;
+  similarity_score: number;
+  moves: boolean;
+}
+
+/** What the similarity threshold `threshold` does to the screening, next to the saved one
+ *  (`GET /scenarios/{id}/threshold-edge`): the records left to screen at each, how many the
+ *  move adds or takes out, and the records on each side of the edge, nearest first. */
+export interface ThresholdEdge {
+  scenario_id: string;
+  threshold: number;
+  saved: number;
+  saved_chosen: boolean;
+  to_screen: number;
+  to_screen_saved: number;
+  entering: number;
+  leaving: number;
+  /** Records between the two thresholds a reviewer has decided on: their decision holds. */
+  decided_in_band: number;
+  just_above: ThresholdEdgeRecord[];
+  just_below: ThresholdEdgeRecord[];
+}
+
+export async function fetchThresholdEdge(scenarioId: string, at: number, n = 3): Promise<ThresholdEdge> {
+  const p = new URLSearchParams({ at: String(Math.min(1, Math.max(0, at))), n: String(n) });
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/threshold-edge?${p.toString()}`);
   if (!r.ok) throw await fail(r);
   return r.json();
 }

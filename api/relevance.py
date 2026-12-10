@@ -10,7 +10,7 @@ import os
 import threading
 from typing import Any, Callable
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import text
 
@@ -3117,3 +3117,81 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
         # voisin en le faisant passer pour la réponse.
         out["suggestion"] = next((p for p in curve if p["requested"] == int(target)), None)
     return out
+
+
+#: How many records the edge shows on each side of the threshold, at most.
+THRESHOLD_EDGE_MAX = 10
+
+
+@app.get("/scenarios/{scenario_id}/threshold-edge")
+def get_threshold_edge(scenario_id: str, at: float = Query(..., ge=0.0, le=1.0),
+                       n: int = Query(3, ge=1, le=THRESHOLD_EDGE_MAX)) -> dict[str, Any]:
+    """What the similarity threshold `at` does to the screening, next to the saved one.
+
+    The step "Records" sets the threshold; a slider alone said nothing of what it moved
+    (Lot C, 10 December 2026). This answers, on the scores in the database, with no LLM:
+
+      - `to_screen` and `to_screen_saved`: the records left to screen at `at` and at the
+        saved threshold, the queue of the step "Screening" (`to_screen=true` on the corpus);
+      - `entering` and `leaving`: those the move from the saved threshold to `at` adds to
+        the queue or takes out of it;
+      - `decided_in_band`: the records between the two thresholds a reviewer has decided
+        on. Their decision holds whatever the threshold: an included record stays, an
+        excluded one stays out;
+      - `just_above` and `just_below`: the `n` records on each side of `at`, nearest first,
+        each with `moves` when the move from the saved threshold takes it in or out.
+
+    A record counts as the queue counts it: not a duplicate, with an abstract (a title alone
+    is never above the threshold), and no decision yet. A record not scored counts 0, as
+    everywhere else, and is never an example: its place at the edge says nothing."""
+    _get_user_scenario_or_404(scenario_id)
+    info = scenario_threshold_info(scenario_id)
+    saved, chosen = float(info["threshold"]), bool(info["chosen"])
+    at = float(at)
+    low, high = min(at, saved), max(at, saved)
+    status = screening_status_sql("d", "ars")
+    score = "COALESCE(ars.similarity_score, 0)"
+    base = (f"FROM literature_document d"
+            f" JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid"
+            f" WHERE d.is_duplicate IS NOT TRUE AND {has_abstract_sql('d')}")
+    open_ = f"{status} IS DISTINCT FROM 'included' AND {status} IS DISTINCT FROM 'excluded'"
+    params = {"sid": scenario_id, "at": at, "saved": saved, "low": low, "high": high, "n": int(n)}
+    with engine.connect() as conn:
+        c = conn.execute(text(f"""
+            SELECT
+              COUNT(*) FILTER (WHERE {open_} AND {score} >= :at) AS to_screen,
+              COUNT(*) FILTER (WHERE {open_} AND {score} >= :saved) AS to_screen_saved,
+              COUNT(*) FILTER (WHERE {open_} AND {score} >= :low AND {score} < :high) AS band_open,
+              COUNT(*) FILTER (WHERE NOT ({open_}) AND {score} >= :low AND {score} < :high) AS band_decided
+            {base}
+        """), params).mappings().one()
+
+        def side(where: str, order: str) -> list[dict[str, Any]]:
+            rows = conn.execute(text(f"""
+                SELECT d.id, d.title, d.year, ars.similarity_score AS similarity_score
+                {base} AND {open_} AND ars.similarity_score IS NOT NULL AND {where}
+                ORDER BY {order}, d.id
+                LIMIT :n
+            """), params).mappings().all()
+            return [{"id": r["id"], "title": r["title"], "year": r["year"],
+                     "similarity_score": float(r["similarity_score"]),
+                     "moves": low <= float(r["similarity_score"]) < high}
+                    for r in rows]
+
+        above = side("ars.similarity_score >= :at", "ars.similarity_score ASC")
+        below = side("ars.similarity_score < :at", "ars.similarity_score DESC")
+    band = int(c["band_open"])
+    return {
+        "scenario_id": scenario_id,
+        "threshold": at,
+        "saved": saved,
+        # A threshold never chosen is the starting point, not the review's decision.
+        "saved_chosen": chosen,
+        "to_screen": int(c["to_screen"]),
+        "to_screen_saved": int(c["to_screen_saved"]),
+        "entering": band if at < saved else 0,
+        "leaving": band if at > saved else 0,
+        "decided_in_band": int(c["band_decided"]),
+        "just_above": above,
+        "just_below": below,
+    }
