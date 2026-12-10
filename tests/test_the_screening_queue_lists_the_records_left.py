@@ -60,7 +60,19 @@ def _queue(**kw):
 def test_it_lists_the_undecided_records_above_the_threshold_in_the_order_of_relevance(corpus):
     got = _queue(threshold=0.45)
     assert [a["id"] for a in got["articles"]] == [9840, 9841, 9847]
-    assert got["filtered_total"] == 3 and got["total"] == len(ROWS)
+    assert got["filtered_total"] == 3 and got["queue_only"] is True
+
+
+def test_it_reads_no_count_of_the_whole_corpus(corpus, monkeypatch):
+    """The queue shows how many records are left and nothing else: the counts of the whole
+    corpus were 4.8 s of the 5.1 s of each batch on a review of 137,000 records."""
+    def no_count(*a, **k):
+        raise AssertionError("the queue read the counts of the whole corpus")
+    patch_app(monkeypatch, "scenario_counts", no_count)
+    patch_app(monkeypatch, "_corpus_distributions", no_count)
+    got = _queue(threshold=0.45)
+    assert got["filtered_total"] == 3 and len(got["articles"]) == 3
+    assert "total" not in got and "year_distribution" not in got
 
 
 def test_its_length_is_the_number_the_next_action_says(corpus):

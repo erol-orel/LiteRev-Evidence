@@ -1017,6 +1017,9 @@ export interface ScenarioCorpus {
    *  articles only. The counters, the filtered total and the distributions are the first
    *  page's, absent here, and kept by `replaceCorpusPage`. */
   page_only?: boolean;
+  /** The screening queue's read (`toScreen`): its records and `filtered_total`, how many are
+   *  left, without the counts or the distributions of the whole corpus. */
+  queue_only?: boolean;
   /** With a concept filter: the corpus's records whose concepts the background worker has
    *  still to index (never a relevant one: those are indexed before the list is read). */
   concepts_pending?: number;

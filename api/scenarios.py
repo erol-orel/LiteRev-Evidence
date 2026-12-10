@@ -1834,7 +1834,10 @@ def get_user_scenario_corpus(
     score at or over it, and an abstract) and decided by nobody in this review, in the order
     of relevance. The screening queue reads them one at a time (Lot C), and their number is
     the one the next action says: the candidates of `screeningState`, `above_threshold`,
-    less those already included or excluded.
+    less those already included or excluded. It answers the records and `filtered_total`,
+    how many are left, and none of the counts of the whole corpus nor its distributions:
+    the queue shows none of them, and on a review of 137,000 records they were 4.8 s of the
+    5.1 s each batch of the queue took (production, 10 December 2026). `queue_only` says so.
 
     `ids_only=true` answers the ids of the whole filtered view, in its order, instead of a
     page (at most CORPUS_IDS_MAX, `truncated` beyond): the export of exactly the records the
@@ -1977,6 +1980,8 @@ def get_user_scenario_corpus(
     # The whole answer, unless a later page asks for its articles only (`page_only`). A
     # direct caller gets the plain default, False.
     whole = not (offset > 0 and page_only is True)
+    # The screening queue counts what is left to screen, and nothing else (see above).
+    counting = whole and not to_screen
     counts: dict[str, Any] = {}
     filtered_total = None
     unscored = 0
@@ -2013,7 +2018,7 @@ def get_user_scenario_corpus(
         # Les filtres de la vue (année, source, texte intégral) ne changent PAS la
         # taille du corpus ; quand il y en a, on compte à part la vue filtrée et on
         # renvoie les deux - `total` reste le corpus, `filtered_total` la vue.
-        if whole:
+        if counting:
             counts = scenario_counts(scenario_id, threshold=eff_threshold, conn=conn)
             unscored = counts["unscored"]
         if whole and _filtered:
@@ -2057,7 +2062,7 @@ def get_user_scenario_corpus(
             LIMIT :limit OFFSET :offset
         """), {**params, 'threshold': eff_threshold, 'screated': _screated,
                **({'abstract_chars': int(abstract_chars)} if abstract_chars is not None else {})}).mappings().all()
-        if whole:
+        if counting:
             year_dist, source_dist, source_breakdown = _corpus_distributions(
                 conn, where, {k: v for k, v in params.items() if k not in ('limit', 'offset')}, _screated)
 
@@ -2084,7 +2089,9 @@ def get_user_scenario_corpus(
     }
     if concept_refs:
         out["concepts_pending"] = concepts_pending
-    if not whole:
+    if whole and not counting:
+        out.update({"queue_only": True, "filtered_total": filtered_total})
+    if not counting:
         return out
     total = counts["total"]
     with_fulltext = counts["with_fulltext"]
