@@ -21,6 +21,7 @@ import {
 import { ScenarioRoleContext, useCanWrite } from "../lib/access";
 import { MembersPanel } from "./scenario/MembersPanel";
 import { useReviewSteps } from "../lib/preview";
+import { useExpertMode } from "../lib/expertMode";
 import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
@@ -188,6 +189,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   // for a key that works in the app; for the master key, a preview it can leave for the tabs
   // in this browser. The place open in its rail is the counterpart of `activeSection`.
   const stepsPreview = useReviewSteps();
+  // The expert mode (lib/expertMode.ts): off by default for a user key, whose seven steps then
+  // open on the next action instead of the completeness of every output.
+  const expert = useExpertMode();
   const [activePlace, setActivePlace] = useState<PlaceKey>(initialTab === "model" ? "forecast" : "records");
   // Les capacités du scénario. Tant que le détail n'est pas chargé, on ne retire
   // rien : mieux vaut un onglet qui apparaît qu'un onglet qui clignote.
@@ -469,6 +473,20 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               </button>
             )}
           </div>
+          {stepsPreview.shown && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button type="button" role="switch" aria-checked={expert.on} data-testid="expert-mode"
+                onClick={() => expert.setOn(!expert.on)} title={t("scenarioDetail.next.expertHint")}
+                className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/70 hover:text-white hover:bg-white/10 transition">
+                <span aria-hidden className={`relative inline-block h-3.5 w-6 rounded-full transition ${
+                  expert.on ? "bg-brand-500" : "bg-white/30"}`}>
+                  <span className={`absolute top-0.5 h-2.5 w-2.5 rounded-full bg-onsolid shadow transition-all ${
+                    expert.on ? "left-3" : "left-0.5"}`} />
+                </span>
+                {t("scenarioDetail.next.expert")}
+              </button>
+            </div>
+          )}
           {stepsPreview.offered && !stepsPreview.forced && (
             <div className="mt-2 flex flex-wrap items-center gap-2" title={t("scenarioDetail.steps.previewHint")}>
               <span className="rounded-full border border-gold-500/40 px-2 py-0.5 text-[10px] uppercase tracking-wide text-gold-300">
@@ -516,11 +534,12 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
       {/* Ce que ce scénario devrait contenir, et ce qu'il contient. Au-dessus des
           onglets, parce que c'est la question qu'on se posait en les ouvrant un par un
           pour voir si quelque chose manquait. */}
-      <ReadinessStrip scenarioId={scenarioId} onGoTo={(tab) => {
+      {/* In the seven steps, the expert mode's: the next action says the rest in plain words. */}
+      {(!stepsPreview.shown || expert.on) && <ReadinessStrip scenarioId={scenarioId} onGoTo={(tab) => {
         if (visibleSections.some((s) => s.key === tab)) setActiveSection(tab as SectionKey);
         const place = placeOfSection(tab);
         if (place) setActivePlace(place);
-      }} />
+      }} />}
 
       {stepsPreview.shown ? (
         <ReviewSteps scenarioId={scenarioId} detail={detail} place={activePlace} onPlace={setActivePlace}

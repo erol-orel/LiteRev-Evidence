@@ -51,6 +51,11 @@ const CURVE = {
   scoring_in_progress: false, scope: null, curve: [], suggestion: null,
 };
 
+const EDGE = {
+  scenario_id: SID, threshold: 0.45, saved: 0.45, saved_chosen: true, to_screen: 1, to_screen_saved: 1,
+  entering: 0, leaving: 0, decided_in_band: 0, just_above: [], just_below: [],
+};
+
 function answer(body: unknown) {
   return { ok: true, status: 200, json: async () => body, headers: new Headers() } as unknown as Response;
 }
@@ -67,6 +72,7 @@ function stubServer(on: boolean) {
       return answer({ status: "idle", scorable: 10, missing: on ? 4 : 0, unscorable: 1, disabled: !on });
     }
     if (url.includes("/threshold-curve")) return answer(CURVE);
+    if (url.includes("/threshold-edge")) return answer(EDGE);
     if (url.includes("/settings")) {
       return answer({ scenario_id: SID, similarity_threshold: 0.45, threshold_chosen: true,
         rerank_threshold: on ? 0.6412 : 0, rerank_threshold_stored: 0.6412, rerank_threshold_dormant: !on });

@@ -67,7 +67,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   73,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 319 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 320 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.

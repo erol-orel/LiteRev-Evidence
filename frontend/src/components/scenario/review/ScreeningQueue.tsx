@@ -1,0 +1,262 @@
+// The screening queue of step 3 (Lot C, 10 December 2026): the records left to screen, one at
+// a time, in the order of relevance, with three decisions and their keys. Include (I), Exclude
+// (E, then the reason, 1 to 6: PRISMA counts the exclusions by reason), Later (P or L: to the
+// end of the queue, in this page only, still to screen). The last decisions can be undone (Z).
+//
+// The records are those the next action counts (`to_screen`, api/scenarios.py): above the
+// threshold, with an abstract, and decided by nobody in this review. They are read twenty at a
+// time; a decision is written at once, and the queue moves on only once it is saved.
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Check, Clock, ExternalLink, Loader2, RotateCcw, X } from "lucide-react";
+import { useI18n } from "../../../i18n/LanguageProvider";
+import { errorText, fetchScenarioCorpus, screenArticle, type CorpusArticle } from "../../../lib/api";
+import { ErrorBox, LoadingSpinner } from "../shared";
+
+const BATCH = 20;
+
+/** The reasons of an exclusion, as the list's rows offer them, in the order of their keys. */
+const EXCLUSION_REASONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "wrong-population", label: "reasonWrongPopulation" },
+  { value: "wrong-intervention", label: "reasonWrongIntervention" },
+  { value: "wrong-outcome", label: "reasonWrongOutcome" },
+  { value: "no-fulltext", label: "reasonNoFulltext" },
+  { value: "duplicate", label: "reasonDuplicate" },
+  { value: "other", label: "reasonOther" },
+];
+
+type Decided = { article: CorpusArticle; status: "included" | "excluded" };
+
+function Key({ children }: { children: React.ReactNode }) {
+  return (
+    <kbd className="ml-1 rounded border border-white/20 px-1 font-mono text-[10px] font-normal opacity-80">
+      {children}
+    </kbd>
+  );
+}
+
+/** Whether a key press belongs to a field being typed in, or to the browser. */
+function typing(e: KeyboardEvent): boolean {
+  if (e.ctrlKey || e.metaKey || e.altKey) return true;
+  const el = e.target as HTMLElement | null;
+  return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+}
+
+export function ScreeningQueue({ scenarioId, onDecided }: {
+  scenarioId: string;
+  /** After each decision saved (or undone): the page reads its counts again. */
+  onDecided?: () => void;
+}) {
+  const { t } = useI18n();
+  const q = (k: string) => t(`scenarioDetail.queue.${k}`);
+  const [items, setItems] = useState<CorpusArticle[]>([]);
+  const [later, setLater] = useState<CorpusArticle[]>([]);
+  const [left, setLeft] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [choosing, setChoosing] = useState(false);
+  const [done, setDone] = useState<Decided[]>([]);
+  const [readNonce, setReadNonce] = useState(0);
+  // The records put off, by id: a new read keeps them at the end, not at the head.
+  const laterIds = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    fetchScenarioCorpus(scenarioId, { toScreen: true, limit: BATCH + laterIds.current.size })
+      .then((d) => {
+        if (!alive) return;
+        setItems(d.articles.filter((a) => !laterIds.current.has(a.id)));
+        setLeft(d.filtered_total ?? d.articles.length);
+        setLoadError(null);
+      })
+      .catch((e) => { if (alive) setLoadError(errorText(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [scenarioId, readNonce]);
+
+  const fromLater = items.length === 0;
+  const current: CorpusArticle | null = items[0] ?? later[0] ?? null;
+
+  // The batch is screened and the server holds more: read the next twenty.
+  useEffect(() => {
+    if (!loading && items.length === 0 && left != null && left - later.length > 0) setReadNonce((n) => n + 1);
+  }, [loading, items.length, left, later.length]);
+
+  const decide = useCallback(async (status: "included" | "excluded", reason?: string) => {
+    if (!current || busy) return;
+    setBusy(true);
+    setSaveError(null);
+    setChoosing(false);
+    try {
+      await screenArticle(scenarioId, current.id, status, reason);
+    } catch (e) {
+      setSaveError(errorText(e));
+      setBusy(false);
+      return;
+    }
+    if (fromLater) {
+      setLater((l) => l.filter((a) => a.id !== current.id));
+      laterIds.current.delete(current.id);
+    } else {
+      setItems((l) => l.filter((a) => a.id !== current.id));
+    }
+    setLeft((n) => (n == null ? n : Math.max(0, n - 1)));
+    setDone((d) => [...d, { article: current, status }]);
+    setBusy(false);
+    onDecided?.();
+  }, [current, busy, fromLater, scenarioId, onDecided]);
+
+  const putOff = useCallback(() => {
+    if (!current || busy) return;
+    setChoosing(false);
+    if (fromLater) {
+      setLater((l) => (l.length > 1 ? [...l.slice(1), l[0]] : l));
+    } else {
+      laterIds.current.add(current.id);
+      setItems((l) => l.slice(1));
+      setLater((l) => [...l, current]);
+    }
+  }, [current, busy, fromLater]);
+
+  const undo = useCallback(async () => {
+    const last = done[done.length - 1];
+    if (!last || busy) return;
+    setBusy(true);
+    setSaveError(null);
+    try {
+      await screenArticle(scenarioId, last.article.id, "pending");
+    } catch (e) {
+      setSaveError(errorText(e));
+      setBusy(false);
+      return;
+    }
+    setDone((d) => d.slice(0, -1));
+    setItems((l) => [last.article, ...l]);
+    setLeft((n) => (n == null ? n : n + 1));
+    setBusy(false);
+    onDecided?.();
+  }, [done, busy, scenarioId, onDecided]);
+
+  // Registered as the record is drawn (a layout effect), so that a key pressed as soon as
+  // the record shows reaches the listener that knows it.
+  useLayoutEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || typing(e)) return;
+      const k = e.key.toLowerCase();
+      if (choosing && /^[1-6]$/.test(k)) {
+        e.preventDefault();
+        void decide("excluded", EXCLUSION_REASONS[Number(k) - 1].value);
+      } else if (choosing && k === "escape") {
+        setChoosing(false);
+      } else if (k === "i") {
+        e.preventDefault();
+        void decide("included");
+      } else if (k === "e") {
+        e.preventDefault();
+        if (current) setChoosing(true);
+      } else if (k === "p" || k === "l") {
+        e.preventDefault();
+        putOff();
+      } else if (k === "z" || k === "u") {
+        e.preventDefault();
+        void undo();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [choosing, current, decide, putOff, undo]);
+
+  if (loadError && left == null) return <ErrorBox message={loadError} />;
+  // The first read, or the next twenty while nothing is left on screen.
+  if (loading && !current) return <LoadingSpinner />;
+
+  const last = done[done.length - 1];
+  const source = current ? (current.doi ? `https://doi.org/${current.doi}` : current.url) : null;
+  const authors = current?.authors ? current.authors.split(/[,;]/).slice(0, 3).join(",").trim()
+    + (current.authors.split(/[,;]/).length > 3 ? " et al." : "") : null;
+
+  return (
+    <section aria-label={q("title")} data-testid="screening-queue" className="space-y-3">
+      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/70" role="status">
+        <span data-testid="queue-left">
+          {(left ?? 0) === 1 ? q("leftOne") : q("leftMany").replace("{n}", (left ?? 0).toLocaleString())}
+        </span>
+        {later.length > 0 && (
+          <span className="text-gold-300">{q("laterCount").replace("{n}", later.length.toLocaleString())}</span>
+        )}
+      </p>
+
+      {current ? (
+        <article className="rounded-2xl border border-white/10 bg-white/5 p-4 space-y-3" data-testid="queue-article">
+          {fromLater && <p className="text-[11px] text-gold-300">{q("laterBack")}</p>}
+          <h3 className="text-base font-semibold leading-snug text-white">{current.title}</h3>
+          <p className="text-xs text-muted">
+            {[current.year, current.journal, authors].filter(Boolean).join(" · ")}
+          </p>
+          {source && (
+            <a href={source} target="_blank" rel="noreferrer noopener"
+              className="inline-flex items-center gap-1 text-xs text-brand-300 underline underline-offset-2 hover:text-brand-200">
+              {q("source")} <ExternalLink size={11} />
+            </a>
+          )}
+          <p className="whitespace-pre-line text-sm leading-6 text-white/85">{current.abstract}</p>
+          {current.keywords && <p className="text-[11px] text-muted">{current.keywords}</p>}
+        </article>
+      ) : (
+        <p className="flex items-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-4 text-sm text-white/85"
+          data-testid="queue-done">
+          <Check size={14} className="text-emerald-300" /> {q("done")}
+        </p>
+      )}
+
+      {current && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => void decide("included")} disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3 py-1.5 text-xs font-semibold text-onsolid hover:brightness-90 disabled:opacity-50">
+            <Check size={12} /> {q("include")} <Key>I</Key>
+          </button>
+          <button type="button" onClick={() => setChoosing((c) => !c)} disabled={busy} aria-expanded={choosing}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50">
+            <X size={12} /> {q("exclude")} <Key>E</Key>
+          </button>
+          <button type="button" onClick={putOff} disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/75 hover:bg-white/10 disabled:opacity-50">
+            <Clock size={12} /> {q("later")} <Key>{q("keyLater")}</Key>
+          </button>
+          {busy && <Loader2 size={13} className="animate-spin text-muted" aria-label={q("saving")} />}
+        </div>
+      )}
+
+      {current && choosing && (
+        <div role="group" aria-label={q("why")} className="space-y-1.5" data-testid="queue-reasons">
+          <p className="text-[11px] text-muted">{q("why")}</p>
+          <div className="flex flex-wrap gap-2">
+            {EXCLUSION_REASONS.map((r, i) => (
+              <button key={r.value} type="button" onClick={() => void decide("excluded", r.value)} disabled={busy}
+                className="inline-flex items-center rounded-full border border-rose-500/30 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-50">
+                {t(`scenarioDetail.articleRow.${r.label}`)} <Key>{i + 1}</Key>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {last && (
+        <p className="flex flex-wrap items-center gap-2 text-[11px] text-muted" data-testid="queue-last">
+          <span>
+            {q(last.status === "included" ? "lastIncluded" : "lastExcluded").replace("{title}", last.article.title)}
+          </span>
+          <button type="button" onClick={() => void undo()} disabled={busy}
+            className="inline-flex items-center gap-1 text-white/70 underline underline-offset-2 hover:text-white disabled:opacity-50">
+            <RotateCcw size={11} /> {q("undo")} <Key>Z</Key>
+          </button>
+        </p>
+      )}
+
+      {current && <p className="text-[11px] text-muted">{q("keysHint")}</p>}
+      {saveError && <ErrorBox message={q("saveFailed").replace("{reason}", saveError)} />}
+    </section>
+  );
+}

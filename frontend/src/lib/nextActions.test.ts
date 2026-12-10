@@ -1,0 +1,96 @@
+import { describe, expect, it } from "vitest";
+import type { CorpusCounts } from "./api";
+import { MAX_TODOS, reviewTodos } from "./nextActions";
+
+// What a reviewer has to do next, in plain words (Lot C): the first thing with its button,
+// at most three in all, in the order of a review.
+
+const counts = (over: Partial<CorpusCounts> = {}): CorpusCounts => ({
+  threshold: 0.45, total: 1200, above_threshold: 48, below_threshold: 1100, unscored: 52, scored: 1148,
+  reranked: 0, relevant: 48, above_excluded: 0, above_rerank_cut: 0, included_below: 0, included: 0,
+  excluded: 0, pending: 1200, with_fulltext: 0, chunkless: 0, newly_fetched: 1200, from_local: 0,
+  years_covered: 10, journals_count: 300, year_min: 2015, year_max: 2025, ...over,
+});
+
+const keys = (todos: ReturnType<typeof reviewTodos>) => todos.map((x) => x.key);
+
+describe("the next action of a review", () => {
+  it("is to screen the records above the threshold, with their number", () => {
+    const todos = reviewTodos({ states: { records: { state: "done" } }, counts: counts(), thresholdChosen: true });
+    expect(todos[0]).toMatchObject({ key: "screen", vars: { n: 48 }, place: "screening", go: "screening" });
+    expect(todos[0].waiting).toBeFalsy();
+  });
+
+  it("counts only the records left to decide, and says one record in the singular", () => {
+    // 30 excluded above the threshold, 17 included: one left.
+    const todos = reviewTodos({ states: {}, counts: counts({ above_excluded: 30, included: 17 }), thresholdChosen: true });
+    expect(todos[0]).toMatchObject({ key: "screenOne", vars: { n: 1 } });
+  });
+
+  it("asks for the threshold first while nobody chose it and nothing is decided", () => {
+    const todos = reviewTodos({ states: {}, counts: counts(), thresholdChosen: false });
+    expect(keys(todos)).toEqual(["threshold", "screen"]);
+    expect(todos[0]).toMatchObject({ place: "records", go: "threshold" });
+  });
+
+  it("no longer asks for the threshold once the screening has begun, nor while it is not known", () => {
+    expect(keys(reviewTodos({ states: {}, counts: counts({ above_excluded: 3 }), thresholdChosen: false })))
+      .toEqual(["screen"]);
+    expect(keys(reviewTodos({ states: {}, counts: counts(), thresholdChosen: null }))).toEqual(["screen"]);
+  });
+
+  it("says the search under way, and nothing else, while the corpus is empty", () => {
+    const running = reviewTodos({ states: {}, counts: counts({ total: 0, above_threshold: 0 }), inProgress: true });
+    expect(running).toEqual([{ key: "searching", place: "search", go: "search", waiting: true }]);
+    const empty = reviewTodos({ states: {}, counts: counts({ total: 0, above_threshold: 0 }) });
+    expect(keys(empty)).toEqual(["searchEmpty"]);
+    expect(empty[0].waiting).toBeFalsy();
+  });
+
+  it("says the ranking under way without a call to act", () => {
+    const todos = reviewTodos({ states: { records: { state: "partial", n: 300, of: 1200 } }, counts: counts(),
+                                thresholdChosen: true });
+    expect(todos[0]).toMatchObject({ key: "ranking", vars: { n: 300, of: 1200 }, waiting: true });
+    expect(todos[1]).toMatchObject({ key: "screen" });
+  });
+
+  it("follows the order of a review and stops at three", () => {
+    const todos = reviewTodos({
+      states: {
+        records: { state: "done" },
+        extraction: { state: "partial", n: 10, of: 48 },
+        synthesis: { state: "todo" },
+        parameters: { state: "partial", n: 2, of: 48 },
+      },
+      counts: counts(), thresholdChosen: false,
+    });
+    expect(todos).toHaveLength(MAX_TODOS);
+    expect(keys(todos)).toEqual(["threshold", "screen", "read"]);
+  });
+
+  it("reads, then writes the brief, once the screening is done", () => {
+    const todos = reviewTodos({
+      states: { extraction: { state: "partial", n: 10, of: 48 }, synthesis: { state: "stale" } },
+      counts: counts({ above_excluded: 20, included: 28 }), thresholdChosen: true,
+    });
+    expect(keys(todos)).toEqual(["read", "briefStale"]);
+    expect(todos[0]).toMatchObject({ vars: { n: 10, of: 48 }, place: "extraction" });
+  });
+
+  it("never asks for parameters nobody asked for, nor for a tool, nor for a state not measured", () => {
+    const todos = reviewTodos({
+      states: { parameters: { state: "todo" }, map: { state: "todo" }, synthesis: { state: "unknown" } },
+      counts: counts({ above_excluded: 48 }), thresholdChosen: true,
+    });
+    expect(todos).toEqual([]);
+  });
+
+  it("says a failed living update, and not one that cannot run", () => {
+    const failed = reviewTodos({ states: { updates: { state: "todo", words: { key: "updatesFailed" } } },
+                                 counts: counts({ above_excluded: 48 }) });
+    expect(keys(failed)).toEqual(["updatesFailed"]);
+    const off = reviewTodos({ states: { updates: { state: "todo", words: { key: "updatesOff", vars: { why: "x" } } } },
+                              counts: counts({ above_excluded: 48 }) });
+    expect(off).toEqual([]);
+  });
+});

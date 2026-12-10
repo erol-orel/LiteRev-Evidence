@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  appendCorpusPage,
+  replaceCorpusPage,
   askScenarioRagStreamFiltered,
   clearApiKey,
   errorText,
@@ -562,7 +562,7 @@ describe("the calls of a page open", () => {
     expect(card.is_user_scenario).toBe(true);
   });
 
-  it("keeps the first page's counters and distributions when a later page is appended", () => {
+  it("keeps the first page's counters and distributions when another page replaces its rows", () => {
     const first = {
       scenario_id: "usr-abc", total: 500, counts: { total: 500 }, filtered_total: null,
       offset: 0, limit: 100, articles: [{ id: 1 }], rerank_running: true,
@@ -572,8 +572,8 @@ describe("the calls of a page open", () => {
       scenario_id: "usr-abc", offset: 100, limit: 100, articles: [{ id: 2 }], rerank_running: false,
       page_only: true,
     } as unknown as ScenarioCorpus;
-    const both = appendCorpusPage(first, later);
-    expect(both.articles.map((a) => a.id)).toEqual([1, 2]);
+    const both = replaceCorpusPage(first, later);
+    expect(both.articles.map((a) => a.id)).toEqual([2]);
     expect(both.total).toBe(500);
     expect(both.counts).toEqual({ total: 500 });
     expect(both.year_distribution).toEqual([{ year: 2024, count: 500 }]);

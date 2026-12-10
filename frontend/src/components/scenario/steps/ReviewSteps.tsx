@@ -24,13 +24,15 @@ import { ExtractionSection } from "../../ExtractionSection";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
 import {
-  fetchScenarioOutputs, getLivingReviewStatus, hasOneHealth, type LivingReviewStatus, type ScenarioDetail,
-  type ScenarioOutput,
+  fetchScenarioOutputs, getLivingReviewStatus, getScenarioSettings, hasOneHealth, type LivingReviewStatus,
+  type ScenarioDetail, type ScenarioOutput,
 } from "../../../lib/api";
 import { DATE_TIME, formatDate } from "../../../lib/formatDate";
 import { useScenarioCounts } from "../../../lib/scenarioCounts";
 import { ScreeningModeContext, type ScreeningModeValue } from "../../../lib/screeningMode";
-import { nextPlace, placeStates, type PlaceState } from "../../../lib/stepStates";
+import { placeStates, type PlaceState } from "../../../lib/stepStates";
+import { reviewTodos } from "../../../lib/nextActions";
+import { onApiWrite, urlNamesScenario } from "../../../lib/scenarioResource";
 import { LoadingSpinner, SubTabs } from "../shared";
 import { AlertsSection } from "../AlertsSection";
 import { EnrichmentSection } from "../EnrichmentSection";
@@ -38,11 +40,14 @@ import { QueriesSection } from "../QueriesSection";
 import { RagSection } from "../RagSection";
 import { SituationReportsSection } from "../SituationReportsSection";
 import { CorpusSection } from "../review/CorpusSection";
+import { ScreeningQueue } from "../review/ScreeningQueue";
+import { useCanWrite } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
 import { EvidencesSection } from "../evidence/EvidencesSection";
 import { PicoSection } from "../evidence/PicoSection";
 import { VizTab } from "../viz/VizTab";
+import { NextAction } from "./NextAction";
 import { STEPS, toolsFor, type PlaceKey } from "./places";
 
 const VariablesModelTab = lazy(() =>
@@ -61,6 +66,12 @@ function ScreeningStep({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
   const page = useScenarioCounts();
   const [sub, setSub] = useState<"decide" | "screening" | "prisma">("decide");
+  // The records are screened one at a time (ScreeningQueue), or in the list, which holds the
+  // bulk exclusions and the import of decisions made elsewhere. A key that cannot decide here
+  // reads the list.
+  const mayDecide = useCanWrite();
+  const [view, setView] = useState<"queue" | "list">("queue");
+  const queue = mayDecide && view === "queue";
   return (
     <div className="space-y-4">
       <SubTabs label={t("scenarioDetail.steps.screening")} current={sub} onSelect={setSub} items={[
@@ -69,10 +80,26 @@ function ScreeningStep({ scenarioId }: { scenarioId: string }) {
         { key: "prisma", label: t("scenarioDetail.steps.prismaFlow"), icon: <Shield size={12} /> },
       ]} />
       {sub === "decide" ? (
-        <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
-          <ScreeningModeContext.Provider value={DECIDING}>
-            <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
-          </ScreeningModeContext.Provider>
+        <ErrorBoundary resetKey={`${sub}:${view}`} label="scenarioDetail.page.errorBoundaryLabel">
+          {mayDecide && (
+            <div role="group" aria-label={t("scenarioDetail.queue.viewLabel")}
+              className="flex w-fit items-center gap-1 rounded-xl border border-white/8 bg-white/3 p-0.5">
+              {(["queue", "list"] as const).map((v) => (
+                <button key={v} type="button" aria-pressed={view === v} onClick={() => setView(v)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] transition ${
+                    view === v ? "bg-pill text-onpill font-semibold" : "text-muted hover:text-white hover:bg-white/8"}`}>
+                  {t(v === "queue" ? "scenarioDetail.queue.viewQueue" : "scenarioDetail.queue.viewList")}
+                </button>
+              ))}
+            </div>
+          )}
+          {queue ? (
+            <ScreeningQueue scenarioId={scenarioId} onDecided={page.refresh} />
+          ) : (
+            <ScreeningModeContext.Provider value={DECIDING}>
+              <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
+            </ScreeningModeContext.Provider>
+          )}
         </ErrorBoundary>
       ) : (
         <ReviewTab scenarioId={scenarioId} only={sub} />
@@ -201,33 +228,61 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   // Where each step stands: the scenario's outputs (two SQL queries, no model call), read when
   // the scenario or its generation changes and again on a change of place at most every 20 s,
   // and the counts the page polls already.
+  // Whether a person set the threshold (`threshold_chosen`), for the next action: read with
+  // the outputs. A write the API accepts for this scenario (a decision, a threshold applied, a
+  // brief generated) reads both again, two seconds after the last of a run of writes.
   const { counts } = useScenarioCounts();
   const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[] } | null>(null);
   const [watch, setWatch] = useState<{ for: string; status: LivingReviewStatus } | null>(null);
+  const [chosen, setChosen] = useState<{ for: string; chosen: boolean | null } | null>(null);
+  const [written, setWritten] = useState(0);
+  useEffect(() => {
+    let timer: number | undefined;
+    const stop = onApiWrite((url) => {
+      if (!urlNamesScenario(url, scenarioId)) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setWritten((n) => n + 1), 2000);
+    });
+    return () => { stop(); window.clearTimeout(timer); };
+  }, [scenarioId]);
   const read = useRef<{ for: string; at: number }>({ for: "", at: 0 });
   useEffect(() => {
-    const key = `${scenarioId}:${generation}`;
+    const key = `${scenarioId}:${generation}:${written}`;
     if (read.current.for === key && Date.now() - read.current.at < 20_000) return;
     read.current = { for: key, at: Date.now() };
     fetchScenarioOutputs(scenarioId, currentLang())
       .then((d) => { if (read.current.for === key) setOutputs({ for: scenarioId, list: d.outputs ?? [] }); })
       .catch(() => {});
+    getScenarioSettings(scenarioId)
+      .then((s) => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: s.threshold_chosen ?? null }); })
+      .catch(() => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: null }); });
     getLivingReviewStatus(scenarioId)
       .then((st) => { if (read.current.for === key) setWatch({ for: scenarioId, status: st }); })
       .catch(() => {});
-  }, [scenarioId, generation, place]);
+  }, [scenarioId, generation, place, written]);
   const states = useMemo(
     () => placeStates(outputs?.for === scenarioId ? outputs.list : null, counts?.counts,
                       watch?.for === scenarioId ? watch.status : null),
     [outputs, scenarioId, counts, watch]);
-  const next = nextPlace(states);
+  // What to do next, in plain words (lib/nextActions.ts): said once the outputs and the counts
+  // are read, never from half of them. The rail marks the step of the first thing to do.
+  const todos = useMemo(
+    () => (outputs?.for === scenarioId && counts
+      ? reviewTodos({ states, counts: counts.counts, inProgress: counts.in_progress,
+                      thresholdChosen: chosen?.for === scenarioId ? chosen.chosen : null })
+      : null),
+    [outputs, scenarioId, counts, states, chosen]);
+  const next = (todos ?? []).find((x) => !x.waiting)?.place ?? null;
 
   const railButton = (key: PlaceKey, icon: React.ReactNode, label: string, hint: string | null, n: number | null) => {
     const active = key === place;
     return (
       <button type="button" onClick={() => onPlace(key)} aria-current={active ? "step" : undefined}
         title={hint ?? undefined} data-place={key}
-        className={`flex w-full min-w-max items-start gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition md:min-w-0 ${
+        // `relative`: the words of its state for a screen reader (`sr-only`, absolutely placed)
+        // stay inside the rail, which scrolls on a phone. Placed by the page instead, they
+        // stretched it to 1046 px at 390 px wide.
+        className={`relative flex w-full min-w-max items-start gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition md:min-w-0 ${
           active ? "bg-pill text-onpill font-semibold" : "text-white/70 hover:bg-white/8 hover:text-white"
         }`}>
         {n !== null ? (
@@ -256,6 +311,8 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
 
   const places: PlaceKey[] = [...STEPS.map((s) => s.key), ...tools.map((x) => x.key)];
   return (
+    <div className="space-y-4">
+    <NextAction todos={todos} onPlace={onPlace} />
     <div className="flex flex-col gap-4 md:flex-row md:items-start" data-testid="review-steps">
       <nav aria-label={t("scenarioDetail.steps.railLabel")}
         className="md:sticky md:top-4 md:w-60 md:shrink-0">
@@ -296,6 +353,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
           })}
         </React.Fragment>
       </div>
+    </div>
     </div>
   );
 }
