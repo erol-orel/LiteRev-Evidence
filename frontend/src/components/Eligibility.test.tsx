@@ -108,6 +108,13 @@ describe("the pre-screen of the review", () => {
     expect(onPick).toHaveBeenCalledWith(null);
   });
 
+  it("says where to exclude them where the list decides nothing", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => answer(PRESCREEN)));
+    wrap("en", <PrescreenPanel scenarioId={SID} value={null} onPick={vi.fn()} canExclude={false} />);
+    expect(await screen.findByText(E.pickHintRecords)).toBeInTheDocument();
+    expect(screen.queryByText(E.pickHint)).toBeNull();
+  });
+
   it("is not shown for a review created without criteria", async () => {
     const fetchMock = vi.fn(async () => answer({ scenario_id: SID, criteria: null, checks: [] }));
     vi.stubGlobal("fetch", fetchMock);

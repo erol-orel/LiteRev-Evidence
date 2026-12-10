@@ -73,13 +73,16 @@ export function EligibilityBadge({ article }: { article: CorpusArticle }) {
  *  fail one, or cannot be checked; one chip per criterion failed, which lists those records
  *  (and the bulk exclusion below then offers to exclude them). Nothing for a review created
  *  without criteria. */
-export function PrescreenPanel({ scenarioId, value, onPick, refreshNonce }: {
+export function PrescreenPanel({ scenarioId, value, onPick, refreshNonce, canExclude = true }: {
   scenarioId: string;
   /** The criterion whose failing records the list shows, if any. */
   value: EligibilityCheck | null;
   onPick: (check: EligibilityCheck | null) => void;
   /** Changes after a decision or a bulk exclusion: the counts are read again. */
   refreshNonce?: number;
+  /** Whether this list offers the bulk exclusion (not step 2 of the seven, where nothing is
+   *  decided): the hint says where to exclude them otherwise. */
+  canExclude?: boolean;
 }) {
   const { t } = useI18n();
   const E = (k: string) => t(`scenarioDetail.eligibility.${k}`);
@@ -120,7 +123,7 @@ export function PrescreenPanel({ scenarioId, value, onPick, refreshNonce }: {
           ))}
         </div>
       )}
-      {failing.length > 0 && <p className="text-[10px] text-muted">{E("pickHint")}</p>}
+      {failing.length > 0 && <p className="text-[10px] text-muted">{E(canExclude ? "pickHint" : "pickHintRecords")}</p>}
       <p className="text-[10px] text-muted">{E("unknownNote")}</p>
       {(data.languages_pending ?? 0) > 0 && (
         <p className="flex items-center gap-1 text-[10px] text-gold-300">
