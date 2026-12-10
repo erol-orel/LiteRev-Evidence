@@ -28,6 +28,7 @@ import { ArticleNeighboursDrawer } from "../NeighbourList";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { BulkExclusionBar, CorpusFilterBar, RelevanceExplanation } from "./CorpusFilters";
 import { decisionsShownIn, useScreeningMode } from "../../../lib/screeningMode";
+import { useExpertMode } from "../../../lib/expertMode";
 import { corpusFilterQuery, hasCorpusFilter } from "../../../lib/corpusFilters";
 import { NO_CONCEPT_FILTER, conceptFilterQuery, useCorpusNav } from "../../../lib/corpusConcepts";
 import { ConceptFilterBar } from "./ConceptFilter";
@@ -567,6 +568,10 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // tab does both (lib/screeningMode.ts).
   const screening = useScreeningMode();
   const decide = decisionsShownIn(screening.mode);
+  // Outside the expert mode (lib/expertMode.ts), the list and what acts on it: the scores
+  // card, the warning on the automatic selection, the terms between "above the threshold" and
+  // "relevant", and the sources and years of the corpus are the expert's.
+  const expert = useExpertMode().on;
   // Éteint, la carte des scores ne parle que du score sémantique : ni ligne de rerank, ni
   // voyant Cohere, ni « non configuré ».
   const ceOn = useCrossEncoderOn();
@@ -849,19 +854,19 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   return (
     <div className="space-y-4">
       {/* Bannière avertissement sélection automatique */}
-      <div className="rounded-2xl border border-gold-500/20 bg-gold-500/5 px-4 py-3 flex items-start gap-3">
+      {expert && <div className="rounded-2xl border border-gold-500/20 bg-gold-500/5 px-4 py-3 flex items-start gap-3">
         <AlertTriangle size={14} className="text-gold-400 shrink-0 mt-0.5" />
         <div className="text-xs text-gold-200/80 leading-relaxed">
           <strong className="text-gold-300">{t("scenarioDetail.corpus.autoSelectionTitle")}</strong>{t("scenarioDetail.corpus.autoSelectionBody1")} <strong>{t("scenarioDetail.corpus.autoSelectionBody2")}</strong> {t("scenarioDetail.corpus.autoSelectionBody3")}
         </div>
-      </div>
+      </div>}
 
       {/* Scores de pertinence = le classement AFFICHÉ (calculé en ligne pendant le
           scoring). L'indexation RAG (Assistant) vit désormais dans l'onglet
           « Assistant IA », pas ici : elle n'affecte pas ce classement. Le point d'ancrage
           est toujours rendu : c'est lui qui dit quand la carte entre dans l'écran. */}
       <div ref={scoresAnchorRef} data-testid="scores-card-anchor">
-      {embeddingStatus && (() => {
+      {expert && embeddingStatus && (() => {
         // « 441 / 433 articles scorés » : les deux nombres venaient de deux requêtes,
         // d'où un numérateur plus grand que son dénominateur. Un seul objet désormais.
         // Les notices sans résumé ne se scorent pas (jugées sur leur titre) : hors du
@@ -946,7 +951,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         );
       })()}
       </div>
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+    <div className={`grid grid-cols-1 gap-6 ${expert ? "lg:grid-cols-3" : ""}`}>
       {/* Liste des articles.
 
           `n` : LE jeu de compteurs de la page (api/scenario_store.py : scenario_counts),
@@ -954,7 +959,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
           ce titre annonçait 449 articles pendant que le bandeau en annonçait 433, chacun
           ayant interrogé la base à son propre instant. À défaut (corpus ouvert seul), on
           retombe sur les compteurs que /corpus porte lui-même, issus de la même requête. */}
-      <div className="lg:col-span-2 space-y-4">
+      <div className={`${expert ? "lg:col-span-2 " : ""}space-y-4`}>
         <div className="flex items-center justify-between flex-wrap gap-2">
           <SectionHeader
             icon={<FileText size={14} className="text-brand-400" />}
@@ -1064,7 +1069,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         )}
         {/* "1191 above the threshold" and "414 feed the analyses" side by side read as a
             contradiction (ISS): the terms between them, as the server counts them. */}
-        {n.relevant !== n.above_threshold && relevantFormula(n, t) && (
+        {expert && n.relevant !== n.above_threshold && relevantFormula(n, t) && (
           <p className="text-[10px] text-muted" title={t("scenarioDetail.corpus.relevantFormulaHint")}
             data-testid="relevant-formula">
             {relevantFormula(n, t)}.
@@ -1156,7 +1161,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             onCorpusChanged?.();
           }}
         />}
-        {typeof data.from_local === "number" && (
+        {expert && typeof data.from_local === "number" && (
           <p className="text-[11px] text-muted"
              title={t("scenarioDetail.corpus.fromLocalTooltip")}>
             {data.from_local.toLocaleString()} {t("scenarioDetail.corpus.alreadyInLocal")} · {(data.newly_fetched ?? 0).toLocaleString()} {t("scenarioDetail.corpus.fetchedForScenario")}
@@ -1208,7 +1213,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
       {/* Distribution et stats. Les SOURCES d'abord : elles disent d'où vient le
           corpus, c'est la première question posée devant une liste d'articles.
           La distribution par année vient ensuite. */}
-      <div className="space-y-6">
+      {expert && <div className="space-y-6">
         {/* Sources */}
         <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-4">
           <SectionHeader
@@ -1239,7 +1244,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
           />
           <YearHistogram distribution={data.year_distribution} />
         </div>
-      </div>
+      </div>}
     </div>
     {/* The nearest neighbours of a row's article: a decision taken there reaches the list. */}
     {neighboursOf !== null && (

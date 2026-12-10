@@ -150,6 +150,9 @@ test("shows the review in seven steps to a key with the preview, and the tabs on
   const rail = page.getByRole("navigation", { name: S.railLabel });
   await expect(rail).toBeVisible();
   await expect(page.getByRole("tablist", { name: en.a11y.scenarioSections })).toHaveCount(0);
+  // What to do next heads the steps (Lot C); the master key is in expert mode by default.
+  await expect(page.getByTestId("next-action")).toBeVisible();
+  await expect(page.getByRole("switch", { name: en.scenarioDetail.next.expert })).toHaveAttribute("aria-checked", "true");
   await expect(page.getByText(
     S.queryInStep.replace("{chars}", String(SCENARIO_QUERY.length)),
   )).toBeVisible();
@@ -174,6 +177,14 @@ test("shows the review in seven steps to a key with the preview, and the tabs on
   // Map the field: the clustering.
   await rail.getByRole("button", { name: new RegExp(`^${S.map}`) }).click();
   await expect(page.getByText("Cluster 1", { exact: true }).first()).toBeVisible();
+
+  // On a phone the rail scrolls inside itself, and the page stays as wide as the screen: the
+  // words of each step's state for a screen reader stretched it to 1046 px at 390.
+  await page.setViewportSize({ width: 390, height: 900 });
+  await rail.getByRole("button", { name: new RegExp(`^${S.records}`) }).click();
+  await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  await expectWalkClean(page, "the seven steps (dark, 390)");
+  await page.setViewportSize({ width: 1280, height: 900 });
 
   // The classic view: the tabs again.
   await page.getByRole("button", { name: S.previewOff, exact: true }).click();

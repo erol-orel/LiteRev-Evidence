@@ -4,6 +4,7 @@ import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { forgetKeyAccess, hasPreviewIn, loadKeyAccess, previewsOf } from "../lib/access";
 import { forgetPreviewChoices, PREVIEW_REVIEW_STEPS } from "../lib/preview";
+import { forgetExpertChoice } from "../lib/expertMode";
 import { setAdminKey, clearAdminKey } from "../lib/adminMonitor";
 import { ScenarioDetailPage } from "./ScenarioDetailPage";
 import { AdminUsers } from "./AdminUsers";
@@ -61,6 +62,7 @@ beforeEach(() => {
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
   forgetKeyAccess();
   forgetPreviewChoices();
+  forgetExpertChoice();
 });
 
 afterEach(() => {
@@ -196,6 +198,74 @@ describe("the rail says where each step stands", () => {
     expect(step(T.parameters)).toHaveTextContent(T.state.todo);
     // The first step not finished, in the order of the review.
     expect(within(rail).getByTestId("next-step").closest("button")).toBe(step(T.screening));
+  });
+});
+
+describe("the next action of a user key", () => {
+  const N = en.scenarioDetail.next;
+  const reviewServer = (chosen: boolean, decided = true) => {
+    const counts = {
+      counts: { threshold: 0.45, total: 1200, above_threshold: 400, below_threshold: 700, unscored: 100,
+        scored: 1100, reranked: 0, relevant: 380, above_excluded: decided ? 20 : 0, above_rerank_cut: 0,
+        included_below: decided ? 5 : 0, included: decided ? 105 : 0, excluded: decided ? 30 : 0,
+        pending: 1065, with_fulltext: 40, chunkless: 0 },
+      in_progress: false, consistent: true, mismatches: [], corpus_links: 1200,
+    };
+    const output = (key: string, state: string, extra: object = {}) => ({
+      key, name: key, shape: "artefact", state, n: null, of: null, n_done: null, generated_at: null, why: null,
+      cost: "free", stage: "x", tab: "x", needs: null, rebuild: null, ...extra });
+    return stubServer([], [], (url) => {
+      if (url.includes("/outputs")) {
+        return answer({ scenario_id: SID, kind: "review", n_corpus: 1200, n_relevant: 380, corpus_touched_at: null,
+          tally: {}, todo: ["pico"], complete: false, cost_of_todo: {}, outputs: [
+            output("scores", "ready", { shape: "coverage" }),
+            output("pico", "partial", { shape: "coverage", n: 190, of: 380, n_done: 190 }),
+            output("brief_portrait", "ready"), output("brief_report", "missing"),
+          ] });
+      }
+      if (url.includes("/settings")) return answer({ scenario_id: SID, similarity_threshold: 0.45, threshold_chosen: chosen });
+      if (url.includes("/counts")) return answer(counts);
+      return null;
+    });
+  };
+
+  it("opens the page on what to do next, with its button, and two more after it", async () => {
+    reviewServer(true);
+    page();
+    const head = await screen.findByTestId("next-action");
+    // 120 of the 400 records above the threshold are decided: 280 are left.
+    await waitFor(() => expect(within(head).getByTestId("next-action-text"))
+      .toHaveTextContent(N.todo.screen.replace("{n}", "280")));
+    expect(within(head).getByText(N.todo.read.replace("{n}", "190").replace("{of}", "380"))).toBeInTheDocument();
+    expect(within(head).getByText(N.todo.brief)).toBeInTheDocument();
+    // The rail marks the same step.
+    const rail = screen.getByRole("navigation", { name: T.railLabel });
+    expect(within(rail).getByTestId("next-step").closest("button")).toHaveAttribute("data-place", "screening");
+    fireEvent.click(within(head).getByTestId("next-action-go"));
+    await waitFor(() => expect(within(rail).getByRole("button", { name: new RegExp(`^${T.screening}`) }))
+      .toHaveAttribute("aria-current", "step"));
+  });
+
+  it("asks for the threshold first while nobody chose it and nothing is decided", async () => {
+    reviewServer(false, false);
+    page();
+    const head = await screen.findByTestId("next-action");
+    await waitFor(() => expect(within(head).getByTestId("next-action-text")).toHaveTextContent(N.todo.threshold));
+    expect(within(head).getByTestId("next-action-go")).toHaveTextContent(N.go.threshold);
+    expect(within(head).getByText(N.todo.screen.replace("{n}", "400"))).toBeInTheDocument();
+  });
+
+  it("keeps the completeness strip for the expert mode, off by default, and remembers the switch", async () => {
+    reviewServer(true);
+    page();
+    await screen.findByTestId("next-action");
+    const expert = await screen.findByRole("switch", { name: N.expert });
+    expect(expert).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText(en.scenarioDetail.readiness.title)).not.toBeInTheDocument();
+    fireEvent.click(expert);
+    expect(expert).toHaveAttribute("aria-checked", "true");
+    expect(await screen.findByText(en.scenarioDetail.readiness.title)).toBeInTheDocument();
+    expect(localStorage.getItem("literev.expert")).toBe("on");
   });
 });
 

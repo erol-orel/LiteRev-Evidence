@@ -1,0 +1,68 @@
+// The head of the seven-step review (Lot C, 10 December 2026): the next thing to do, with its
+// button, and at most two more after it, in plain words (lib/nextActions.ts). What the server
+// is doing on its own (the search, the ranking) is said beside them, without a button to act.
+import { ArrowRight, Check, Loader2 } from "lucide-react";
+import { useI18n } from "../../../i18n/LanguageProvider";
+import type { ReviewTodo } from "../../../lib/nextActions";
+import type { PlaceKey } from "./places";
+
+function said(t: (k: string) => string, todo: ReviewTodo): string {
+  return Object.entries(todo.vars ?? {}).reduce(
+    (text, [k, v]) => text.replace(`{${k}}`, v.toLocaleString()),
+    t(`scenarioDetail.next.todo.${todo.key}`));
+}
+
+export function NextAction({ todos, onPlace }: {
+  /** Null while what the review holds is still being read: nothing is said yet. */
+  todos: ReviewTodo[] | null;
+  onPlace: (place: PlaceKey) => void;
+}) {
+  const { t } = useI18n();
+  if (todos === null) return null;
+  const waiting = todos.filter((x) => x.waiting);
+  const acts = todos.filter((x) => !x.waiting);
+  const [first, ...then] = acts;
+  return (
+    <section aria-label={t("scenarioDetail.next.title")} data-testid="next-action"
+      className="rounded-2xl border border-brand-500/25 bg-brand-500/5 px-4 py-3 space-y-2">
+      {first ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <p className="min-w-0 flex-1 text-sm text-white">
+            <span className="mr-2 text-[10.5px] font-semibold uppercase tracking-wider text-brand-300">
+              {t("scenarioDetail.next.title")}
+            </span>
+            <span className="font-semibold" data-testid="next-action-text">{said(t, first)}</span>
+          </p>
+          <button type="button" onClick={() => onPlace(first.place)} data-testid="next-action-go"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3 py-1.5 text-xs font-semibold text-onsolid hover:brightness-90 transition">
+            {t(`scenarioDetail.next.go.${first.go}`)} <ArrowRight size={12} />
+          </button>
+        </div>
+      ) : waiting.length === 0 ? (
+        <p className="flex items-center gap-2 text-sm text-white/80" data-testid="next-action-done">
+          <Check size={14} className="text-emerald-300" /> {t("scenarioDetail.next.upToDate")}
+        </p>
+      ) : null}
+      {waiting.map((w) => (
+        <p key={w.key} className="flex items-center gap-2 text-xs text-white/70" role="status">
+          <Loader2 size={12} className="animate-spin text-gold-300" /> {said(t, w)}
+          <button type="button" onClick={() => onPlace(w.place)}
+            className="text-[11px] text-white/60 underline underline-offset-2 hover:text-white">
+            {t(`scenarioDetail.next.go.${w.go}`)}
+          </button>
+        </p>
+      ))}
+      {then.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/70">
+          <span className="text-muted">{t("scenarioDetail.next.then")}</span>
+          {then.map((x) => (
+            <button key={x.key} type="button" onClick={() => onPlace(x.place)}
+              className="rounded-full border border-white/10 px-2.5 py-0.5 text-[11px] text-white/75 hover:bg-white/8 hover:text-white">
+              {said(t, x)}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
