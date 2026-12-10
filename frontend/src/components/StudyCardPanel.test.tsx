@@ -72,13 +72,24 @@ describe("the study card", () => {
 
   it("starts the pass only on request, after saying what it costs", async () => {
     setApiKey("secret");
-    primeKeyAccess("user");
+    primeKeyAccess("master");
     const fetchMock = show();
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(await screen.findByRole("button", { name: S.run.replace("{n}", "6") }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([u, i]) =>
       String(u).endsWith("/user-scenarios/usr-abc/study-card/run") && (i as RequestInit).method === "POST")).toBe(true));
     expect(window.confirm).toHaveBeenCalledWith(S.confirm.replace("{n}", "6"));
+  });
+
+  it("starts it at once for a user key, for whom LiteRev is free", async () => {
+    setApiKey("secret");
+    primeKeyAccess("user");
+    const fetchMock = show();
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(await screen.findByRole("button", { name: S.run.replace("{n}", "6") }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u, i]) =>
+      String(u).endsWith("/user-scenarios/usr-abc/study-card/run") && (i as RequestInit).method === "POST")).toBe(true));
+    expect(window.confirm).not.toHaveBeenCalled();
   });
 
   it("says when a request it keeps resumes by itself", async () => {

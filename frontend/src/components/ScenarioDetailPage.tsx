@@ -18,7 +18,7 @@ import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
   type ScenarioDetail,
 } from "../lib/api";
-import { ScenarioRoleContext, useCanWrite } from "../lib/access";
+import { ScenarioRoleContext, useCanWrite, useIsMaster } from "../lib/access";
 import { MembersPanel } from "./scenario/MembersPanel";
 import { useReviewSteps } from "../lib/preview";
 import { useExpertMode } from "../lib/expertMode";
@@ -192,6 +192,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   // The expert mode (lib/expertMode.ts): off by default for a user key, whose seven steps then
   // open on the next action instead of the completeness of every output.
   const expert = useExpertMode();
+  // The expert mode shows the cost of each paid button to the master key only (LiteRev is free
+  // for a user key, never shown a cost).
+  const seesCost = useIsMaster();
   const [activePlace, setActivePlace] = useState<PlaceKey>(initialTab === "model" ? "forecast" : "records");
   // Les capacités du scénario. Tant que le détail n'est pas chargé, on ne retire
   // rien : mieux vaut un onglet qui apparaît qu'un onglet qui clignote.
@@ -476,7 +479,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
           {stepsPreview.shown && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button type="button" role="switch" aria-checked={expert.on} data-testid="expert-mode"
-                onClick={() => expert.setOn(!expert.on)} title={t("scenarioDetail.next.expertHint")}
+                onClick={() => expert.setOn(!expert.on)} title={t(seesCost ? "scenarioDetail.next.expertHint" : "scenarioDetail.next.expertHintFree")}
                 className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/70 hover:text-white hover:bg-white/10 transition">
                 <span aria-hidden className={`relative inline-block h-3.5 w-6 rounded-full transition ${
                   expert.on ? "bg-brand-500" : "bg-white/30"}`}>

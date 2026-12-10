@@ -220,6 +220,16 @@ export default function App() {
   useEffect(() => {
     if (userKey) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
   }, [userKey]);
+  // The library is the owner's (10 December 2026): its figures, its enrichment and its
+  // maintenance are the whole server's, and a reviewer comes for its own reviews. Shown to the
+  // master key only; a link to `?tab=stats` opens another key's home instead.
+  const libraryShown = keyAccess.status === "known" && keyAccess.role === "master";
+  const accessKnown = keyAccess.status === "known";
+  useEffect(() => {
+    if (accessKnown && !libraryShown) {
+      setActiveTab((tab) => (tab === "stats" ? (userKey ? "scenarios" : "search") : tab));
+    }
+  }, [accessKnown, libraryShown, userKey]);
   // A user key comes for its reviews: it lands on « Mes revues », where « Nouvelle revue »
   // starts one (lot B of the walk-through), unless a link names a tab or a review. Once: a
   // user who then opens the search stays there.
@@ -543,7 +553,7 @@ export default function App() {
   }, [searchPhase]);
 
   useEffect(() => {
-    if (activeTab === "stats" && !stillKept(statsKeptRef.current, lang, Date.now())) {
+    if (activeTab === "stats" && libraryShown && !stillKept(statsKeptRef.current, lang, Date.now())) {
       const kept: Kept = { at: Date.now(), key: lang };
       statsKeptRef.current = kept;
       // A read that failed is not kept: the next activation asks everything again.
@@ -605,7 +615,7 @@ export default function App() {
         });
     }
     // `lang` : les chiffres de l'onglet Stats sont gardés par langue (lib/keptFor.ts).
-  }, [activeTab, lang, t]);
+  }, [activeTab, lang, t, libraryShown]);
 
   // Deduplicate to ONE entry per document (keep the highest-scoring chunk per doc).
   // The backend returns one row per chunk; multiple chunks from the same document
@@ -1286,7 +1296,7 @@ export default function App() {
     ...(terrainShown
       ? [{ id: "terrain" as const, label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> }]
       : []),
-    { id: "stats", label: t("nav.stats"), icon: <BarChart2 size={14} /> },
+    ...(libraryShown ? [{ id: "stats" as const, label: t("nav.stats"), icon: <BarChart2 size={14} /> }] : []),
     ...(forecastPreview
       ? [{ id: "forecast" as const, label: t("nav.forecast"), icon: <TrendingUp size={14} /> }]
       : []),
@@ -1492,7 +1502,7 @@ export default function App() {
             while rendering is replaced by a message and a retry, and the tab bar above stays
             to leave it. There was one boundary, around the whole application, and a render
             error anywhere left a blank screen. */}
-        {activeTab === "stats" && (
+        {activeTab === "stats" && libraryShown && (
           <ErrorBoundary resetKey="stats" label="nav.stats">
             <Suspense fallback={<div className="text-sm text-forest-400">{t("stats.loading")}</div>}>
             <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={userScenarios} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />

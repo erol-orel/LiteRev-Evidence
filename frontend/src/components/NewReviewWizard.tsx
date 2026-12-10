@@ -6,6 +6,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, Loader2, Plus, Rocket, Sparkles, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import { errorText, estimateSearch, fetchSearchStrategy, type SearchEstimate, type SearchStrategy } from "../lib/api";
+import { useIsMaster } from "../lib/access";
 import { formatUsdEstimate, useCallPrices } from "../lib/costs";
 import {
   ELIGIBILITY_DESIGNS, ELIGIBILITY_LANGUAGES, type Eligibility,
@@ -64,7 +65,9 @@ export function NewReviewWizard({ onClose, onLaunch }: {
   // Screen 3: the estimate.
   const [estimate, setEstimate] = useState<SearchEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
-  const prices = useCallPrices(step === 3);
+  // The cost is the owner's: a user key, for whom LiteRev is free, is never shown one.
+  const seesCost = useIsMaster();
+  const prices = useCallPrices(seesCost && step === 3);
 
   const launch = useAction((draft: NewReviewDraft) => onLaunch(draft));
   const busy = proposing || checking || launch.busy;
@@ -354,7 +357,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                 </div>
               </dl>
 
-              <section aria-live="polite" className="grid gap-3 sm:grid-cols-3">
+              <section aria-live="polite" className={`grid gap-3 ${seesCost ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
                 <div className="rounded-lg border border-white/10 bg-white/5 p-3">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wide text-white/60">{t("newReview.volumeTitle")}</h3>
                   {!estimate && !estimateError && (
@@ -390,12 +393,14 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                     <p className="text-[11px] text-white/60">{t("newReview.durationNote")}</p>
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-white/5 p-3">
-                  <h3 className="text-[11px] font-semibold uppercase tracking-wide text-white/60">{t("newReview.costTitle")}</h3>
-                  <p className="mt-1 text-xs text-white/80">
-                    {usd !== null ? t("newReview.costLine").replace("{usd}", formatUsdEstimate(usd)) : t("newReview.costUnknown")}
-                  </p>
-                </div>
+                {seesCost && (
+                  <div className="rounded-lg border border-white/10 bg-white/5 p-3" data-testid="new-review-cost">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wide text-white/60">{t("newReview.costTitle")}</h3>
+                    <p className="mt-1 text-xs text-white/80">
+                      {usd !== null ? t("newReview.costLine").replace("{usd}", formatUsdEstimate(usd)) : t("newReview.costUnknown")}
+                    </p>
+                  </div>
+                )}
               </section>
               {launch.error && (
                 <ActionError error={t("newReview.launchFailed").replace("{reason}", launch.error)} className="block" />

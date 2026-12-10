@@ -17,7 +17,7 @@ import {
   errorText, extractionExportUrl, extractionItemExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction,
   fetchExtractionDigest, fetchExtractionStatus, reverifyExtractionQuotes, startExtraction, stopExtraction,
 } from "../lib/api";
-import { useCanWrite } from "../lib/access";
+import { useCanWrite, useIsMaster } from "../lib/access";
 import type {
   ExtractionArticle, ExtractionArticlesResponse, ExtractionDigest, ExtractionObservation, ExtractionStatus,
 } from "../lib/api";
@@ -76,6 +76,8 @@ function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
   // Starting, stopping and rechecking write: a user key on its own scenario, or the master key;
   // never a read-only key (lib/access.ts). Reading and downloading need no more than a key.
   const mayWrite = useCanWrite();
+  // A cost is the owner's: a user key, for whom LiteRev is free, is never shown one.
+  const master = useIsMaster();
   const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
 
   const [status, setStatus] = React.useState<ExtractionStatus | null>(null);
@@ -508,7 +510,9 @@ function OneHealthExtraction({ scenarioId }: { scenarioId: string }) {
             {T("upgradeFulltext").replace("{n}", String(status.n_upgradable))}
             {mayWrite && (
               <button onClick={() => run(false, true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
-                {T("upgradeFulltextRun").replace("{cost}", (status.upgrade_estimate_usd ?? 0).toFixed(2))}
+                {master
+                  ? T("upgradeFulltextRun").replace("{cost}", (status.upgrade_estimate_usd ?? 0).toFixed(2))
+                  : T("upgradeFulltextRunFree")}
               </button>
             )}
           </p>

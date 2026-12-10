@@ -11,7 +11,8 @@ import { CostHint } from "./CostHint";
 // Nothing paid without its cost first (delivery 2, 13 November 2026): beside each button that
 // calls a model, the calls it makes times what one such call costs on the model in force,
 // measured over 30 days (api/costs.py). For a key that tries delivery 2, like the seven steps,
-// in the expert mode: outside it the review says its cost once (Lot D, 10 December 2026).
+// in the expert mode: outside it the review says its cost once (Lot D, 10 December 2026). To the
+// master key only, the same day: LiteRev is free for a user key.
 
 const PRICES: CallPrices = {
   provider: "openai", window_days: 30,
@@ -82,13 +83,21 @@ describe("CostHint", () => {
     expect(screen.queryByTestId("cost-hint")).toBeNull();
   });
 
-  it("shows the price to a user key in the expert mode only: outside it the review says its cost once", async () => {
-    act(() => primeKeyAccess("user"));
+  it("shows the price to the master key in the expert mode only: outside it the review says its cost once", async () => {
+    act(() => primeKeyAccess("master", ["review_steps"]));
+    act(() => setExpertMode(false));
     const { rerender } = wrap(<CostHint kind="extraction" calls={10} />);
     expect(screen.queryByTestId("cost-hint")).toBeNull();
     act(() => setExpertMode(true));
     rerender(<LanguageProvider><CostHint kind="extraction" calls={10} /></LanguageProvider>);
     expect(await screen.findByTestId("cost-hint")).toBeTruthy();
+  });
+
+  it("never shows a price to a user key, expert mode or not: LiteRev is free for it", () => {
+    act(() => primeKeyAccess("user"));
+    act(() => setExpertMode(true));
+    wrap(<CostHint kind="extraction" calls={10} />);
+    expect(screen.queryByTestId("cost-hint")).toBeNull();
   });
 
   it("asks the server for the prices only for a key that sees them", async () => {
