@@ -297,10 +297,14 @@ def test_the_chunker_rule_is_written_once():
     assert "project_context = 'literev'" in rule and ">= 30" in rule and "is_duplicate IS NOT TRUE" in rule
     # The chunk lookup first: an index probe, false for almost every document, so the row
     # rule (a string built and measured, six times the cost) runs for the chunkless few.
-    # The other order cost a 41k scenario 17% more on every count.
+    # The other order cost a 41k scenario 17% more on every count. The probe is an anti-join
+    # of its own reading (10 December 2026), which the parallel workers run, and the rule
+    # counts within it, on the documents without a chunk alone.
     sql = scenario_counts_sql(with_uncuttable=True)
     probe = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
-    assert f"{probe} AND {title_abstract_cuttable_sql('d')} IS NOT TRUE" in sql
+    nc = sql[sql.index("nc AS ("):sql.index("jn AS (")]
+    assert f"COUNT(*) FILTER (WHERE {title_abstract_cuttable_sql('d')} IS NOT TRUE) AS uncuttable" in nc
+    assert nc.rstrip().rstrip(",").endswith(f"AND {probe})")
     assert "AS chunkless_uncuttable" in sql
 
 

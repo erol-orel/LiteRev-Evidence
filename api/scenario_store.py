@@ -1111,19 +1111,36 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
     `with_uncuttable` adds `chunkless_uncuttable`, the documents without a chunk that the
     chunker will never cut, to the same statement, so that it is counted in the same
     snapshot as `chunkless`. Only /embedding-status reads it: the other routes of a page
-    open (/counts, the corpus first page) leave it out and do not pay for it."""
+    open (/counts, the corpus first page) leave it out and do not pay for it.
+
+    One statement, three readings of the scenario's links (10 December 2026). It counted the
+    rows in one aggregate with a FILTER per counter: the abstract's test, which reads the
+    text, ran about seven times a row, and `COUNT(DISTINCT journal)` with the correlated
+    probe of the chunks kept the whole aggregate in one process. On the largest review
+    (137,393 links) it took 4.7 s, at every page open. Now:
+
+    - the main reading groups the rows by the answers of every test the counters combine (an
+      abstract or none, above the threshold, the decision, the gate, a full text...) and the
+      year, each test read ONCE a row, and the outer query adds the groups up, each counter
+      its own FILTER over those answers. Each answer is the predicate the counter read
+      before, kept with its NULL, so that a counter over the groups is the counter over the
+      rows. A few thousand groups: the parallel workers aggregate them;
+    - the documents without a chunk (`nc`) are an anti-join, which the workers run, where
+      the correlated probe only ran in the leader. The row rule of the uncuttable ones runs
+      on those few documents alone;
+    - the journals (`jn`) are counted apart: as a key of the groups they made one group a
+      row, and the workers could no longer aggregate.
+
+    The three run in the same statement, hence the same snapshot."""
     status = screening_status_sql("d", "ars")
     fulltext = has_fulltext_chunk_sql("d")
+    links = (f"FROM article_scenarios ars JOIN literature_document d ON d.id = ars.document_id"
+             f" WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}")
     chunkless = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
-    # The chunkless documents the chunker will never cut. The chunk lookup comes first:
-    # it is an index probe, false for almost every document, and the executor stops an AND
-    # at its first false, so the row rule (title and abstract built into one string, then
-    # measured, about six times the cost of the probe) runs only for the few documents
-    # without a chunk. In the other order, on a 41k scenario, the statement took 17% more.
-    uncuttable = f"{chunkless} AND {title_abstract_cuttable_sql('d')} IS NOT TRUE"
-    uncuttable_col = (f"COUNT(*) FILTER (WHERE {uncuttable}) AS chunkless_uncuttable,"
-                      if with_uncuttable else "")
-    in_range = "d.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int"
+    uncuttable_count = (f", COUNT(*) FILTER (WHERE {title_abstract_cuttable_sql('d')} IS NOT TRUE) AS uncuttable"
+                        if with_uncuttable else "")
+    uncuttable_col = "(SELECT uncuttable FROM nc) AS chunkless_uncuttable," if with_uncuttable else ""
+    in_range = "r.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int"
     # Les notices sans résumé forment leur propre case : ni au-dessus, ni en dessous du
     # seuil, ni « non scorées » (leur score, s'il existe, ne lit que le titre et n'ouvre
     # pas le sous-ensemble pertinent). above + below + unscored + no_abstract = total.
@@ -1132,56 +1149,69 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
     # (`relevant_gate_sql`), so the screen can say why the two differ (ISS: "1191 above the
     # threshold", "414 feed the analyses"): relevant = above_threshold - above_excluded
     # - above_rerank_cut + included_below. Excluded by a reviewer; still to screen and under
-    # the cross-encoder's cut (0 while it is off); included by hand without being above. The
-    # cheap test of each comes first: the abstract's length is read for the few rows left.
+    # the cross-encoder's cut (0 while it is off); included by hand without being above.
     above = above_threshold_sql("d", "ars", "s.thr")
     undecided = undecided_sql("d", "ars")
     rthr = scenario_rerank_threshold_sql("ars.scenario_id")
+
+    def n(cond: str | None = None) -> str:
+        where = f" FILTER (WHERE {cond})" if cond else ""
+        return f"COALESCE(SUM(r.n){where}, 0)::bigint"
     return f"""
         WITH s AS (
             SELECT COALESCE(CAST(:thr AS double precision),
                             {scenario_threshold_sql(':sid')}) AS thr,
                    (SELECT created_at FROM user_scenarios WHERE id = :sid) AS screated
-        )
+        ),
+        nc AS (SELECT COUNT(*) AS chunkless{uncuttable_count} {links} AND {chunkless}),
+        jn AS (SELECT COUNT(DISTINCT d.journal) AS journals {links})
         SELECT
-            MIN(s.thr)                                                        AS threshold,
-            COUNT(*)                                                          AS total,
-            COUNT(*) FILTER (WHERE {above})                                   AS above_threshold,
-            COUNT(*) FILTER (WHERE ars.similarity_score IS NOT NULL
-                               AND ars.similarity_score < s.thr AND {has_abs}) AS below_threshold,
-            COUNT(*) FILTER (WHERE ars.similarity_score IS NULL AND {has_abs}) AS unscored,
-            COUNT(*) FILTER (WHERE ars.similarity_score IS NOT NULL AND {has_abs})
-                                                                              AS scored,
-            COUNT(*) FILTER (WHERE NOT {has_abs})                             AS no_abstract,
-            COUNT(*) FILTER (WHERE d.year IS NULL)                            AS year_unknown,
-            COUNT(*) FILTER (WHERE ars.rerank_score IS NOT NULL)              AS reranked,
-            COUNT(*) FILTER (WHERE {relevant_gate_sql(doc='d', link='ars', thr='s.thr')})
-                                                                              AS relevant,
-            COUNT(*) FILTER (WHERE {status} = 'excluded' AND {above})        AS above_excluded,
-            COUNT(*) FILTER (WHERE ars.rerank_score < {rthr} AND {undecided}
-                               AND {above})                                  AS above_rerank_cut,
-            COUNT(*) FILTER (WHERE {status} = 'included'
-                               AND NOT COALESCE({above}, FALSE))             AS included_below,
-            COUNT(*) FILTER (WHERE {status} = 'included')                     AS included,
-            COUNT(*) FILTER (WHERE {status} = 'excluded')                     AS excluded,
-            COUNT(*) FILTER (WHERE {status} IS DISTINCT FROM 'included'
-                               AND {status} IS DISTINCT FROM 'excluded')      AS pending,
-            COUNT(*) FILTER (WHERE {fulltext})                                AS with_fulltext,
-            COUNT(*) FILTER (WHERE {chunkless})                               AS chunkless,
+            MIN(r.thr)                                                        AS threshold,
+            {n()}                                                             AS total,
+            {n("r.above")}                                                    AS above_threshold,
+            {n("r.scored AND r.below AND r.has_abs")}                         AS below_threshold,
+            {n("NOT r.scored AND r.has_abs")}                                 AS unscored,
+            {n("r.scored AND r.has_abs")}                                     AS scored,
+            {n("NOT r.has_abs")}                                              AS no_abstract,
+            {n("r.year IS NULL")}                                             AS year_unknown,
+            {n("r.reranked")}                                                 AS reranked,
+            {n("r.relevant")}                                                 AS relevant,
+            {n("r.status = 'excluded' AND r.above")}                          AS above_excluded,
+            {n("r.rerank_cut AND r.undecided AND r.above")}                   AS above_rerank_cut,
+            {n("r.status = 'included' AND NOT COALESCE(r.above, FALSE)")}     AS included_below,
+            {n("r.status = 'included'")}                                      AS included,
+            {n("r.status = 'excluded'")}                                      AS excluded,
+            {n("r.undecided")}                                                AS pending,
+            {n("r.fulltext")}                                                 AS with_fulltext,
+            (SELECT chunkless FROM nc)                                        AS chunkless,
             {uncuttable_col}
-            COUNT(*) FILTER (WHERE s.screated IS NOT NULL
-                               AND d.created_at >= s.screated)                AS newly_fetched,
-            COUNT(*) FILTER (WHERE s.screated IS NULL
-                                OR d.created_at < s.screated)                 AS from_local,
-            COUNT(DISTINCT d.year) FILTER (WHERE {in_range})                  AS years_covered,
-            COUNT(DISTINCT d.journal)                                         AS journals_count,
-            MIN(d.year) FILTER (WHERE {in_range})                             AS year_min,
-            MAX(d.year) FILTER (WHERE {in_range})                             AS year_max
-        FROM article_scenarios ars
-        JOIN literature_document d ON d.id = ars.document_id
-        CROSS JOIN s
-        WHERE ars.scenario_id = :sid
-          AND {not_duplicate_sql('d')}
+            {n("r.newly_fetched")}                                            AS newly_fetched,
+            {n("r.from_local")}                                               AS from_local,
+            COUNT(DISTINCT r.year) FILTER (WHERE {in_range})                  AS years_covered,
+            (SELECT journals FROM jn)                                         AS journals_count,
+            MIN(r.year) FILTER (WHERE {in_range})                             AS year_min,
+            MAX(r.year) FILTER (WHERE {in_range})                             AS year_max
+        FROM (
+            SELECT MIN(s.thr) AS thr, COUNT(*) AS n, d.year,
+                   {has_abs}                                                  AS has_abs,
+                   ars.similarity_score IS NOT NULL                           AS scored,
+                   ars.similarity_score < s.thr                               AS below,
+                   {above}                                                    AS above,
+                   ars.rerank_score IS NOT NULL                               AS reranked,
+                   {relevant_gate_sql(doc='d', link='ars', thr='s.thr')}      AS relevant,
+                   {status}                                                   AS status,
+                   {undecided}                                                AS undecided,
+                   ars.rerank_score < {rthr}                                  AS rerank_cut,
+                   {fulltext}                                                 AS fulltext,
+                   s.screated IS NOT NULL AND d.created_at >= s.screated      AS newly_fetched,
+                   s.screated IS NULL OR d.created_at < s.screated            AS from_local
+            FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id
+            CROSS JOIN s
+            WHERE ars.scenario_id = :sid
+              AND {not_duplicate_sql('d')}
+            GROUP BY 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        ) r
     """
 
 
