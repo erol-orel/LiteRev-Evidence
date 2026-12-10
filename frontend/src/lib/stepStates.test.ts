@@ -49,6 +49,9 @@ describe("the state of each step", () => {
     expect(screeningState({ ...COUNTS, above_excluded: 300, included: 100, included_below: 0 }))
       .toEqual({ state: "done", n: 400, of: 400 });
     expect(screeningState({ ...COUNTS, above_threshold: 0 })).toBeNull();
+    // The threshold declared the screening: done, in its own words, whatever was decided.
+    expect(screeningState(COUNTS, true)).toEqual({ state: "done", words: { key: "screenedByThreshold" } });
+    expect(screeningState({ ...COUNTS, above_threshold: 0 }, true)).toBeNull();
   });
 
   it("says the search is done once it holds records", () => {

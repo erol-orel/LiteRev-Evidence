@@ -27,6 +27,12 @@ describe("the next action of a review", () => {
     expect(todos[0]).toMatchObject({ key: "screenOne", vars: { n: 1 } });
   });
 
+  it("asks for no screening once the threshold was declared the screening", () => {
+    const todos = reviewTodos({ states: { records: { state: "done" }, extraction: { state: "todo" } }, counts: counts(),
+                                thresholdChosen: true, screeningByThreshold: true });
+    expect(keys(todos)).toEqual(["readStart"]);
+  });
+
   it("asks for the threshold first while nobody chose it and nothing is decided", () => {
     const todos = reviewTodos({ states: {}, counts: counts(), thresholdChosen: false });
     expect(keys(todos)).toEqual(["threshold", "screen"]);

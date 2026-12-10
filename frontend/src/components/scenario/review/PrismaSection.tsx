@@ -806,7 +806,9 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 vérifier. */}
             <PrismaRow
               label={t("scenarioDetail.prisma.screeningComplete")}
-              value={mc.screening_complete
+              value={mc.screening_by_threshold
+                ? t("scenarioDetail.prisma.byThreshold")
+                : mc.screening_complete
                 ? t("scenarioDetail.prisma.yes")
                 : t("scenarioDetail.prisma.screenedOf")
                     .replace("{screened}", num(mc.screened).toLocaleString())

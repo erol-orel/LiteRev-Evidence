@@ -2598,6 +2598,8 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
             "similarity_threshold_set_at": None,
             **rerank_threshold_view(None),
             "double_blind_below_sample": 0,
+            "screening_by_threshold": False,
+            "screening_by_threshold_at": None,
             "brief_generated_at": None,
             "variables_validated": False,
             "variables_generated_at": None,
@@ -2610,6 +2612,9 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
     # lire la même chose, sans quoi le curseur s'afficherait vide sur un corpus non filtré.
     out.update(rerank_threshold_view(out.get("rerank_threshold")))
     out["double_blind_below_sample"] = int(out.get("double_blind_below_sample") or 0)
+    # The threshold declared as the screening (scenario_store.screening_by_threshold_at): the
+    # flag the steps read, beside its date.
+    out["screening_by_threshold"] = out.get("screening_by_threshold_at") is not None
     out["cached"] = {_blob_key(n): bool(row[f"has:{n}"]) for n, _ in blobs}
     return out
 
@@ -2644,13 +2649,18 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
 
     Régler `similarity_threshold` est un CHOIX, daté (`similarity_threshold_set_at`) : le
     seuil cesse alors d'être « par défaut, non choisi » dans les rapports et les exports.
-    `double_blind_below_sample` règle l'échantillon d'audit du double aveugle (0 l'éteint)."""
+    `double_blind_below_sample` règle l'échantillon d'audit du double aveugle (0 l'éteint).
+    `screening_by_threshold` (a boolean) declares that the relevance threshold IS the title and
+    abstract screening, or takes the declaration back (scenario_store.screening_by_threshold_at).
+    Declared on a threshold nobody chose, it is refused (409): the threshold would then decide
+    the review on a starting value that no one set. It moves nothing: the relevant subset is the
+    same with or without it, so no cache is forgotten and no pipeline is launched."""
     from .double_blind import AUDIT_SAMPLE_MAX              # lazy: même ordre que les autres
     # Un identifiant inconnu est un 404, pas une ligne de réglages créée pour rien : la
     # route acceptait n'importe quel id, insérait sa ligne et répondait « updated ».
     _get_user_scenario_or_404(scenario_id)
     allowed = {"similarity_threshold", "rerank_threshold", "variables_json", "variables_validated",
-               "double_blind_below_sample"}
+               "double_blind_below_sample", "screening_by_threshold"}
     updates = {k: v for k, v in payload.items() if k in allowed}
     if not updates:
         raise HTTPException(status_code=422, detail=say("No valid field to update",
@@ -2679,6 +2689,19 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
                 f"double_blind_below_sample must be between 0 and {AUDIT_SAMPLE_MAX}",
                 f"double_blind_below_sample doit être compris entre 0 et {AUDIT_SAMPLE_MAX}"))
         updates["double_blind_below_sample"] = _n
+    if "screening_by_threshold" in updates:
+        _by = updates.pop("screening_by_threshold")
+        if not isinstance(_by, bool):
+            raise HTTPException(status_code=422, detail=say("screening_by_threshold must be true or false",
+                                                            "screening_by_threshold doit valoir true ou false"))
+        # Chosen in this very request counts: the threshold and the declaration can go together.
+        if _by and "similarity_threshold" not in updates and not scenario_threshold_info(scenario_id)["chosen"]:
+            raise HTTPException(status_code=409, detail=say(
+                "Choose the relevance threshold first: it decides which records the review keeps.",
+                "Choisissez d'abord le seuil de pertinence : c'est lui qui décide des notices que la revue garde."))
+        # A timestamp column: NOW() when declared, NULL when taken back. Written as SQL below,
+        # never as a value, so the column keeps its type.
+        updates["screening_by_threshold_at"] = _by
 
     # Un champ DORMANT n'est pas un déplacement : le cross-encoder éteint, `rerank_threshold`
     # ne découpe rien (cf. cross_encoder_enabled), donc l'enregistrer ne doit ni oublier les
@@ -2697,6 +2720,16 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             import json as _json
             if isinstance(val, (dict, list)):
                 val = _json.dumps(val)
+            if key == "screening_by_threshold_at":
+                # Declared again, it keeps its first date: the screening was done by the
+                # threshold since then, whatever the threshold is now.
+                conn.execute(text(f"""
+                    UPDATE scenario_settings
+                    SET screening_by_threshold_at = {"COALESCE(screening_by_threshold_at, NOW())" if val else "NULL"},
+                        updated_at = NOW()
+                    WHERE scenario_id = :sid
+                """), {"sid": scenario_id})
+                continue
             # Le seuil de similarité réglé ici est choisi par une personne : on le date.
             _set_at = ", similarity_threshold_set_at = NOW()" if key == "similarity_threshold" else ""
             conn.execute(text(f"""
@@ -2750,6 +2783,8 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     # une RECHERCHE, c'est-à-dire exactement ce que « appliquer un seuil » ne doit
     # jamais déclencher. Le test de la règle est donc l'ingestion, pas le nom du
     # scénario.
+    # The fields as the request named them (the declaration is written under its date's name).
+    _asked = ["screening_by_threshold" if k == "screening_by_threshold_at" else k for k in updates]
     rebuild = None
     if moved:
         try:
@@ -2766,7 +2801,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     with engine.connect() as conn:
         updated_row = conn.execute(text("""
             SELECT scenario_id, rerank_threshold, brief_generated_at, double_blind_below_sample,
-                   variables_validated, variables_generated_at, updated_at
+                   variables_validated, variables_generated_at, updated_at, screening_by_threshold_at
             FROM scenario_settings WHERE scenario_id = :sid
         """), {"sid": scenario_id}).mappings().first()
     if updated_row:
@@ -2776,7 +2811,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
         return {
             "status": "updated",
             "scenario_id": scenario_id,
-            "updated": list(updates.keys()),
+            "updated": _asked,
             # Ce que ce changement a relancé derrière : l'écran peut le dire au lieu de
             # laisser croire qu'il ne s'est rien passé.
             "rebuild": rebuild,
@@ -2789,9 +2824,12 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             **rerank_threshold_view(updated_row["rerank_threshold"]),
             "double_blind_below_sample": int(updated_row["double_blind_below_sample"] or 0),
             "variables_validated": bool(updated_row["variables_validated"]),
+            "screening_by_threshold": updated_row["screening_by_threshold_at"] is not None,
+            "screening_by_threshold_at": (updated_row["screening_by_threshold_at"].isoformat()
+                                          if updated_row["screening_by_threshold_at"] else None),
             "updated_at": updated_row["updated_at"].isoformat() if updated_row["updated_at"] else None,
         }
-    return {"status": "updated", "scenario_id": scenario_id, "updated": list(updates.keys()),
+    return {"status": "updated", "scenario_id": scenario_id, "updated": _asked,
             "rebuild": rebuild}
 
 

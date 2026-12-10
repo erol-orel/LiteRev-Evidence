@@ -29,11 +29,11 @@ function answer(body: unknown, status = 200) {
 }
 
 function stubServer(previews: string[] | undefined, capabilities: string[] = [],
-                    more: (url: string) => Response | null = () => null,
+                    more: (url: string, init?: RequestInit) => Response | null = () => null,
                     role: "master" | "user" | "read_only" = "user") {
-  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    const extra = more(url);
+    const extra = more(url, init);
     if (extra) return extra;
     if (url.includes("/access/me")) {
       return answer({ role, kind: role === "master" ? "master" : "user", read_only: role === "read_only", name: "Uma",
@@ -203,7 +203,8 @@ describe("the rail says where each step stands", () => {
 
 describe("the next action of a user key", () => {
   const N = en.scenarioDetail.next;
-  const reviewServer = (chosen: boolean, decided = true) => {
+  const reviewServer = (chosen: boolean, decided = true, byThreshold = false) => {
+    let declared = byThreshold;
     const counts = {
       counts: { threshold: 0.45, total: 1200, above_threshold: 400, below_threshold: 700, unscored: 100,
         scored: 1100, reranked: 0, relevant: 380, above_excluded: decided ? 20 : 0, above_rerank_cut: 0,
@@ -214,7 +215,7 @@ describe("the next action of a user key", () => {
     const output = (key: string, state: string, extra: object = {}) => ({
       key, name: key, shape: "artefact", state, n: null, of: null, n_done: null, generated_at: null, why: null,
       cost: "free", stage: "x", tab: "x", needs: null, rebuild: null, ...extra });
-    return stubServer([], [], (url) => {
+    return stubServer([], [], (url, init) => {
       if (url.includes("/outputs")) {
         return answer({ scenario_id: SID, kind: "review", n_corpus: 1200, n_relevant: 380, corpus_touched_at: null,
           tally: {}, todo: ["pico"], complete: false, cost_of_todo: {}, outputs: [
@@ -223,7 +224,11 @@ describe("the next action of a user key", () => {
             output("brief_portrait", "ready"), output("brief_report", "missing"),
           ] });
       }
-      if (url.includes("/settings")) return answer({ scenario_id: SID, similarity_threshold: 0.45, threshold_chosen: chosen });
+      if (url.includes("/settings")) {
+        if (init?.method === "PATCH") declared = JSON.parse(String(init.body)).screening_by_threshold;
+        return answer({ scenario_id: SID, similarity_threshold: 0.45, threshold_chosen: chosen,
+          screening_by_threshold: declared, screening_by_threshold_at: declared ? "2026-12-10T10:00:00" : null });
+      }
       if (url.includes("/corpus") && url.includes("to_screen=true")) {
         return answer({ scenario_id: SID, total: 1200, filtered_total: 280, year_distribution: [], source_distribution: [],
           articles: [{ id: 77, title: "Mpox vaccine uptake among contacts", abstract: "A cohort of contacts.", year: 2024,
@@ -260,12 +265,59 @@ describe("the next action of a user key", () => {
     await waitFor(() => expect(screen.queryByTestId("screening-queue")).not.toBeInTheDocument());
   });
 
+  it("on the step it names, brings the queue back instead of doing nothing", async () => {
+    reviewServer(true);
+    page();
+    const head = await screen.findByTestId("next-action");
+    await waitFor(() => expect(within(head).getByTestId("next-action-go")).toHaveTextContent(N.go.screening));
+    fireEvent.click(within(head).getByTestId("next-action-go"));
+    await screen.findByTestId("screening-queue");
+    // Now on step 3: the button says the work is below, and brings back the queue from the list.
+    expect(within(head).getByTestId("next-action-go")).toHaveTextContent(N.goHere.screening);
+    fireEvent.click(screen.getByRole("button", { name: en.scenarioDetail.queue.viewList }));
+    await waitFor(() => expect(screen.queryByTestId("screening-queue")).not.toBeInTheDocument());
+    fireEvent.click(within(head).getByTestId("next-action-go"));
+    expect(await screen.findByTestId("screening-queue")).toBeInTheDocument();
+  });
+
+  it("lets the threshold be the screening, and then sends to the reading", async () => {
+    const fetchMock = reviewServer(true);
+    page();
+    const rail = await screen.findByRole("navigation", { name: T.railLabel });
+    fireEvent.click(within(rail).getByRole("button", { name: new RegExp(`^${T.screening}`) }));
+    const offer = await screen.findByTestId("threshold-screening");
+    expect(offer).toHaveAttribute("data-declared", "false");
+    expect(offer).toHaveTextContent(en.scenarioDetail.thresholdScreening.offer
+      .replace("{n}", "380").replace("{threshold}", "0.45"));
+    fireEvent.click(within(offer).getByTestId("threshold-screening-declare"));
+    await waitFor(() => expect(screen.getByTestId("threshold-screening")).toHaveAttribute("data-declared", "true"));
+    const patch = fetchMock.mock.calls.find(([u, i]) => String(u).includes("/settings") && i?.method === "PATCH");
+    expect(JSON.parse(String(patch?.[1]?.body))).toEqual({ screening_by_threshold: true });
+    fireEvent.click(screen.getByTestId("threshold-screening-next"));
+    await waitFor(() => expect(within(rail).getByRole("button", { name: new RegExp(`^${T.extraction}`) }))
+      .toHaveAttribute("aria-current", "step"));
+  });
+
+  it("asks nothing more of the screening once the threshold is the screening", async () => {
+    reviewServer(true, false, true);
+    page();
+    const head = await screen.findByTestId("next-action");
+    await waitFor(() => expect(within(head).getByTestId("next-action-text"))
+      .toHaveTextContent(N.todo.read.replace("{n}", "190").replace("{of}", "380")));
+    expect(within(head).queryByText(N.todo.screen.replace("{n}", "400"))).not.toBeInTheDocument();
+    const rail = screen.getByRole("navigation", { name: T.railLabel });
+    const step3 = within(rail).getByRole("button", { name: new RegExp(`^${T.screening}`) });
+    expect(step3.querySelector("[data-state]")).toHaveAttribute("data-state", "done");
+    expect(step3).toHaveTextContent(T.state.screenedByThreshold);
+  });
+
   it("asks for the threshold first while nobody chose it and nothing is decided", async () => {
     reviewServer(false, false);
     page();
     const head = await screen.findByTestId("next-action");
     await waitFor(() => expect(within(head).getByTestId("next-action-text")).toHaveTextContent(N.todo.threshold));
-    expect(within(head).getByTestId("next-action-go")).toHaveTextContent(N.go.threshold);
+    // The page opens on step 2, where the threshold is set: the button says it is below.
+    expect(within(head).getByTestId("next-action-go")).toHaveTextContent(N.goHere.threshold);
     expect(within(head).getByText(N.todo.screen.replace("{n}", "400"))).toBeInTheDocument();
   });
 

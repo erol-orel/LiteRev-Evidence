@@ -1,12 +1,15 @@
 // The head of the seven-step review (Lot C, 10 December 2026): the next thing to do, with its
 // button, and at most two more after it, in plain words (lib/nextActions.ts). What the server
 // is doing on its own (the search, the ranking) is said beside them, without a button to act.
-import { ArrowRight, Check, Loader2 } from "lucide-react";
+import { ArrowDown, ArrowRight, Check, Loader2 } from "lucide-react";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { CONFIRM_ABOVE_USD, formatUsdEstimate } from "../../../lib/costs";
 import type { ReviewTodo } from "../../../lib/nextActions";
 import type { ReviewCost } from "../../../lib/reviewCost";
 import type { PlaceKey } from "./places";
+
+/** The to-dos whose button has words of its own on the step it names (`next.goHere.<go>`). */
+const HERE_WORDS: ReadonlySet<string> = new Set(["threshold", "screening"]);
 
 function said(t: (k: string) => string, todo: ReviewTodo): string {
   return Object.entries(todo.vars ?? {}).reduce(
@@ -28,10 +31,12 @@ function CostLine({ cost }: { cost: ReviewCost }) {
   );
 }
 
-export function NextAction({ todos, onPlace, cost = null }: {
+export function NextAction({ todos, onPlace, here = null, cost = null }: {
   /** Null while what the review holds is still being read: nothing is said yet. */
   todos: ReviewTodo[] | null;
   onPlace: (place: PlaceKey) => void;
+  /** The place open under it: a to-do there is done below, and its button says so. */
+  here?: PlaceKey | null;
   /** The review's cost (lib/reviewCost.ts); null when a price is unknown. */
   cost?: ReviewCost | null;
 }) {
@@ -52,8 +57,11 @@ export function NextAction({ todos, onPlace, cost = null }: {
             <span className="font-semibold" data-testid="next-action-text">{said(t, first)}</span>
           </p>
           <button type="button" onClick={() => onPlace(first.place)} data-testid="next-action-go"
+            data-here={first.place === here ? "true" : undefined}
             className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3 py-1.5 text-xs font-semibold text-onsolid hover:brightness-90 transition">
-            {t(`scenarioDetail.next.go.${first.go}`)} <ArrowRight size={12} />
+            {first.place === here
+              ? <>{t(`scenarioDetail.next.goHere.${HERE_WORDS.has(first.go) ? first.go : "default"}`)} <ArrowDown size={12} /></>
+              : <>{t(`scenarioDetail.next.go.${first.go}`)} <ArrowRight size={12} /></>}
           </button>
         </div>
       ) : waiting.length === 0 ? (

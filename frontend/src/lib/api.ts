@@ -1414,6 +1414,9 @@ export interface ScenarioPrisma {
     screening_started?: boolean;
     screened?: number;
     to_screen?: number;
+    /** The threshold declared the screening: complete, by the threshold, since that date. */
+    screening_by_threshold?: boolean;
+    screening_by_threshold_at?: string | null;
     manually_rescued: number;
     manually_vetoed: number;
     /** Of `excluded`, those a bulk rule excluded before screening (no abstract, a language:
@@ -4852,6 +4855,10 @@ export interface ScenarioSettings {
   rerank_threshold_dormant?: boolean;
   /** Size of the double-blind audit sample drawn below the threshold (0 = off). */
   double_blind_below_sample?: number;
+  /** A reviewer declared that the threshold IS the title and abstract screening, and since
+   *  when: the records above it are kept without a manual decision. */
+  screening_by_threshold?: boolean;
+  screening_by_threshold_at?: string | null;
   brief_generated_at: string | null;
   variables_validated: boolean;
   variables_generated_at: string | null;
@@ -5084,8 +5091,8 @@ export async function fetchThresholdCurve(
 
 export async function patchScenarioSettings(
   scenarioId: string,
-  payload: { similarity_threshold?: number; rerank_threshold?: number; variables_json?: Record<string, unknown> | null; variables_validated?: boolean; double_blind_below_sample?: number },
-): Promise<{ status: string; scenario_id: string; updated: string[]; threshold_chosen?: boolean; double_blind_below_sample?: number }> {
+  payload: { similarity_threshold?: number; rerank_threshold?: number; variables_json?: Record<string, unknown> | null; variables_validated?: boolean; double_blind_below_sample?: number; screening_by_threshold?: boolean },
+): Promise<{ status: string; scenario_id: string; updated: string[]; threshold_chosen?: boolean; double_blind_below_sample?: number; screening_by_threshold?: boolean; screening_by_threshold_at?: string | null }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/settings`, {
     method: 'PATCH',
     headers: authHeaders({ "Content-Type": "application/json" }),

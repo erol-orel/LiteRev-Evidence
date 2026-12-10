@@ -157,6 +157,27 @@ def _get_scenario_rerank_threshold(scenario_id: str) -> float:
     return float(row["rerank_threshold"]) if row and row["rerank_threshold"] is not None else DEFAULT_RERANK_THRESHOLD
 
 
+def screening_by_threshold_at(scenario_id: str) -> str | None:
+    """When a reviewer declared that the relevance threshold IS the title and abstract
+    screening, as an ISO date, or None while the records are to be screened by hand.
+
+    A review that skips the manual screening is still a review: the relevant subset is the
+    same (above the threshold, plus those included by hand, never the excluded), and the
+    declaration only says so, to the steps (screening done, the next action is the reading)
+    and to PRISMA, which then reports a screening by the threshold instead of one under way.
+    Set by `PATCH /scenarios/{id}/settings` (`screening_by_threshold`), on a chosen
+    threshold only. Never raises: an unreadable setting reads as a manual screening."""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("""
+                SELECT screening_by_threshold_at AS at FROM scenario_settings WHERE scenario_id = :sid
+            """), {"sid": scenario_id}).mappings().first()
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"screening_by_threshold_at {scenario_id}: {_e}")
+        return None
+    return row["at"].isoformat() if row and row["at"] else None
+
+
 def rerank_threshold_view(stored: Any) -> dict[str, Any]:
     """The rerank threshold as the settings show it, from the value STORED in
     `scenario_settings.rerank_threshold`: the one in force, the stored one, and whether
@@ -1994,6 +2015,9 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "concept_request": "never",
     # Likewise for a pending study card pass.
     "study_card_request": "never",
+    # "The threshold is the screening": a screening decision of the original reviewer, over
+    # the whole subset. It follows the decisions, copied with them or not at all.
+    "screening_by_threshold_at": "decisions",
 }
 
 
