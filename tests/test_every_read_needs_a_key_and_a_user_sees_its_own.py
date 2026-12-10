@@ -137,7 +137,8 @@ def test_a_user_cannot_act_on_the_whole_server(gate):
     for method, path in (("GET", "/llm-usage"), ("GET", "/enrichment/jobs"),
                          ("GET", "/alerts/subscriptions"), ("GET", "/corpus/fulltext-stats"),
                          ("POST", "/admin/corpus-maintenance"), ("POST", "/living-review/run"),
-                         ("POST", "/living-review/trigger"), ("GET", "/openapi.json")):
+                         ("POST", "/living-review/trigger"), ("GET", "/openapi.json"),
+                         ("GET", "/library/overview")):
         r = gate.request(method, path, headers=h)
         assert r.status_code == 403, (method, path, r.status_code)
     assert gate.get("/corpus/stats", headers=h).status_code not in (401, 403), "the shared library is read"

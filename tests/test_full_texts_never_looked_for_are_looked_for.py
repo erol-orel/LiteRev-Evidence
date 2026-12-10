@@ -9,9 +9,13 @@ from their abstract only.
 What this file pins: the background worker looks for them, network only, a few at a time, shared
 among the reviews; only the relevant ones (above the threshold or included by hand, never the
 excluded nor those under it), only those never looked for (a text stored, none found or an error
-are another rule's); never in a review whose pipeline waits for its threshold, nor in one whose
-pipeline is running (its own step looks for them); at most once per pause, in a thread of its
-own; and the worker's cycle calls it.
+are another rule's); never in a review whose pipeline is running (its own step looks for them);
+at most once per pause, in a thread of its own; and the worker's cycle calls it.
+
+Since 10 December 2026 a review that waits for its threshold is looked for too, on the relevant
+set of the default threshold, after the reviews whose steps run (32,040 relevant papers of the
+eight largest reviews of production were never looked for); and a paper for which no open-access
+text was found is looked for again after FULLTEXT_RECHECK_NOT_FOUND_DAYS, with what a pass leaves.
 """
 from __future__ import annotations
 
@@ -113,8 +117,9 @@ def test_the_budget_of_a_pass_is_shared_among_the_reviews():
 def test_the_relevant_papers_never_looked_for_are_looked_for(seeded, network):
     got = P.backfill_never_looked_fulltexts(force=True, wait=True)
     mine = sorted(i for i in network if i in PAPERS)
-    assert mine == [9701, 9705], "relevant and never looked for, in a review whose pipeline runs and is idle"
-    assert got["asked"] >= 2 and got["started"] == 0
+    assert mine == [9701, 9705, 9711, 9712], \
+        "relevant and never looked for, in a review whose pipeline is idle, its threshold chosen or not"
+    assert got["asked"] >= 4 and got["started"] == 0 and got["rechecked"] == 0
     assert network.workers == [P.FULLTEXT_BACKFILL_WORKERS] == [10], "one download for every review, ten at once"
     assert P.FULLTEXT_BACKFILL_PER_PASS == 500
     # Looked for once: the next pass has nothing of ours left.
@@ -122,16 +127,37 @@ def test_the_relevant_papers_never_looked_for_are_looked_for(seeded, network):
     P.backfill_never_looked_fulltexts(force=True, wait=True)
     assert [i for i in network if i in PAPERS] == []
     # Within its pause, the worker's call does nothing.
-    assert P.backfill_never_looked_fulltexts() == {"reviews": 0, "asked": 0, "fetched": 0, "started": 0}
+    assert P.backfill_never_looked_fulltexts() == {"reviews": 0, "asked": 0, "fetched": 0, "rechecked": 0,
+                                                   "started": 0}
 
 
-def test_a_review_joins_once_its_threshold_is_chosen_and_its_pipeline_ends(seeded, network):
-    with seeded.cursor() as cur:
-        cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold, similarity_threshold_set_at) "
-                    "VALUES (%s, 0.45, NOW())", (WAITS,))
+def test_a_review_that_waits_for_its_threshold_comes_after_the_others(seeded, network, monkeypatch):
+    monkeypatch.setattr(P, "FULLTEXT_BACKFILL_PER_PASS", 2)
+    P.backfill_never_looked_fulltexts(force=True, wait=True)
+    assert sorted(i for i in network if i in PAPERS) == [9701, 9705], "the review whose steps run first"
+    network.clear()
+    P.backfill_never_looked_fulltexts(force=True, wait=True)
+    assert sorted(i for i in network if i in PAPERS) == [9711, 9712], "then the one that waits, on the default threshold"
+
+
+def test_a_review_joins_once_its_pipeline_ends(seeded, network):
     P._user_scenario_pipeline_jobs.pop(BUSY, None)
     P.backfill_never_looked_fulltexts(force=True, wait=True)
     assert sorted(i for i in network if i in PAPERS) == [9701, 9705, 9711, 9712, 9721]
+
+
+def test_a_paper_with_no_text_found_is_looked_for_again_after_its_pause(seeded, network):
+    P.backfill_never_looked_fulltexts(force=True, wait=True)
+    assert 9702 not in network, "looked for today: not again"
+    network.clear()
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() - make_interval(days => %s) "
+                    "WHERE id IN (9702, 9703)", (P.FULLTEXT_RECHECK_NOT_FOUND_DAYS + 1,))
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found' WHERE id = 9703")
+    got = P.backfill_never_looked_fulltexts(force=True, wait=True)
+    assert [i for i in network if i in PAPERS] == [9702], "relevant, none found long ago; 9703 is under the threshold"
+    assert got["rechecked"] >= 1
+    assert P.FULLTEXT_RECHECK_NOT_FOUND_DAYS == 60
 
 
 def test_the_pass_runs_in_a_thread_of_its_own(seeded, network):
@@ -140,7 +166,7 @@ def test_the_pass_runs_in_a_thread_of_its_own(seeded, network):
     while P._backfill_state["running"] and time.monotonic() < end:
         time.sleep(0.05)
     assert not P._backfill_state["running"]
-    assert sorted(i for i in network if i in PAPERS) == [9701, 9705]
+    assert sorted(i for i in network if i in PAPERS) == [9701, 9705, 9711, 9712]
 
 
 def test_the_worker_calls_it():

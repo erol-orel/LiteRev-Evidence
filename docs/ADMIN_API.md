@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-320 routes (one per method and path), in the modules of the `api` package
+321 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -88,6 +88,7 @@ auth=(-H "X-API-Key: $KEY")                          # used by the examples belo
 | GET | `/corpus/stats` | open | global corpus counts |
 | GET | `/corpus/fulltext-stats` | open | full-text vs abstract-only breakdown |
 | GET | `/enrichment/status` | open | PICO / metadata / full-text backfill progress |
+| GET | `/library/overview` | master | the owner's Library page: the relevant papers of every review, each counted once, with their reading cards (done, to do, unreadable) and full texts (held, none in open access, never looked for, to try again); each review where something waits, and whether its threshold was chosen; the library's records, those in no review, the links to a review that no longer exists, the chunks waiting for their embedding; the background full-text pass (its last pass since the start, its pace). Kept 10 minutes in memory |
 
 ```bash
 curl -s "${auth[@]}" "$BASE/sources/health" | jq .

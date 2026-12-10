@@ -1568,6 +1568,14 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
 # pipeline's steps may run
 # (`pipeline_enrich_gate`); a review that waits for its threshold is left to it, and joins once
 # the threshold is chosen.
+#
+# Since 10 December 2026 a review that waits for its threshold is looked for too, on the relevant
+# set of the default threshold, after the others: a full text costs no model call (its embedding,
+# about $0.0002), and on production 32,040 relevant papers of the eight largest reviews were never
+# looked for while their reviewers had not chosen a threshold. Only a review whose scoring failed
+# (`unranked`: nothing is relevant) is left out. And the texts stay up to date: a paper for which no
+# open-access text was found is looked for again once FULLTEXT_RECHECK_NOT_FOUND_DAYS have passed
+# (an embargo ends, a preprint or a repository copy appears), with what a pass has left.
 
 #: Papers looked for per pass, the pause between the starts of two passes (a pass that runs
 #: longer is followed by the next as soon as it ends), and the downloads of a pass at once.
@@ -1576,8 +1584,18 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
 FULLTEXT_BACKFILL_PER_PASS = int(os.getenv("FULLTEXT_BACKFILL_PER_PASS", "0") or 0) or 500
 FULLTEXT_BACKFILL_EVERY_S = int(os.getenv("FULLTEXT_BACKFILL_EVERY_S", "0") or 0) or 900
 FULLTEXT_BACKFILL_WORKERS = int(os.getenv("FULLTEXT_BACKFILL_WORKERS", "0") or 0) or 10
-_backfill_state = {"last": 0.0, "running": False}
+#: After how many days a relevant paper with no open-access text found is looked for again.
+FULLTEXT_RECHECK_NOT_FOUND_DAYS = int(os.getenv("FULLTEXT_RECHECK_NOT_FOUND_DAYS", "0") or 0) or 60
+_backfill_state: dict[str, Any] = {"last": 0.0, "running": False, "last_pass": None}
 _backfill_lock = threading.Lock()
+
+
+def fulltext_backfill_last_pass() -> dict[str, Any] | None:
+    """What the last pass since the start did (`at`, UTC ISO; `asked`, `rechecked`, `fetched`,
+    `reviews`, `left`: the papers never looked for that it left for the next), for the owner's
+    overview of the library; None before the first."""
+    last = _backfill_state.get("last_pass")
+    return dict(last) if last else None
 
 
 def fulltext_backfill_shares(waiting: dict[str, int], budget: int) -> dict[str, int]:
@@ -1618,6 +1636,29 @@ def _never_looked_rows(scenario_id: str, limit: int | None = None) -> list[dict]
         """), {"sid": scenario_id, "lim": int(limit or 0)}).mappings().fetchall()]
 
 
+def _stale_not_found_rows(limit: int) -> list[dict]:
+    """Relevant papers of any review for which no open-access text was found
+    FULLTEXT_RECHECK_NOT_FOUND_DAYS ago or more, the oldest attempt first."""
+    if limit <= 0:
+        return []
+    gate = scenario_scope_sql("relevant", doc="ld", link="asn", sid="asn.scenario_id")
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(text(f"""
+            SELECT {FULLTEXT_ROW_COLUMNS}
+            FROM literature_document ld
+            WHERE ld.project_context = 'literev'
+              AND ld.fulltext_outcome = 'not_found'
+              AND ld.fulltext_checked_at < now() - make_interval(days => :days)
+              AND NOT ({has_fulltext_chunk_sql('ld')})
+              AND EXISTS (SELECT 1 FROM article_scenarios asn
+                          WHERE asn.document_id = ld.id
+                            AND asn.scenario_id IN (SELECT id FROM user_scenarios)
+                            AND ({gate}))
+            ORDER BY ld.fulltext_checked_at, ld.id
+            LIMIT :lim
+        """), {"days": int(FULLTEXT_RECHECK_NOT_FOUND_DAYS), "lim": int(limit)}).mappings().fetchall()]
+
+
 def _count_never_looked(scenario_id: str) -> int:
     with engine.connect() as conn:
         return int(conn.execute(text(f"""
@@ -1632,14 +1673,16 @@ def _count_never_looked(scenario_id: str) -> int:
 
 def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> dict[str, int]:
     """One pass of the background worker: the full text of up to FULLTEXT_BACKFILL_PER_PASS
-    relevant papers never looked for, shared among the reviews whose pipeline's steps may run and
-    whose pipeline is not running (its own step looks for them), FULLTEXT_BACKFILL_WORKERS at
-    once, in a thread of its own so the worker's cycle goes on. At most once every
+    relevant papers never looked for, shared among the reviews whose pipeline is not running (its
+    own step looks for them), those whose steps may run first and then those that wait for their
+    threshold; with what is left, the papers whose last attempt found no open-access text
+    FULLTEXT_RECHECK_NOT_FOUND_DAYS ago or more. FULLTEXT_BACKFILL_WORKERS at once, in a thread of
+    its own so the worker's cycle goes on. At most once every
     FULLTEXT_BACKFILL_EVERY_S (`force`: the tests; `wait`: the pass runs in the caller). No model
     call: a text found is embedded, as every full text is. Never raises. Returns what the pass
     asked for, or `started` when it runs in its thread."""
     import time as _t
-    out = {"reviews": 0, "asked": 0, "fetched": 0, "started": 0}
+    out = {"reviews": 0, "asked": 0, "fetched": 0, "rechecked": 0, "started": 0}
     with _backfill_lock:
         if _backfill_state["running"]:
             return out
@@ -1649,19 +1692,20 @@ def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> 
         _backfill_state["running"] = True
 
     def _pass() -> dict[str, int]:
-        res = {"reviews": 0, "asked": 0, "fetched": 0}
+        res = {"reviews": 0, "asked": 0, "fetched": 0, "rechecked": 0}
         try:
             scope = pipeline_enrich_scope()
             with engine.connect() as conn:
                 sids = [str(x) for x in conn.execute(text("SELECT id FROM user_scenarios ORDER BY id")).scalars()]
             waiting: dict[str, int] = {}
+            provisional: set[str] = set()
             for sid in sids:
                 with _pipeline_jobs_lock:
                     if _pipeline_job_active(_user_scenario_pipeline_jobs.get(sid)):
                         continue
                 try:
                     gate = pipeline_enrich_gate(sid, scope)
-                    if gate.get("waits") or gate.get("unranked"):
+                    if gate.get("unranked"):
                         continue
                     n = _count_never_looked(sid)
                 except Exception as e:                       # noqa: BLE001 - one review never stops the pass
@@ -1669,10 +1713,18 @@ def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> 
                     continue
                 if n:
                     waiting[sid] = n
+                    if gate.get("waits"):
+                        provisional.add(sid)
+            # The reviews whose steps run first, then those that wait for their threshold with what
+            # is left of the pass.
+            shares = fulltext_backfill_shares({s: n for s, n in waiting.items() if s not in provisional},
+                                              FULLTEXT_BACKFILL_PER_PASS)
+            shares.update(fulltext_backfill_shares({s: n for s, n in waiting.items() if s in provisional},
+                                                   FULLTEXT_BACKFILL_PER_PASS - sum(shares.values())))
             # Every review's share in one download, so that the workers stay busy across them; a
             # paper relevant to two reviews is looked for once.
             batch: dict[int, dict] = {}
-            for sid, take in fulltext_backfill_shares(waiting, FULLTEXT_BACKFILL_PER_PASS).items():
+            for sid, take in shares.items():
                 try:
                     rows = _never_looked_rows(sid, take)
                 except Exception as e:                       # noqa: BLE001
@@ -1682,13 +1734,27 @@ def backfill_never_looked_fulltexts(force: bool = False, wait: bool = False) -> 
                     res["reviews"] += 1
                     for r in rows:
                         batch.setdefault(int(r["id"]), r)
+            try:
+                stale = _stale_not_found_rows(FULLTEXT_BACKFILL_PER_PASS - len(batch))
+            except Exception as e:                           # noqa: BLE001
+                logger.warning(f"fulltext backfill, recheck: {e}")
+                stale = []
+            for r in stale:
+                if int(r["id"]) not in batch:
+                    batch[int(r["id"])] = r
+                    res["rechecked"] += 1
             if batch:
                 got = download_fulltext(list(batch.values()), workers=FULLTEXT_BACKFILL_WORKERS)
                 res["asked"] = len(batch)
                 res["fetched"] = int(got.get("fetched") or 0)
+            left = max(0, sum(waiting.values()) - (res["asked"] - res["rechecked"]))
             if res["asked"]:
-                logger.info(f"fulltext backfill: {res['asked']} papers of {res['reviews']} reviews looked for, "
-                            f"{res['fetched']} texts stored; {sum(waiting.values()) - res['asked']} left")
+                logger.info(f"fulltext backfill: {res['asked']} papers of {res['reviews']} reviews looked for "
+                            f"({res['rechecked']} again after {FULLTEXT_RECHECK_NOT_FOUND_DAYS} days), "
+                            f"{res['fetched']} texts stored; {left} left")
+            from datetime import datetime as _dtm, timezone as _tz
+            _backfill_state["last_pass"] = {"at": _dtm.now(_tz.utc).isoformat(timespec="seconds"),
+                                            **res, "left": left}
         except Exception as e:                               # noqa: BLE001 - never blocking
             logger.warning(f"fulltext backfill: {e}")
         finally:

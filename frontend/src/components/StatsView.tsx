@@ -1,15 +1,18 @@
-// The Library page (the `stats` tab, `?tab=stats`): the figures of the whole library, its
-// maintenance and its enrichment. Loaded only when the page is opened. The maintenance, the
-// forced indexing and the enrichment batches act on the whole server: the master key's only.
-import { useState } from "react";
-import { EnrichmentSection } from "./scenario/EnrichmentSection";
+// The Library page (the `stats` tab, `?tab=stats`), the owner's since 10 December 2026 (App.tsx
+// shows it to the master key only): what the reviews read, their relevant papers counted once,
+// with their reading cards and full texts; what still waits, review by review, and why; the
+// automatic work; then the library itself, its sources and its maintenance. It counted the whole
+// library before, 2.58 million records of which a quarter belong to a review, and its bars said
+// 14 % of reading cards when every relevant paper had its card. Loaded only when opened.
+import { useCallback, useEffect, useState } from "react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { Activity, BarChart2, BookOpen, AlertTriangle, RefreshCw, Lock, Wrench, Trash2 } from "lucide-react";
+import { Activity, BarChart2, BookOpen, AlertTriangle, RefreshCw, Lock, Wrench, Trash2, Clock, Library } from "lucide-react";
 import {
-  corpusMaintenance, embedPending, type CorpusStats, type CorpusStatsByYear, type ScenarioCard,
-  type FulltextStats, type CorpusMaintenanceReport, errorText,
+  corpusMaintenance, embedPending, fetchLibraryOverview, type CorpusStats,
+  type ScenarioCard, type FulltextStats, type CorpusMaintenanceReport, type LibraryOverview, errorText,
 } from "../lib/api";
 import { useIsMaster } from "../lib/access";
+import { DATE_TIME, formatDate } from "../lib/formatDate";
 
 function ForceIndexButton({ onDone }: { onDone?: () => void }) {
   const { t } = useI18n();
@@ -178,276 +181,270 @@ function CorpusMaintenancePanel({ onRefresh }: { onRefresh?: () => void }) {
   );
 }
 
-export function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefresh }: { corpusStats: CorpusStats | null; fulltextStats: FulltextStats | null; scenarios?: ScenarioCard[]; statsByYear?: CorpusStatsByYear | null; onRefresh?: () => void }) {
+/** The overview, asked once per opening of the page; `retry` asks again. */
+function useLibraryOverview(): { data: LibraryOverview | null; error: string | null; retry: () => void } {
+  const [data, setData] = useState<LibraryOverview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [asked, setAsked] = useState(0);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setError(null);
+    fetchLibraryOverview(ctrl.signal)
+      .then((d) => { if (!ctrl.signal.aborted) setData(d); })
+      .catch((e) => { if (!ctrl.signal.aborted) setError(errorText(e)); });
+    return () => ctrl.abort();
+  }, [asked]);
+  const retry = useCallback(() => setAsked((n) => n + 1), []);
+  return { data, error, retry };
+}
+
+function Tile({ label, value, children }: { label: string; value: string; children?: React.ReactNode }) {
+  return (
+    <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4">
+      <p className="text-xs text-forest-400">{label}</p>
+      <p className="mt-1 text-2xl font-bold text-brand-300">{value}</p>
+      {children}
+    </div>
+  );
+}
+
+/** One bar in parts, each with its count in the legend below. */
+function PartsBar({ parts, total }: { parts: Array<{ label: string; n: number; cls: string }>; total: number }) {
+  const of = Math.max(1, total);
+  return (
+    <div className="mt-2">
+      <div className="flex h-2 w-full overflow-hidden rounded-full bg-white/5">
+        {parts.map((p) => p.n > 0 && (
+          <div key={p.label} className={`h-full ${p.cls}`} style={{ width: `${(p.n / of) * 100}%` }} title={p.label} />
+        ))}
+      </div>
+      <ul className="mt-2 space-y-0.5 text-[11px] text-white/70">
+        {parts.map((p) => (
+          <li key={p.label} className="flex items-center gap-1.5">
+            <span aria-hidden className={`inline-block h-2 w-2 rounded-full ${p.cls}`} />{p.label}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function WhatTheReviewsRead({ overview, onRefresh }: { overview: LibraryOverview; onRefresh?: () => void }) {
+  const { t, lang } = useI18n();
+  const O = (k: string) => t(`stats.overview.${k}`);
+  const n = (x: number) => x.toLocaleString(lang);
+  const r = overview.relevant;
+  const pct = r.relevant > 0 ? Math.floor((r.card_done / r.relevant) * 1000) / 10 : 0;
+  const pending = overview.library.chunks_pending_embedding;
+  return (
+    <section data-testid="library-relevant">
+      <h3 className="mb-3 flex items-center gap-1.5 text-sm font-medium text-forest-300">
+        <BookOpen size={13} className="text-brand-400" /> {O("title")}
+      </h3>
+      <div className="grid gap-4 md:grid-cols-3">
+        <Tile label={O("relevant")} value={n(r.relevant)}>
+          <p className="mt-1 text-[11px] text-white/60">{O("relevantHint").replace("{n}", n(overview.library.reviews))}</p>
+        </Tile>
+        <Tile label={O("cards")} value={`${pct.toLocaleString(lang)} %`}>
+          <PartsBar total={r.relevant} parts={[
+            { label: O("cardsDone").replace("{n}", n(r.card_done)), n: r.card_done, cls: "bg-brand-500" },
+            { label: O("cardsTodo").replace("{n}", n(r.card_todo)), n: r.card_todo, cls: "bg-gold-500" },
+            { label: O("cardsUnreadable").replace("{n}", n(r.card_unreadable)), n: r.card_unreadable, cls: "bg-white/20" },
+          ]} />
+        </Tile>
+        <Tile label={O("fulltexts")} value={n(r.ft_held)}>
+          <PartsBar total={r.relevant} parts={[
+            { label: O("ftHeld").replace("{n}", n(r.ft_held)), n: r.ft_held, cls: "bg-blue-500" },
+            { label: O("ftNone").replace("{n}", n(r.ft_none)), n: r.ft_none, cls: "bg-white/20" },
+            { label: O("ftNever").replace("{n}", n(r.ft_never)), n: r.ft_never, cls: "bg-gold-500" },
+            { label: O("ftRetry").replace("{n}", n(r.ft_retry)), n: r.ft_retry, cls: "bg-amber-600" },
+          ]} />
+        </Tile>
+      </div>
+      <p className="mt-3 text-[11px] text-forest-400">
+        {pending > 0 ? O("indexPending").replace("{n}", n(pending)) : O("indexDone")}
+      </p>
+      {pending > 0 && <ForceIndexButton onDone={onRefresh} />}
+    </section>
+  );
+}
+
+/** At first the reviews with the most waiting; all of them on request. */
+const WAITING_SHOWN = 12;
+
+function WhatWaits({ overview }: { overview: LibraryOverview }) {
+  const { t, lang } = useI18n();
+  const O = (k: string) => t(`stats.overview.${k}`);
+  const n = (x: number) => (x > 0 ? x.toLocaleString(lang) : "-");
+  const [all, setAll] = useState(false);
+  const rows = all ? overview.reviews : overview.reviews.slice(0, WAITING_SHOWN);
+  return (
+    <section data-testid="library-waiting">
+      <h3 className="mb-3 flex items-center gap-1.5 text-sm font-medium text-forest-300">
+        <Clock size={13} className="text-brand-400" /> {O("waitingTitle")}
+      </h3>
+      {overview.reviews.length === 0 ? (
+        <p className="text-xs text-forest-400">{O("waitingNone")}</p>
+      ) : (
+        <>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-forest-400">
+                  <th className="pb-2 pr-3 text-left font-normal">{O("colReview")}</th>
+                  <th className="pb-2 px-2 text-right font-normal">{O("colRelevant")}</th>
+                  <th className="pb-2 px-2 text-right font-normal">{O("colCardTodo")}</th>
+                  <th className="pb-2 px-2 text-right font-normal">{O("colFtNever")}</th>
+                  <th className="pb-2 px-2 text-right font-normal">{O("colFtRetry")}</th>
+                  <th className="pb-2 pl-2 text-left font-normal">{O("colThreshold")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.scenario_id} className="border-t border-white/5">
+                    <td className="max-w-[260px] truncate py-1.5 pr-3 text-white/80" title={r.name}>{r.name}</td>
+                    <td className="px-2 text-right font-mono text-white/70">{r.relevant.toLocaleString(lang)}</td>
+                    <td className="px-2 text-right font-mono text-white/70">{n(r.card_todo)}</td>
+                    <td className="px-2 text-right font-mono text-gold-300">{n(r.ft_never)}</td>
+                    <td className="px-2 text-right font-mono text-white/70">{n(r.ft_retry)}</td>
+                    <td className={`pl-2 ${r.threshold_chosen ? "text-white/60" : "text-gold-300"}`}>
+                      {O(r.threshold_chosen ? "thresholdChosen" : "thresholdNotChosen")}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {overview.reviews.length > WAITING_SHOWN && (
+            <button type="button" onClick={() => setAll(!all)} className="mt-2 text-[11px] text-brand-300 underline hover:text-brand-200">
+              {all ? t("lists.showLess") : t("lists.showAll").replace("{n}", String(overview.reviews.length))}
+            </button>
+          )}
+          {overview.reviews.some((r) => !r.threshold_chosen) && (
+            <p className="mt-2 text-[11px] text-forest-400">{O("thresholdNote")}</p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function AutomaticWork({ overview }: { overview: LibraryOverview }) {
+  const { t, lang } = useI18n();
+  const O = (k: string) => t(`stats.overview.${k}`);
+  const w = overview.fulltext_worker;
+  const last = w.last_pass;
+  const n = (x: number) => x.toLocaleString(lang);
+  return (
+    <section data-testid="library-worker">
+      <h3 className="mb-2 flex items-center gap-1.5 text-sm font-medium text-forest-300">
+        <Activity size={13} className="text-brand-400" /> {O("workerTitle")}
+      </h3>
+      <ul className="space-y-1 text-xs text-white/70">
+        <li>{O("workerPace").replace("{minutes}", n(Math.round(w.every_s / 60))).replace("{n}", n(w.per_pass))
+          .replace("{days}", n(w.recheck_after_days))}</li>
+        <li>{last
+          ? O("workerLast").replace("{time}", formatDate(last.at, lang, DATE_TIME)).replace("{asked}", n(last.asked))
+            .replace("{rechecked}", n(last.rechecked)).replace("{fetched}", n(last.fetched)).replace("{left}", n(last.left))
+          : O("workerNone")}</li>
+        <li>{O("workerCards")}</li>
+      </ul>
+    </section>
+  );
+}
+
+function TheLibrary({ overview, fulltextStats }: { overview: LibraryOverview; fulltextStats: FulltextStats | null }) {
+  const { t, lang } = useI18n();
+  const O = (k: string) => t(`stats.overview.${k}`);
+  const L = overview.library;
+  const n = (x: number) => x.toLocaleString(lang);
+  const dup = fulltextStats?.corpus.duplicates;
+  return (
+    <section data-testid="library-shape">
+      <h3 className="mb-3 flex items-center gap-1.5 text-sm font-medium text-forest-300">
+        <Library size={13} className="text-brand-400" /> {O("libraryTitle")}
+      </h3>
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <Tile label={O("libDocuments")} value={n(L.documents)} />
+        <Tile label={O("libInAReview")} value={n(L.in_a_review)} />
+        <Tile label={O("libInNoReview")} value={n(L.in_no_review)} />
+        <Tile label={O("libDuplicates")} value={typeof dup === "number" ? n(dup) : "-"} />
+      </div>
+      <p className="mt-2 text-[11px] text-forest-400">{O("libNoReviewNote")}</p>
+      {L.links_to_no_review > 0 && (
+        <p className="mt-1 text-[11px] text-forest-400">{O("libLinksToNoReview").replace("{n}", n(L.links_to_no_review))}</p>
+      )}
+    </section>
+  );
+}
+
+function BySource({ corpusStats, fulltextStats }: { corpusStats: CorpusStats | null; fulltextStats: FulltextStats | null }) {
   const { t } = useI18n();
-  if (!corpusStats) {
-    return <div className="text-sm text-forest-400">{t("stats.loading")}</div>;
-  }
+  // Per source, the full text (blue) over the total (gold).
+  const rows = (fulltextStats?.by_source && fulltextStats.by_source.length > 0)
+    ? fulltextStats.by_source.map((s) => ({ source: s.source, total: s.total, ft: s.with_fulltext }))
+    : Object.entries(corpusStats?.bySource ?? {}).map(([source, total]) => ({ source, total: total as number, ft: 0 }));
+  if (rows.length === 0) return null;
+  rows.sort((a, b) => b.total - a.total);
+  const maxVal = Math.max(1, ...rows.map((r) => r.total));
+  return (
+    <div>
+      <h3 className="mb-3 flex items-center gap-1.5 text-sm font-medium text-forest-300">
+        <BarChart2 size={13} className="text-brand-400" /> {t("stats.bySource")}
+      </h3>
+      <div className="space-y-1.5">
+        {rows.map((r) => (
+          <div key={r.source}>
+            <div className="mb-0.5 flex items-center justify-between text-xs">
+              <span className="capitalize text-white/70">{r.source}</span>
+              <span className="font-mono"><span className="text-blue-300">{r.ft.toLocaleString()}</span><span className="text-faint"> / {r.total.toLocaleString()}</span></span>
+            </div>
+            <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-white/5">
+              <div className="h-full bg-blue-400 transition-all" style={{ width: `${Math.round((r.ft / maxVal) * 100)}%` }} title={t("stats.fulltextBarTitle")} />
+              <div className="h-full bg-gradient-to-r from-gold-500 to-gold-400 transition-all" style={{ width: `${Math.round((Math.max(0, r.total - r.ft) / maxVal) * 100)}%` }} title={t("stats.abstractBarTitle")} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function StatsView({ corpusStats, fulltextStats, scenarios, onRefresh }: { corpusStats: CorpusStats | null; fulltextStats: FulltextStats | null; scenarios?: ScenarioCard[]; onRefresh?: () => void }) {
+  const { t, lang } = useI18n();
+  const { data: overview, error, retry } = useLibraryOverview();
+  const O = (k: string) => t(`stats.overview.${k}`);
 
   return (
     <div className="space-y-6">
-      {corpusStats && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h2 className="mb-4 flex items-center gap-2 text-lg font-semibold text-white">
-            <BarChart2 size={18} className="text-brand-400" />
-            {t("stats.corpus")}
+      <div className="space-y-6 rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+            <BarChart2 size={18} className="text-brand-400" /> {t("stats.corpus")}
           </h2>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{corpusStats.totalDocuments.toLocaleString()}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.documents")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{corpusStats.totalChunks.toLocaleString()}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.chunks")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{(scenarios ?? []).length}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.scenarios")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4 text-center">
-              <p className="text-2xl font-bold text-brand-300">{fulltextStats?.by_source?.length ?? Object.keys(corpusStats.bySource).length}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("stats.sources")}</p>
-            </div>
-          </div>
-
-          {/* Couverture texte intégral (fusion de l'ancien panneau "Couverture textuelle") */}
-          {fulltextStats && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-forest-400">
-              <span>{t("stats.fulltextLabel")} <span className="text-blue-300 font-semibold">{fulltextStats.corpus.docs_with_fulltext.toLocaleString()}</span> / {corpusStats.totalDocuments.toLocaleString()} <span className="text-muted">({fulltextStats.corpus.fulltext_coverage_pct.toFixed(1)}%)</span></span>
-              <span>{t("stats.abstractOnlyLabel")} <span className="text-white/70 font-semibold">{fulltextStats.corpus.docs_abstract_only.toLocaleString()}</span></span>
-              {typeof fulltextStats.corpus.duplicates === "number" && fulltextStats.corpus.duplicates > 0 && (
-                <span>{t("stats.duplicatesLabel")} <span className="text-white/70 font-semibold">{fulltextStats.corpus.duplicates.toLocaleString()}</span></span>
-              )}
-            </div>
-          )}
-
-          <div className="mt-4 grid gap-4 sm:grid-cols-2">
-            {/* Détail des chunks (remplace "Par scénario" - redondant avec la heatmap) */}
-            <div>
-              <h3 className="mb-3 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-                <BarChart2 size={13} className="text-brand-400" />
-                {t("stats.chunkDetail")}
-              </h3>
-              {fulltextStats?.chunks ? (() => {
-                const ch = fulltextStats.chunks!;
-                const emb = fulltextStats.embeddings;
-                const tot = ch.total || 1;
-                const rows = [
-                  { label: t("stats.chunkFulltext"), value: ch.fulltext, cls: 'from-blue-500 to-blue-400' },
-                  { label: t("stats.chunkAbstract"), value: ch.abstract, cls: 'from-gold-500 to-gold-400' },
-                  ...(ch.other > 0 ? [{ label: t("stats.chunkOther"), value: ch.other, cls: 'from-forest-600 to-forest-500' }] : []),
-                ];
-                return (
-                  <div className="space-y-2">
-                    {rows.map(r => (
-                      <div key={r.label}>
-                        <div className="flex items-center justify-between text-xs mb-0.5">
-                          <span className="text-white/70">{r.label}</span>
-                          <span className="font-mono text-white/60">{r.value.toLocaleString()} <span className="text-faint">({Math.round(r.value / tot * 100)}%)</span></span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-white/5 overflow-hidden">
-                          <div className={`h-full rounded-full bg-gradient-to-r ${r.cls}`} style={{ width: `${Math.round(r.value / tot * 100)}%` }} />
-                        </div>
-                      </div>
-                    ))}
-                    <p className="pt-1.5 mt-1 text-[11px] text-forest-400 border-t border-white/5">
-                      <span className="text-white/70 font-semibold">{ch.total.toLocaleString()}</span> {t("stats.chunksTotalSuffix")}
-                      {emb && <> · <span className="text-blue-300">{emb.chunks_with_embedding.toLocaleString()}</span> / {ch.total.toLocaleString()} {t("stats.indexedSuffix")} ({(Math.floor(emb.chunks_with_embedding / (ch.total || 1) * 1000) / 10).toFixed(1)}%)</>}
-                      {/* Reliquat non embeddé volontairement (résumés de docs à texte intégral,
-                          couverts par leurs sections) - affiché pour que total = indexés + couverts + en attente. */}
-                      {(() => {
-                        const covered = emb ? Math.max(0, ch.total - emb.chunks_with_embedding - (emb.chunks_pending ?? 0)) : 0;
-                        return covered > 0 ? <> · <span className="text-forest-300">{covered.toLocaleString()}</span> {t("stats.coveredByFulltext")}</> : null;
-                      })()}
-                      {emb && typeof emb.chunks_pending === "number" && emb.chunks_pending > 0 && <> · <span className="text-gold-300">{emb.chunks_pending.toLocaleString()}</span> {t("stats.pendingEmbedding")}</>}
-                    </p>
-                    {emb && typeof emb.chunks_pending === "number" && emb.chunks_pending > 0 && (
-                      <ForceIndexButton onDone={onRefresh} />
-                    )}
-                  </div>
-                );
-              })() : (
-                <p className="text-xs text-forest-400">{t("common.loadingEllipsis")}</p>
-              )}
-            </div>
-            {/* Par source */}
-            <div>
-              <h3 className="mb-3 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-                <BookOpen size={13} className="text-brand-400" />
-                {t("stats.bySource")}
-              </h3>
-              <div className="space-y-1.5">
-                {(() => {
-                  // Fusion : par source, le texte intégral (bleu) sur le total (or).
-                  // Le compte "texte intégral / total" reprend l'ancien panneau
-                  // « Full Text par source ».
-                  const rows = (fulltextStats?.by_source && fulltextStats.by_source.length > 0)
-                    ? fulltextStats.by_source.map(s => ({ source: s.source, total: s.total, ft: s.with_fulltext }))
-                    : Object.entries(corpusStats.bySource).map(([source, total]) => ({ source, total: total as number, ft: 0 }));
-                  rows.sort((a, b) => b.total - a.total);
-                  const maxVal = Math.max(1, ...rows.map(r => r.total));
-                  return rows.map(r => (
-                    <div key={r.source}>
-                      <div className="flex items-center justify-between text-xs mb-0.5">
-                        <span className="text-white/70 capitalize">{r.source}</span>
-                        <span className="font-mono"><span className="text-blue-300">{r.ft.toLocaleString()}</span><span className="text-faint"> / {r.total.toLocaleString()}</span></span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-white/5 overflow-hidden flex">
-                        <div className="h-full bg-blue-400 transition-all" style={{ width: `${Math.round((r.ft / maxVal) * 100)}%` }} title={t("stats.fulltextBarTitle")} />
-                        <div className="h-full bg-gradient-to-r from-gold-500 to-gold-400 transition-all" style={{ width: `${Math.round((Math.max(0, r.total - r.ft) / maxVal) * 100)}%` }} title={t("stats.abstractBarTitle")} />
-                      </div>
-                    </div>
-                  ));
-                })()}
-              </div>
-            </div>
-          </div>
-
-          {/* Maintenance (admin) - purge doublons + normalisation des chunks « Autres » */}
-          <CorpusMaintenancePanel onRefresh={onRefresh} />
-
-          {/* Enrichissement LLM - global, corpus-wide (déplacé depuis l'onglet scénario :
-              l'enrichissement est automatique et à l'échelle du corpus, pas par scénario). */}
-          <div className="mt-5 border-t border-white/5 pt-4">
-            <EnrichmentSection />
-          </div>
-
-          {/* Évolution temporelle - intégrée au bas du panneau Corpus */}
-          {statsByYear && Object.keys(statsByYear.byYear).length > 0 && (
-            <div className="mt-5 border-t border-white/5 pt-4">
-              <h3 className="mb-3 text-sm font-medium text-forest-300 flex items-center gap-1.5">
-                <BarChart2 size={13} className="text-brand-400" />
-                {(() => {
-                  const yrs = Object.keys(statsByYear.byYear).map((y) => parseInt(y)).filter((y) => !isNaN(y));
-                  const lo = yrs.length ? Math.min(...yrs) : new Date().getFullYear();
-                  const hi = yrs.length ? Math.max(...yrs) : new Date().getFullYear();
-                  return `${t("stats.timeEvolution")} (${lo}–${hi})`;
-                })()}
-              </h3>
-              {(() => {
-                const counts: Record<number, number> = {};
-                Object.entries(statsByYear.byYear).forEach(([y, c]) => {
-                  const yr = parseInt(y);
-                  if (!isNaN(yr)) counts[yr] = (counts[yr] ?? 0) + (c as number);
-                });
-                const years = Object.keys(counts).map(Number).sort((a, b) => a - b);
-                if (years.length === 0) return null;
-                const minY = years[0], maxY = years[years.length - 1];
-                const maxVal = Math.max(...Object.values(counts));
-                const peakYear = years.reduce((p, y) => (counts[y] > counts[p] ? y : p), years[0]);
-                const allYears: number[] = [];
-                for (let y = minY; y <= maxY; y++) allYears.push(y);
-                return (
-                  <>
-                    <div className="flex items-end gap-px h-40 w-full">
-                      {allYears.map((y) => {
-                        const c = counts[y] ?? 0;
-                        const pct = maxVal ? (c / maxVal) * 100 : 0;
-                        return (
-                          <div
-                            key={y}
-                            title={`${y} : ${c.toLocaleString()} ${c > 1 ? t("stats.articles") : t("stats.article")}`}
-                            className={`flex-1 rounded-t transition-all hover:opacity-80 ${y >= 2020 ? 'bg-gradient-to-t from-brand-600 to-brand-400' : 'bg-forest-500/70'}`}
-                            style={{ height: `${c > 0 ? Math.max(2, pct) : 0}%` }}
-                          />
-                        );
-                      })}
-                    </div>
-                    <div className="mt-1.5 flex justify-between text-[10px] font-mono text-forest-400">
-                      <span>{minY}</span>
-                      <span>{Math.round((minY + maxY) / 2)}</span>
-                      <span>{maxY}</span>
-                    </div>
-                    <p className="mt-2 text-xs text-forest-400 italic">
-                      {t("stats.peak")} <span className="not-italic font-semibold text-brand-300">{peakYear}</span> ({counts[peakYear].toLocaleString()} {t("stats.articles")}) {t("stats.peakSuffix")}
-                    </p>
-                  </>
-                );
-              })()}
-            </div>
-          )}
+          {overview && <p className="text-[11px] text-forest-400">{O("computedAt").replace("{time}", formatDate(overview.computed_at, lang, DATE_TIME))}</p>}
         </div>
-      )}
+        {error ? (
+          <p role="alert" className="flex flex-wrap items-center gap-2 text-xs text-red-300">
+            <AlertTriangle size={12} /> {O("failed").replace("{error}", error)}
+            <button type="button" onClick={retry} className="underline hover:text-red-200">{O("retry")}</button>
+          </p>
+        ) : !overview ? (
+          <p className="text-xs text-forest-400">{O("computing")}</p>
+        ) : (
+          <>
+            <WhatTheReviewsRead overview={overview} onRefresh={() => { retry(); onRefresh?.(); }} />
+            <div className="border-t border-white/5 pt-4"><WhatWaits overview={overview} /></div>
+            <div className="border-t border-white/5 pt-4"><AutomaticWork overview={overview} /></div>
+            <div className="border-t border-white/5 pt-4"><TheLibrary overview={overview} fulltextStats={fulltextStats} /></div>
+          </>
+        )}
+        <div className="border-t border-white/5 pt-4"><BySource corpusStats={corpusStats} fulltextStats={fulltextStats} /></div>
+        {/* Maintenance (master key): duplicates and legacy chunks. */}
+        <CorpusMaintenancePanel onRefresh={onRefresh} />
+      </div>
 
-      {/* Heatmap scénario × source */}
-      {statsByYear && Object.keys(statsByYear.heatmapScenarioSource).length > 0 && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h2 className="mb-4 flex items-center gap-2 text-lg font-semibold text-white">
-            <Activity size={18} className="text-brand-400" />
-            {t("stats.heatmapTitle")}
-          </h2>
-          {(() => {
-            // Nouvelle forme : { scenario_id: { name, sources: { src: {total, fulltext} } } }.
-            // Clé par id (plus de fusion de scénarios homonymes) + texte intégral par cellule.
-            const entries = Object.entries(statsByYear.heatmapScenarioSource);
-            const allSources = Array.from(
-              new Set(entries.flatMap(([, v]) => Object.keys(v.sources)))
-            ).sort();
-            const rows = entries.map(([sid, v]) => {
-              const total = Object.values(v.sources).reduce((s, c) => s + c.total, 0);
-              const ftTotal = Object.values(v.sources).reduce((s, c) => s + c.fulltext, 0);
-              return { sid, name: v.name, sources: v.sources, total, ftTotal };
-            }).sort((a, b) => b.total - a.total);
-            const globalMax = Math.max(1, ...rows.flatMap(e => Object.values(e.sources).map(c => c.total)));
-            return (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr>
-                      <th className="text-left text-forest-400 font-normal pb-2 pr-3 min-w-[160px]">{t("stats.heatmapScenario")} ({rows.length})</th>
-                      {allSources.map(src => (
-                        <th key={src} className="text-center text-forest-400 font-normal pb-2 px-1 capitalize">{src}</th>
-                      ))}
-                      <th className="text-right text-forest-400 font-normal pb-2 pl-2">{t("stats.heatmapTotal")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map(e => (
-                      <tr key={e.sid} className="border-t border-white/5">
-                        <td className="py-1.5 pr-3 text-white/70 truncate max-w-[240px]" title={e.name}>{e.name}</td>
-                        {allSources.map(src => {
-                          const cell = e.sources[src];
-                          const val = cell?.total ?? 0;
-                          const ft = cell?.fulltext ?? 0;
-                          const intensity = globalMax > 0 ? val / globalMax : 0;
-                          // The theme's emerald, not a fixed one: the cell was mint text on
-                          // bright green in the dark theme and the same on white in the light
-                          // one (audit A9-13). The tint stops at 55 % so that the ink of the
-                          // theme, white or near black, reads on the strongest cell too.
-                          const bg = val > 0 ? `rgb(var(--c-emerald-400) / ${Math.max(0.08, intensity * 0.55)})` : undefined;
-                          return (
-                            <td
-                              key={src}
-                              className={`text-center py-1 px-1 font-mono rounded leading-tight align-middle ${val > 0 ? "text-white" : "text-faint"}`}
-                              style={bg ? { backgroundColor: bg } : undefined}
-                              title={val > 0 ? `${val} ${t("stats.heatmapCellTooltip")} ${ft} ${t("stats.heatmapFulltextTooltip")}` : undefined}
-                            >
-                              {val > 0 ? (
-                                <>
-                                  <div>{val}</div>
-                                  {ft > 0 && <div className="text-[9px] text-blue-200/90">{ft} ft</div>}
-                                </>
-                              ) : '-'}
-                            </td>
-                          );
-                        })}
-                        <td className="text-right py-1.5 pl-2 font-mono text-brand-300 font-semibold align-middle">
-                          {e.total.toLocaleString()}
-                          {e.ftTotal > 0 && <span className="block text-[9px] font-normal text-blue-200/80">{e.ftTotal} ft</span>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <p className="mt-2 text-[10px] text-forest-400 italic">{t("stats.heatmapLegend")}</p>
-              </div>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* Progression du Screening par Scénario */}
+      {/* Screening progress, review by review. */}
       {scenarios && scenarios.length > 0 && (
         <div className="rounded-3xl border border-white/10 bg-white/5 p-6 shadow-2xl">
           <h3 className="mb-4 text-base font-semibold text-white flex items-center gap-2">

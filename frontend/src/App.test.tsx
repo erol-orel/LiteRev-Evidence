@@ -296,8 +296,8 @@ describe("the Terrain tab follows the server's switch", () => {
 // The application's rendering model (WP-26).
 describe("a page that throws while rendering (A9-17)", () => {
   it("is replaced by a message and a retry, and the tab bar stays to leave it", async () => {
-    // A malformed payload: the Stats page reads `total_documents` and finds nothing there.
-    stubApi((url) => (/\/corpus\/stats$/.test(url) ? answer({}) : undefined));
+    // A malformed payload: the Library page reads `relevant.relevant` and finds nothing there.
+    stubApi((url) => (/\/library\/overview$/.test(url) ? answer({}) : undefined));
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     primeKeyAccess("master");
     showApp();
