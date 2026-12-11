@@ -261,6 +261,7 @@ export const fr = {
         workers: "articles",
         characters: "caractères",
         hours: "heures",
+        rereads: "relectures par heure",
       },
       confirmResetSame: "Retour à la valeur du serveur ({value}) : rien ne change maintenant, le panneau cesse seulement de la remplacer.",
       confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, jamais plafonnés ; le plafond quotidien compte les appels de chat des deux fournisseurs, et le frein retient tous les appels.",
@@ -313,6 +314,10 @@ export const fr = {
         PICO_AUTOEXTRACT_ENABLED: {
           label: "PICO automatique du worker de fond",
           effect: "L'extraction PICO automatique des articles pertinents, lue à chaque cycle (toutes les 30 secondes).",
+        },
+        PICO_FULLTEXT_REREADS_PER_HOUR: {
+          label: "Fiches de lecture relues dans un texte intégral",
+          effect: "Fiches que le worker de fond réécrit par heure, réparties régulièrement, à partir d'un texte intégral arrivé après que la fiche a été écrite sur le résumé. Les textes intégraux sont toujours récupérés à leur rythme, et une fiche nouvelle ou faible n'attend jamais. 0 retient ces relectures.",
         },
         AUTO_PIPELINE_AFTER_SEARCH: {
           label: "Pipeline complet après une recherche",

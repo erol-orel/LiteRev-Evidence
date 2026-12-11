@@ -263,6 +263,7 @@ export const en: Translations = {
         workers: "articles",
         characters: "characters",
         hours: "hours",
+        rereads: "re-reads per hour",
       },
       confirmResetSame: "Back to the server value ({value}): nothing changes now, the panel just stops overriding it.",
       confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, never capped; the daily ceiling counts the chat calls of both providers, and the brake holds every call.",
@@ -315,6 +316,10 @@ export const en: Translations = {
         PICO_AUTOEXTRACT_ENABLED: {
           label: "Background worker's automatic PICO",
           effect: "The automatic PICO extraction of the relevant articles, read at each cycle (every 30 seconds).",
+        },
+        PICO_FULLTEXT_REREADS_PER_HOUR: {
+          label: "Reading cards re-read from a full text",
+          effect: "Cards the background worker writes again per hour, spread evenly, from a full text that arrived after the card was written from the abstract. The full texts are still fetched at their own pace, and a new or weak card is never held. 0 holds these re-reads.",
         },
         AUTO_PIPELINE_AFTER_SEARCH: {
           label: "Full pipeline after a search",

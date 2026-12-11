@@ -98,7 +98,8 @@ def test_the_allowlist_is_fixed_and_holds_no_article_cap():
     assert set(RS.SETTINGS) == {
         "LLM_DAILY_COST_BUDGET_USD", "OPENAI_PAUSED", "PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH",
         "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS",
-        "LLM_PROVIDER", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION", "LLM_FLEX_BACKGROUND"}
+        "LLM_PROVIDER", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION", "LLM_FLEX_BACKGROUND",
+        "PICO_FULLTEXT_REREADS_PER_HOUR"}
     for cap in ("EPI_PARAM_MAX_ARTICLES", "CONCEPT_MAX_ARTICLES", "CONCEPT_GRAPH_MAX_ARTICLES",
                 "EXTRACTION_MAX_ARTICLES", "FINDINGS_MAX_ARTICLES"):
         assert cap not in RS.SETTINGS, cap
@@ -108,7 +109,8 @@ def test_the_allowlist_is_fixed_and_holds_no_article_cap():
     assert RS.OWN_EFFORT_CHOICES == ("same",) + llm_usage._REASONING_EFFORTS
     bounds = {n: (s.minimum, s.maximum) for n, s in RS.SETTINGS.items() if s.kind in ("usd", "int")}
     assert bounds == {"LLM_DAILY_COST_BUDGET_USD": (0, 500), "EXTRACTION_WORKERS": (1, 16),
-                      "EXTRACTION_MAX_CHARS": (4000, 1000000), "RELAUNCH_NEW_SCENARIO_HOURS": (0, 720)}
+                      "EXTRACTION_MAX_CHARS": (4000, 1000000), "RELAUNCH_NEW_SCENARIO_HOURS": (0, 720),
+                      "PICO_FULLTEXT_REREADS_PER_HOUR": (0, 3000)}
 
 
 def test_the_layer_imports_nothing_of_the_application():
@@ -174,6 +176,7 @@ READERS = {
     "LLM_REASONING_EFFORT_WRITING": lambda: RS.value("LLM_REASONING_EFFORT_WRITING"),
     "LLM_REASONING_EFFORT_EXTRACTION": lambda: RS.value("LLM_REASONING_EFFORT_EXTRACTION"),
     "LLM_FLEX_BACKGROUND": lambda: llm_usage.flex_background(),
+    "PICO_FULLTEXT_REREADS_PER_HOUR": lambda: SB.pico_rereads_per_hour(),
 }
 #: (code default, environment value as written in the file, its reading, the override)
 CASES = {
@@ -189,6 +192,7 @@ CASES = {
     "LLM_REASONING_EFFORT_WRITING": ("same", "high", "high", "medium"),
     "LLM_REASONING_EFFORT_EXTRACTION": ("same", "low", "low", "high"),
     "LLM_FLEX_BACKGROUND": (True, "off", False, True),
+    "PICO_FULLTEXT_REREADS_PER_HOUR": (120, "30", 30, 600),
 }
 
 
@@ -254,6 +258,8 @@ def test_the_extraction_text_limit_applies_to_the_next_article_read(admin, monke
     {"EXTRACTION_WORKERS": 17},
     {"EXTRACTION_MAX_CHARS": 3999},
     {"RELAUNCH_NEW_SCENARIO_HOURS": 721},
+    {"PICO_FULLTEXT_REREADS_PER_HOUR": 3001},
+    {"PICO_FULLTEXT_REREADS_PER_HOUR": -1},
     {"EXTRACTION_WORKERS": 10 ** 400},                   # an integer too large for a float
     {"LLM_DAILY_COST_BUDGET_USD": -(10 ** 400)},
     {"OPENAI_PAUSED": 1},                                # a number is not a switch
