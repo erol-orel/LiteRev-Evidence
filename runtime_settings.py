@@ -247,6 +247,13 @@ SETTINGS: dict[str, Setting] = {s.name: s for s in (
             "The background worker's automatic PICO extraction of the relevant articles; "
             "checked at each cycle (every 30 seconds).",
             "next_cycle"),
+    Setting("PICO_FULLTEXT_REREADS_PER_HOUR", "int", 120,
+            lambda: _env_int("PICO_FULLTEXT_REREADS_PER_HOUR", 120, 0),
+            "Reading cards the background worker writes again per hour, spread evenly, from a "
+            "full text that arrived after the card was written from the abstract. The full texts "
+            "are still fetched at their own pace, and a new or weak card is never held: only "
+            "these re-reads wait. 0 holds them all.",
+            "next_cycle", minimum=0, maximum=3000, unit="rereads"),
     Setting("AUTO_PIPELINE_AFTER_SEARCH", "bool", True, lambda: _env_flag("AUTO_PIPELINE_AFTER_SEARCH", True),
             "A finished search launches the full pipeline (every paid step) by itself.",
             "next_search"),

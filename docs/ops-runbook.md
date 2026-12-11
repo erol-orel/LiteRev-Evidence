@@ -716,7 +716,7 @@ nothing else: `LLM_DAILY_COST_BUDGET_USD` (0 to 500 dollars, immediate, on the c
 only: its description and its confirmation say so, and the embeddings are never capped),
 `OPENAI_PAUSED` (the emergency brake: every paid call refused until it is released, embeddings
 included), `PICO_AUTOEXTRACT_ENABLED`
-(next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
+(next worker cycle), `PICO_FULLTEXT_REREADS_PER_HOUR` (0 to 3,000, next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
 16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
 `LLM_REASONING_EFFORT` (next call), `LLM_REASONING_EFFORT_WRITING` and
 `LLM_REASONING_EFFORT_EXTRACTION` (next call), `LLM_FLEX_BACKGROUND` (next call, section 34) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
@@ -1298,6 +1298,18 @@ embedded, as every full text is (a few cents for the whole backfill), and it sta
 extraction. Its first two passes (100 papers each, 5 workers, before the CORE fix below) took
 about an hour each and stored a text for 24 and 29 of them. A review that waits for its threshold joins once the threshold is chosen. Its log
 line: `fulltext backfill: N papers of R reviews looked for, F texts stored; L left`.
+
+**The re-reads keep their own pace (11 December 2026).** A text the backfill stores makes the
+paper's reading card (its PICO, written from the abstract) due for one re-read from the full
+text, and the background worker took fifty of them a cycle, at the pace the texts arrived: 2,545
+re-reads in one day, about 15,000 background calls. The backfill keeps its pace; the re-reads take
+theirs, `PICO_FULLTEXT_REREADS_PER_HOUR` (120 by default, 0 to 3,000 from the panel's limits, 0
+holds them), spread evenly with at most a minute's worth at once (`schema_boot.pico_reread_room`).
+Only those re-reads wait: a new card and a weak one are written at once, as before
+(`background_pico_sql("cards")` first, then `background_pico_sql("rereads")` within the room).
+The monitor's `last_cycle` says `pico_rereads` (taken this cycle) and `pico_rereads_room`, and
+`pico: "held"` when nothing else is left and the re-reads wait their turn. A pipeline's own PICO
+step and an explicit batch are not capped: someone is waiting for them.
 
 **CORE does not hold the full-text step (30 November 2026).** With the search's key, CORE's API
 answered HTTP 500 to every request (a DOI search, a work by its id) and 429 once its budget of 150

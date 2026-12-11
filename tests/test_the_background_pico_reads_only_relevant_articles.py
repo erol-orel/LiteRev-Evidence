@@ -56,7 +56,8 @@ def test_the_worker_runs_this_statement_and_no_other():
     import inspect
     import api.schema_boot as sb
     src = inspect.getsource(sb._enrichment_cycle)
-    assert "background_pico_sql()" in src
+    # Its two halves (the cards to write, then the re-reads at the pace of their cap).
+    assert 'background_pico_sql("cards")' in src and 'background_pico_sql("rereads")' in src
     assert "FROM literature_document\n                        WHERE project_context" not in src
 
 

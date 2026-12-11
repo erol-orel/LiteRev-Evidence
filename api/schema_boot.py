@@ -1429,8 +1429,15 @@ def _backfill_abstracts_once(limit: int = 50, http_get=None) -> dict[str, int]:
     return stats
 
 
-def background_pico_sql() -> str:
+def background_pico_sql(kind: str = "all") -> str:
     """Le lot du PICO automatique : les articles PERTINENTS d'au moins un scénario.
+
+    `kind` partage ce lot en deux, pour le plafond des relectures
+    (PICO_FULLTEXT_REREADS_PER_HOUR) : « cards », les fiches à écrire (sans PICO, ou d'un
+    PICO faible), que rien ne retient ; « rereads », les fiches déjà bonnes à relire dans un
+    texte intégral arrivé depuis, que le worker prend au rythme du plafond ; « all », les
+    deux, le texte d'origine. Les deux moitiés ne se recouvrent pas et refont ensemble
+    « all » ; elles gardent son ordre et son index.
 
     Le worker extrayait le PICO de TOUT article lié à un scénario, pertinent ou non. Sur
     HPAI_last : 15 547 PICO écrits pour 1 075 articles pertinents, soit quatorze appels
@@ -1448,13 +1455,17 @@ def background_pico_sql() -> str:
     et le panneau annonçait un « à faire » qui n'était pas ce qu'il prenait (audit A1-08).
     Les articles jamais traités passent en premier. Pur : aucune connexion."""
     from .scenario_store import scenario_scope_sql   # lazy: une seule définition de la porte
-    from .enrichment import pico_todo_sql            # lazy: une seule définition de l'« à faire »
+    from .enrichment import pico_todo_sql, weak_pico_sql   # lazy: une seule définition de l'« à faire »
     gate = scenario_scope_sql("relevant", doc="literature_document", link="ars", sid="ars.scenario_id")
+    weak = weak_pico_sql("literature_document")
+    split = {"all": "",
+             "cards": f"\n          AND (pico_json IS NULL OR {weak})",
+             "rereads": f"\n          AND pico_json IS NOT NULL AND NOT {weak}"}[kind]
     return f"""
         SELECT id, title, abstract, has_fulltext
         FROM literature_document
         WHERE project_context = 'literev'
-          AND {pico_todo_sql('literature_document')}
+          AND {pico_todo_sql('literature_document')}{split}
           AND EXISTS (
               SELECT 1 FROM article_scenarios ars
               WHERE ars.document_id = literature_document.id
@@ -2234,6 +2245,43 @@ _EMBED_BATCH = 500     # chunks lus par cycle pour l'embedding
 _ABS_BATCH = 50        # notices sans résumé traitées par cycle (backfill)
 
 
+def pico_rereads_per_hour() -> int:
+    """PICO_FULLTEXT_REREADS_PER_HOUR : les fiches déjà bonnes que le worker relit par heure
+    dans un texte intégral arrivé depuis. Lu à chaque cycle (panneau, puis fichier, puis 120)."""
+    return int(_runtime_settings.value("PICO_FULLTEXT_REREADS_PER_HOUR"))
+
+
+#: Le seau des relectures : il se remplit au rythme du plafond horaire, jusqu'à une minute
+#: de relectures au plus, pour qu'une heure calme ne se vide pas d'un coup à la suivante. Le
+#: 11 décembre 2026, le rapatriement des textes intégraux a fait relire 2 545 fiches en un
+#: jour, à cinquante par cycle : la récupération des textes garde son pas, leur relecture
+#: prend le sien. Un seul processus uvicorn : un état en mémoire suffit.
+_reread_bucket: dict = {"tokens": 0.0, "at": None}
+_reread_lock = threading.Lock()
+
+
+def pico_reread_room(now: float | None = None) -> int:
+    """Combien de relectures le cycle peut prendre maintenant (0 : elles attendent)."""
+    import time as _time
+    per_hour = pico_rereads_per_hour()
+    now = _time.monotonic() if now is None else now
+    with _reread_lock:
+        b = _reread_bucket
+        if per_hour <= 0:
+            b["tokens"], b["at"] = 0.0, now
+            return 0
+        burst = max(1.0, per_hour / 60.0)
+        b["tokens"] = burst if b["at"] is None else min(burst, b["tokens"] + (now - b["at"]) * per_hour / 3600.0)
+        b["at"] = now
+        return int(b["tokens"])
+
+
+def spend_reread_room(n: int) -> None:
+    """Les relectures que le cycle a prises : elles sortent du seau, payées ou non."""
+    with _reread_lock:
+        _reread_bucket["tokens"] = max(0.0, _reread_bucket["tokens"] - n)
+
+
 def _extract_pico_one(row, client):
     """LE rédacteur partagé (api/enrichment.pico_one), le même que l'étape du pipeline et le
     lot : il lit la pause AVANT chaque appel (le worker la lisait une fois pour cinquante
@@ -2253,7 +2301,7 @@ def _new_cycle_record() -> dict:
     rempli par `_enrichment_cycle` étape par étape, puis noté à la fin du cycle
     (`_worker_note(last_cycle=...)`), une erreur comprise."""
     return {"relaunched": 0, "abstracts_filled": 0, "embedded": 0, "embed_failed": 0,
-            "pico_done": 0, "pico": None, "error": None}
+            "pico_done": 0, "pico": None, "pico_rereads": 0, "pico_rereads_room": None, "error": None}
 
 
 def _enrichment_cycle(_did: dict | None = None) -> dict:
@@ -2453,23 +2501,40 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
 
     # ── 3. PICO ───────────────────────────────────────────────────────────────
     _worker_note(phase="pico")
+    # Les fiches à écrire d'abord, sans plafond ; puis les fiches déjà bonnes à relire dans un
+    # texte intégral arrivé depuis, au rythme de PICO_FULLTEXT_REREADS_PER_HOUR. Les deux
+    # moitiés refont le lot « all » de background_pico_sql, sans se recouvrir.
+    _room = pico_reread_room()
+    _did["pico_rereads_room"] = _room
     with engine.connect() as _conn:
-        _pico_rows = _conn.execute(text(background_pico_sql()), {
+        _pico_rows = _conn.execute(text(background_pico_sql("cards")), {
             "lim": _PICO_BATCH,
         }).mappings().fetchall()
+        _reread_lim = min(_PICO_BATCH - len(_pico_rows), _room)
+        _reread_rows = (_conn.execute(text(background_pico_sql("rereads")), {"lim": _reread_lim})
+                        .mappings().fetchall() if _reread_lim > 0 else [])
+        # Plus rien à écrire, et des relectures qui attendent leur tour : « held », pas
+        # « nothing_to_do », pour que le moniteur ne dise pas le travail fini.
+        _held = (not _pico_rows and _room <= 0 and bool(
+            _conn.execute(text(background_pico_sql("rereads")), {"lim": 1}).fetchall()))
 
     # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env, ou l'interrupteur
     # du panneau d'administration (runtime_settings, lu à chaque cycle, sans redémarrage), met
     # en pause l'extraction PICO automatique sans toucher au code - utile pour stopper net la
     # dépense OpenAI.
+    _reread_ids = {int(r["id"]) for r in _reread_rows}
+    _pico_rows = list(_pico_rows) + list(_reread_rows)
     _pico_enabled = bool(_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED"))
     _did["pico"] = ("disabled" if not _pico_enabled else "paused" if _openai_pause_reason("bulk") is not None
-                    else "nothing_to_do" if not _pico_rows else "ran")
+                    else "held" if _held else "nothing_to_do" if not _pico_rows else "ran")
     if _pico_rows and _pico_enabled and _openai_pause_reason("bulk") is None:
         # Réservés le temps du cycle : l'étape PICO d'un pipeline qui tourne en même
         # temps laisse ces articles au worker, et réciproquement.
         from .enrichment import claim_pico_rows, release_pico_rows
         _mine = claim_pico_rows(_pico_rows)
+        _rereads = sum(1 for r in _mine if int(r["id"]) in _reread_ids)
+        spend_reread_room(_rereads)
+        _did["pico_rereads"] = _rereads
         _pico_done = 0
         try:
             with _TPE(max_workers=_PICO_WORKERS) as _pool:
