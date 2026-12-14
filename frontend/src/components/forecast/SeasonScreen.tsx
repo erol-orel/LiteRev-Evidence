@@ -1,11 +1,12 @@
 // Season: the poster's section 2, live. The observed curve of the season, the same weeks of the
 // season before, and every forecast made during the season as it was made, so its accuracy
-// shows: each run's median drawn thin, and in the table its error on the weeks now observed.
+// shows: the median of the first run of each week of data drawn thin from the value it started
+// from (pastForecastPaths), and in the table each run's error on the weeks now observed.
 import { useEffect, useMemo, useState } from "react";
 import { errorText } from "../../lib/api";
 import type { SeasonView } from "../../lib/forecasts";
 import { fetchForecastSeason, formatCount } from "../../lib/forecasts";
-import { chartWords, type FanPoint, runErrors, useFT } from "../../lib/forecastView";
+import { chartWords, type FanPoint, pastForecastPaths, runErrors, seasonBeforeShown, useFT } from "../../lib/forecastView";
 import { ForecastChart } from "./ForecastChart";
 import { LevelBadge } from "./shared";
 
@@ -28,9 +29,11 @@ export function SeasonScreen({ forecastId, services }: { forecastId: string; ser
   const fan: FanPoint[] = useMemo(() => (last?.q50 ? last.dates.map((d, k) => ({
     date: d, q10: last.q10?.[k] ?? 0, q50: last.q50?.[k] ?? 0, q90: last.q90?.[k] ?? 0,
   })) : []), [last]);
-  const past = useMemo(() => (view?.runs.slice(0, -1) ?? []).map((r) => r.dates.map((d, k) => ({
-    date: d, value: r.q50?.[k] ?? 0 }))), [view]);
+  const past = useMemo(() => (view ? pastForecastPaths(view) : []), [view]);
   const errors = useMemo(() => (view ? runErrors(view) : []), [view]);
+  // The season before, as far as six weeks past the forecast: the rest of it would stretch the
+  // axis to June and crush the weeks this screen is about.
+  const previous = useMemo(() => (view ? seasonBeforeShown(view) : []), [view]);
   if (services.length === 0) return <p className="text-sm text-muted">{T("season.noService")}</p>;
   return (
     <div className="space-y-3">
@@ -49,7 +52,7 @@ export function SeasonScreen({ forecastId, services }: { forecastId: string; ser
             {T("season.title", { season: view.season, runs: view.runs.length })}
           </p>
           <ForecastChart observed={view.observed} fan={fan} thresholds={view.thresholds} pastPaths={past}
-            previous={view.previous_season} label={T("season.chartLabel", { service: view.label ?? service })}
+            previous={previous} today={last?.run_day} label={T("season.chartLabel", { service: view.label ?? service })}
             unit={view.unit} words={chartWords(T)} />
           <p className="text-[11px] text-muted">{T("season.legend")}</p>
           <div className="overflow-x-auto">

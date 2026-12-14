@@ -69,7 +69,8 @@ export function ServiceCard({ k, s, runDay, compact = false }: { k: string; s: S
       )}
       <div className="mt-2">
         <ForecastChart observed={(s.observed ?? []).slice(compact ? -12 : 0)} fan={fanOf(s)} thresholds={s.thresholds}
-          capacity={s.capacity} label={T("today.chartLabel", { service: s.label })} unit={s.unit} words={chartWords(T)} />
+          capacity={s.capacity} label={T("today.chartLabel", { service: s.label })} unit={s.unit} words={chartWords(T)}
+          today={runDay} />
         <p className="text-[11px] text-muted">{T("today.legend")}</p>
       </div>
       <WhyThisNumber s={s} runDay={runDay} />

@@ -6,7 +6,7 @@ import { fr } from "../../i18n/locales/fr";
 import { forgetKeyAccess, primeKeyAccess } from "../../lib/access";
 import type { Run, ServiceForecast } from "../../lib/forecasts";
 import { answerSummary, formatCount, worstLevel } from "../../lib/forecasts";
-import { chartScales, fanOf, runErrors } from "../../lib/forecastView";
+import { axisTicks, chartScales, fanOf, pastForecastPaths, runErrors, seasonBeforeShown } from "../../lib/forecastView";
 import { KNOWN_PREVIEWS, PREVIEW_FORECAST } from "../../lib/preview";
 import { DecisionsScreen } from "./DecisionsScreen";
 import { invitationTokenFromHash } from "../../lib/api";
@@ -107,6 +107,45 @@ describe("the pieces", () => {
       ],
     });
     expect(errors).toEqual([2, null]);
+  });
+
+  it("draws one earlier forecast per week of data, each leaving the observed curve where it was made", () => {
+    const run = (run_day: string, dates: string[], q50: number[]) => ({ run_day, dates, q10: null, q50, q90: null,
+      level_now: null, level_high_end: null, phase: null, model: null });
+    const paths = pastForecastPaths({
+      step_days: 7,
+      observed: [{ date: "2026-11-16", value: 41 }, { date: "2026-11-23", value: 31 }, { date: "2026-11-30", value: 28 }],
+      runs: [
+        run("2026-12-03", ["2026-11-30", "2026-12-07"], [47, 55]),
+        run("2026-12-04", ["2026-11-30", "2026-12-07"], [46, 56]),
+        run("2026-12-10", ["2026-12-07", "2026-12-14"], [56, 56]),
+        run("2026-12-11", ["2026-12-07", "2026-12-14"], [55, 55]),
+      ],
+    });
+    // The first run of the week of 30 November, from the value of 23 November; the current
+    // week's runs are the fan itself and are left out.
+    expect(paths).toEqual([[{ date: "2026-11-23", value: 31 }, { date: "2026-11-30", value: 47 },
+      { date: "2026-12-07", value: 55 }]]);
+  });
+
+  it("draws the season before only six weeks past what it shows of this season", () => {
+    const shown = seasonBeforeShown({
+      observed: [{ date: "2026-11-30", value: 28 }],
+      runs: [{ run_day: "2026-12-14", dates: ["2026-12-07", "2026-12-28"], q10: null, q50: [1, 2], q90: null,
+        level_now: null, level_high_end: null, phase: null, model: null }],
+      previous_season: [{ date: "2026-12-28", value: 1 }, { date: "2027-02-08", value: 2 }, { date: "2027-02-15", value: 3 }],
+    });
+    expect(shown.map((p) => p.date)).toEqual(["2026-12-28", "2027-02-08"]);
+  });
+
+  it("names the months of the time axis, through its real end", () => {
+    const day = (iso: string) => Math.round(Date.parse(`${iso}T00:00:00Z`) / 86_400_000);
+    const ticks = axisTicks(day("2026-07-06"), day("2027-06-28"), "en");
+    expect(ticks[0]).toEqual({ date: "2026-08-01", text: "Aug 2026" });
+    expect(ticks.map((t) => t.date)).toContain("2027-01-01");
+    expect(ticks[ticks.length - 1].date).toBe("2027-06-01");
+    // Under a month inside, the two ends as dates.
+    expect(axisTicks(day("2026-12-02"), day("2026-12-20"), "en").map((t) => t.text)).toEqual(["2026-12-02", "2026-12-20"]);
   });
 
   it("draws the thresholds and a band, in the interface's words", () => {
