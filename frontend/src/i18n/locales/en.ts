@@ -825,6 +825,9 @@ export const en: Translations = {
     },
     level: { normal: "normal", strained: "strained", critical: "critical", unknown: "no level" },
     capacity: "capacity",
+    lastData: "last data, {date}",
+    lastWeek: "last week published, from {date}",
+    todayMark: "today",
     phase: { before: "before the season", rise: "rise", peak: "peak", decline: "decline", after: "after the season" },
     candidate: {
       boosted_quantiles: "boosted quantiles",
@@ -882,7 +885,7 @@ export const en: Translations = {
       service: "Service",
       title: "Season {season}: {runs} forecasts made so far.",
       chartLabel: "The season of {service}",
-      legend: "Line: observed. Dotted: the same weeks of the season before. Thin lines: the forecasts made earlier, as they were made.",
+      legend: "Line: observed. Dotted: the same weeks of the season before. Thin lines: the forecast made each week as soon as the data came out, as it was made, starting from the last value known that day.",
       col: { day: "Run", now: "Now", highEnd: "High end", phase: "Phase", model: "Model", error: "Error since" },
       notYet: "not observed yet",
     },

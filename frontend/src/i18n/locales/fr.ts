@@ -826,6 +826,9 @@ export const fr = {
     },
     level: { normal: "normal", strained: "tendu", critical: "critique", unknown: "sans niveau" },
     capacity: "capacité",
+    lastData: "dernière donnée, {date}",
+    lastWeek: "dernière semaine publiée, du {date}",
+    todayMark: "aujourd'hui",
     phase: { before: "avant la saison", rise: "montée", peak: "pic", decline: "décrue", after: "après la saison" },
     candidate: {
       boosted_quantiles: "quantiles boostés",
@@ -883,7 +886,7 @@ export const fr = {
       service: "Service",
       title: "Saison {season} : {runs} prévisions faites à ce jour.",
       chartLabel: "La saison de {service}",
-      legend: "Trait : observé. Pointillés : les mêmes semaines de la saison précédente. Traits fins : les prévisions faites plus tôt, telles qu'elles ont été faites.",
+      legend: "Trait : observé. Pointillés : les mêmes semaines de la saison précédente. Traits fins : la prévision faite chaque semaine dès la publication des données, telle qu'elle a été faite, partant de la dernière valeur connue ce jour-là.",
       col: { day: "Passage", now: "Actuel", highEnd: "Borne haute", phase: "Phase", model: "Modèle", error: "Erreur depuis" },
       notYet: "pas encore observé",
     },
