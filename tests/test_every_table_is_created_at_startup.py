@@ -228,14 +228,15 @@ def test_a_rule_that_changes_gets_a_new_index_name():
 
 def test_the_two_reads_have_their_indexes_and_the_stale_ones_go():
     lib = dict(SB.LIBRARY_INDEXES)
-    assert lib["ix_litdoc_scenario_type"].endswith(
-        "ON literature_document (scenario_type) WHERE scenario_type IS NOT NULL")
-    # The digests read the links alone (audit A10-36): the legacy column is read by no request.
+    # The digests read the links alone (audit A10-36): the legacy column is read by no request,
+    # and its index goes with the stale ones (16 December 2026).
+    assert "ix_litdoc_scenario_type" not in lib
     assert "scenario_type" not in A._ARRIVALS_CTE
     assert "LOWER(external_id) = ANY(CAST(:eids AS text[]))" in SRC.library_check_sql()
     for ddl in lib.values():
         assert ddl.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
-    assert set(SB.STALE_INDEXES) == {"ix_article_scenarios_scenario", "ix_litdoc_is_duplicate"}
+    assert set(SB.STALE_INDEXES) == {"ix_article_scenarios_scenario", "ix_litdoc_is_duplicate",
+                                     "ix_litdoc_scenario_type"}
     perf = inspect.getsource(SB._ensure_performance_indexes)
     for name in SB.STALE_INDEXES:
         assert f"{name} ON" not in perf, f"{name} is still created"
