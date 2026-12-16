@@ -195,8 +195,26 @@ def test_the_admin_panel_issues_revokes_and_hands_over(gate, db_conn):
     assert _ids(gate.get("/user-scenarios", headers=h)) == {LEGACY}, "the old scenario was handed over"
     assert gate.put(f"/admin/scenario-owners/{LEGACY}", json={"user_id": "usk-nobody"},
                     headers=adm).status_code == 422
+    # A lost key cannot be shown again (only its hash is kept): a new one is issued instead,
+    # the old one stops at once, and the user keeps its id and its scenarios.
+    r = gate.post(f"/admin/users/{user['id']}/new-key", headers=adm)
+    assert r.status_code == 200, r.text[:200]
+    new = r.json()["key"]
+    assert new != key and new.startswith("lrk_") and r.json()["user"]["key_prefix"] == new[:10]
+    assert r.json()["user"]["id"] == user["id"]
+    assert gate.get("/user-scenarios", headers=h).status_code == 401, "the old key stops at once"
+    h = {"X-API-Key": new}
+    assert _ids(gate.get("/user-scenarios", headers=h)) == {LEGACY}, "the scenarios stay with the user"
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT key_hash FROM api_users WHERE id = %s", (user["id"],))
+        (stored,) = cur.fetchone()
+    assert stored == hashlib.sha256(new.encode()).hexdigest(), "still the hash only"
+    assert gate.post("/admin/users/usk-nobody/new-key", headers=adm).status_code == 404
+    assert gate.post(f"/admin/users/{user['id']}/new-key", headers={"X-API-Key": MASTER}).status_code == 401
     assert gate.post(f"/admin/users/{user['id']}/revoke", headers=adm).status_code == 200
     assert gate.get("/user-scenarios", headers=h).status_code == 401, "revoked at once"
+    assert gate.post(f"/admin/users/{user['id']}/new-key", headers=adm).status_code == 409, \
+        "a new key does not undo a revocation"
     assert gate.get("/admin/users", headers={"X-API-Key": MASTER}).status_code == 401, \
         "the admin routes keep their own key"
 

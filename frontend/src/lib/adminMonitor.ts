@@ -464,6 +464,10 @@ export const createApiUser = (name: string, email: string, readOnly = false) =>
   adminFetch<{ user: ApiUser; key: string }>("/admin/users", {
     method: "POST", body: JSON.stringify({ name, email, read_only: readOnly }),
   });
+/** A new key for an existing user, in this answer only; the old one stops working. The server
+ *  keeps hashes, so this is the only way to hand someone their key again. */
+export const renewApiUserKey = (id: string) =>
+  adminFetch<{ user: ApiUser; key: string }>(`/admin/users/${encodeURIComponent(id)}/new-key`, { method: "POST" });
 export const revokeApiUser = (id: string) =>
   adminFetch<{ user: ApiUser }>(`/admin/users/${encodeURIComponent(id)}/revoke`, { method: "POST" });
 export const fetchScenarioOwners = () => adminFetch<{ scenarios: ScenarioOwnerRow[] }>("/admin/scenario-owners");

@@ -381,6 +381,30 @@ describe("the steps", () => {
 });
 
 describe("the admin panel", () => {
+  it("issues a new key for a user, to copy, since the old one cannot be shown again", async () => {
+    setAdminKey("k".repeat(40));
+    const user = { id: "usk-3", name: "Noa", email: null, key_prefix: "lrk_old000", read_only: false, previews: [],
+      created_at: null, last_used_at: null, revoked_at: null, scenarios: 1 };
+    const fresh = "lrk_new" + "x".repeat(40);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/admin/users")) return answer({ users: [user], known_previews: [] });
+      if (url.endsWith("/admin/scenario-owners")) return answer({ scenarios: [] });
+      if (url.endsWith("/admin/users/usk-3/new-key") && init?.method === "POST") {
+        return answer({ user: { ...user, key_prefix: fresh.slice(0, 10) }, key: fresh });
+      }
+      return answer({ detail: "not here" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<LanguageProvider><AdminUsers /></LanguageProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: en.admin.users.newKey }));
+    const shown = await screen.findByTestId("issued-key");
+    expect(shown).toHaveTextContent(fresh);
+    expect(shown).toHaveTextContent(en.admin.users.newKeyOnce.replace("{name}", "Noa"));
+    expect(within(shown).getByRole("button", { name: en.admin.users.copy })).toBeInTheDocument();
+  });
+
   it("switches the preview on for one key", async () => {
     setAdminKey("k".repeat(40));
     // The switch is offered to the read-only key alone: a writing user key has the steps anyway.
