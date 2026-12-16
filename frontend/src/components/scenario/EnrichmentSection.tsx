@@ -273,8 +273,8 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
                           ? " " + t("scenarioDetail.enrichment.cappedBy")
                               .replace("{n}", job.todo.toLocaleString())
                           : "")
-                      + ("rewrite" in job && job.rewrite > 0
-                          ? " · " + t("scenarioDetail.enrichment.picoRewrite").replace("{n}", job.rewrite.toLocaleString())
+                      + ((job.rewrite ?? 0) > 0
+                          ? " · " + t("scenarioDetail.enrichment.picoRewrite").replace("{n}", (job.rewrite ?? 0).toLocaleString())
                           : "")
                     : t("scenarioDetail.enrichment.nothingToProcess")}
                 </p>
