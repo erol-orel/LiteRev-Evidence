@@ -93,13 +93,25 @@ export function ReviewSummaryCard({ scenarioId, reviewer, onReviewer, tick }: {
         </>
       )}
 
-      <div className="flex flex-wrap items-center gap-3">
-        <KeyedDownloadLink href={extractionDatasetUrl(scenarioId)}
-          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/70 hover:bg-white/10 transition">
-          <Download size={10} />{T("dataset")}
-        </KeyedDownloadLink>
-        <span className="text-[10px] text-faint">{T("datasetHint")}</span>
-      </div>
+      {/* Nothing reviewed yet: the labelled file would be empty, so it says so and offers the rows
+          as extracted instead (it downloaded an empty file without a word). */}
+      {s && s.n_observations > 0 && s.counts.accepted + s.counts.edited === 0 ? (
+        <div data-testid="dataset-nothing-reviewed" className="flex flex-wrap items-center gap-3">
+          <span className="text-[10px] text-muted">{T("datasetEmpty")}</span>
+          <KeyedDownloadLink href={extractionDatasetUrl(scenarioId, true)}
+            className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/70 hover:bg-white/10 transition">
+            <Download size={10} />{T("datasetUnreviewed")}
+          </KeyedDownloadLink>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-3">
+          <KeyedDownloadLink href={extractionDatasetUrl(scenarioId)}
+            className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/70 hover:bg-white/10 transition">
+            <Download size={10} />{T("dataset")}
+          </KeyedDownloadLink>
+          <span className="text-[10px] text-faint">{T("datasetHint")}</span>
+        </div>
+      )}
     </div>
   );
 }

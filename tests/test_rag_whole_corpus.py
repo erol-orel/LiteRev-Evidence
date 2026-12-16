@@ -21,6 +21,8 @@ code did not do.
 Each of the three was a copy that drifted from the others. Since WP-31 the routes share
 one retrieval (`retrieve`) and one prompt (`prompt_blocks`), and the tests read those once.
 """
+import inspect
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -342,3 +344,13 @@ def test_the_streaming_rag_reports_the_two_counts_separately(seeded, monkeypatch
     assert meta["papers_used"] == 2          # the relevant subset: 9501 and 9505
     assert meta["papers_retrieved"] == 2     # and the answer reproduces both
     assert meta["digest_complete"] is True   # the figures rest on the whole-corpus digest
+
+
+def test_without_a_scenario_no_review_decision_applies_and_the_legacy_column_is_not_read():
+    """The shared library is nobody's review: the legacy global `screening_status`, written by
+    nothing since Migration 2, is read by no request (runbook section 27)."""
+    from api import assistant
+    join, where, screen = assistant._scope_sql(None, None)
+    assert join == "" and "screening_status" not in where and "screening_status" not in screen
+    assert "d.is_duplicate IS NOT TRUE" in where
+    assert "d.screening_status" not in inspect.getsource(assistant)

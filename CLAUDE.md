@@ -39,8 +39,9 @@ and the interface says how many articles they draw.
 
 - Backend: the `api/` package, one module per domain; `main.py` is the entry point and
   re-exports every name. Tests patch names with `patch_app` (`tests/conftest.py`).
-- The integration tests truncate the tables of `DB_URL`: never point them at a database
-  whose data matters.
+- The integration tests run on a throwaway database they create next to `DB_URL` and drop
+  at the end (`tests/throwaway_db.py`), never on its own tables; still, point `DB_URL` only at
+  a server whose data does not matter.
 - Every merge to `main` deploys to production and restarts the API, which cuts the
   searches and pipelines in flight. A pipeline the restart cut resumes on its own a minute
   after the start, from the first step its pass left unfinished, taking over what that pass

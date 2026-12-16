@@ -121,7 +121,7 @@ erDiagram
         int year
         text source
         text scenario_type "legacy (Way A), read by no request"
-        text screening_status "legacy global, written by nothing"
+        text screening_status "legacy global, written and read by nothing"
         bool is_duplicate
         bigint canonical_id FK
     }
@@ -161,8 +161,9 @@ erDiagram
   DOI, quality score, dedup fields). `scenario_type` is a *legacy* single-scenario
   tag, written only when a caller of `POST /documents` passes it and read by no request
   since 4 November 2026 (§8). `screening_status` here is the *legacy global* decision:
-  written by nothing since Migration 2, read only by `/ask`, and by `/ask/stream` when it
-  is given no scenario.
+  written by nothing since Migration 2, and read by no request since 16 December 2026
+  (`/ask` without a scenario applies no reviewer's decision: the shared library is nobody's
+  review).
 - **`document_chunk`** - the searchable pieces of each paper. **Chunk model:**
   exactly **one `title_abstract` chunk per document** (chunk_index 0, inserted
   idempotently) plus **N `fulltext_section` chunks** (one per section, re-created
@@ -1037,4 +1038,5 @@ plans are finished and archived; only the two legacy columns remain in the schem
 
 > **Net state:** the app behaves per-scenario for both membership and screening. Dropping
 > `literature_document.scenario_type` and `literature_document.screening_status` is a
-> decision of its own, once `/ask` takes a scenario or keeps no screening filter.
+> decision of its own: since 16 December 2026 no request reads either (`/ask` without a scenario
+> keeps no screening filter), so only that decision is left.

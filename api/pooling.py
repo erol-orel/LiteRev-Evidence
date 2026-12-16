@@ -365,6 +365,19 @@ def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+#: Words of the title that name a study whose record carries no author, before an ellipsis.
+TITLE_LABEL_WORDS = 4
+
+
+def title_label(title: str | None) -> str:
+    """The first words of a title, to name a study whose record carries no author: a study read
+    "? 2013" in the forest plot and the workbook, which says nothing a reader can find."""
+    words = (title or "").split()
+    if not words:
+        return ""
+    return " ".join(words[:TITLE_LABEL_WORDS]) + ("…" if len(words) > TITLE_LABEL_WORDS else "")
+
+
 def _pool_first_author(authors: str | None) -> str:
     first = (authors or "").replace("\n", ";").split(";")[0].split(",")[0].strip()
     return first.split()[0] if first else ""
@@ -536,7 +549,8 @@ COMPARISON_HEADER = ["Sheet", "Group", "Disease", "Label A", "Label B", "Papers"
 def _who(s: dict[str, Any]) -> str:
     """`Smith 2021 [LR123]`: the study as a reader names it, and the LiteRev ID that finds it in
     the app and in every other export."""
-    who = f"{s.get('first_author') or '?'} {s.get('year') or ''}".strip()
+    name = s.get("first_author") or title_label(s.get("title")) or "?"
+    who = f"{name} {s.get('year') or ''}".strip()
     return f"{who} [{article_ref(s['article_id'])}]" if s.get("article_id") is not None else who
 
 

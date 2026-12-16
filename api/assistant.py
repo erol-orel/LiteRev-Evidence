@@ -245,15 +245,19 @@ def _scope_sql(scenario_id: str | None, project_context: str | None) -> tuple[st
     With a scenario, the gate of the whole app (`relevant_gate_sql`: not a duplicate, not
     excluded by a reviewer of THIS scenario, at or above its threshold or included by hand),
     never a copy of it: the copies had drifted, and the assistant quoted articles a reviewer
-    had excluded under a counter computed on the right subset. Without one, the global
-    columns."""
+    had excluded under a counter computed on the right subset.
+
+    Without one, the shared library, which is nobody's review: no reviewer's decision applies
+    (a decision made in one review moves no other, `scenario_store.screening_status_sql`), only
+    the duplicates are left out. It read the legacy global `literature_document.screening_status`,
+    which nothing has written since Migration 2: an exclusion made in a review never reached it,
+    and a decision older than the migration still did. Nothing reads that column now."""
     where = " AND d.project_context = :project_context" if project_context else ""
     if scenario_id:
         join = " JOIN article_scenarios asn ON asn.document_id = d.id AND asn.scenario_id = :scenario_id "
         return (join, where + " AND " + relevant_gate_sql(doc="d", link="asn", thr=":threshold"),
                 screening_status_sql("d", "asn"))
-    screen = "d.screening_status"
-    return "", where + f" AND d.is_duplicate IS NOT TRUE AND {screen} IS DISTINCT FROM 'excluded'", screen
+    return "", where + " AND d.is_duplicate IS NOT TRUE", "CAST(NULL AS text)"
 
 
 def _lexical_per_paper_sql(*, terms: int, join: str, where: str, screen: str) -> str:

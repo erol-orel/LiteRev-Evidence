@@ -702,6 +702,12 @@ def _scope_counts_sql() -> str:
                                  ("fulltext", done_ft, todo_ft)):
             cols.append(f"COUNT(*) FILTER (WHERE ({gate}) AND ({done})) AS {scope}_{name}_done")
             cols.append(f"COUNT(*) FILTER (WHERE ({gate}) AND ({todo})) AS {scope}_{name}_todo")
+        # Of the cards to process, those that exist and are only improved (a weak card, or one
+        # read from the abstract before its full text arrived): the brief and the digest count
+        # them among the papers WITH a card (`digest.n_with_pico`), this panel among those to
+        # process, and both are right. The panel says how many, so the two figures meet.
+        cols.append(f"COUNT(*) FILTER (WHERE ({gate}) AND ({todo_pico}) AND ld.pico_json IS NOT NULL)"
+                    f" AS {scope}_pico_rewrite")
     return (f"SELECT {', '.join(cols)}\n"
             f"FROM literature_document ld\n"
             f"JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid\n"
@@ -755,6 +761,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                         "pct": round(done / denom * 100, 1),
                         "todo": int(row.get(f"{name}_{job}_todo") or 0),
                     }
+                by_scope[name]["pico"]["rewrite"] = int(row.get(f"{name}_pico_rewrite") or 0)
             chosen = by_scope[scope]
             return {
                 "scenario_id": scenario_id,
@@ -771,6 +778,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                     COUNT(*) as total,
                     COUNT(*) FILTER (WHERE {pico_done_sql('ld')} AND NOT {pico_todo_sql('ld')}) as with_pico,
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
+                    COUNT(*) FILTER (WHERE {pico_todo_sql('ld')} AND ld.pico_json IS NOT NULL) as rewrite_pico,
                     COUNT(*) FILTER (WHERE {metadata_done_sql('ld')}) as with_metadata,
                     COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata
                 FROM literature_document ld
@@ -791,7 +799,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
         "scope": scope,
         "total": row["total"],
         "pico": {"count": row["with_pico"], "pct": round(row["with_pico"] / total * 100, 1),
-                 "todo": row["todo_pico"]},
+                 "todo": row["todo_pico"], "rewrite": row["rewrite_pico"]},
         "metadata": {"count": row["with_metadata"], "pct": round(row["with_metadata"] / total * 100, 1),
                      "todo": row["todo_metadata"]},
         "fulltext": {"count": row["with_fulltext"], "pct": round(row["with_fulltext"] / total * 100, 1),
