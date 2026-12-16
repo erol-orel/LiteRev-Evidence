@@ -1678,7 +1678,6 @@ every later start finds them and does nothing. Nothing is done by hand. The new 
 | `ix_doc_chunk_unembedded` | the chunks the worker embeds every 30 s |
 | `ix_litdoc_abstract_todo_<digest>` | the notices whose abstract the worker asks Europe PMC for |
 | `ix_litdoc_pico_todo_<digest>` | the articles whose PICO the worker extracts |
-| `ix_litdoc_scenario_type` | the alert digests (the legacy `scenario_type` branch) |
 | `ix_litdoc_external_id_lower` | the live panel's "already in the library" check |
 | `ix_litdoc_title_norm_missing` | the boot check before the `title_norm` backfill |
 
@@ -1686,7 +1685,8 @@ The `<digest>` is the digest of the rule the index serves (`abstract_backfill_to
 `enrichment.pico_todo_sql`): when the rule changes, the next start builds the new index
 and drops the old one. `ix_article_scenarios_scenario` and `ix_litdoc_is_duplicate` are
 dropped at startup (the first repeats the head of the primary key, the second indexed a
-boolean false on nearly every row).
+boolean false on nearly every row), and so is `ix_litdoc_scenario_type` since 16 December 2026
+(the alert digests' legacy `scenario_type` branch, which read it, is gone).
 
 To check, on the database (read-only):
 
@@ -2308,10 +2308,16 @@ Closed on 16 December 2026:
   gone, and neither log had grown for 40 days (section 30).
 - **`CLAUDE.md`** says the integration tests run on a throwaway database.
 
-Still open, an owner's decision: **the legacy column `literature_document.screening_status` and
-the index `ix_litdoc_scenario_type`** are read by no request now (`docs/ARCHITECTURE.md`,
-section 8). Dropping them is a migration of the production table, to choose and to schedule;
-the index is small (only the legacy rows are in it).
+- **The legacy column `literature_document.screening_status` and the index
+  `ix_litdoc_scenario_type`** are dropped by the API's start, on the owner's decision of
+  16 December 2026. The column goes once per database, after the copy of the decisions it held
+  (`LEGACY_SCREENING_DROP` in `schema_migration`), under a lock timeout of 5 s: a drop that
+  could not take its lock is not recorded and runs at the next start. The day of the drop, 7
+  rows held a decision, each already on the links of its article or on an article in no review;
+  the index had not been scanned since 9 December. `literature_document.scenario_type` stays: a
+  caller of `POST /documents` may still write it.
+
+Nothing is left open from this list.
 
 ## 28. The Terrain tab: shown under its banner, or hidden (WP-25)
 

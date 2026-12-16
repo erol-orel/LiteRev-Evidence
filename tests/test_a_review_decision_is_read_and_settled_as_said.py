@@ -242,9 +242,11 @@ LEDGER_SID, LEDGER_DOC = "usr-wp11-ledger-birth", 9989
 def no_ledger(scratch_database):
     """The database as production is before the ledger: links, and no `schema_migration`.
     A database of the test's own, built as the session's is, then its ledger dropped; the
-    shared one keeps its own."""
+    shared one keeps its own. Production then still carried the legacy global decision,
+    which the startup drops now (LEGACY_SCREENING_DROP): it is put back here."""
     with scratch_database.cursor() as cur:
         cur.execute("DROP TABLE schema_migration")
+        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS screening_status TEXT")
     return scratch_database
 
 
@@ -301,3 +303,37 @@ def test_a_ledger_born_on_a_database_without_links_runs_the_copy(no_ledger):
         assert cur.fetchone() == (0,), "a database without links"
     assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is True
     assert _ledger(no_ledger) == {main.ARS_SCREENING_MIGRATION: "0"}, "the copy did not run"
+
+
+def _has_legacy_column(conn) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                    "AND table_name = 'literature_document' AND column_name = 'screening_status'")
+        return cur.fetchone() is not None
+
+
+def test_the_startup_drops_the_legacy_global_decision_once(scratch_database):
+    """The owner's decision (16 December 2026): the global `literature_document.screening_status`,
+    read and written by nothing, goes, once per database and after the copy of the decisions it
+    held. A new database never has it: the startup no longer creates it."""
+    import api.schema_boot as schema_boot
+    src = inspect.getsource(schema_boot)
+    assert "ADD COLUMN IF NOT EXISTS screening_status" not in src[src.index("def _ensure_bibliographic_columns"):
+                                                                  src.index("def _ensure_scoring_tables")]
+    boot = src[src.index("def ensure_startup_schema"):]
+    assert boot.index("run_once(ARS_SCREENING_MIGRATION") < boot.index("run_once(LEGACY_SCREENING_DROP")
+    assert "ix_litdoc_scenario_type" in main.STALE_INDEXES
+    assert all(name != "ix_litdoc_scenario_type" for name, _ in main.LIBRARY_INDEXES)
+    assert not _has_legacy_column(scratch_database), "the session's database is built without it"
+
+    with scratch_database.cursor() as cur:
+        cur.execute("ALTER TABLE literature_document ADD COLUMN screening_status TEXT")
+        cur.execute("DELETE FROM schema_migration WHERE name = %s", (main.LEGACY_SCREENING_DROP,))
+    assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is False
+    assert main.run_once(main.LEGACY_SCREENING_DROP, main._drop_legacy_screening_status) is True
+    assert not _has_legacy_column(scratch_database)
+    assert _ledger(scratch_database)[main.LEGACY_SCREENING_DROP] == "1"
+    assert main.run_once(main.LEGACY_SCREENING_DROP, main._drop_legacy_screening_status) is False
+    # Without the column, the copy finds nothing to copy and does not fail.
+    with main.engine.begin() as c:
+        assert main._backfill_ars_screening_from_document(c) == 0

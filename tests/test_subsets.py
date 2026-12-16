@@ -230,8 +230,10 @@ def test_narrowing_one_scenario_leaves_the_same_document_alone_in_another(seeded
         cur.execute("SELECT screening_status FROM article_scenarios "
                     "WHERE scenario_id = %s AND document_id = 9603", (OTHER,))
         assert cur.fetchone()[0] is None
-        cur.execute("SELECT screening_status FROM literature_document WHERE id = 9603")
-        assert cur.fetchone()[0] is None
+        # The document row carries no decision at all: the legacy global one is dropped.
+        cur.execute("SELECT 1 FROM information_schema.columns WHERE table_name = 'literature_document' "
+                    "AND column_name = 'screening_status'")
+        assert cur.fetchone() is None
 
 
 def test_the_rest_of_the_app_sees_the_narrowed_corpus(seeded):
