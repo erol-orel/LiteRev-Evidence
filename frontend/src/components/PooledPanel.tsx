@@ -5,14 +5,15 @@ import { fetchPooled, pooledExportUrl } from "../lib/api";
 import { articleRef } from "../lib/articleId";
 import type { DiseaseSpelling, PooledComparison, PooledGroup, PooledResponse, PooledStudy } from "../lib/api";
 import {
-  DISEASE_NOT_STATED, bandTone, fmtOr, forestScale, intervalText, mergedSpellings, orDomain, pct, proportionDomain, spellingsText,
+  DISEASE_NOT_STATED, bandTone, titleLabel, fmtOr, forestScale, intervalText, mergedSpellings, orDomain, pct, proportionDomain, spellingsText,
 } from "../lib/pooling";
 
 const W = 360;            // width of the plotting area
 const ROW = 20;
 
 function studyLabel(s: PooledStudy): string {
-  return `${s.first_author || "?"} ${s.year ?? ""}`.trim();
+  const name = s.first_author || titleLabel(s.title) || (s.article_id != null ? articleRef(s.article_id) : "?");
+  return `${name} ${s.year ?? ""}`.trim();
 }
 
 /** A study in a written list, with the ID that finds it in the app and in the exports

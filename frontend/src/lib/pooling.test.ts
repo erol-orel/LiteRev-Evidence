@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PooledComparison, PooledGroup } from "./api";
 import {
-  bandTone, csvOfPooled, fmtOr, foldDisease, forestScale, intervalText, mergedSpellings, orDomain, pct, proportionDomain, spellingsText,
+  bandTone, csvOfPooled, fmtOr, foldDisease, forestScale, intervalText, mergedSpellings, orDomain, pct, proportionDomain, spellingsText, titleLabel,
 } from "./pooling";
 
 const study = (p: number, lo: number, hi: number) => ({ article_id: 1, title: "t", year: 2020, first_author: "A", x: 1, n: 10, review_status: "accepted", p, ci_low: lo, ci_high: hi });
@@ -118,5 +118,13 @@ describe("disease spellings", () => {
     expect(spellingsText(sp)).toBe("HPAI H5N1 (5) · H5N1 (3)");
     expect(spellingsText(sp, "; ")).toBe("HPAI H5N1 (5); H5N1 (3)");               // in a table cell, as the server writes it
     expect(spellingsText([])).toBe("");
+  });
+});
+
+describe("a study with no author", () => {
+  it("is named by the first words of its title, not by a question mark", () => {
+    expect(titleLabel("Seroprevalence of hepatitis E in pigs of Geneva")).toBe("Seroprevalence of hepatitis E…");
+    expect(titleLabel("Short title")).toBe("Short title");
+    expect(titleLabel(null)).toBe("");
   });
 });

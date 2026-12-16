@@ -2284,32 +2284,27 @@ ceiling is read again by `POST .../extraction/run?retry_given_up=true`; the pool
 when it lists only the first 120 groups (`groups_truncated`); the report says how many countries
 its table leaves out; the report's limitations and the workbook count the papers read from a
 text cut at the size limit, which is 300,000 characters now and a setting of the admin panel.
-Still open:
+Closed on 16 December 2026:
 
-- **Two PICO counts disagree, by definition.** The brief and the digest count every article that
-  has a PICO (`digest.py`, `n_with_pico`); the enrichment panel counts as done only a PICO whose
-  confidence is at least 0.5 (`enrichment.PICO_WEAK_CONFIDENCE`) and lists the others as still to
-  process. Both are right; one wording for both is still to choose.
-- **The labelled dataset is empty until someone reviews.** Its export takes the reviewed rows
-  only (`include_unreviewed=false` by default), and the button does not ask for the others: on a
-  scenario nobody has reviewed, it downloads an empty file.
-- **A study with no author reads "? 2013".** The first author comes from the library's author
-  field (`extraction._first_author`); a record that carries none still cites as "?".
-- **`/ask` and `/ask/stream` without a scenario read the legacy global screening column**
-  (`literature_document.screening_status`), which nothing writes any more: an exclusion made in a
-  review never reaches them. Dropping that column waits for them (`docs/ARCHITECTURE.md`,
-  section 8).
-- **`embed_corpus.py` runs every night for nothing new.** The midnight crontab line runs it after
-  the living review (section 25), while the API's background worker already embeds every chunk
-  without a vector every 30 s; it ignores the `--project gesica` it is given (audit A7-41). It
-  stops with that line, which is to be removed after delivery 1 (section 30).
-- **The index `ix_litdoc_scenario_type` is read by no request** since the alert digests read the
-  links alone (4 November 2026). It is small (only the legacy rows are in it) and goes with the
-  column.
-- **`CLAUDE.md` says the integration tests "truncate" the tables of `DB_URL`;** since WP-36
-  they run on a throwaway database the session creates next to it and drops at the end, and
-  never touch the tables of `DB_URL` itself (audit A10-12, section 8 above). It is the owner's
-  file.
+- **The two PICO counts** keep their definitions (the brief counts every article with a PICO,
+  the enrichment panel counts as done only a confident one), and the panel now says how many of
+  its articles to process already have a card the brief counts as read (`pico.rewrite`).
+- **The labelled dataset** says, while no row is accepted or corrected, that it would be empty,
+  and offers the rows as extracted instead (`include_unreviewed=true`).
+- **A study with no author** is named by the first four words of its title, in the pooled panel,
+  the report and the workbook (`pooling.title_label`), and "?" only when it has neither.
+- **`/ask` and `/ask/stream` without a scenario** no longer read the legacy global screening
+  column: the shared library is nobody's review, so no decision applies there and every
+  non-duplicate article is a candidate (`assistant._scope_sql`).
+- **The nightly `embed_corpus.py`** is gone with the root crontab's line: on 16 December 2026 the
+  server's crontab held no line of it nor of the living review, `/etc/cron.d/literev-alerts` was
+  gone, and neither log had grown for 40 days (section 30).
+- **`CLAUDE.md`** says the integration tests run on a throwaway database.
+
+Still open, an owner's decision: **the legacy column `literature_document.screening_status` and
+the index `ix_litdoc_scenario_type`** are read by no request now (`docs/ARCHITECTURE.md`,
+section 8). Dropping them is a migration of the production table, to choose and to schedule;
+the index is small (only the legacy rows are in it).
 
 ## 28. The Terrain tab: shown under its banner, or hidden (WP-25)
 

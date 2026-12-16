@@ -2714,8 +2714,9 @@ export function extractionReportUrl(scenarioId: string, format: "pdf" | "docx" |
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/report?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
 }
 
-export function extractionDatasetUrl(scenarioId: string): string {
-  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/dataset`;
+/** The annotated dataset; `unreviewed` adds the rows nobody has reviewed yet. */
+export function extractionDatasetUrl(scenarioId: string, unreviewed = false): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/dataset${unreviewed ? "?include_unreviewed=true" : ""}`;
 }
 
 // ─── The paper's text around a quote ───
@@ -4685,6 +4686,9 @@ export interface EnrichmentJobStatus {
   pct: number;
   /** Ce qu'une exécution traiterait réellement, donc ce qu'elle coûterait. */
   todo: number;
+  /** Reading cards only: of `todo`, the papers that already have a card, to improve (weak, or a
+   *  full text arrived since). The brief counts them among the papers with a card. */
+  rewrite?: number;
 }
 
 export interface EnrichmentScopeStatus {

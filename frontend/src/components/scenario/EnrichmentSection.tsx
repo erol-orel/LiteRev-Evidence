@@ -129,6 +129,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
       stat: status ? `${status.pico.count} / ${status.total} (${status.pico.pct}%)` : "-",
       pct: status ? status.pico.pct : 0,
       todo: status ? status.pico.todo : null,
+      rewrite: status?.pico.rewrite ?? 0,
       cap: limit ?? Infinity,
       color: "bg-brand-500",
     },
@@ -271,6 +272,9 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
                       + (job.todo > job.cap
                           ? " " + t("scenarioDetail.enrichment.cappedBy")
                               .replace("{n}", job.todo.toLocaleString())
+                          : "")
+                      + ("rewrite" in job && job.rewrite > 0
+                          ? " · " + t("scenarioDetail.enrichment.picoRewrite").replace("{n}", job.rewrite.toLocaleString())
                           : "")
                     : t("scenarioDetail.enrichment.nothingToProcess")}
                 </p>

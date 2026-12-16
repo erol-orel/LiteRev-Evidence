@@ -743,3 +743,12 @@ def test_the_download_says_what_the_panel_marks_beside_each_number(pool_corpus, 
     cmp_ = next(r for r in rows if r["kind"] == "odds_ratio" and r["disease"] == "A(H5N1)")
     assert (cmp_["studies"], cmp_["k_composition"], cmp_["excluded_composition"]) == ("6", "", "5")
     assert cmp_["disease_as_written"] == "HPAI A(H5N1) (6)"
+
+
+def test_a_study_with_no_author_is_named_by_its_title_not_a_question_mark():
+    from api.pooling import _who, title_label
+    assert title_label("Seroprevalence of hepatitis E in pigs of Geneva") == "Seroprevalence of hepatitis E…"
+    assert title_label("Short title") == "Short title" and title_label(None) == ""
+    who = _who({"article_id": 7, "first_author": "", "title": "Influenza in Geneva schools", "year": 2013})
+    assert who.startswith("Influenza in Geneva schools 2013 [") and "?" not in who
+    assert _who({"article_id": 7, "first_author": "Smith", "title": "x", "year": 2021}).startswith("Smith 2021 [")

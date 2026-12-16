@@ -87,3 +87,11 @@ export function csvOfPooled(groups: PooledGroup[]): string {
   ].map((v) => (typeof v === "string" && v !== "" ? q(v) : v)).join(","));
   return [head.join(","), ...rows].join("\n");
 }
+
+/** The first words of a title, to name a study whose record carries no author: it read "? 2013"
+ *  in the forest plot, which says nothing a reader can find. As `api/pooling.py`'s `title_label`. */
+export function titleLabel(title: string | null | undefined, words = 4): string {
+  const w = (title ?? "").split(/\s+/).filter(Boolean);
+  if (!w.length) return "";
+  return w.slice(0, words).join(" ") + (w.length > words ? "…" : "");
+}
