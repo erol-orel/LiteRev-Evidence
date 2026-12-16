@@ -273,6 +273,12 @@ export const fr = {
           openai: "OpenAI",
           anthropic: "Claude (Anthropic)",
         },
+        LLM_LOCAL_ROLES: {
+          off: "aucun",
+          bulk: "passes par article",
+          bulk_chat: "passes par article et assistant",
+          all: "tous les appels de chat",
+        },
         LLM_REASONING_EFFORT_WRITING: {
           same: "comme l'effort de raisonnement",
         },
@@ -297,11 +303,23 @@ export const fr = {
         thinkingAdaptive: "réflexion adaptative",
         thinkingDefault: "réflexion par défaut du modèle",
         effortNote: "Les modèles Claude reçoivent l'effort de raisonnement du panneau, de low à max (le rôle bulk, sans réflexion, à high au plus) ; à none chacun garde l'effort de son rôle, indiqué sous chacun. Aucune température n'atteint Claude.",
+        localTitle: "Serveur de l'université",
+        localNone: "Aucun serveur de l'université n'est défini sur le serveur (LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL) : ses rôles ne peuvent pas être choisis.",
+        localModels: "{host} : {models}, gratuit au jeton.",
+        localAnswers: "Sert en ce moment : {roles}.",
+        localAnswersNone: "Ne sert aucun rôle en ce moment.",
+        localNoKey: "Aucune clé n'est définie pour lui (LOCAL_LLM_API_KEY) : c'est bien s'il n'en demande pas.",
+        localDown: "Il n'a pas répondu il y a un instant : ses appels vont au fournisseur ci-dessus pour l'heure.",
+        localNoFallback: "Sans repli : un appel auquel il ne répond pas échoue, et ne quitte jamais l'université (LOCAL_LLM_FALLBACK coupé).",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
           label: "Plafond quotidien de dépense",
           effect: "Chaque appel de chat (OpenAI ou Claude : par article, rédaction, assistant) est refusé dès que la dépense de chat du jour (à Genève) l'atteint ; les embeddings ne sont ni comptés ni refusés ; 0 = aucun plafond.",
+        },
+        LLM_LOCAL_ROLES: {
+          label: "Rôles sur le serveur de l'université",
+          effect: "Quels appels de chat le modèle ouvert servi à l'université sert, gratuit au jeton : les passes sur les articles, l'assistant aussi, ou tous les appels de chat. Quand il ne répond pas, l'appel va au fournisseur ci-dessus.",
         },
         LLM_PROVIDER: {
           label: "Fournisseur des appels de chat",

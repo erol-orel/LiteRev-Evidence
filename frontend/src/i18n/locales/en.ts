@@ -275,6 +275,12 @@ export const en: Translations = {
           openai: "OpenAI",
           anthropic: "Claude (Anthropic)",
         },
+        LLM_LOCAL_ROLES: {
+          off: "none",
+          bulk: "per-article passes",
+          bulk_chat: "per-article passes and assistant",
+          all: "every chat call",
+        },
         LLM_REASONING_EFFORT_WRITING: {
           same: "same as the reasoning effort",
         },
@@ -299,11 +305,23 @@ export const en: Translations = {
         thinkingAdaptive: "adaptive thinking",
         thinkingDefault: "the model's default thinking",
         effortNote: "Claude's models are sent the panel's reasoning effort, from low to max (the bulk role, without thinking, at high at most); at none each keeps its role's effort, shown under each. No temperature reaches Claude.",
+        localTitle: "University server",
+        localNone: "No university server is set on the server (LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL): its roles cannot be chosen.",
+        localModels: "{host}: {models}, free per token.",
+        localAnswers: "Answers now: {roles}.",
+        localAnswersNone: "Answers no role now.",
+        localNoKey: "No key is set for it (LOCAL_LLM_API_KEY): fine if it asks for none.",
+        localDown: "It failed to answer a moment ago: its calls go to the provider above for now.",
+        localNoFallback: "No fallback: a call it cannot answer fails, and never leaves the university (LOCAL_LLM_FALLBACK off).",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
           label: "Daily spend ceiling",
           effect: "Every chat call (OpenAI or Claude: per-article, writing, assistant) is refused once the day's chat spend (in Geneva) reaches it; the embeddings are neither counted nor refused; 0 = no ceiling.",
+        },
+        LLM_LOCAL_ROLES: {
+          label: "Roles on the university server",
+          effect: "Which chat calls the open model served at the university answers, free per token: the passes over the articles, the assistant too, or every chat call. When it does not answer, the call goes to the provider above.",
         },
         LLM_PROVIDER: {
           label: "Provider of the chat calls",

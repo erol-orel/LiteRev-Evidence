@@ -139,6 +139,29 @@ def _provider_ready(value: Any) -> str | None:
     return None
 
 
+#: Which chat roles the open model served at the university answers (LLM_LOCAL_ROLES): none,
+#: the passes over the articles, those and the assistant, or every chat role. Here, since
+#: llm_usage, which reads it, imports this module.
+LOCAL_ROLE_CHOICES = ("off", "bulk", "bulk_chat", "all")
+_LOCAL_ROLES_OF = {"bulk": ("bulk",), "bulk_chat": ("bulk", "chat"), "all": ("bulk", "write", "chat")}
+
+
+def _local_ready(value: Any) -> str | None:
+    """Why the roles `value` names cannot go to the local server now, or None: the server's
+    address (LOCAL_LLM_BASE_URL) and a model for each of them (LOCAL_LLM_MODEL, or
+    LOCAL_LLM_MODEL_<ROLE>) must be set on the server. Checked by presence; the key is never read."""
+    roles = _LOCAL_ROLES_OF.get(str(value), ())
+    if not roles:
+        return None
+    if not (os.getenv("LOCAL_LLM_BASE_URL") or "").strip():
+        return "LOCAL_LLM_BASE_URL is not set on the server"
+    missing = [r for r in roles if not ((os.getenv(f"LOCAL_LLM_MODEL_{r.upper()}") or "").strip()
+                                        or (os.getenv("LOCAL_LLM_MODEL") or "").strip())]
+    if missing:
+        return f"no local model is named for {', '.join(missing)} (LOCAL_LLM_MODEL)"
+    return None
+
+
 # ── The allowlist ────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class Setting:
@@ -243,6 +266,13 @@ SETTINGS: dict[str, Setting] = {s.name: s for s in (
             lambda: _env_choice("LLM_PROVIDER", PROVIDER_CHOICES, "openai"),
             "Which provider answers the chat calls (bulk, write, chat); embeddings stay on OpenAI.",
             "next_call", choices=PROVIDER_CHOICES, requires=_provider_ready),
+    Setting("LLM_LOCAL_ROLES", "choice", "off",
+            lambda: _env_choice("LLM_LOCAL_ROLES", LOCAL_ROLE_CHOICES, "off"),
+            "Which chat roles the open model served at the university (LOCAL_LLM_BASE_URL) answers, "
+            "at no cost per token: bulk is the passes over the articles, chat the assistant, all adds "
+            "the syntheses people read. When the server does not answer, the call goes to the "
+            "provider above, unless LOCAL_LLM_FALLBACK is off.",
+            "next_call", choices=LOCAL_ROLE_CHOICES, requires=_local_ready),
     Setting("PICO_AUTOEXTRACT_ENABLED", "bool", True, lambda: _env_flag("PICO_AUTOEXTRACT_ENABLED", True),
             "The background worker's automatic PICO extraction of the relevant articles; "
             "checked at each cycle (every 30 seconds).",

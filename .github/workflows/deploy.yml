@@ -280,6 +280,15 @@ jobs:
           # a forgotten repository secret of that name, which this job would also see, would
           # replace the key in service.
           P1_LITEREV_OPENAI_API_KEY: ${{ secrets.LITEREV_OPENAI_API_KEY }}
+          # The university's open-model server (local_provider.py, the panel's LLM_LOCAL_ROLES):
+          # its key is a secret only; its address and its model may be variables, which say
+          # nothing a key would. Unset, the server's lines are left as they are, and the panel
+          # refuses to hand it a role.
+          L1_LOCAL_LLM_API_KEY: ${{ secrets.LOCAL_LLM_API_KEY }}
+          U1_LOCAL_LLM_BASE_URL: ${{ secrets.LOCAL_LLM_BASE_URL }}
+          U2_LOCAL_LLM_BASE_URL_VAR: ${{ vars.LOCAL_LLM_BASE_URL }}
+          D1_LOCAL_LLM_MODEL: ${{ secrets.LOCAL_LLM_MODEL }}
+          D2_LOCAL_LLM_MODEL_VAR: ${{ vars.LOCAL_LLM_MODEL }}
         run: |
           # The first usual name that is set, for each key; its NAME is printed, never a value.
           pick() {
@@ -299,14 +308,17 @@ jobs:
           pick CORE_API_KEY R1_CORE_API_KEY R2_CORE_KEY R3_CORE_API_KEY_VAR
           pick SOURCES_WATCH_EMAIL W1_SOURCES_WATCH_EMAIL_VAR
           pick SMTP_PASS M1_SMTP_PASS M2_SMTP_PASSWORD
+          pick LOCAL_LLM_API_KEY L1_LOCAL_LLM_API_KEY
+          pick LOCAL_LLM_BASE_URL U1_LOCAL_LLM_BASE_URL U2_LOCAL_LLM_BASE_URL_VAR
+          pick LOCAL_LLM_MODEL D1_LOCAL_LLM_MODEL D2_LOCAL_LLM_MODEL_VAR
           {
-            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS; do
+            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS LOCAL_LLM_API_KEY LOCAL_LLM_BASE_URL LOCAL_LLM_MODEL; do
               if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}"; fi
             done
             cat <<'REMOTE'
           set -e
           f=/etc/literev-api.env
-          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS; do
+          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY CORE_API_KEY SOURCES_WATCH_EMAIL SMTP_PASS LOCAL_LLM_API_KEY LOCAL_LLM_BASE_URL LOCAL_LLM_MODEL; do
             if [ -z "${!name:-}" ]; then echo "$name: no secret in this environment, server line left as it is"; continue; fi
             tmp=$(mktemp)
             grep -v "^${name}=" "$f" > "$tmp" || true

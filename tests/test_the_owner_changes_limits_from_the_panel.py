@@ -99,7 +99,7 @@ def test_the_allowlist_is_fixed_and_holds_no_article_cap():
         "LLM_DAILY_COST_BUDGET_USD", "OPENAI_PAUSED", "PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH",
         "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS",
         "LLM_PROVIDER", "LLM_REASONING_EFFORT_WRITING", "LLM_REASONING_EFFORT_EXTRACTION", "LLM_FLEX_BACKGROUND",
-        "PICO_FULLTEXT_REREADS_PER_HOUR"}
+        "PICO_FULLTEXT_REREADS_PER_HOUR", "LLM_LOCAL_ROLES"}
     for cap in ("EPI_PARAM_MAX_ARTICLES", "CONCEPT_MAX_ARTICLES", "CONCEPT_GRAPH_MAX_ARTICLES",
                 "EXTRACTION_MAX_ARTICLES", "FINDINGS_MAX_ARTICLES"):
         assert cap not in RS.SETTINGS, cap
@@ -177,6 +177,7 @@ READERS = {
     "LLM_REASONING_EFFORT_EXTRACTION": lambda: RS.value("LLM_REASONING_EFFORT_EXTRACTION"),
     "LLM_FLEX_BACKGROUND": lambda: llm_usage.flex_background(),
     "PICO_FULLTEXT_REREADS_PER_HOUR": lambda: SB.pico_rereads_per_hour(),
+    "LLM_LOCAL_ROLES": lambda: RS.value("LLM_LOCAL_ROLES"),
 }
 #: (code default, environment value as written in the file, its reading, the override)
 CASES = {
@@ -193,6 +194,7 @@ CASES = {
     "LLM_REASONING_EFFORT_EXTRACTION": ("same", "low", "low", "high"),
     "LLM_FLEX_BACKGROUND": (True, "off", False, True),
     "PICO_FULLTEXT_REREADS_PER_HOUR": (120, "30", 30, 600),
+    "LLM_LOCAL_ROLES": ("off", "bulk", "bulk", "all"),
 }
 
 
@@ -201,6 +203,10 @@ def test_each_setting_reads_override_then_env_then_default(admin, monkeypatch, n
     default, raw_env, env_value, override = CASES[name]
     read = READERS[name]
     monkeypatch.delenv(name, raising=False)
+    if name == "LLM_LOCAL_ROLES":
+        # The panel refuses a role for a server the server does not name (`_local_ready`).
+        monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://llm.example.org/v1")
+        monkeypatch.setenv("LOCAL_LLM_MODEL", "gpt-oss-120b")
     # The extraction's two limits are module constants read from the environment at start.
     constant = {"EXTRACTION_WORKERS": "_EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS": "EXTRACTION_MAX_CHARS"}.get(name)
     if constant:

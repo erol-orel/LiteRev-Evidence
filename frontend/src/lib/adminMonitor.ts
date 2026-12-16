@@ -169,6 +169,20 @@ export interface ProviderContext {
   prices?: Record<string, { openai: PriceCard | null; anthropic: PriceCard | null }> | null;
   /** Each Claude model's effort and thinking, by role (absent on an older server). */
   claude_settings?: Record<string, ClaudeSettings> | null;
+  /** The university's server (`local_provider.status`), absent on an older server. */
+  local?: LocalContext | null;
+}
+
+export interface LocalContext {
+  configured: boolean;
+  /** Its host alone, never its path nor its key. */
+  host: string;
+  has_key: boolean;
+  models: Record<string, string | null>;
+  fallback: boolean;
+  down: boolean;
+  /** The chat roles it answers now. */
+  roles: string[];
 }
 
 /** "$0.20 / $1.20": a price card, input then output, per million tokens; with its long-prompt

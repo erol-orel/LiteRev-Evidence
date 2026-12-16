@@ -70,6 +70,32 @@ describe("the provider of the chat calls", () => {
     expect(screen.queryByText(L.provider.noKey)).toBeNull();
   });
 
+  it("shows the university server: its host, each role's model, the roles it answers, and its fallback", () => {
+    const local = { configured: true, host: "llm.example.org", has_key: true, fallback: false, down: true,
+                    models: { bulk: "local/gpt-oss-120b", write: null, chat: "local/gpt-oss-120b" }, roles: ["bulk"] };
+    const context = ctx({ local });
+    const data: LimitsPayload = { settings: [PROVIDER], changes: [], context };
+    withLang(<LimitsSection data={data} context={context} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const row = screen.getByTestId("provider-local");
+    expect(row).toHaveTextContent(L.provider.localTitle);
+    expect(row).toHaveTextContent("llm.example.org");
+    expect(row).toHaveTextContent("local/gpt-oss-120b");
+    expect(row).toHaveTextContent(L.provider.localNoFallback);
+    expect(row).toHaveTextContent(L.provider.localDown);
+    expect(row).not.toHaveTextContent(L.provider.localNoKey);
+  });
+
+  it("says when no university server is set", () => {
+    const local = { configured: false, host: "", has_key: false, fallback: true, down: false,
+                    models: { bulk: null, write: null, chat: null }, roles: [] };
+    const context = ctx({ local });
+    const data: LimitsPayload = { settings: [PROVIDER], changes: [], context };
+    withLang(<LimitsSection data={data} context={context} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    expect(screen.getByTestId("provider-local")).toHaveTextContent(L.provider.localNone);
+  });
+
   it("names the choices in the interface's words and says what a switch does before it is sent", async () => {
     const onSave = vi.fn();
     withLang(<SettingRow setting={PROVIDER} context={ctx()} busy={false} error={null} onSave={onSave} onReset={vi.fn()} />);

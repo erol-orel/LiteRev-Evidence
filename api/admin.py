@@ -784,7 +784,23 @@ def _provider_context() -> dict[str, Any]:
             "anthropic_sdk": sdk,
             "models": models,
             "prices": prices,
-            "claude_settings": _claude_settings(models)}
+            "claude_settings": _claude_settings(models),
+            "local": _local_context()}
+
+
+def _local_context() -> dict[str, Any] | None:
+    """The local server's row (`local_provider.status`): its host only, never its address's path
+    nor its key, which is told by presence; each chat role's local model; the roles it answers
+    now. Reads nothing over the network."""
+    try:
+        import local_provider
+        out = local_provider.status()
+        out["roles"] = list(_llm_usage.local_roles())
+        out["role_models"] = _llm_usage.local_models()
+        return out
+    except Exception as e:                                   # noqa: BLE001 - a panel never fails on a figure
+        logger.debug(f"admin local provider: {e}")
+        return None
 
 
 def _claude_settings(models: dict[str, dict[str, Any]]) -> dict[str, Any] | None:

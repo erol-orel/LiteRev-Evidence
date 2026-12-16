@@ -117,6 +117,10 @@ and the interface says how many articles they draw.
   embeddings stay on OpenAI) is a secret of the GitHub environment "production" too (or
   `CLAUDE_API_KEY`), never a variable, written by the deploy job the same way. Without it the
   panel refuses the switch. `redact_keys` masks its value and any `Bearer` credential.
+- `LOCAL_LLM_API_KEY` (the university's open-model server, Hactar, when the panel's
+  `LLM_LOCAL_ROLES` hands it chat roles) is a secret of the GitHub environment "production",
+  written by the deploy job the same way; its address `LOCAL_LLM_BASE_URL` and its model
+  `LOCAL_LLM_MODEL` may be secrets or variables there. `redact_keys` masks the key. Runbook 10c.
 - Every route but `/health` needs a key (api/core.py, `access_refusal`): `WRITE_API_KEY` is the
   master key (everything), and each user has its own key, issued from `#admin` and stored as
   its SHA-256 only (`api_users`), which sees the shared library and its own scenarios
