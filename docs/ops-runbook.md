@@ -629,6 +629,9 @@ GitHub holds the keys that reach the server through a workflow:
   section 10b) reach the server the same way, from **secrets only** (never a variable, which
   is readable in clear): `ADMIN_API_KEY` or `ADMIN_KEY`; `ANTHROPIC_API_KEY` or
   `CLAUDE_API_KEY`.
+  The university's open-model server (section 10c) the same way: its key from the secret
+  `LOCAL_LLM_API_KEY` only; its address and its model from `LOCAL_LLM_BASE_URL` and
+  `LOCAL_LLM_MODEL`, secrets or variables.
 - the manual **server command** (`server-command.yml`) runs in the environment
   "production-admin": it sees `NCBI_API_KEY` and the SSH deploy secrets, and NOT the
   production environment's secrets. Its `set-s2-key` option found the Semantic Scholar key
@@ -842,6 +845,56 @@ pause at once. A spend limit reached (the 400 "You have reached your specified A
 limits", the Console's limit or the usage tier's) takes the same pause with the reason "Claude
 spend limit reached" and the date access returns: raise the limit in the Console, or switch
 back. Neither is charged to the articles. Nothing ever moves to the other provider by itself.
+
+### 10c. An open model served at the university (Hactar), for the chat roles (16 December 2026)
+
+The owner's decision of 16 December 2026: the passes over the articles should stop paying per
+token, and real data from hospitals must one day be read without leaving the university. The
+university's LLM node, Hactar (STIC R&D cell and the Pôle Innovation Numérique: two AMD Radeon
+Pro W7900 of 48 GB, dedicated, no queue; https://www.unige.ch/stic/cellule-rd/hactar), can serve
+an open model behind an OpenAI-compatible API. `local_provider.py` speaks to any such server
+(vLLM, Ollama's `/v1`, llama.cpp's server, LiteLLM, Open WebUI's `/api`).
+
+What the server needs, in `/etc/literev-api.env` (the deploy writes the first three from the
+GitHub environment **production**; the rest are lines written by hand when needed):
+
+| Setting | What it is |
+|---|---|
+| `LOCAL_LLM_BASE_URL` | The API root, up to `/v1` (`/api` for Open WebUI). Secret or variable. |
+| `LOCAL_LLM_API_KEY` | Its key, when it asks for one. Secret only. Masked by `redact_keys`. |
+| `LOCAL_LLM_MODEL` | The model it serves, as its `/models` lists it. Secret or variable. |
+| `LOCAL_LLM_MODEL_BULK`, `_WRITE`, `_CHAT` | A model per role, when they differ. |
+| `LOCAL_LLM_FALLBACK` | `on` (default): a call the node cannot answer goes to the role's own provider. `off`: it fails, and never leaves the university (real data). |
+| `LOCAL_LLM_JSON` | `schema` (default: the JSON schema is sent as is), `object`, or `off`, for a server that refuses schemas. |
+| `LOCAL_LLM_REASONING_EFFORT` | An effort the model reads (gpt-oss: low, medium, high); unset, none is sent. |
+| `LOCAL_LLM_HEADROOM_TOKENS` | Tokens added to each answer's ceiling for the model's thinking (4000). |
+| `LOCAL_LLM_TIMEOUT_S`, `LOCAL_LLM_COOLDOWN_S` | A call's timeout (900 s); how long calls go straight to the fallback after the node failed one (120 s). |
+
+Then, in order:
+
+1. `python3 scripts/local_llm_check.py --long 60` on the API server: the models listed, one JSON
+   call, its speed, and whether a 60,000-token prompt fits. It prints counts and booleans only.
+2. `python3 scripts/extraction_effort_ab.py --n 30 --effort local --baseline none`: 30 papers
+   read again by the open model, compared field by field with what is stored, next to the
+   noise floor of the current model read again. Free for the local arm.
+3. In the panel (`#admin`, the limits), **Roles on the university server** (`LLM_LOCAL_ROLES`):
+   `bulk` (the passes over the articles), then `bulk_chat`, then `all`. The panel refuses a
+   value while the address or a model is missing, and its provider row shows the host, each
+   role's model, the roles it answers and whether it just failed. Off gives every role back to
+   the provider in force at the next call.
+
+What it does: a role handed over names `local/<model>` (`llm_usage.model_for`); its calls pass
+the brake and the ceiling like any other, then go to the node, shaped for an open server (no
+Flex tier, no stored completions, `max_tokens` with the headroom), and are recorded at $0 under
+that name. A call the node cannot answer (unreachable, timeout, 5xx, 429, its key or its model
+refused, or a prompt too long for its window) goes to the role's own provider, and so do the
+next ones for the cooldown; a request it refused as malformed is charged to its article like
+any other. A refusal by the node never pauses OpenAI or Claude, and an OpenAI outage no longer
+holds the roles the node answers.
+
+The window matters: the structured extraction sends up to `EXTRACTION_MAX_CHARS` (300,000
+characters, some 75,000 tokens). Ask for a context of 128K where the model allows it
+(gpt-oss-120b does); a smaller one sends the long papers to the fallback.
 
 ## 11. The official NUTS list (regions of the whole of Europe)
 

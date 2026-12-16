@@ -20,6 +20,33 @@ function Settings({ settings }: { settings: ClaudeSettings | null | undefined })
   return <span data-testid="provider-claude-settings" className="block font-sans text-[10px] text-muted">{claudeSettingsLabel(settings, t)}</span>;
 }
 
+/** The university's server under the table: its host and the model of each role (free per
+ *  token), the roles it answers now, and what happens when it does not answer. */
+function LocalServer({ provider, roleLabel }: { provider: ProviderContext; roleLabel: (r: string) => string }) {
+  const { t } = useI18n();
+  const local = provider.local;
+  if (!local) return null;
+  const P = (k: string) => t(`admin.limits.provider.${k}`);
+  if (!local.configured) {
+    return <p data-testid="provider-local" className="mt-1 text-[10px] text-muted">{P("localTitle")} · {P("localNone")}</p>;
+  }
+  const models = Object.entries(local.models)
+    .filter(([, m]) => m)
+    .map(([role, m]) => `${roleLabel(role)} ${m}`)
+    .join(", ");
+  return (
+    <div data-testid="provider-local" className="mt-1 text-[10px] text-muted">
+      <p><span className="font-medium text-white/70">{P("localTitle")}</span> · {P("localModels").replace("{host}", local.host).replace("{models}", models)}</p>
+      <p>{local.roles.length
+        ? P("localAnswers").replace("{roles}", local.roles.map(roleLabel).join(", "))
+        : P("localAnswersNone")}</p>
+      {!local.has_key && <p>{P("localNoKey")}</p>}
+      {!local.fallback && <p>{P("localNoFallback")}</p>}
+      {local.down && <p role="status" className="text-amber-300">{P("localDown")}</p>}
+    </div>
+  );
+}
+
 /** Under the provider switch of the limits: the model each role uses under each provider and
  *  its price per million tokens, the provider in force emphasised, and that embeddings stay on
  *  OpenAI whatever it is; under each Claude model, the effort and thinking it is sent, and that
@@ -74,6 +101,7 @@ export function ProviderModels({ provider }: { provider: ProviderContext | null 
       </div>
       {provider.prices && <p className="mt-1 text-[10px] text-muted">{P("pricesNote")}</p>}
       {provider.claude_settings && <p data-testid="provider-effort-note" className="mt-1 text-[10px] text-muted">{P("effortNote")}</p>}
+      <LocalServer provider={provider} roleLabel={roleLabel} />
       {!provider.anthropic_key
         ? <p role="status" className="mt-1 text-[11px] text-amber-300">{P("noKey")}</p>
         : !provider.anthropic_sdk && <p role="status" className="mt-1 text-[11px] text-amber-300">{P("noSdk")}</p>}

@@ -70,7 +70,7 @@ URL_KEY_SETTINGS = ("OPENALEX_API_KEY", "NCBI_API_KEY", "SEMANTIC_SCHOLAR_API_KE
 #: Les autres secrets du processus : jamais dans une URL, mais une ligne de journal qui en
 #: porterait un par accident sort caviardée elle aussi.
 _OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY", "ADMIN_API_KEY",
-                       "ANTHROPIC_API_KEY")
+                       "ANTHROPIC_API_KEY", "LOCAL_LLM_API_KEY")
 _URL_KEY_PARAM_RE = re.compile(r"(?i)\b(api[_-]?key=)[^&\s'\"<>]+")
 #: Le champ `api-key` (ou `api_key`, `apiKey`) d'un corps JSON : NCBI répond à un dépassement
 #: de quota par `{"error": "API rate limit exceeded", "api-key": "<valeur>", ...}`.
@@ -1993,11 +1993,13 @@ def _pause_openai_account(seconds: int = _CREDIT_PAUSE_S, reason: str | None = N
     with the embeddings, five minutes at a time, again and again. The mirror of
     `_pause_claude_roles`. Without `reason`, the quota's, written as the common pause reads it,
     so the monitor and a switch of provider (`_is_provider_refusal_reason`) read both alike."""
-    from llm_usage import CLAUDE_ROLES, is_claude_model, model_for
+    from llm_usage import CLAUDE_ROLES, is_claude_model, is_local_model, model_for
     on_openai = []
     for role in CLAUDE_ROLES:
         try:
-            on_claude = is_claude_model(model_for(role))
+            # A role the local server answers does not wait for OpenAI either.
+            model = model_for(role)
+            on_claude = is_claude_model(model) or is_local_model(model)
         except Exception:                                     # noqa: BLE001 - jamais bloquant
             on_claude = False
         if not on_claude:
@@ -2053,6 +2055,11 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
     import llm_usage as _lu
     from llm_usage import (LLMCallBlocked, LLMProviderError, LLMProviderQuotaExhausted,
                            is_configuration_llm_error, is_key_llm_error)
+    if isinstance(exc, LLMProviderError) and exc.provider == "local":
+        # The university's node (`local_provider`): its key, its model or its outage say nothing
+        # of OpenAI's account nor of Claude's, and each job's ProviderWatch counts its failures.
+        # A 401 from it paused every OpenAI call before this line.
+        return
     if isinstance(exc, LLMProviderQuotaExhausted):
         # Claude's credit spent, or its spend limit reached: the same long pause as OpenAI's
         # quota, with its own reason (the monitor shows it), and never a silent switch of the

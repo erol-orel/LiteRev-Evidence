@@ -167,6 +167,15 @@ CLAUDE_ROLES = tuple(_CLAUDE_MODEL_ROLES)
 #: Haiku 5.5's and Opus 5.5's default, low the level the skill gives for chat on Sonnet 5.5.
 CLAUDE_ROLE_EFFORT = {"bulk": "medium", "write": "medium", "chat": "low"}
 
+#: The chat roles an open model served at the university answers, by the panel's LLM_LOCAL_ROLES
+#: (`local_provider`, asked for on 16 December 2026): off by default; the passes over the
+#: articles first (`bulk`), then the assistant, then the prose people read. A role on it names
+#: `local/<model>` (`model_for`), whatever LLM_PROVIDER says: the provider in force answers the
+#: other roles, and the role's own when the node cannot (`_local_fallback`).
+LOCAL_ROLE_SETS: dict[str, tuple[str, ...]] = {
+    "off": (), "bulk": ("bulk",), "bulk_chat": ("bulk", "chat"), "all": CHAT_ROLES,
+}
+
 
 def llm_provider() -> str:
     """Which provider answers the chat roles now: "openai" or "anthropic". The admin panel's
@@ -197,6 +206,46 @@ def claude_model_for(role: str) -> str | None:
     return os.getenv(var) or default
 
 
+def local_roles() -> tuple[str, ...]:
+    """The chat roles the panel hands to the local server now (LLM_LOCAL_ROLES), () when off."""
+    try:
+        return LOCAL_ROLE_SETS.get(str(runtime_settings.value("LLM_LOCAL_ROLES")), ())
+    except Exception:                                        # noqa: BLE001 - the providers in doubt
+        return ()
+
+
+def local_model_for(role: str) -> str | None:
+    """The local server's model of a chat role (`local/<name>`), whatever the panel says; None
+    for the embedding role, or when no server or no model is named on this server."""
+    _role_entry(role)
+    if role not in CHAT_ROLES:
+        return None
+    import local_provider                                    # no SDK at import
+    if not local_provider.base_url():
+        return None
+    name = local_provider.served_model(role)
+    return f"{local_provider.PREFIX}{name}" if name else None
+
+
+def local_models() -> dict[str, str | None]:
+    """Each chat role's local model, for the admin panel ({role: `local/<name>` or None})."""
+    return {role: local_model_for(role) for role in CHAT_ROLES}
+
+
+def is_local_model(model: str | None) -> bool:
+    """True for a model of the local server (`local/gpt-oss-120b`): the request goes to
+    `local_provider`, and costs nothing."""
+    return str(model or "").strip().lower().startswith("local/")
+
+
+def remote_model_for(role: str) -> str:
+    """The model a role has without the local server: the provider in force's."""
+    _role_entry(role)
+    if role in _CLAUDE_MODEL_ROLES and llm_provider() == "anthropic":
+        return claude_model_for(role)
+    return openai_model_for(role)
+
+
 def model_for(role: str) -> str:
     """The model to use for a job, overridable per role by environment variable: the Claude
     model of a chat role when the provider is "anthropic", the OpenAI one otherwise, and the
@@ -204,11 +253,16 @@ def model_for(role: str) -> str:
 
     Read at CALL time, not at import: a deployment can change a model and restart the
     API without a code change, which is the point of having this at all; and the provider
-    can change between two calls, from the admin panel."""
+    can change between two calls, from the admin panel.
+
+    A chat role the panel hands to the local server (LLM_LOCAL_ROLES) names its local model
+    first, when this server names one (`local_model_for`)."""
     _role_entry(role)
-    if role in _CLAUDE_MODEL_ROLES and llm_provider() == "anthropic":
-        return claude_model_for(role)
-    return openai_model_for(role)
+    if role in local_roles():
+        local = local_model_for(role)
+        if local:
+            return local
+    return remote_model_for(role)
 
 
 def models_in_use() -> dict[str, str]:
@@ -257,8 +311,20 @@ def is_claude_model(model: str | None) -> bool:
 
 
 def provider_of(model: str | None) -> str:
-    """The provider that serves this model name: "anthropic" for a Claude model, else "openai"."""
+    """The provider that serves this model name: "local" for the local server's, "anthropic" for
+    a Claude model, else "openai"."""
+    if is_local_model(model):
+        return "local"
     return "anthropic" if is_claude_model(model) else "openai"
+
+
+def local_role_of(model: str | None) -> str | None:
+    """The chat role whose local model this is (bulk first, then chat, then write), or None."""
+    name = str(model or "").strip().lower()
+    for role in ("bulk", "chat", "write"):
+        if (local_model_for(role) or "").lower() == name:
+            return role
+    return None
 
 
 def claude_role_of(model: str | None) -> str | None:
@@ -285,6 +351,9 @@ def call_settings(model: str | None, effort: str | None = None) -> dict[str, Any
     shape, which takes none), and no `thinking`. `effort`: the one the call site sent itself
     (`writing_effort`), "" or None when it sent none."""
     name = str(model or "")
+    if is_local_model(name):
+        local_effort = (os.getenv("LOCAL_LLM_REASONING_EFFORT") or "").strip().lower()
+        return {"provider": "local", "reasoning_effort": local_effort or "model-default", "thinking": None}
     if is_claude_model(name):
         import claude_provider                       # never imports the SDK
         said = claude_provider.request_settings(name)
@@ -330,7 +399,7 @@ def answers_reproducible(model: str | None) -> bool:
     translation do. False for a Claude model (`claude_provider` drops the temperature and the
     seed, which the API version the SDK sends refuses), and for an OpenAI model that reasons
     (`shape_chat_kwargs` strips them): a second call may well answer."""
-    if is_claude_model(model):
+    if is_claude_model(model) or is_local_model(model):
         return False
     return legacy_request_shape(model or "") or reasoning_effort() == "none"
 
@@ -1363,6 +1432,9 @@ def price_detail_of(model: str) -> dict[str, float | None]:
     `unpriced_price` (its cache rates derived), with one warning per model."""
     cards = price_cards()
     name = (model or "").strip().lower()
+    if is_local_model(name) and name not in cards:
+        # The university's node: no bill per token. LLM_PRICES_JSON may still name one.
+        return _full_card({"input": 0.0, "output": 0.0}, False)
     if name in cards:
         return cards[name]
     if name.endswith(FLEX_SUFFIX) and len(name) > len(FLEX_SUFFIX):
@@ -2155,6 +2227,77 @@ def _routes_to_claude(kind: str, kwargs: dict) -> bool:
     return kind == "chat" and is_claude_model(kwargs.get("model"))
 
 
+def _routes_to_local(kind: str, kwargs: dict) -> bool:
+    """A chat request naming a model of the local server goes to `local_provider`."""
+    return kind == "chat" and is_local_model(kwargs.get("model"))
+
+
+def _local():
+    import local_provider
+    return local_provider
+
+
+def _local_fallback(kwargs: dict, exc: BaseException | None) -> dict | None:
+    """The request to send to the role's model without the local server (`remote_model_for`),
+    or None: the node failed to answer (`exc`, a failure of its own, or a prompt too long for
+    its window), or failed less than LOCAL_LLM_COOLDOWN_S ago (`exc` None), and
+    LOCAL_LLM_FALLBACK allows it. Never a request the node refused as malformed."""
+    lp = _local()
+    if not lp.fallback_allowed():
+        return None
+    if exc is not None:
+        if not isinstance(exc, LLMProviderError) or exc.provider != "local":
+            return None
+        if exc.category not in lp.FALLBACK_CATEGORIES and not getattr(exc, "too_long", False):
+            return None
+    role = local_role_of(kwargs.get("model")) or "bulk"
+    return {**kwargs, "model": remote_model_for(role)}
+
+
+def _try_local(kind: str, kwargs: dict, label: str, timeout: float, max_retries: int | None):
+    """(response, request) from the local server; (None, the request to send elsewhere) when
+    the call does not go there or falls back (`_local_fallback`); raises the node's failure
+    otherwise."""
+    if not _routes_to_local(kind, kwargs):
+        return None, kwargs
+    lp = _local()
+    if lp.down():
+        again = _local_fallback(kwargs, None)
+        if again is not None:
+            return None, again
+    sent = _ask_for_stream_usage(kwargs)
+    try:
+        return lp.create(sent, timeout=_call_timeout(kwargs, timeout), max_retries=max_retries), sent
+    except Exception as exc:
+        again = _local_fallback(kwargs, exc)
+        if again is None:
+            raise
+        logger.warning(f"{label}: the local server did not answer ({getattr(exc, 'category', '?')}), "
+                       f"sent to {again['model']}")
+        return None, again
+
+
+async def _atry_local(kind: str, kwargs: dict, label: str, timeout: float, max_retries: int | None):
+    """Async twin of `_try_local`."""
+    if not _routes_to_local(kind, kwargs):
+        return None, kwargs
+    lp = _local()
+    if lp.down():
+        again = _local_fallback(kwargs, None)
+        if again is not None:
+            return None, again
+    sent = _ask_for_stream_usage(kwargs)
+    try:
+        return await lp.acreate(sent, timeout=_call_timeout(kwargs, timeout), max_retries=max_retries), sent
+    except Exception as exc:
+        again = _local_fallback(kwargs, exc)
+        if again is None:
+            raise
+        logger.warning(f"{label}: the local server did not answer ({getattr(exc, 'category', '?')}), "
+                       f"sent to {again['model']}")
+        return None, again
+
+
 def _claude():
     """The adapter, imported at its first use: the API boots, and every OpenAI path works,
     without the Anthropic SDK (`claude_provider` imports it inside its functions only)."""
@@ -2229,7 +2372,7 @@ def _flex_wanted(kwargs: dict) -> bool:
         if kwargs.get("stream") or "service_tier" in kwargs:
             return False
         model = str(kwargs.get("model") or "")
-        if not model or is_claude_model(model) or legacy_request_shape(model):
+        if not model or is_claude_model(model) or is_local_model(model) or legacy_request_shape(model):
             return False
         refused = _flex_refused_at[0]
         if refused is not None and time.monotonic() - refused < FLEX_COOLDOWN_S:
@@ -2292,7 +2435,12 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
 
     def metered(*args, **kwargs):
         _check_for(purpose, scope, embedding)
-        if _routes_to_claude(kind, kwargs):
+        # The local server first, for a role the panel handed it; its failure may send the same
+        # request on to the role's own provider, through the branches below.
+        resp, kwargs = _try_local(kind, kwargs, f"{purpose}:{kind}", timeout, max_retries)
+        if resp is not None:
+            pass
+        elif _routes_to_claude(kind, kwargs):
             # The same refusals first (above), the same metering after (below); the shaping and
             # the repairs that follow are OpenAI's and do not apply. A call that failed after
             # Claude began to answer is metered too, then re-raised.
@@ -2407,7 +2555,10 @@ def instrument_async(client, purpose: str):
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
             _check_for(purpose, scope, kind == "embeddings")
-            if _routes_to_claude(kind, kw):
+            resp, kw = await _atry_local(kind, kw, f"{purpose}:{kind}", timeout, retries)
+            if resp is not None:
+                pass
+            elif _routes_to_claude(kind, kw):
                 try:
                     resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout),
                                                    max_retries=retries)

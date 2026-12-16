@@ -30,6 +30,13 @@ once its own calls have cost that much.
 
   python3 scripts/extraction_effort_ab.py --n 30
   python3 scripts/extraction_effort_ab.py --n 30 --effort low --baseline none --out /tmp/ab.json
+
+`--effort local` tests the open model of the university's server instead (`local_provider`,
+LOCAL_LLM_BASE_URL and LOCAL_LLM_MODEL set on the machine that runs it), whatever the panel's
+LLM_LOCAL_ROLES says, at no cost per token and without the fallback to OpenAI, so that every
+answer measured is the local model's own:
+
+  python3 scripts/extraction_effort_ab.py --n 30 --effort local --baseline none
 """
 from __future__ import annotations
 
@@ -198,13 +205,14 @@ def _forcing(client, effort: str, spent: list):
     import llm_usage
     inner = client.chat.completions.create
     lock = threading.Lock()
+    local = llm_usage.local_model_for("bulk") if effort == "local" else None
 
     def create(**kw):
-        resp = inner(**{**kw, "reasoning_effort": effort})
+        resp = inner(**({**kw, "model": local} if local else {**kw, "reasoning_effort": effort}))
         u = getattr(resp, "usage", None)
         p, c, _ = llm_usage._usage_fields(u)
         with lock:
-            spent[0] += llm_usage.cost_usd(kw.get("model") or "", p, c)
+            spent[0] += llm_usage.cost_usd(local or kw.get("model") or "", p, c)
             spent[1] += 1
             spent[2] += c
         return resp
@@ -215,7 +223,8 @@ def _forcing(client, effort: str, spent: list):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--n", type=int, default=30, help="articles to read again (default 30)")
-    ap.add_argument("--effort", choices=EFFORTS, default="none", help="the effort to test")
+    ap.add_argument("--effort", choices=EFFORTS + ("local",), default="none",
+                    help="the effort to test, or local: the university's open model")
     ap.add_argument("--baseline", choices=EFFORTS + ("skip",), default="high",
                     help="the stored effort read again, for the noise floor; skip: no baseline")
     ap.add_argument("--since", default=DEFAULT_SINCE)
@@ -235,7 +244,13 @@ def main(argv: list[str] | None = None) -> int:
     from api.scenario_store import _get_user_scenario_or_404
     llm_usage.configure(engine)
 
-    model = llm_usage.model_for("bulk")
+    if a.effort == "local":
+        if not llm_usage.local_model_for("bulk"):
+            print("== no local server or model is set here (LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL)")
+            return 1
+        # Every answer measured is the local model's own, never OpenAI's in its place.
+        os.environ["LOCAL_LLM_FALLBACK"] = "off"
+    model = llm_usage.remote_model_for("bulk")
     if llm_usage.is_claude_model(model):
         print("== the bulk role is on Claude: this measures OpenAI's effort, nothing to do")
         return 1
@@ -296,7 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     for arm in arms:
         cost, calls, out_tokens = spent[arm]
         s = summarize(results[arm])
-        label = f"{arm} (tested)" if arm == a.effort else f"{arm} (stored effort again, the noise floor)"
+        label = (f"{arm} (tested: {llm_usage.local_model_for('bulk')})" if arm == "local"
+                 else f"{arm} (tested)" if arm == a.effort else f"{arm} (stored effort again, the noise floor)")
         print(f"== arm {label}: calls {calls} | ${cost:.3f} | output tokens per call "
               f"{(out_tokens / calls if calls else 0):.0f}")
         for k in ("articles", "ref_agreement", "coverage_agreement", "row_recall", "row_precision",
