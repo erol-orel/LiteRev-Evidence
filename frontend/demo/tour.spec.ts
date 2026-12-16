@@ -660,13 +660,13 @@ const FILMS: Record<SceneId, Film> = {
     const title = (await preferred.count()) ? preferred : titles.first();
     await title.click();
     await expect(page.getByText(T.scenarioDetail.articleRow.screeningDecision).first()).toBeVisible({ timeout: 15_000 });
-    // Its PICO arrives after the click: wait until it has loaded, found or not.
-    await expect(page.getByText(T.scenarioDetail.articleRow.loadingPico)).toHaveCount(0, { timeout: 20_000 })
+    // Its reading card arrives after the click: wait until it has loaded, written or not.
+    await expect(page.getByText(T.scenarioDetail.readingCard.loading)).toHaveCount(0, { timeout: 20_000 })
       .catch(() => undefined);
     await settle(page, 500);
     const card = capHeight(await cardOf(title), 900);
-    const picoLabel = page.getByText(`P : ${T.scenarioDetail.articleRow.populationLabel}`, { exact: true }).first();
-    const pico = (await picoLabel.count()) ? await boxUp(picoLabel, "div.rounded-xl.space-y-2") : card;
+    const reading = page.getByTestId("reading-card").first();
+    const pico = (await reading.count()) ? await boxOf(reading) : card;
     const abstractLabel = page.getByText(T.scenarioDetail.articleRow.abstract, { exact: true }).first();
     const abstract = (await abstractLabel.count()) ? capHeight(await ancestorBox(abstractLabel, 1), 420) : card;
     const r = await rec.region("article", [card, pico, abstract]);
