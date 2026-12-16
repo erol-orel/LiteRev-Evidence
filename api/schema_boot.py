@@ -1000,21 +1000,12 @@ def worker_indexes() -> list[tuple[str, str, str | None]]:
             (*pico, PICO_TODO_INDEX_PREFIX)]
 
 
-#: Two reads that scanned the library:
-#:  - `ix_litdoc_scenario_type`: the alert digests used to find the articles of a scenario
-#:    by the legacy `scenario_type` as well as by link, four times per subscription (audit
-#:    A7-29). They read the links alone now (`alerts._ARRIVALS_CTE`, audit A10-36), so no
-#:    request reads it; it stays, partial and small (only the legacy rows carry the column),
-#:    for the maintenance reads of that column (`scripts/migration1_scenario_type_diff.py`,
-#:    docs/ops-runbook.md section 5) until the column itself is dropped;
+#: A read that scanned the library:
 #:  - `ix_litdoc_external_id_lower`: the live panel asks whether its results are already in
 #:    the library by their external id folded to lower case, as the panel compares them
 #:    (`sources._federated_live_search`); with `ix_litdoc_doi_lower` both halves of the
 #:    check read an index (the index part of audit A2-06).
 LIBRARY_INDEXES = (
-    ("ix_litdoc_scenario_type",
-     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_scenario_type "
-     "ON literature_document (scenario_type) WHERE scenario_type IS NOT NULL"),
     ("ix_litdoc_external_id_lower",
      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_external_id_lower "
      "ON literature_document (LOWER(external_id))"),
@@ -1025,8 +1016,11 @@ LIBRARY_INDEXES = (
 #: it only cost every link written; `ix_litdoc_is_duplicate` indexed a boolean that is false
 #: on nearly every row of the most written table, every insert and update paid for it, and
 #: the only reads that could use it (`is_duplicate IS TRUE`) are the rare maintenance passes
-#: of the deduplication.
-STALE_INDEXES = ("ix_article_scenarios_scenario", "ix_litdoc_is_duplicate")
+#: of the deduplication. `ix_litdoc_scenario_type` (16 December 2026, the owner's decision):
+#: the alert digests read it to find a scenario's articles by the legacy `scenario_type`
+#: (audit A7-29) until they read the links alone (audit A10-36, 4 November 2026); no request
+#: has read it since (0 scans in production between 9 and 16 December).
+STALE_INDEXES = ("ix_article_scenarios_scenario", "ix_litdoc_is_duplicate", "ix_litdoc_scenario_type")
 
 
 def _drop_index_concurrently(name: str) -> bool:
@@ -2835,6 +2829,9 @@ SCHEMA_MIGRATION_DDL = """CREATE TABLE IF NOT EXISTS schema_migration (
 #: Le nom sous lequel la recopie des décisions globales est inscrite une fois passée.
 ARS_SCREENING_MIGRATION = "ars_screening_from_document"
 
+#: The name under which the drop of the legacy global decision is recorded once done.
+LEGACY_SCREENING_DROP = "drop_literature_document_screening_status"
+
 #: Le nom sous lequel la relecture des concepts des articles qui portaient déjà une fiche
 #: d'étude est inscrite (`_restale_articles_with_a_card`).
 CONCEPTS_READ_THE_CARD_MIGRATION = "document_concepts_read_the_study_card"
@@ -2967,6 +2964,10 @@ def _backfill_ars_screening_from_document(conn=None) -> int:
             return _backfill_ars_screening_from_document(_own)
     if not conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
         return 0
+    # The global column is gone (LEGACY_SCREENING_DROP), or never was on a new database:
+    # nothing to copy.
+    if not _has_legacy_screening_status(conn):
+        return 0
     n = conn.execute(text("""
         UPDATE article_scenarios ars
         SET screening_status = d.screening_status,
@@ -2986,10 +2987,35 @@ def _backfill_ars_screening_from_document(conn=None) -> int:
     return int(n)
 
 
-# L'APPEL est plus bas, après `_ensure_bibliographic_columns`, qui est la fonction qui
-# CRÉE `literature_document.screening_status` (absente de schema.sql). Appelé ici, sur
-# une base neuve, il échouait sur « column d.screening_status does not exist » et n'était
-# retenté qu'au démarrage suivant.
+def _has_legacy_screening_status(conn) -> bool:
+    """Whether `literature_document` still carries the legacy global decision."""
+    return bool(conn.execute(text(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+        "AND table_name = 'literature_document' AND column_name = 'screening_status'")).first())
+
+
+#: The lock the drop of the legacy column may wait for. `DROP COLUMN` only edits the catalog,
+#: but it needs the table to itself: behind a long read it would queue every query of the
+#: library behind it. Past this, the drop gives up, is not recorded, and runs at the next start.
+LEGACY_SCREENING_DROP_LOCK_TIMEOUT = "5s"
+
+
+def _drop_legacy_screening_status(conn) -> int:
+    """Drops `literature_document.screening_status`, the legacy global screening decision
+    (16 December 2026, the owner's decision). A decision lives on the review's link
+    (`article_scenarios.screening_status`), the only one any request reads
+    (`scenario_store.screening_status_sql`); the global one was copied there once
+    (`_backfill_ars_screening_from_document`) and written by nothing since. In production, the
+    day of the drop: 7 rows held a decision, each one either already on every link of its
+    article that carries one, or on an article in no review. Returns 1 if it dropped the
+    column, 0 if there was none (a new database). `conn`: the transaction of `run_once`."""
+    if not _has_legacy_screening_status(conn):
+        return 0
+    conn.execute(text(f"SET LOCAL lock_timeout = '{LEGACY_SCREENING_DROP_LOCK_TIMEOUT}'"))
+    conn.execute(text("ALTER TABLE literature_document DROP COLUMN IF EXISTS screening_status"))
+    logger.warning("literature_document.screening_status (the legacy global decision) dropped: "
+                   "a decision lives on the review's link only.")
+    return 1
 
 
 def _ensure_dedup_columns():
@@ -3031,11 +3057,11 @@ def _ensure_bibliographic_columns():
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS study_design TEXT",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS publication_type TEXT",
         # ── Colonnes de screening / qualité / enrichissement ────────────────────
-        # Même situation que ci-dessus : lues massivement par le code (screening_status
-        # ≈95 références, pico_json ≈24) mais absentes de schema.sql, donc introuvables
-        # sur toute base neuve. `screening_reason`/`notes` sont, elles, lues par la
-        # migration c8d4e2f1a9b3 qui recopie le verdict global vers article_scenarios.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS screening_status TEXT",
+        # Même situation que ci-dessus : lues par le code (pico_json ≈24 références) mais
+        # absentes de schema.sql, donc introuvables sur toute base neuve. La décision
+        # globale `screening_status` n'est plus créée : la décision vit sur le lien
+        # (article_scenarios), et la colonne héritée est supprimée au démarrage
+        # (`_drop_legacy_screening_status`, LEGACY_SCREENING_DROP).
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS screening_reason TEXT",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS screening_notes TEXT",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS screened_at TIMESTAMP",
@@ -4435,6 +4461,12 @@ def ensure_startup_schema() -> None:
         run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"_backfill_ars_screening_from_document: {e}")
+    # Then the legacy column goes: after the copy, never before it. A drop that could not take
+    # its lock in time is not recorded, and runs at the next start.
+    try:
+        run_once(LEGACY_SCREENING_DROP, _drop_legacy_screening_status)
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_drop_legacy_screening_status: {e}")
     # Behind the startup, not before it: its scan of the PICOs must not hold a restart.
     threading.Thread(target=_restale_articles_with_a_card_quietly, daemon=True,
                      name="concepts-read-the-card").start()

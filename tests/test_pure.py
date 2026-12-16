@@ -858,6 +858,6 @@ def test_a_failing_step_of_the_startup_does_not_stop_the_next(monkeypatch):
             started.append(self.name)
     monkeypatch.setattr(SB.threading, "Thread", _Thread)
     SB.ensure_startup_schema()
-    assert ran == ["next", SB.ARS_SCREENING_MIGRATION]
+    assert ran == ["next", SB.ARS_SCREENING_MIGRATION, SB.LEGACY_SCREENING_DROP]
     # The concepts behind a study card are read again behind the startup, not before it.
     assert "concepts-read-the-card" in started

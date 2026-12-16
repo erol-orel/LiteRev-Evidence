@@ -121,7 +121,6 @@ erDiagram
         int year
         text source
         text scenario_type "legacy (Way A), read by no request"
-        text screening_status "legacy global, written and read by nothing"
         bool is_duplicate
         bigint canonical_id FK
     }
@@ -160,10 +159,10 @@ erDiagram
 - **`literature_document`** - one row per paper (title, abstract, year, source,
   DOI, quality score, dedup fields). `scenario_type` is a *legacy* single-scenario
   tag, written only when a caller of `POST /documents` passes it and read by no request
-  since 4 November 2026 (§8). `screening_status` here is the *legacy global* decision:
-  written by nothing since Migration 2, and read by no request since 16 December 2026
-  (`/ask` without a scenario applies no reviewer's decision: the shared library is nobody's
-  review).
+  since 4 November 2026 (§8). It carries no screening decision: the legacy global
+  `screening_status` was dropped on 16 December 2026, and a decision lives on the link only
+  (`article_scenarios`). `/ask` without a scenario applies no reviewer's decision: the shared
+  library is nobody's review.
 - **`document_chunk`** - the searchable pieces of each paper. **Chunk model:**
   exactly **one `title_abstract` chunk per document** (chunk_index 0, inserted
   idempotently) plus **N `fulltext_section` chunks** (one per section, re-created
@@ -539,7 +538,7 @@ those only (`ingest_live_records`), then starts the scoring of the new links.
 Once a corpus exists, you screen papers in/out. The write is **per-scenario**:
 it records the decision on the `(scenario_id, document_id)` row in
 `article_scenarios` (via `_write_ars_screening`), and nowhere else: the global
-`literature_document.screening_status` is no longer written (§8). PRISMA counts and
+`literature_document.screening_status` is gone (§8). PRISMA counts and
 the "relevant" subset then reflect that decision, in that review only.
 
 ```mermaid
@@ -1032,11 +1031,12 @@ plans are finished and archived; only the two legacy columns remain in the schem
   decision per scenario. Every write goes to the link only (`_write_ars_screening`),
   every read reads the link only (`screening_status_sql`), and the decisions that lived
   only on the global column were copied onto the links once per database
-  (`schema_boot._backfill_ars_screening_from_document`). The global column is written by
-  nothing and read only by `/ask`, and by `/ask/stream` when it is given no scenario.
-  Details: `docs/archive/screening-status-per-scenario-migration.md`.
+  (`schema_boot._backfill_ars_screening_from_document`). The global column, written and read
+  by nothing after that, was dropped at startup on 16 December 2026, once per database and
+  after the copy (`schema_boot._drop_legacy_screening_status`), with the index
+  `ix_litdoc_scenario_type`. Details: `docs/archive/screening-status-per-scenario-migration.md`.
 
-> **Net state:** the app behaves per-scenario for both membership and screening. Dropping
-> `literature_document.scenario_type` and `literature_document.screening_status` is a
-> decision of its own: since 16 December 2026 no request reads either (`/ask` without a scenario
-> keeps no screening filter), so only that decision is left.
+> **Net state:** the app behaves per-scenario for both membership and screening.
+> `literature_document.screening_status` and the index on `scenario_type` were dropped on
+> 16 December 2026. `literature_document.scenario_type` stays, read by no request, since a
+> caller of `POST /documents` may still write it.
