@@ -9,6 +9,7 @@ import {
   isRateLimited,
   fetchApiUsers,
   fetchScenarioOwners,
+  renewApiUserKey,
   revokeApiUser,
   setApiUserPreviews,
   setScenarioOwner,
@@ -23,7 +24,9 @@ import { PREVIEW_FORECAST, PREVIEW_ONE_HEALTH, PREVIEW_REVIEW_STEPS } from "../l
  *
  *  Every API route needs a key since 31 October 2026, and each user has its own: it sees only
  *  the scenarios it creates or that the owner hands it, and the owner's key sees everything.
- *  A key is shown once, in the answer to its creation; the server keeps its hash only. */
+ *  A key is shown once, in the answer to its creation; the server keeps its hash only. To hand
+ *  someone their key again, "New key" issues another one, shown the same way, and the old one
+ *  stops working: everything else of the user stays. */
 export function AdminUsers() {
   const { t, lang } = useI18n();
   const U = (k: string, vars?: Record<string, string | number>) => {
@@ -37,7 +40,7 @@ export function AdminUsers() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [readOnly, setReadOnly] = useState(false);
-  const [issued, setIssued] = useState<{ name: string; key: string } | null>(null);
+  const [issued, setIssued] = useState<{ name: string; key: string; renewed?: boolean } | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   // In the interface's language, as the rest of the panel says it (the server's text is
@@ -70,6 +73,21 @@ export function AdminUsers() {
       setName("");
       setEmail("");
       setReadOnly(false);
+      await load();
+    } catch (e) {
+      say(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renew = async (u: ApiUser) => {
+    if (busy || !window.confirm(U("newKeyConfirm", { name: u.name }))) return;
+    setBusy(true);
+    try {
+      const r = await renewApiUserKey(u.id);
+      setIssued({ name: r.user.name, key: r.key, renewed: true });
+      setCopied(false);
       await load();
     } catch (e) {
       say(e);
@@ -141,8 +159,8 @@ export function AdminUsers() {
         </button>
       </form>
       {issued && (
-        <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2">
-          <p className="text-amber-200">{U("keyOnce", { name: issued.name })}</p>
+        <div data-testid="issued-key" className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2">
+          <p className="text-amber-200">{U(issued.renewed ? "newKeyOnce" : "keyOnce", { name: issued.name })}</p>
           <div className="flex items-center gap-2">
             <code className="min-w-0 flex-1 break-all rounded bg-white/5 px-2 py-1 text-white">{issued.key}</code>
             <button type="button"
@@ -208,10 +226,16 @@ export function AdminUsers() {
               {u.revoked_at ? (
                 <span className="ml-auto text-rose-300">{U("revoked")}</span>
               ) : (
+                <>
+                <button type="button" onClick={() => void renew(u)} disabled={busy} title={U("newKeyHint")}
+                  className="ml-auto inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 text-white/80 hover:bg-white/5 disabled:opacity-50">
+                  <KeyRound size={12} /> {U("newKey")}
+                </button>
                 <button type="button" onClick={() => void revoke(u)}
-                  className="ml-auto rounded border border-rose-500/40 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10">
+                  className="rounded border border-rose-500/40 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10">
                   {U("revoke")}
                 </button>
+                </>
               )}
             </li>
           ))}

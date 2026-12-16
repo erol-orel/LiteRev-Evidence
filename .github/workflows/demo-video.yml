@@ -2,9 +2,11 @@ name: Demo video
 
 # Records the demo video of the main pipeline (docs/demo-video.md), three ways:
 #
-# - after every deploy (workflow_run on "CI / Deploy"): the live site is filmed again,
-#   read-only, at the commit just deployed, and the site plays the new video at once (the
-#   "publish" job). The video follows the interface without anyone running anything. It needs
+# - once a night (schedule, 02:17 in Geneva in winter, 03:17 in summer), when "CI / Deploy"
+#   has deployed at least one push to main since the last night's film: the live site is
+#   filmed again, read-only, at the commit last deployed, and the site plays the new video
+#   (the "publish" job). A night with no new deploy films nothing. The video follows the
+#   interface without anyone running anything, once a day and never during the day. It needs
 #   two secrets of the "production" environment: DEMO_READ_ONLY_KEY, a read-only user key
 #   that sees the filmed scenario, and DEMO_TTS_API_KEY, the narration. Without either, the
 #   run says so and stops there: the video the site plays stays as it is;
@@ -14,7 +16,7 @@ name: Demo video
 #     scenario  the scenario to film on that deployment (required with base_url)
 #     commit    put the six files the site plays into docs/demo/ and push them to the branch
 #               the workflow was started on (a separate job: see "commit" below)
-#     publish   put them on the site as well, as after a deploy (a deployment only)
+#     publish   put them on the site as well, as the night's run does (a deployment only)
 #     theme     dark (the site's video) or light, for stills that sit on a light page
 #     stills    the screens themselves, for a slide or a poster: French only, no narration,
 #               and the raw screens kept as the artifact demo-screens
@@ -38,7 +40,7 @@ on:
         type: boolean
         default: false
       publish:
-        description: "Put the videos on the site now, as after a deploy (a deployment only, from main)"
+        description: "Put the videos on the site now, as the night's run does (a deployment only, from main)"
         type: boolean
         default: false
       theme:
@@ -59,28 +61,23 @@ on:
       - "scripts/demo_render.py"
       - "scripts/demo_corpus.py"
       - ".github/workflows/demo-video.yml"
-  workflow_run:
-    workflows: ["CI / Deploy"]
-    types: [completed]
-    branches: [main]
+  schedule:
+    - cron: "17 1 * * *"
 
-# One recording at a time per branch: two runs would push over each other. After a deploy, a
-# newer deploy cancels the recording of the one before: it would film an interface gone.
+# One recording at a time per branch: two runs would push over each other.
 concurrency:
   group: demo-video-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+  cancel-in-progress: false
 
 jobs:
   render:
     name: Record and render
-    # After a deploy: one that went through (a push to main, CI green, deployed).
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
+      # The night's run reads the runs of "CI / Deploy" and its own, to film only after a deploy.
+      actions: read
     # DEMO_TTS_API_KEY and DEMO_READ_ONLY_KEY are kept with the other keys, as secrets of the
     # "production" environment (repository secrets work too). The job reads them there without
     # recording a deployment: nothing here deploys. A pull request films the local demo, which
@@ -91,6 +88,7 @@ jobs:
       deployment: false
     outputs:
       filmed: ${{ steps.what.outputs.filmed }}
+      sha: ${{ steps.since.outputs.sha }}
     services:
       postgres:
         image: postgres:16
@@ -104,23 +102,52 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      # The inputs reach the scripts as variables, never pasted into a command. After a
-      # deploy: the live site, on the scenario of the repository variable DEMO_SCENARIO_ID
+      # The inputs reach the scripts as variables, never pasted into a command. At night: the
+      # live site, on the scenario of the repository variable DEMO_SCENARIO_ID
       # (the HEADSTART respiratory scenario when it is not set).
-      BASE_URL: ${{ github.event_name == 'workflow_run' && 'https://literev-scenario.com' || inputs.base_url }}
-      SCENARIO: ${{ github.event_name == 'workflow_run' && (vars.DEMO_SCENARIO_ID || 'usr-dcee3a83fb30') || inputs.scenario }}
-      AFTER_DEPLOY: ${{ github.event_name == 'workflow_run' }}
-      # After a deploy the site's video, always dark; by hand, the theme and the stills asked.
+      BASE_URL: ${{ github.event_name == 'schedule' && 'https://literev-scenario.com' || inputs.base_url }}
+      SCENARIO: ${{ github.event_name == 'schedule' && (vars.DEMO_SCENARIO_ID || 'usr-dcee3a83fb30') || inputs.scenario }}
+      AFTER_DEPLOY: ${{ github.event_name == 'schedule' }}
+      # At night the site's video, always dark; by hand, the theme and the stills asked.
       DEMO_COLOR_SCHEME: ${{ github.event_name == 'workflow_dispatch' && inputs.theme || 'dark' }}
       STILLS: ${{ github.event_name == 'workflow_dispatch' && inputs.stills && 'true' || 'false' }}
     steps:
+      # At night: the last deploy of a push to main that went through, and whether it came
+      # after the last night's run that went through (a night that failed is not counted, so
+      # the next one films again). sha = the commit deployed, or empty: nothing new to film.
+      - name: Deployed since the last night
+        id: since
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          deploy=$(gh api "repos/$REPO/actions/workflows/deploy.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.head_sha) \(.updated_at)"')
+          last=$(gh api "repos/$REPO/actions/workflows/demo-video.yml/runs?event=schedule&status=success&per_page=1" \
+            --jq '.workflow_runs[0].created_at // ""')
+          sha=${deploy%% *}; at=${deploy#* }
+          if [ -z "$sha" ] || [ "$sha" = null ]; then
+            echo "::notice::No deploy of main found: nothing to film tonight."
+          elif [ -n "$last" ] && [[ "$at" < "$last" ]]; then
+            echo "::notice::No deploy since the last night's film ($last): the video the site plays stays as it is."
+          else
+            echo "Last deploy $sha at $at, after the last night's film (${last:-none}): filming it."
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          fi
+
       # filmed = site (a deployment), local (the synthetic demo) or none (nothing to do).
       - name: What to film
         id: what
         env:
           HAS_READ_KEY: ${{ secrets.DEMO_READ_ONLY_KEY != '' }}
           HAS_VOICE: ${{ secrets.DEMO_TTS_API_KEY != '' }}
+          NIGHT_SHA: ${{ steps.since.outputs.sha }}
         run: |
+          if [ "$AFTER_DEPLOY" = true ] && [ -z "$NIGHT_SHA" ]; then
+            echo "filmed=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$BASE_URL" ]; then
             echo "Filming the local demo on its synthetic corpus"
             echo "filmed=local" >> "$GITHUB_OUTPUT"
@@ -135,7 +162,7 @@ jobs:
             exit 1
           fi
           # Every route needs a key since 31 October 2026: without the read-only one the tour
-          # meets the access key screen. After a deploy, a narrated video is not replaced by a
+          # meets the access key screen. At night, a narrated video is not replaced by a
           # silent one. Either missing: said, and nothing else runs (no failure, no mail).
           missing=""
           [ "$HAS_READ_KEY" = true ] || missing="DEMO_READ_ONLY_KEY (a read-only key that sees $SCENARIO)"
@@ -154,11 +181,11 @@ jobs:
           echo "Filming $BASE_URL, scenario $SCENARIO, read-only"
           echo "filmed=site" >> "$GITHUB_OUTPUT"
 
-      # After a deploy, the tour of the commit just deployed: the interface it films.
+      # At night, the tour of the commit last deployed: the interface it films.
       - uses: actions/checkout@v7
         if: steps.what.outputs.filmed != 'none'
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+          ref: ${{ steps.since.outputs.sha }}
 
       - uses: actions/setup-python@v7
         if: steps.what.outputs.filmed != 'none'
@@ -308,7 +335,7 @@ jobs:
                      -m "Run: $RUN_URL"
           git push origin "HEAD:$GITHUB_REF_NAME"
 
-  # Puts the videos on the site: after every deploy, or when started by hand with `publish`.
+  # Puts the videos on the site: at night after a deploy, or when started by hand with `publish`.
   # A job of its own, like "commit": it takes the six files from the render job's artifact,
   # holds the deploy's SSH key and nothing else, never sees the narration key nor the tour's,
   # and runs no third-party code. On the server (scripts/demo_publish.sh), the files go to
@@ -320,7 +347,7 @@ jobs:
     needs: render
     if: >-
       needs.render.outputs.filmed == 'site' &&
-      (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -332,7 +359,7 @@ jobs:
       # scripts/ssh_to_server.sh and scripts/demo_publish.sh, at the commit filmed.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+          ref: ${{ needs.render.outputs.sha }}
 
       - uses: actions/download-artifact@v8
         with:

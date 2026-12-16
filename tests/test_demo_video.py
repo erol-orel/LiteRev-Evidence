@@ -621,24 +621,33 @@ def test_a_pull_request_films_the_local_demo_outside_the_production_environment(
         workflow = f.read()
     render_job = _job(workflow, "render")
     assert "name: ${{ github.event_name != 'pull_request' && 'production' || '' }}" in render_job
-    assert "BASE_URL: ${{ github.event_name == 'workflow_run' && 'https://literev-scenario.com' || inputs.base_url }}" \
+    assert "BASE_URL: ${{ github.event_name == 'schedule' && 'https://literev-scenario.com' || inputs.base_url }}" \
         in render_job
 
 
-def test_after_every_deploy_the_site_is_filmed_again_and_plays_it():
-    """The video follows the interface: when "CI / Deploy" has deployed a push to main, the
-    live site is filmed at that commit and the publish job puts the files on the site. A
-    missing key stops the run with a notice, never a failure."""
+def test_once_a_night_after_a_deploy_the_site_is_filmed_again_and_plays_it():
+    """The video follows the interface once a day, at night, never at every deploy: the night's
+    run films the live site at the commit "CI / Deploy" last deployed from a push to main, and
+    only when that deploy came after the last night's run that went through. The publish job
+    puts the files on the site. A missing key stops the run with a notice, never a failure."""
     with open(WORKFLOW, encoding="utf-8") as f:
         workflow = f.read()
-    with open(os.path.join(ROOT, ".github", "workflows", "deploy.yml"), encoding="utf-8") as f:
-        deploy_name = re.search(r"^name: (.+)$", f.read(), re.M).group(1).strip()
-    trigger = workflow[workflow.index("  workflow_run:"):workflow.index("concurrency:")]
-    assert f'workflows: ["{deploy_name}"]' in trigger and "branches: [main]" in trigger
+    assert os.path.exists(os.path.join(ROOT, ".github", "workflows", "deploy.yml"))
+    trigger = workflow[workflow.index("\non:"):workflow.index("concurrency:")]
+    assert "workflow_run" not in trigger, "a recording at every deploy is what the owner did not want"
+    cron = re.search(r'- cron: "(\d+) (\d+) \* \* \*"', trigger)
+    assert cron and int(cron.group(2)) in range(0, 4), "once a day, at night (UTC)"
+    assert "cancel-in-progress: false" in workflow
     render_job, publish_job = _job(workflow, "render"), _job(workflow, "publish")
-    assert "github.event.workflow_run.conclusion == 'success'" in render_job
-    assert "github.event.workflow_run.event == 'push'" in render_job
-    assert "github.event.workflow_run.head_sha" in render_job
+    since = render_job[render_job.index("id: since"):render_job.index("id: what")]
+    assert "github.event_name == 'schedule'" in since and "actions: read" in render_job
+    assert "workflows/deploy.yml/runs?branch=main&event=push&status=success" in since
+    assert "workflows/demo-video.yml/runs?event=schedule&status=success" in since
+    assert 'echo "sha=$sha"' in since and "::notice::No deploy since" in since
+    assert "ref: ${{ steps.since.outputs.sha }}" in render_job
+    assert "sha: ${{ steps.since.outputs.sha }}" in render_job
+    assert "ref: ${{ needs.render.outputs.sha }}" in publish_job
+    assert "github.event_name == 'schedule'" in publish_job
     assert 'echo "filmed=none"' in render_job and "::notice::" in render_job
     assert "--min-scenes 16" in render_job
     # The publish job: the site's recording only, files from the artifact, the deploy's SSH

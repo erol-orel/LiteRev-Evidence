@@ -1068,6 +1068,33 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
     return {"user": _user_row(row)}
 
 
+@app.post("/admin/users/{user_id}/new-key", dependencies=[Depends(require_admin_key)],
+          include_in_schema=False)
+def renew_api_user_key(user_id: str) -> dict[str, Any]:
+    """A new key for a user whose key is lost, or must be sent again: the server keeps the hash
+    of every key and never the key, so an existing one cannot be shown again. The new key comes
+    back in this answer only, as at the user's creation; the old one stops working at once (the
+    gate's 30-second memory is cleared). Everything else stays: the user's id, its scenarios,
+    the reviews it was invited to, its previews. A revoked user answers 409 (revoking was a
+    decision, which a new key would undo), an unknown one 404."""
+    key = new_user_key()
+    with engine.begin() as conn:
+        row = conn.execute(text(
+            "UPDATE api_users SET key_hash = :h, key_prefix = :p, last_used_at = NULL "
+            "WHERE id = :id AND revoked_at IS NULL "
+            "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
+            {"h": hash_user_key(key), "p": key[:10], "id": user_id}).mappings().first()
+        if row is None:
+            known = conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"), {"id": user_id}).first()
+    if row is None:
+        if known:
+            raise HTTPException(status_code=409, detail=say("This key is revoked", "Cette clé est révoquée"))
+        raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
+    forget_access_cache()
+    logger.info(f"admin: new key issued for {user_id}, the old one no longer works")
+    return {"user": _user_row(row), "key": key}
+
+
 @app.put("/admin/users/{user_id}/previews", dependencies=[Depends(require_admin_key)],
          include_in_schema=False)
 async def set_api_user_previews(user_id: str, request: Request) -> dict[str, Any]:

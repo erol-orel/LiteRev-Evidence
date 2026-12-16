@@ -18,8 +18,8 @@ the files are not committed twice.
 
 The video is code. A script drives the real interface in a browser, takes the
 screenshots, frames and captions them, and encodes the result, with a voice reading each
-scene when a text-to-speech key is given. It runs again after every deploy, so the
-video follows the interface (below).
+scene when a text-to-speech key is given. It runs again every night that follows a deploy,
+so the video follows the interface (below).
 
 ## What it shows
 
@@ -104,12 +104,15 @@ The tour never changes the site it films:
 Every screen the tour opens is shown as it is, so choose a scenario whose content may be
 published.
 
-## After every deploy, by itself
+## Every night after a deploy, by itself
 
-When **CI / Deploy** has deployed a push to main, the **Demo video** workflow
-(`.github/workflows/demo-video.yml`) films the live site again, read-only, with the tour of
-the commit just deployed, and puts the six files on the site: the next opening of the video
-plays the new one. Nobody has to run anything; the video follows the interface.
+Once a night (cron `17 1 * * *`: 02:17 in Geneva in winter, 03:17 in summer), the **Demo
+video** workflow (`.github/workflows/demo-video.yml`) looks whether **CI / Deploy** has
+deployed a push to main since the last night's run that went through. If it has, however
+many deploys the day saw, it films the live site again, read-only, with the tour of the
+commit last deployed, and puts the six files on the site: the next opening of the video plays
+the new one. A night with no new deploy films nothing (a notice says so). Nobody has to run
+anything; the video follows the interface, once a day, and never films during the day.
 
 - **What it needs**, two secrets of the GitHub environment "production": `DEMO_READ_ONLY_KEY`
   and `DEMO_TTS_API_KEY` (the narration, below). To make the first: open the app with
@@ -120,8 +123,8 @@ plays the new one. Nobody has to run anything; the video follows the interface.
   is missing, and the site keeps the video it plays: no failure, no mail.
 - **What it films**: the HEADSTART respiratory scenario (`usr-dcee3a83fb30`), or the scenario of the repository variable
   `DEMO_SCENARIO_ID`.
-- **What stops it**: a deploy that failed or was not a push to main films nothing; a newer
-  deploy cancels the recording of the one before; a language that films fewer than 16 of
+- **What stops it**: a deploy that failed or was not a push to main counts for nothing; a
+  night that failed is not counted, so the next night films again; a language that films fewer than 16 of
   the 28 screens (French skips up to six whose content is not generated in French yet)
   fails the run, and nothing goes out.
 - **Where it goes** (the "publish" job, `scripts/demo_publish.sh` on the server): to
@@ -131,7 +134,7 @@ plays the new one. Nobody has to run anything; the video follows the interface.
   SSH key and nothing else: it takes the files from the render job's artifact, and never sees
   the narration key nor the tour's.
 - **What it does not do**: commit the files. `docs/demo/` (the copy the README links to) moves
-  only when the workflow is started by hand with `commit`: a video committed on every deploy
+  only when the workflow is started by hand with `commit`: a video committed every night
   would add 40 MB to the repository each time.
 
 ## Make it again, by hand

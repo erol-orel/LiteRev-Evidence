@@ -1800,6 +1800,13 @@ and an optional email, then "Issue a key". The key is shown **once**: copy it an
 user. Only its SHA-256 and its first ten characters are kept (`api_users`). The user pastes it in
 the access key screen, kept on their device if they tick the box.
 
+**A key lost, or to send again.** A key cannot be shown again: only its fingerprint is kept.
+Same section, "New key" on the user's line (`POST /admin/users/{id}/new-key`): a new key is
+shown once, with its Copy button, and the old one stops working at once; the user keeps its id,
+its scenarios, the reviews it was invited to and its previews. A revoked user gets none (409):
+a revocation is not undone this way. The demo tour's read-only key is a user too: after a new
+key for it, put the new one in the secret `DEMO_READ_ONLY_KEY`.
+
 **Revoking a key.** Same section, "Revoke": the key stops working at once (the gate's 30-second
 memory is cleared); the user's scenarios stay, and the master key still sees them.
 
@@ -1916,7 +1923,7 @@ reads the master key from `/etc/literev-api.env`, without printing it. The local
 its key in the browser; the tour of the live site takes a read-only key only
 (`DEMO_READ_ONLY_KEY`, a secret of the environment "production"), which `scripts/demo_video.py`
 checks is one before filming (`tests/test_demo_video.py`). Issue it for the tour and hand it the
-scenario it shows: the Demo video workflow films the site after every deploy with it
+scenario it shows: the Demo video workflow films the site every night after a deploy with it
 (docs/demo-video.md).
 
 **Known limits.**
