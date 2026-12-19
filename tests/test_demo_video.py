@@ -636,7 +636,7 @@ def test_once_a_night_after_a_deploy_the_site_is_filmed_again_and_plays_it():
     trigger = workflow[workflow.index("\non:"):workflow.index("concurrency:")]
     assert "workflow_run" not in trigger, "a recording at every deploy is what the owner did not want"
     cron = re.search(r'- cron: "(\d+) (\d+) \* \* \*"', trigger)
-    assert cron and int(cron.group(2)) in range(0, 4), "once a day, at night (UTC)"
+    assert cron and int(cron.group(2)) in (*range(19, 24), *range(0, 4)), "once a day, in the evening or night (UTC)"
     assert "cancel-in-progress: false" in workflow
     render_job, publish_job = _job(workflow, "render"), _job(workflow, "publish")
     since = render_job[render_job.index("id: since"):render_job.index("id: what")]

@@ -2,7 +2,8 @@ name: Demo video
 
 # Records the demo video of the main pipeline (docs/demo-video.md), three ways:
 #
-# - once a night (schedule, 02:17 in Geneva in winter, 03:17 in summer), when "CI / Deploy"
+# - once a night (schedule set for 20:17 UTC: GitHub starts it hours late, so the film lands
+#   in the small hours in Geneva), when "CI / Deploy"
 #   has deployed at least one push to main since the last night's film: the live site is
 #   filmed again, read-only, at the commit last deployed, and the site plays the new video
 #   (the "publish" job). A night with no new deploy films nothing. The video follows the
@@ -62,7 +63,7 @@ on:
       - "scripts/demo_corpus.py"
       - ".github/workflows/demo-video.yml"
   schedule:
-    - cron: "17 1 * * *"
+    - cron: "17 20 * * *"
 
 # One recording at a time per branch: two runs would push over each other.
 concurrency:
