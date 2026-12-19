@@ -106,7 +106,8 @@ published.
 
 ## Every night after a deploy, by itself
 
-Once a night (cron `17 1 * * *`: 02:17 in Geneva in winter, 03:17 in summer), the **Demo
+Once a night (cron `17 20 * * *`, 21:17 in Geneva in winter: GitHub starts scheduled runs
+hours late, five to six in practice, so the film lands around 02:00 to 03:30), the **Demo
 video** workflow (`.github/workflows/demo-video.yml`) looks whether **CI / Deploy** has
 deployed a push to main since the last night's run that went through. If it has, however
 many deploys the day saw, it films the live site again, read-only, with the tour of the
