@@ -51,6 +51,62 @@ _REQUIRED_TABLES = (
 )
 
 
+#: The lock a startup DDL statement may wait for. `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
+#: takes the table to itself BEFORE it checks whether the column exists, so behind a long
+#: read (the nightly pg_dump holds every table for about 12 minutes) it would hold up
+#: `import main`, /health and the deploy. Past this, the statement gives up, is logged and
+#: recorded in `schema.ok`, and the next start runs it again; the startup itself goes on.
+STARTUP_DDL_LOCK_TIMEOUT = "5s"
+
+_ALTER_TABLE_RE = re.compile(r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(\w+)\s+(.*?)\s*;?\s*$",
+                             re.IGNORECASE | re.DOTALL)
+_ADD_COLUMN_RE = re.compile(r"^ADD\s+(?:COLUMN\s+)?IF\s+NOT\s+EXISTS\s+(\w+)\b", re.IGNORECASE)
+
+
+def _added_columns(sql: str) -> tuple[str, list[str]] | None:
+    """(table, columns) when `sql` is an `ALTER TABLE` made only of `ADD COLUMN IF NOT EXISTS`
+    clauses, else None. Unquoted names, folded to lower case as Postgres folds them."""
+    m = _ALTER_TABLE_RE.match(re.sub(r"--[^\n]*", "", sql))
+    if not m:
+        return None
+    clauses, depth, start, body = [], 0, 0, m.group(2)
+    for i, ch in enumerate(body):                 # virgules de premier niveau seulement
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            clauses.append(body[start:i])
+            start = i + 1
+    clauses.append(body[start:])
+    cols = []
+    for clause in clauses:
+        c = _ADD_COLUMN_RE.match(clause.strip())
+        if not c:
+            return None
+        cols.append(c.group(1).lower())
+    return m.group(1).lower(), cols
+
+
+def _columns_already_there(conn, sql: str) -> bool:
+    """True when `sql` only adds columns that all exist: it would change nothing, and is not
+    sent, so a normal boot takes no ACCESS EXCLUSIVE lock (information_schema takes none)."""
+    parsed = _added_columns(sql)
+    if not parsed:
+        return False
+    table, cols = parsed
+    have = {r[0] for r in conn.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = :t"), {"t": table})}
+    return set(cols) <= have
+
+
+def _is_lock_timeout(e: Exception) -> bool:
+    """Whether `e` is Postgres's `lock_not_available` (SQLSTATE 55P03)."""
+    orig = getattr(e, "orig", e)
+    return getattr(orig, "sqlstate", None) == "55P03" or getattr(orig, "pgcode", None) == "55P03"
+
+
 def _exec_ddl_isolated(statements, label: str, record: bool = True) -> list[str]:
     """Exécute des instructions DDL CHACUNE DANS SA PROPRE TRANSACTION.
 
@@ -66,18 +122,29 @@ def _exec_ddl_isolated(statements, label: str, record: bool = True) -> list[str]
     `record=False` : l'échec est journalisé et renvoyé, mais PAS inscrit dans
     _SCHEMA_DDL_FAILURES - donc sans effet sur `schema.ok`, qui est BLOQUANT au
     déploiement (scripts/check_health.py). À réserver aux objets dont l'absence
-    dégrade (recherche plus lente) sans rien casser."""
+    dégrade (recherche plus lente) sans rien casser.
+
+    Chaque instruction attend son verrou au plus STARTUP_DDL_LOCK_TIMEOUT, et un `ALTER TABLE`
+    qui n'ajoute que des colonnes déjà présentes n'est pas envoyé (`_columns_already_there`) :
+    un redémarrage pendant le pg_dump nocturne ne bloque plus l'API."""
     failed: list[str] = []
     for _sql in statements:
         try:
             with engine.begin() as _c:
+                if _columns_already_there(_c, _sql):
+                    continue
+                _c.execute(text(f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"))
                 _c.execute(text(_sql))
         except Exception as _e:                     # noqa: BLE001 - best-effort par design
             _first = _sql.strip().split("\n")[0][:120]
             failed.append(_first)
             if record:
                 _SCHEMA_DDL_FAILURES.append(f"{label}: {_first}")
-            logger.warning(f"{label}: DDL ignorée ({_e.__class__.__name__}): {_first}")
+            if _is_lock_timeout(_e):
+                logger.warning(f"{label}: verrou non obtenu en {STARTUP_DDL_LOCK_TIMEOUT} (une longue "
+                               f"lecture, le pg_dump nocturne ?), réessayée au prochain démarrage : {_first}")
+            else:
+                logger.warning(f"{label}: DDL ignorée ({_e.__class__.__name__}): {_first}")
     return failed
 
 
@@ -1022,6 +1089,14 @@ LIBRARY_INDEXES = (
 #: has read it since (0 scans in production between 9 and 16 December).
 STALE_INDEXES = ("ix_article_scenarios_scenario", "ix_litdoc_is_duplicate", "ix_litdoc_scenario_type")
 
+#: Indexes that repeat another one, as (duplicate, the one kept): the duplicate is dropped at
+#: startup only once the one kept exists and is valid, so a table never loses the last copy.
+#: `document_chunk_embedding_hnsw` was built once by hand (scripts/archive/_build_hnsw.py) on
+#: the same column and operator class as `ix_doc_chunk_embedding_hnsw`, which the startup
+#: builds: two HNSW indexes of 33 GB each in production, neither scanned between 9 and 20
+#: December 2026, and every embedding written paid for both.
+DUPLICATE_INDEXES = (("document_chunk_embedding_hnsw", "ix_doc_chunk_embedding_hnsw"),)
+
 
 def _drop_index_concurrently(name: str) -> bool:
     """DROP INDEX CONCURRENTLY IF EXISTS, out of any transaction: it waits for the readers
@@ -1033,6 +1108,29 @@ def _drop_index_concurrently(name: str) -> bool:
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"DROP INDEX {name} : {e}")
         return False
+
+
+def _drop_duplicate_index(duplicate: str, keep: str) -> bool:
+    """Drops `duplicate` (DROP INDEX CONCURRENTLY, `_drop_index_concurrently`) only when its
+    twin `keep` exists and is valid; otherwise leaves both and says so. True when it ran."""
+    try:
+        with engine.connect() as conn:
+            kept = conn.execute(text("SELECT i.indisvalid FROM pg_index i "
+                                     "WHERE i.indexrelid = to_regclass(:n)"), {"n": keep}).scalar()
+            present = conn.execute(text("SELECT to_regclass(:n) IS NOT NULL"),
+                                   {"n": duplicate}).scalar()
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"duplicate index {duplicate} : {e}")
+        return False
+    if not present:
+        return False
+    if kept is not True:
+        logger.warning(f"{duplicate} kept: its twin {keep} is missing or invalid.")
+        return False
+    if _drop_index_concurrently(duplicate):
+        logger.warning(f"{duplicate} dropped: it repeated {keep}.")
+        return True
+    return False
 
 
 def _drop_superseded_indexes(prefix: str, keep: str) -> list[str]:
@@ -1203,6 +1301,9 @@ def _ensure_performance_indexes() -> None:
         logger.info("Index ANN pgvector (HNSW) vérifié/créé.")
     except Exception as e:
         logger.warning(f"Index ANN pgvector indisponible ({e}); recherche vectorielle en scan séquentiel.")
+    # Le doublon HNSW bâti à la main ne part qu'après cette vérification de son jumeau.
+    for _dup, _keep in DUPLICATE_INDEXES:
+        _drop_duplicate_index(_dup, _keep)
 
     # 3) Index GIN TRIGRAMME (pg_trgm) sur titre / résumé / contenu : rendent les
     # `LOWER(COALESCE(x,'')) LIKE '%terme%'` du match booléen index-assistés. Le

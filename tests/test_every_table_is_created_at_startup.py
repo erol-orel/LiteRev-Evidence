@@ -242,6 +242,10 @@ def test_the_two_reads_have_their_indexes_and_the_stale_ones_go():
         assert f"{name} ON" not in perf, f"{name} is still created"
     assert "for _name in STALE_INDEXES:" in perf and "_drop_index_concurrently(_name)" in perf
     assert "DROP INDEX CONCURRENTLY IF EXISTS" in inspect.getsource(SB._drop_index_concurrently)
+    # The archived HNSW twin goes apart, once its startup twin is valid
+    # (tests/test_startup_ddl_waits_for_no_long_lock.py).
+    assert dict(SB.DUPLICATE_INDEXES) == {"document_chunk_embedding_hnsw": "ix_doc_chunk_embedding_hnsw"}
+    assert "for _dup, _keep in DUPLICATE_INDEXES:" in perf
     # The title backfill: guarded, after its own partial index, out of the btree list.
     assert "UPDATE literature_document SET title_norm" not in perf
     assert perf.index("_ensure_concurrent_index(*TITLE_NORM_MISSING_INDEX)") < perf.index("_backfill_title_norm()")

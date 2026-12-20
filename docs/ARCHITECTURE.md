@@ -719,7 +719,8 @@ graph LR
 **Startup (`api.schema_boot.startup_event`, run by the app's `lifespan` in
 `api/core.py`).** Runs `SELECT 1`, then in a background thread builds performance
 indexes - including the pgvector **HNSW** approximate-nearest-neighbor index on
-`document_chunk.embedding` (so semantic search stays fast), and the partial indexes
+`document_chunk.embedding` (so semantic search stays fast; the hand-built duplicate
+`document_chunk_embedding_hnsw` is dropped once this one is valid, `DUPLICATE_INDEXES`), and the partial indexes
 whose predicates are the background worker's own selections (`worker_indexes`), all
 `CONCURRENTLY IF NOT EXISTS`, so no write waits for a build. It also **recovers orphaned
 jobs**: any scenario left `running`/`starting` from a previous process (threads die on
@@ -731,7 +732,9 @@ scenario (the shared gate, with each scenario's own threshold): a whole corpus i
 summarized only by an explicit `POST /pico/extract` with `scope=all`. The schema is
 created and extended by idempotent DDL run at import time, before the server serves:
 `schema_boot.ensure_startup_schema()` (one statement per transaction, a failure recorded
-in `/health` `schema.ok`), then the few modules that still create their own tables at
+in `/health` `schema.ok`; an `ADD COLUMN IF NOT EXISTS` whose columns all exist is not sent,
+and the others wait at most 5 s for their table, `STARTUP_DDL_LOCK_TIMEOUT`, so a start
+during the nightly `pg_dump` is not held), then the few modules that still create their own tables at
 import (e.g. `_ensure_user_scenarios_table`). No route creates a table or a column.
 
 **One family of routes.** Every scenario's routes live under `/user-scenarios/{id}/*`

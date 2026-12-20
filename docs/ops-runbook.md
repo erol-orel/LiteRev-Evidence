@@ -1712,7 +1712,10 @@ The `<digest>` is the digest of the rule the index serves (`abstract_backfill_to
 and drops the old one. `ix_article_scenarios_scenario` and `ix_litdoc_is_duplicate` are
 dropped at startup (the first repeats the head of the primary key, the second indexed a
 boolean false on nearly every row), and so is `ix_litdoc_scenario_type` since 16 December 2026
-(the alert digests' legacy `scenario_type` branch, which read it, is gone).
+(the alert digests' legacy `scenario_type` branch, which read it, is gone). Since 20 December
+2026 the archived duplicate of the HNSW index, `document_chunk_embedding_hnsw`, is dropped too,
+once its startup twin is valid, and a startup statement waits at most 5 s for its table
+(section 39).
 
 To check, on the database (read-only):
 
@@ -3125,3 +3128,84 @@ write a small file without `>`. An SSH session from a workstation has none of th
   account several times a day (`journalctl -g postgres`). Keys only, or port 22 limited to the
   owner's network and the app server in the Hetzner firewall.
 - `*** System restart required ***`: a kernel update waits for a reboot of `literev-db-01`.
+
+## 39. Database upkeep: the duplicate HNSW index, the startup's locks, a manual VACUUM (20 December 2026)
+
+**The duplicate HNSW index goes at startup.** `document_chunk` carried two identical HNSW
+indexes on `embedding` (`vector_cosine_ops`): `ix_doc_chunk_embedding_hnsw`, which the startup
+builds (`_ensure_performance_indexes`), and `document_chunk_embedding_hnsw`, built once by hand
+with `scripts/archive/_build_hnsw.py`. 33 GB each, neither scanned since 9 December, and every
+embedding written paid for both. The API's background thread now drops the archived one
+(`DUPLICATE_INDEXES`, `api/schema_boot.py`) with `DROP INDEX CONCURRENTLY IF EXISTS`, which
+blocks no read and no write, and only once `ix_doc_chunk_embedding_hnsw` exists and is valid;
+otherwise it leaves both and logs `document_chunk_embedding_hnsw kept: its twin ... is missing or
+invalid`. The drop waits for the transactions already open on `document_chunk`, then frees the
+33 GB at once. To check, after the first start that carries it (read-only):
+
+```sql
+SELECT indexrelid::regclass, indisvalid, pg_size_pretty(pg_relation_size(indexrelid))
+  FROM pg_index WHERE indrelid = 'document_chunk'::regclass;
+```
+
+`document_chunk_embedding_hnsw` is gone, `ix_doc_chunk_embedding_hnsw` is there and valid. A
+restart during the drop can leave it invalid: the next start drops it again.
+
+**The startup DDL waits 5 seconds for a table, never longer.** `ALTER TABLE ... ADD COLUMN IF
+NOT EXISTS` takes the table to itself before it checks whether the column exists, so behind the
+nightly `pg_dump` (02:30 UTC, about 12 minutes, a read lock on every table, section 25) a restart
+used to hold `import main`, `/health` and the deploy until the dump ended. Now
+`_exec_ddl_isolated` does not send a statement whose columns all exist (it reads
+`information_schema`, which takes no lock), so a normal start takes no exclusive lock at all, and
+runs every other statement under `SET LOCAL lock_timeout = '5s'` (`STARTUP_DDL_LOCK_TIMEOUT`).
+When the timeout fires, the start goes on: the log says `verrou non obtenu en 5s ... réessayée au
+prochain démarrage`, the statement is counted in `/health` `schema.ok` (so a deploy that brings a
+new column during the dump rolls back instead of serving without it), and the next start runs it
+again. If it happens, restart the API once the dump is over (`journalctl -u literev-backup.service`
+says when it ended). The few statements that `api/scenarios.py` sends in its own transaction
+(the `user_scenarios` table and its `folder_id`) and the Alembic step of `deploy.sh` still wait
+without a limit: do not merge between 02:30 and 02:50 UTC.
+
+**A manual `VACUUM (ANALYZE)` of the three busiest tables.** On 20 December production showed
+that autovacuum had not run since 9 December on `document_search`, `article_scenarios` and
+`search_returned_docs`: 79 000 dead rows against 4 700 live in `document_search`. Dead rows make
+every scan read pages of nothing, and stale statistics make the planner guess. On
+`literev-db-01`, as `postgres`, in `psql` on the database (each `VACUUM` runs on its own, outside
+a transaction; it blocks no read and no write, but avoid 02:30 to 02:50 UTC, when the dump reads
+the disk):
+
+```sql
+-- before: dead rows, and when each table was last vacuumed and analyzed
+SELECT relname, n_live_tup, n_dead_tup, last_vacuum, last_autovacuum, last_analyze, last_autoanalyze
+  FROM pg_stat_user_tables
+ WHERE relname IN ('document_search', 'article_scenarios', 'search_returned_docs');
+
+VACUUM (ANALYZE, VERBOSE) document_search;
+VACUUM (ANALYZE, VERBOSE) article_scenarios;
+VACUUM (ANALYZE, VERBOSE) search_returned_docs;
+```
+
+Then the same `SELECT`: `n_dead_tup` near zero, `last_vacuum` and `last_analyze` today. If
+`VERBOSE` says `... are dead but not yet removable`, a transaction older than those rows holds
+them: find it with
+`SELECT pid, state, xact_start, backend_xmin, left(query, 80) FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY xact_start;`
+(an `idle in transaction` session of a script, a forgotten `psql`), end it, and vacuum again.
+
+**Why autovacuum did not run, and what to look for.** In the PostgreSQL log of `literev-db-01`
+(`/var/log/postgresql/postgresql-14-main.log`):
+
+- `canceling autovacuum task` followed by `automatic vacuum of table "...document_search"`: a
+  statement that wanted a stronger lock (a DDL at a start, a `TRUNCATE`, a `CREATE INDEX`) made
+  autovacuum give up. Once in a while is normal; on every attempt, the table is never cleaned.
+- nothing at all about the tables: autovacuum logs its runs only with
+  `log_autovacuum_min_duration` set. `ALTER SYSTEM SET log_autovacuum_min_duration = '10s';
+  SELECT pg_reload_conf();` makes each run longer than 10 s write one line (no restart).
+- `SHOW autovacuum;` and `SHOW track_counts;` both `on`; `SELECT relname, reloptions FROM pg_class
+  WHERE relname IN (...)` shows no `autovacuum_enabled=false`.
+- `SELECT pid, xact_start, query FROM pg_stat_activity WHERE backend_type = 'autovacuum worker';`
+  lists the workers at work: a single worker stuck on `document_chunk` (110 GB) for hours leaves
+  the others waiting while `autovacuum_max_workers` (3 by default) are busy.
+
+Read the `SELECT` on `pg_stat_user_tables` again a week later. If the dead rows climb back with
+no autovacuum, lower the threshold of these small, much rewritten tables, for example
+`ALTER TABLE document_search SET (autovacuum_vacuum_scale_factor = 0.05);`, and write it down
+here.

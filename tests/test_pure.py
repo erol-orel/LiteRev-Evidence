@@ -788,6 +788,12 @@ class _OneFailingStatement:
         class _Conn:
             def execute(self, statement, *a, **k):
                 sql = " ".join(str(statement).split())
+                # The column check and the lock timeout of `_exec_ddl_isolated` are not the
+                # block's statements: no column exists yet, so every ALTER is sent.
+                if sql.startswith("SELECT column_name FROM information_schema.columns"):
+                    return []
+                if sql.startswith("SET LOCAL lock_timeout"):
+                    return None
                 engine.statements.append(sql)
                 if engine.fail_on in sql:
                     raise RuntimeError("must be owner of table literature_document")
