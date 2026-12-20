@@ -8,6 +8,9 @@
 #    video filmed after the one before instead of the older one committed in docs/demo/.
 # 2. They replace the site's copies under $NGINX_ROOT/demo/, each by one rename (a visitor
 #    loading the video meanwhile gets the old file or the new one, never half of one).
+#    nginx serves them through the `location ^~ /demo/` deploy.sh writes (step 7 d):
+#    `Cache-Control: no-cache`, revalidated by the ETag that each rename changes, and the
+#    subtitles as text/vtt (nginx's own mime.types has no vtt: application/octet-stream).
 #
 # DEMO_PUBLISHED and NGINX_ROOT can be changed for the tests. Prints no secret.
 set -euo pipefail

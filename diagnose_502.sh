@@ -50,54 +50,75 @@ echo ""
 echo "5. Version du code sur le serveur :"
 cd /opt/literev-api && git log --oneline -5
 
+# Les étapes 6 à 9 passent par le Python de l'API (son venv), jamais par le python3 du
+# système, qui n'a aucun de ses paquets (docs/ops-runbook.md, section 25) : il annonçait
+# fastapi manquant quel que fût l'état réel. La base est lue dans le fichier canonique
+# (/etc/literev-api.env), comme l'API la lit (env_files.load_env) : le shell de la commande
+# du serveur n'a pas DB_URL.
+API_DIR="/opt/literev-api"
+VENV_PY="$API_DIR/.venv/bin/python"
+if [ ! -x "$VENV_PY" ]; then
+  echo ""
+  echo "  ✗ $VENV_PY introuvable : le venv de l'API manque (le déploiement le recrée)."
+fi
+
 echo ""
 echo "6. Vérification syntaxe main.py :"
-python3 -m py_compile /opt/literev-api/main.py && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
+"$VENV_PY" -m py_compile "$API_DIR/main.py" && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
 
 echo ""
 echo "7. Vérification syntaxe du paquet api/ :"
-python3 -m compileall -q /opt/literev-api/api > /dev/null && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
+"$VENV_PY" -m compileall -q "$API_DIR/api" > /dev/null && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
 
 echo ""
-echo "8. Test import des dépendances critiques :"
-python3 -c "import fastapi; print('  ✓ fastapi OK')" 2>&1
-python3 -c "import sqlalchemy; print('  ✓ sqlalchemy OK')" 2>&1
-python3 -c "import openai; print('  ✓ openai OK')" 2>&1
-python3 -c "import sklearn; print('  ✓ sklearn OK')" 2>&1
-python3 -c "import umap; print('  ✓ umap-learn OK')" 2>&1 || echo "  ✗ umap-learn manquant - installer avec: pip3 install umap-learn"
-python3 -c "import hdbscan; print('  ✓ hdbscan OK')" 2>&1 || echo "  ✗ hdbscan manquant - installer avec: pip3 install hdbscan"
+echo "8. Test import des dépendances critiques (venv de l'API) :"
+for mod in fastapi sqlalchemy psycopg openai sklearn umap hdbscan; do
+  if "$VENV_PY" -c "import $mod" >/dev/null 2>&1; then
+    echo "  ✓ $mod OK"
+  else
+    echo "  ✗ $mod ne s'importe pas dans le venv"
+  fi
+done
 
 echo ""
 echo "9. Connexion à la base de données :"
-python3 -c "
-from sqlalchemy import create_engine, text
+( cd "$API_DIR" && LITEREV_DIAG_PUBLIC="$PUBLIC" "$VENV_PY" - <<'PYEOF'
+import os
+import env_files
+env_files.load_env()
+db_url = os.environ.get('DB_URL') or os.environ.get('DATABASE_URL')
+if not db_url:
+    print(f'  ✗ DB_URL absent de {env_files.CANONICAL} (ou fichier illisible pour cet utilisateur)')
+    raise SystemExit(0)
 try:
-    import os
-    db_url = os.environ.get('DB_URL') or os.environ.get('DATABASE_URL')
-    if not db_url:
-        raise RuntimeError('DB_URL non défini')
-    engine = create_engine(db_url)
+    from sqlalchemy import create_engine, text
+    engine = create_engine(db_url, connect_args={'connect_timeout': 10})
     with engine.connect() as conn:
         result = conn.execute(text('SELECT COUNT(*) FROM literature_document'))
         print(f'  ✓ DB OK - {result.scalar()} documents')
 except Exception as e:
-    print(f'  ✗ ERREUR DB : {e}')
-" 2>&1
+    # Sortie publique : le type de l'erreur seul (son texte peut nommer l'hôte ou le rôle).
+    detail = type(e).__name__ if os.environ.get('LITEREV_DIAG_PUBLIC') else e
+    print(f'  ✗ ERREUR DB : {detail}')
+PYEOF
+) 2>&1
 
 echo ""
 echo "═══════════════════════════════════════════════════════"
-echo "  RÉSOLUTION : Exécuter les commandes suivantes :"
+echo "  RÉSOLUTION : les chemins pris en charge"
 echo "═══════════════════════════════════════════════════════"
 echo ""
-echo "  # 1. Installer les dépendances (source de vérité : requirements.txt)"
-echo "  pip3 install -r /opt/literev-api/requirements.txt"
+echo "  Rien n'est changé à la main sur le serveur (ni paquet, ni main tirée) : le déploiement"
+echo "  installe le commit testé, aux versions de constraints.txt, construit le frontend,"
+echo "  passe les migrations et vérifie /health (docs/ops-runbook.md, sections 6 et 24)."
 echo ""
-echo "  # 2. Mettre à jour le code"
-echo "  cd /opt/literev-api && git pull origin main"
+echo "  # 1. Relancer le déploiement : Actions > CI / Deploy (la dernière run de main),"
+echo "  #    ou Server command > deploy, ou sur le serveur :"
+echo "  bash /opt/literev-api/deploy.sh"
 echo ""
-echo "  # 3. Redémarrer le service"
-echo "  systemctl restart literev-api"
+echo "  # 2. Revenir à la version d'avant le dernier déploiement :"
+echo "  bash /opt/literev-api/deploy.sh --rollback"
 echo ""
-echo "  # 4. Vérifier que le service est bien démarré"
+echo "  # 3. Vérifier que le service est bien démarré"
 echo "  systemctl status literev-api"
 echo "  curl -s http://localhost:8000/health | head -100"

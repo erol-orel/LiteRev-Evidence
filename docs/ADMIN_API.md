@@ -75,7 +75,10 @@ KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')   # as 
 auth=(-H "X-API-Key: $KEY")                          # used by the examples below
 ```
 
-- `401 Invalid API key` - missing/wrong/stale key. `503 Server not configured…` - `WRITE_API_KEY` unset.
+- `401 An access key is required` - missing, wrong or revoked key, refused by the access gate before any
+  route (`api/core.py`, `access_refusal`); with the gate off (`ACCESS_GATE=0`), a write route answers
+  `401 Invalid API key`. `WRITE_API_KEY` unset: the API does not start at all (`RuntimeError` at import,
+  in `journalctl -u literev-api`), systemd restarts it in a loop and nginx answers `502` to everything.
 
 ---
 

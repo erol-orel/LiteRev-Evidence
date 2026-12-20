@@ -142,8 +142,8 @@ anything; the video follows the interface, once a day, and never films during th
 
 From the Actions tab, run the **Demo video** workflow with
 
-- `base_url`: `https://literev-scenario.com` (empty: the local demo on its synthetic
-  corpus, below);
+- `base_url`: `https://literev-scenario.com`, the only address accepted, since the tour sends
+  it the read-only key of "production" (empty: the local demo on its synthetic corpus, below);
 - `scenario`: `usr-dcee3a83fb30`;
 - `commit`: ticked to put the six files (`literev-demo-{en,fr}.{mp4,vtt,jpg}`) into
   `docs/demo/` on the branch the workflow was started on;

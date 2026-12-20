@@ -49,6 +49,7 @@ Trois workflows GitHub Actions :
    | `DEPLOY_HOST` | `62.238.39.50` |
    | `DEPLOY_USER` | `root` |
    | `DEPLOY_HOST_KEY` | (secret ou variable, recommandé) la clé d'hôte du serveur : posée, `scripts/ssh_to_server.sh` refuse un serveur qui en présente une autre ; absente, la première rencontrée est acceptée (`docs/ops-runbook.md`, section 24) |
+   | `DEPLOY_REQUIRE_HOST_KEY` | (variable, à poser une fois `DEPLOY_HOST_KEY` en place) `1` : sans `DEPLOY_HOST_KEY`, `scripts/ssh_to_server.sh` échoue avant toute connexion au lieu d'accepter la première clé rencontrée, et aucun secret ne part (`docs/ops-runbook.md`, section 24) |
 
    > La clé n'est volontairement PAS restreinte à `deploy.sh` (pas de `command=`) car le workflow manuel a besoin d'exécuter `migrate`/`custom`. Toute commande passe donc par GitHub Actions et y est journalisée.
 
@@ -91,6 +92,8 @@ déploiement donne la ligne d'erreur de `nginx -t`. nginx n'est jamais redémarr
 | `/etc/nginx/conf.d/literev-headers.conf` | niveau http : `server_tokens off;`, `gzip_vary on;`, `gzip_proxied any;`, `gzip_comp_level 5;`, `gzip_min_length 1024;`, `gzip_types` du JavaScript, du CSS, du JSON et du SVG ; une `map` par en-tête ; l'inclusion de l'extrait ci-dessous |
 | `/etc/nginx/snippets/literev-headers.conf` | les cinq `add_header ... always;` : `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy: frame-ancestors 'self'` |
 | le fichier du site (`/etc/nginx/sites-enabled/`) | une ligne `include /etc/nginx/snippets/literev-headers.conf;` dans chaque bloc qui pose ses propres `add_header`, et rien d'autre (ci-dessous) |
+| `/etc/nginx/snippets/literev-demo.conf` | la vidéo de démo : `location ^~ /demo/ { include .../literev-headers.conf; types { video/mp4 mp4; text/vtt vtt; image/jpeg jpg jpeg; } add_header Cache-Control "no-cache"; }`. Le bloc `/` du site pose `no-cache, no-store` : chaque ouverture retéléchargeait les 17 à 19 Mo de la vidéo, et les sous-titres partaient en `application/octet-stream` (le `mime.types` de nginx n'a pas `vtt`). `no-cache` les fait revalider par l'ETag (304 quand rien n'a changé ; `scripts/demo_publish.sh` remplace chaque fichier par un rename) |
+| le bloc server du site qui pose `root /var/www/literev-frontend` | une ligne `include /etc/nginx/snippets/literev-demo.conf;` avant sa première `location`, sauf s'il a déjà sa propre location `/demo/` (le journal le nomme alors) |
 
 - Une directive que `nginx.conf` (ou un autre fichier de `conf.d`) pose déjà n'est pas
   réécrite : posée deux fois au même niveau, `nginx -t` refuserait le fichier entier. Le
@@ -273,11 +276,17 @@ locales (`http://localhost` et `http://127.0.0.1`, tout port) n'y entrent qu'ave
 `CORS_DEV_ORIGINS=1`, jamais en production ; `npm run dev` et `vite preview` n'en ont pas
 besoin, ils relaient `/api` eux-mêmes.
 
-### Vérifier depuis n'importe où (sans clé)
+### Vérifier depuis n'importe où
+
+Toutes les vérifications ci-dessous se passent de clé, sauf celle de la compression de l'API :
+toute route sauf `/health` répond 401 sans clé (depuis le 31 octobre 2026), et ce 401, comme
+le `/health` anonyme, pèse moins de 1 024 octets (`GZIP_MINIMUM_SIZE`, `gzip_min_length`) : il
+n'est jamais compressé. Elle prend donc une clé dans `KEY` : une clé d'utilisateur qui voit
+quelques scénarios suffit, tant que la liste dépasse ces 1 024 octets.
 
 ```bash
-# Compression : l'API (GET, pas -I : une route GET de l'API répond 405 à HEAD) et le bundle
-curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' https://literev-scenario.com/api/user-scenarios | grep -i '^content-encoding'
+# Compression : l'API (GET, pas -I : une route GET de l'API répond 405 à HEAD), avec la clé, et le bundle
+curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' -H "X-API-Key: $KEY" https://literev-scenario.com/api/user-scenarios | grep -i '^content-encoding'
 JS=$(curl -s https://literev-scenario.com/ | grep -o 'assets/index-[^"]*\.js' | head -1)
 curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' "https://literev-scenario.com/$JS" | grep -i '^content-encoding'
 # En-têtes et version de nginx, sur la page et sur le bundle (deux blocs location distincts :

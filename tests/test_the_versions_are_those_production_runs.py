@@ -107,3 +107,32 @@ def test_every_workflow_install_reads_the_constraints():
     # Dependabot resolves under the Python `.python-version` names: the server's, or it proposes
     # pins that cannot install there (its first grouped run, 5 November 2026).
     assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.10"
+
+
+def test_the_server_scripts_install_nothing_unpinned_nor_pull_main():
+    """The scripts at the root and in scripts/ that run on the server (fix_502.sh, the
+    diagnostic) installed packages without the constraints and told the operator to `git pull`
+    outside deploy.sh. A pip install there reads the constraints, and none pulls main."""
+    scripts = sorted(ROOT.glob("*.sh")) + sorted((ROOT / "scripts").glob("*.sh"))
+    assert any(p.name == "fix_502.sh" for p in scripts)
+    for path in scripts:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            if re.search(r"\bpip3?\"? install\b", line):
+                assert "constraints.txt" in line, f"{path.name}: {line.strip()}"
+            assert "git pull" not in line, f"{path.name}: {line.strip()}"
+
+
+def test_the_diagnostic_reads_the_api_s_venv_and_its_env_file():
+    """The system python3 has none of the API's packages: the diagnostic announced fastapi
+    missing whatever the venv held, and DB_URL unset, the command's shell not having it."""
+    sh = (ROOT / "diagnose_502.sh").read_text(encoding="utf-8")
+    code = [line for line in sh.splitlines() if not line.lstrip().startswith(("#", "echo"))]
+    assert not [line for line in code if re.search(r"(^|[\s(])python3 ", line)], "the system python3"
+    assert 'VENV_PY="$API_DIR/.venv/bin/python"' in sh
+    assert "env_files.load_env()" in sh
+    assert "deploy.sh --rollback" in sh and "bash /opt/literev-api/deploy.sh" in sh
+    fix = (ROOT / "fix_502.sh").read_text(encoding="utf-8")
+    assert 'bash "$API_DIR/deploy.sh"' in fix and '"--yes"' in fix
+    assert "systemctl restart" not in fix

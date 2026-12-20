@@ -212,6 +212,7 @@ jobs:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY || vars.DEPLOY_HOST_KEY }}
+          REQUIRE_HOST_KEY: ${{ vars.DEPLOY_REQUIRE_HOST_KEY }}
         run: bash scripts/ssh_to_server.sh
 
       # Keys kept as secrets of THIS environment ("production") reach the server here, on

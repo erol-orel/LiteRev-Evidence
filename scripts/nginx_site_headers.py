@@ -32,6 +32,15 @@ a block takes from one of its own include files counts as its own.
         nothing was found or a file could not be read. Exit 0, or 1 when NGINX_CONF itself
         cannot be read. It prints no other directive and no other header's value.
 
+    nginx_site_headers.py demo --snippet L --root R [--conf-dir D] FILE
+        FILE's text on stdout, with `include L;` put before the first location of each
+        server block whose `root` is R and that has no location of its own for /demo/ and
+        does not include L yet; the text unchanged when there is nothing to add. L is the
+        `location ^~ /demo/` deploy.sh writes (the demo video revalidated instead of
+        no-store, its subtitles served as text/vtt). A server block that already has its own
+        /demo/ location is named on stderr and left alone. Exit 1, and nothing on stdout,
+        when the file cannot be read or parsed.
+
 Standard library only, Python 3.8 and later (the server's system Python may run it).
 """
 from __future__ import annotations
@@ -244,14 +253,19 @@ def blocks_without_snippet(text: str, site: Site) -> List[Block]:
     return found
 
 
+def _include_directive(site: Site) -> str:
+    """`include <snippet>;`, the path quoted when nginx would otherwise misread it."""
+    path = site.snippet
+    if any(ch in path for ch in " \t;{}#'\""):
+        path = '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f"include {path};"
+
+
 def add_snippet(text: str, site: Site) -> str:
     """The text with `include <snippet>;` before the first add_header of every block that
     needs it and sends none of the snippet's headers itself."""
     newline = "\r\n" if "\r\n" in text else "\n"
-    path = site.snippet
-    if any(ch in path for ch in " \t;{}#'\""):
-        path = '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    directive = f"include {path};"
+    directive = _include_directive(site)
     for block in sorted(blocks_without_snippet(text, site), key=lambda b: b.anchor, reverse=True):
         if block.clash:
             continue
@@ -263,6 +277,50 @@ def add_snippet(text: str, site: Site) -> str:
             insert = directive + " "                   # `location / { add_header ...; }`
         text = text[:at] + insert + text[at:]
     return text
+
+
+# ── demo: the location of the demo video, included in the site's server block ──────
+
+def _norm_root(path: str) -> str:
+    return os.path.normpath(path).rstrip("/") or "/"
+
+
+def add_demo_location(text: str, site: Site, root: str) -> Tuple[str, List[str]]:
+    """The text with `include <location file>;` before the first location of every server
+    block that serves `root`, and the server blocks left alone because they have their own
+    /demo/ location (nginx -t would refuse a second one)."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    directive = _include_directive(site)
+    want = _norm_root(root)
+    anchors: List[int] = []
+    left: List[str] = []
+
+    def walk(node: Node) -> None:
+        for child in node.children or []:
+            if child.children is None:
+                continue
+            if child.words[0] == "server":
+                simple = [d for d in child.children if d.children is None]
+                serves = any(d.words[0] == "root" and len(d.words) > 1 and _norm_root(d.words[1]) == want
+                             for d in simple)
+                has = any(d.words[0] == "include" and len(d.words) > 1 and site.is_snippet(d.words[1])
+                          for d in simple)
+                locations = [d for d in child.children if d.children is not None and d.words[0] == "location"]
+                own = [d for d in locations if any(w.rstrip("/") == "/demo" for w in d.words[1:])]
+                if serves and not has:
+                    if own:
+                        left.append(f"{_line(text, own[0].start)} {' '.join(own[0].words)}")
+                    elif locations:
+                        anchors.append(locations[0].start)
+            else:
+                walk(child)
+
+    walk(parse(text))
+    for at in sorted(anchors, reverse=True):
+        indent = text[text.rfind("\n", 0, at) + 1:at]
+        insert = directive + (newline + indent if indent.strip(" \t") == "" else " ")
+        text = text[:at] + insert + text[at:]
+    return text, left
 
 
 # ── proxy: what nginx tells the API about its client ────────────────────────────────
@@ -404,11 +462,12 @@ def describe(p: Proxied) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("mode", choices=("missing", "add", "proxy"))
+    parser.add_argument("mode", choices=("missing", "add", "proxy", "demo"))
     parser.add_argument("--snippet", help="the add_header snippet deploy.sh writes (missing, add)")
     parser.add_argument("--conf-dir", default="/etc/nginx",
                         help="where nginx resolves a relative include (default /etc/nginx)")
     parser.add_argument("--port", type=int, default=8000, help="the API's port (proxy, default 8000)")
+    parser.add_argument("--root", help="the site's root, the server block to give /demo/ (demo)")
     parser.add_argument("files", nargs="+")
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):      # a C locale must not break an accent
@@ -431,6 +490,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"NOTE - aucun proxy_pass vers le port {args.port} : X-Forwarded-For non vérifié")
         for item in unread:
             print(f"NOTE - {item}")
+        return 0
+
+    if args.mode == "demo":
+        if len(args.files) != 1 or not args.root:
+            parser.error("demo takes one file and --root")
+        try:
+            out, left = add_demo_location(_read(args.files[0]), site, args.root)
+        except (OSError, ParseError) as exc:
+            print(f"{args.files[0]} : {exc}", file=sys.stderr)
+            return 1
+        for where in left:
+            print(f"{args.files[0]}:{where} : a déjà sa propre location /demo/, laissée telle quelle",
+                  file=sys.stderr)
+        sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))
         return 0
 
     if args.mode == "add":
