@@ -38,7 +38,7 @@ POOLED = {
                      "pooled": {"or": 2.4, "ci_low": 1.3, "ci_high": 4.4}, "heterogeneity": {"I2": 35.0}},
                     {"a": "x", "b": "y", "group": "g", "k": 1, "pooled": None}],
 }
-EPI = {"params": {"R0": {"value": 1.8, "ci_low": 1.4, "ci_high": 2.3, "n_studies": 5, "method": "random effects"},
+EPI = {"params": {"R0": {"value": 1.8, "ci_low": 1.4, "ci_high": 2.3, "n_studies": 5, "method": "random_effects"},
                   "incubation_days": {"value": 6.2, "unit": "days", "n_studies": 3},
                   "serial_interval": {"value": None, "n_studies": 0}}}
 
@@ -55,7 +55,7 @@ def test_the_analysis_cites_every_pooled_figure_with_its_interval_k_and_heteroge
     assert "812 lignes" in block, "it says how many observations it pooled: all of them"
     assert "Seroprevalence : 12.0 % (IC95 8.4 % a 15.6 %), k=7 etudes, n=280, I2=82 %" in block
     assert "Rapport de cotes cullers contre others (occupation) : 2.40 (IC95 1.30 a 4.40), k=4" in block
-    assert "R0 : 1.8 (IC95 1.4 a 2.3), 5 etude(s), methode random effects" in block
+    assert "R0 : 1.8 (IC95 1.4 a 2.3), 5 etude(s), methode random_effects" in block
     assert "incubation_days : 6.2 days, 3 etude(s)" in block
     # A lone study is not a pooled estimate, and a parameter without a value is not one.
     assert "Lone" not in block and "lone study" not in block and "serial_interval" not in block
@@ -64,6 +64,24 @@ def test_the_analysis_cites_every_pooled_figure_with_its_interval_k_and_heteroge
     assert "IC95" in block and "I2 = 75 %" in block and "ne pas presenter le chiffre" in block
     assert "recalculer" in block
     assert chr(0x2014) not in block, "no em dash in a prompt that writes text"
+
+
+def test_an_interval_is_named_for_what_it_is_and_only_a_random_effects_pool_is_a_95_ci():
+    # The quality-weighted mean's interval is the spread of the studies (mean +/- 1.96 SD), not a
+    # CI of the mean; the narrative pass's is the model's. Neither is offered as an IC95.
+    params = {"R0": {"value": 2.5, "ci_low": 0.54, "ci_high": 4.46, "n_studies": 2,
+                     "method": "quality_weighted_mean"},
+              "cfr": {"value": 0.3, "ci_low": 0.2, "ci_high": 0.4, "n_studies": 4, "method": "narrative"},
+              "incubation_days": {"value": 4.0, "ci_low": 3.0, "ci_high": 5.0, "n_studies": 5,
+                                  "pooling": {"method": "random_effects"}}}
+    lines = dict(epi_params_to_prompt({"params": params}))
+    assert "(dispersion des etudes 0.54 a 4.46, moyenne +/- 1,96 ET, pas un IC95)" in lines["parametre R0"]
+    assert "(intervalle donne par le modele 0.2 a 0.4, pas un IC95)" in lines["parametre cfr"]
+    assert "(IC95 3 a 5)" in lines["parametre incubation_days"]
+    assert "IC95 0.54" not in lines["parametre R0"]
+    block = analysis_to_prompt(None, {"params": params})
+    assert "intervalle sous le nom qu'il porte" in block and "intervalle a 95 %" not in block
+    assert chr(0x2014) not in block
 
 
 def test_the_instructions_pass_whatever_the_cut_and_what_is_left_out_is_named():

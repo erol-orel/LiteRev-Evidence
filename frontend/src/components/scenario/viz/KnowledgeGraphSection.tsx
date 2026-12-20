@@ -256,7 +256,8 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
           <ArticleIdChip id={id} />
           <span className="font-mono text-faint shrink-0 w-8">{a.y ?? "-"}</span>
           <span className="text-white/65 leading-3 line-clamp-2 flex-1" title={a.t}>{a.t}</span>
-          {href && <a href={href} target="_blank" rel="noreferrer" className="text-brand-300 shrink-0"><ExternalLink size={10} /></a>}
+          {href && <a href={href} target="_blank" rel="noreferrer" className="text-brand-300 shrink-0"
+            aria-label={t("common.openArticleNewTab")} title={t("common.openArticleNewTab")}><ExternalLink size={10} /></a>}
         </div>
       );
     });
@@ -523,7 +524,8 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                       <ArticleIdChip id={id} />
                       <span className="font-mono text-faint shrink-0 w-8">{a.y ?? "-"}</span>
                       <span className="text-white/65 leading-3 line-clamp-2 flex-1" title={a.t}>{a.t}</span>
-                      {href && <a href={href} target="_blank" rel="noreferrer" className="text-brand-300 shrink-0"><ExternalLink size={10} /></a>}
+                      {href && <a href={href} target="_blank" rel="noreferrer" className="text-brand-300 shrink-0"
+            aria-label={t("common.openArticleNewTab")} title={t("common.openArticleNewTab")}><ExternalLink size={10} /></a>}
                     </div>
                   );
                 })}

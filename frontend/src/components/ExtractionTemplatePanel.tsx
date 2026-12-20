@@ -202,7 +202,12 @@ export function ExtractionTemplatePanel({ scenarioId }: { scenarioId: string }) 
   const template = st?.template ?? null;
   React.useEffect(() => {
     if (!template) { setPapers(null); return; }
-    fetchTemplatePapers(scenarioId, { state: paperState, limit: 20 }).then(setPapers, () => setPapers(null));
+    // An older read (the previous filter, the counts of a moment ago) that answers last must
+    // not put its papers under the filter now chosen.
+    let alive = true;
+    fetchTemplatePapers(scenarioId, { state: paperState, limit: 20 })
+      .then((p) => { if (alive) setPapers(p); }, () => { if (alive) setPapers(null); });
+    return () => { alive = false; };
   }, [scenarioId, template, paperState, st?.counts?.done, st?.counts?.given_up]);
 
   const [replaced, setReplaced] = React.useState<TemplateReplaced | null>(null);

@@ -19,9 +19,10 @@ import {
   fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
   assignScenarioToFolder, hasApiKey, invitationTokenFromHash, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
   type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
-  previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus,
+  previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus, ApiError,
 } from "./lib/api";
 import { pollDelay, pollJob, POLL_MAX_ERRORS, type PollHandle } from "./lib/poll";
+import { latestOnly } from "./lib/latestOnly";
 import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QUESTION_MIN_CHARS, useScoringQuestion } from "./lib/useScoringQuestion";
 import { QueryProposal } from "./components/QueryProposal";
@@ -297,6 +298,9 @@ export default function App() {
   const [showNewReview, setShowNewReview] = useState(false);
   const [pipelineStatuses, setPipelineStatuses] = useState<Record<string, UserScenarioPipelineStatus>>({});
   const pipelinePollRef = useRef<Record<string, PollHandle<UserScenarioPipelineStatus>>>({});
+  // The detail request the panel waits for: the answer to any other (an article clicked
+  // before, the automatic load of the first result) is dropped when it lands last.
+  const [detailRequest] = useState(latestOnly);
 
   // ── Activité globale : recherches / pipelines en cours, visibles sur TOUTES les pages ──
   // Une recherche continue côté serveur quand on change d'onglet ; sans cet indicateur
@@ -667,12 +671,15 @@ export default function App() {
     setSelectedResult(result);
     setSelectedDocument(null);
     setDetailLoading(true);
+    const mine = detailRequest.begin();
     try {
-      setSelectedDocument(await fetchDocumentDetail(result.documentId));
+      const detail = await fetchDocumentDetail(result.documentId);
+      // Another article was selected meanwhile: its metadata must not show under this one.
+      if (mine()) setSelectedDocument(detail);
     } catch (err) {
       console.error(err);
     } finally {
-      setDetailLoading(false);
+      if (mine()) setDetailLoading(false);
     }
   }
 
@@ -744,6 +751,8 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
+    detailRequest.reset();
+    setDetailLoading(false);
     try {
       // Mode booléen : on traduit d'abord la requête en langage naturel en une
       // requête booléenne. C'est CETTE requête qui définit le corpus, donc on la
@@ -1042,7 +1051,12 @@ export default function App() {
     const job = pollJob({
       intervalMs: PIPELINE_POLL_MS,
       maxErrors: Infinity,
-      read: () => fetchUserScenarioPipelineStatus(scenarioId),
+      // A 404 is no restart: the scenario is gone (deleted here or in another tab), and it
+      // will not come back. The poll stops there instead of asking every 15 s for ever.
+      read: () => fetchUserScenarioPipelineStatus(scenarioId).catch((e: unknown) => {
+        if (e instanceof ApiError && e.status === 404) job.cancel();
+        throw e;
+      }),
       running: (status) => !(status.overall_status === 'done' || status.overall_status === 'error'
                              || status.overall_status === 'not_started'),
       onStatus: (status) => setPipelineStatuses(prev => ({ ...prev, [scenarioId]: status })),
@@ -1206,6 +1220,9 @@ export default function App() {
 
   async function handleDeleteSavedSearch(id: string) {
     await deleteUserScenario(id);
+    // Its pipeline's poll would read a scenario that no longer exists.
+    pipelinePollRef.current[id]?.cancel();
+    delete pipelinePollRef.current[id];
     setUserScenarios(prev => prev.filter(s => s.id !== id));
     setSavedSearches(prev => prev.filter(s => s.id !== id));
   }
@@ -1256,6 +1273,8 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
+    detailRequest.reset();
+    setDetailLoading(false);
     const b = yearSliderBounds(filterOptions?.year);
     setYearRange([b.min, b.max]);
   }

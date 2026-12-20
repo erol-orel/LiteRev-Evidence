@@ -259,7 +259,7 @@ export function SearchResults(props: SearchResultsProps) {
                             type="button"
                             onClick={() => void saveAction.run()}
                             disabled={saveAction.busy}
-                            className="rounded-xl bg-gold-400 px-4 py-2 text-sm font-semibold text-forest-950 hover:bg-gold-300 transition disabled:opacity-60"
+                            className="rounded-xl bg-brand-500 px-4 py-2 text-sm font-semibold text-onsolid hover:brightness-90 transition disabled:opacity-60"
                           >
                             {t("search.save")}
                           </button>

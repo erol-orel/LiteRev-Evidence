@@ -8,9 +8,10 @@ on their own decisions needed 35%, and 28% to meet 80%.
 
 So every decision teaches the queue. Once a scenario holds MIN_PER_CLASS included and
 MIN_PER_CLASS excluded decisions, a model is trained on them and every article of the
-scenario receives a `learned_score`, the probability that the reviewers would include
-it. The double-blind queue then follows that score (api/double_blind.py), the panel says
-how many relevant articles the model still expects among those left, and the articles
+scenario receives a `learned_score`, its score of inclusion (fitted with balanced class
+weights, so it ranks well but is no calibrated probability). The double-blind queue then
+follows that score (api/double_blind.py), the panel estimates how many relevant articles
+are left (the scores corrected for those weights, `prior_corrected`), and the articles
 the relevance score left below the threshold are listed when the model would include
 them: that is how a paper the question's wording missed gets back in front of a reviewer.
 
@@ -141,6 +142,28 @@ def choose_representation(n_labelled: int, n_labelled_embedded: int,
             and n_candidates_embedded >= EMBED_COVERAGE_MIN * n_candidates:
         return "embeddings"
     return "tfidf"
+
+
+def prior_ratio(n_included: int, n_excluded: int) -> float:
+    """The odds factor that takes a balanced-weight score back to the decisions' own rate of
+    inclusion: n_included / n_excluded (1.0 when either is zero)."""
+    return n_included / n_excluded if n_included > 0 and n_excluded > 0 else 1.0
+
+
+def prior_corrected(p: float, n_included: int, n_excluded: int) -> float:
+    """A `learned_score` corrected for the balanced class weights it was fitted with.
+
+    `class_weight="balanced"` fits as if included and excluded decisions were equally many,
+    which multiplies the odds of inclusion by n_excluded / n_included: the ranking is the
+    same, but a score is no probability, and their sum over hundreds of undecided articles
+    overstated, several-fold on a review with few inclusions, how many relevant ones are
+    left. Multiplying the odds back by n_included / n_excluded is the usual prior correction.
+    It assumes the decided articles include at the rate the undecided ones would, which a
+    queue that serves the likeliest first does not quite keep: the sum it gives
+    (`expected_relevant_left`) is an estimate, and is said as one. `learning_summary` does
+    the same sum in SQL."""
+    r = prior_ratio(n_included, n_excluded)
+    return p * r / (p * r + 1.0 - p)
 
 
 def enough_to_train(n_included: int, n_excluded: int) -> bool:
@@ -600,15 +623,16 @@ def schedule_retrain(scenario_id: str) -> bool:
 # ── What the panel reads ─────────────────────────────────────────────────────
 def learning_summary(scenario_id: str, conn=None, suggested_limit: int | None = None) -> dict[str, Any]:
     """The model's state plus what it says of the work left: the undecided articles of
-    the relevant set, the number of them the model expects to be included (the sum of
-    their probabilities), and the undecided articles below the threshold the model would
-    include, listed first."""
+    the relevant set, an estimate of how many of them would be included (the sum of their
+    scores corrected for the balanced class weights, `prior_corrected`), and the undecided
+    articles below the threshold the model would include, listed first."""
     own = conn is None
     conn = conn or engine.connect()
     try:
         status = status_row(scenario_id, conn) or {"trained": False, "n_included": 0, "n_excluded": 0,
                                                      "min_per_class": MIN_PER_CLASS}
         thr = _get_scenario_threshold(scenario_id)
+        ratio = prior_ratio(int(status.get("n_included") or 0), int(status.get("n_excluded") or 0))
         undecided = (f"({screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'"
                      f" AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'excluded'"
                      " AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL"
@@ -618,7 +642,10 @@ def learning_summary(scenario_id: str, conn=None, suggested_limit: int | None = 
         # an article nobody judged, and NOT of a NULL counts nothing.
         row = conn.execute(text(f"""
             SELECT COUNT(*) FILTER (WHERE {undecided} AND {gate}) AS remaining_relevant,
-                   SUM(ars.learned_score) FILTER (WHERE {undecided} AND {gate}) AS expected_left,
+                   -- prior_corrected(), summed: a balanced-weight score is no probability.
+                   SUM(ars.learned_score * :ratio
+                       / (ars.learned_score * :ratio + 1.0 - ars.learned_score))
+                       FILTER (WHERE {undecided} AND {gate}) AS expected_left,
                    -- Les deux côtés du seuil comptés de la même manière, ce qui manquait :
                    -- on savait combien d'articles SOUS le seuil le modèle garderait, et
                    -- rien de ce qu'il pense des articles AU-DESSUS, où se fait le travail.
@@ -631,7 +658,8 @@ def learning_summary(scenario_id: str, conn=None, suggested_limit: int | None = 
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE
-        """), {"sid": scenario_id, "thr": thr, "smin": SUGGEST_MIN_SCORE}).mappings().first() or {}
+        """), {"sid": scenario_id, "thr": thr, "smin": SUGGEST_MIN_SCORE,
+               "ratio": ratio}).mappings().first() or {}
         suggested = []
         if status.get("trained"):
             suggested = [dict(r) for r in conn.execute(text(f"""
@@ -655,6 +683,8 @@ def learning_summary(scenario_id: str, conn=None, suggested_limit: int | None = 
         "scenario_id": scenario_id,
         "remaining_relevant": int(row.get("remaining_relevant") or 0),
         "expected_relevant_left": None if expected is None else round(float(expected), 1),
+        # An estimate: the scores corrected for the balanced class weights, summed.
+        "expected_relevant_left_basis": "estimate_prior_corrected",
         # Au-dessus du seuil, ce que le modèle garderait et ce qu'il écarterait : un
         # relecteur qui a déjà jugé quelques centaines d'articles veut savoir ce qui
         # l'attend dans la file, pas seulement ce que le seuil a laissé dehors.

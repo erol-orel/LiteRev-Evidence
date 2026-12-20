@@ -3679,9 +3679,11 @@ export interface LearningStatus {
   trained_at?: string | null;
   /** Cross-validated AUC, once there are enough decisions to measure it. */
   cv_auc?: number | null;
-  /** Undecided articles of the relevant set, and how many of them the model expects to be included. */
+  /** Undecided articles of the relevant set, and an ESTIMATE of how many of them would be
+   *  included: the scores corrected for the balanced class weights, summed. */
   remaining_relevant?: number;
   expected_relevant_left?: number | null;
+  expected_relevant_left_basis?: "estimate_prior_corrected";
   /** Undecided articles below the threshold the model would include, and the first of them. */
   below_threshold_suggested?: number;
   /** Au-dessus du seuil : ce que le modèle garderait, ce qu'il écarterait. */
@@ -5400,7 +5402,13 @@ export interface EpiPooling {
   heterogeneity?: { Q: number; df: number; p: number; I2: number; tau2: number; band: string };
   /** Quality: a sensitivity analysis beside a random-effects pool, the weights of the mean. */
   quality?: { role: "sensitivity" | "weights"; value?: number; ci_low?: number; ci_high?: number;
-              shift_pct?: number | null };
+              shift_pct?: number | null;
+              /** The weights of the mean: studies with no quality score, weighted at the median
+               *  of the scored ones. */
+              n_unscored?: number; unscored_weight?: "median_of_scored" };
+  /** The quality-weighted mean's interval is the spread of the studies (mean +/- 1.96 SD),
+   *  not a 95% CI of the mean. */
+  interval?: "study_spread";
   se_from?: Record<string, number>;
   n_interval_assumed?: number;
   n_without_uncertainty?: number;

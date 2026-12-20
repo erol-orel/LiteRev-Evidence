@@ -344,13 +344,33 @@ def test_rows_of_two_diseases_that_share_a_denominator_are_not_one_sample():
         groups, _ = P.build_groups(one, split_disease=split)
         assert all(r["composition"] for items in groups.values() for r in items), split
         assert P.composition_pairs(groups) == 1
-    # Three such papers merged on request: their pairs are not left out as a composition.
+    # Three such papers merged on request: their men are A(H5N1) and their women A(H9N2), so no
+    # paper gives both labels for one disease, and no odds ratio pairs them across diseases.
     across = []
     for aid, (men, women, n) in enumerate(SPLIT[:3], 31):
         across += [_row(aid, men, n, disease="H5N1"), _row(aid, women, n, label="female", disease="H9N2")]
     assert P.pooled_comparisons(across, SEX) == []                     # kept apart: one label per disease
-    (merged,) = P.pooled_comparisons(across, SEX, split_disease=False)
-    assert (merged["disease"], merged["k"], merged["excluded_composition"]) == (None, 3, 0)
+    assert P.pooled_comparisons(across, SEX, split_disease=False) == []
+
+
+def test_with_the_diseases_merged_an_odds_ratio_pairs_a_papers_rows_of_one_disease_only():
+    # Each paper reports men and women for A(H5N1) and for A(H9N2), with unequal denominators.
+    # Merged, each label keeps its row of largest population: the men's is A(H9N2) (n=120) and
+    # the women's A(H5N1) (n=90), a pair that answers no question. Such a paper is left out of
+    # the comparison and counted; the papers whose kept rows share a disease stay.
+    rows = []
+    for aid in (1, 2, 3):
+        rows += [_row(aid, 30, 100, disease="H5N1"), _row(aid, 4, 120, disease="H9N2"),
+                 _row(aid, 20, 90, label="female", disease="H5N1"), _row(aid, 2, 60, label="female", disease="H9N2")]
+    for aid in (11, 12, 13):
+        rows += [_row(aid, 4 + aid % 3, 30, disease="H5N1"), _row(aid, 3 + aid % 3, 32, label="female", disease="HPAI H5N1")]
+    (merged,) = P.pooled_comparisons(rows, SEX, split_disease=False)
+    assert {s["article_id"] for s in merged["studies"]} == {11, 12, 13}
+    assert (merged["k"], merged["excluded_composition"], merged["excluded_other_disease"]) == (3, 0, 3)
+    # Kept apart, each disease of those papers is its own comparison, as before.
+    by_disease = {c["disease"]: c for c in P.pooled_comparisons(rows, SEX)}
+    assert by_disease["A(H5N1)"]["k"] == 6 and by_disease["A(H9N2)"]["k"] == 3
+    assert by_disease["A(H5N1)"]["excluded_other_disease"] == 0
 
 
 def test_a_comparison_of_one_disease_leaves_out_the_papers_that_split_one_sample_however_spelt():

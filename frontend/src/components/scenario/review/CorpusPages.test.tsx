@@ -32,9 +32,10 @@ function answer(body: unknown) {
   return { ok: true, status: 200, json: async () => body, headers: new Headers() } as unknown as Response;
 }
 
-function stubServer() {
+function stubServer(hold?: (url: URL) => Promise<void> | undefined) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://x");
+    await hold?.(url);
     if (url.pathname.endsWith("/corpus")) {
       const offset = Number(url.searchParams.get("offset") ?? 0);
       const limit = Number(url.searchParams.get("limit") ?? 25);
@@ -91,5 +92,29 @@ describe("the pages of the corpus", () => {
       C.showingRange.replace("{from}", "51").replace("{to}", "60").replace("{total}", "60")));
     expect(screen.getByRole("button", { name: C.nextPage })).toBeDisabled();
     expect(screen.getByRole("button", { name: C.pageN.replace("{n}", "3") })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("drops a page of the old filter that answers after the new filter's first page", async () => {
+    localStorage.setItem("literev-lang", "en");
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    // The read of page 2 under the old filter is slow.
+    stubServer((url) => (url.pathname.endsWith("/corpus") && url.searchParams.get("offset") === "25"
+      && url.searchParams.get("relevant_only") !== "true" ? held : undefined));
+    render(<LanguageProvider><CorpusSection scenarioId={SID} /></LanguageProvider>);
+    await screen.findByText("Paper number 1");
+    fireEvent.click(screen.getByRole("button", { name: C.pageN.replace("{n}", "2") }));
+    // The filter changes while page 2 is read: its first page arrives and is shown.
+    fireEvent.click(screen.getByRole("button", { name: C.searchRelevantOnly }));
+    await waitFor(() => expect(screen.getByRole("button", { name: C.searchRelevantOnly }))
+      .toHaveAttribute("aria-pressed", "true"));
+    await waitFor(() => expect(screen.getByRole("button", { name: C.pageN.replace("{n}", "1") }))
+      .toHaveAttribute("aria-current", "page"));
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    // The old filter's page 2 is dropped: the list stays on the new filter's first page.
+    expect(screen.queryByText("Paper number 26")).not.toBeInTheDocument();
+    expect(screen.getByText("Paper number 1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: C.pageN.replace("{n}", "1") })).toHaveAttribute("aria-current", "page");
   });
 });

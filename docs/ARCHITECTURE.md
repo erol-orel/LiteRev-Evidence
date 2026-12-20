@@ -338,8 +338,12 @@ erDiagram
   only, its SD and n or its IQR or range and n (Wan et al. 2014), for a proportion its n
   (binomial), and nothing more for R0, whose SD or range is a spread of estimates; quality
   is a sensitivity analysis beside it (an unscored study takes the median score). Under
-  three, the quality-weighted mean (`seir_model.pool_weighted`) stays, and the parameter
-  says which method it used (`method`, `pooling`). The value served to the model comes
+  three, the quality-weighted mean (`seir_model.pool_weighted`) stays, an unscored study
+  weighted at the median score of the scored ones (`pooling.quality.n_unscored` says how
+  many), and the parameter says which method it used (`method`, `pooling`). Its interval
+  is the spread of the studies (mean +/- 1.96 SD, `pooling.interval: study_spread`), not a
+  95% CI of the mean, and the panel, the SEIR tab and the brief's prompt
+  (`api/pooling.epi_params_to_prompt`) name it so; only a random-effects pool's is an IC95. The value served to the model comes
   from real studies, each one clickable. The SEIR ensemble draws each pooled parameter,
   on its own scale, from mu +/- 1.96 sqrt(tau2 + se^2), never narrower than its interval
   (`draw_low`, `draw_high`, which the SEIR tab shows), and its interval when it has none;

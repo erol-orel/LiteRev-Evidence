@@ -335,6 +335,8 @@ def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_
     ordered as the codebook orders its labels (male before female). A paper whose row for either
     label gives the composition of its sample is left out of the pair, and counted in
     `excluded_composition`: 142 men and 81 women among 225 people are not two groups with cases.
+    A paper whose two rows are of two diseases (possible only with `split_disease` off) is left
+    out too, and counted in `excluded_other_disease`.
     `groups`: what `build_groups(rows, split_disease)` already returned (audit A7-35)."""
     if groups is None:
         groups, _ = build_groups(rows, split_disease)
@@ -343,10 +345,15 @@ def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_
         pairs = []
         for a, b in combinations(sorted(labels), 2):
             common = labels[a].keys() & labels[b].keys()
-            kept = sorted(aid for aid in common if not (labels[a][aid]["composition"] or labels[b][aid]["composition"]))
+            # With the diseases merged, each label keeps its own row of a paper, so the men's
+            # row can be its H9N2 one and the women's its H5N1 one: an odds ratio between them
+            # answers no question. A paper's pair is kept only within one disease (by key).
+            same = {aid for aid in common
+                    if disease_key(labels[a][aid]["obs"].get("disease")) == disease_key(labels[b][aid]["obs"].get("disease"))}
+            kept = sorted(aid for aid in same if not (labels[a][aid]["composition"] or labels[b][aid]["composition"]))
             if len(kept) >= max(min_studies, 2):
-                pairs.append((len(kept), a, b, kept, len(common) - len(kept)))
-        for _k, a, b, kept, left_out in sorted(pairs, key=lambda p: p[:3], reverse=True):
+                pairs.append((len(kept), a, b, kept, len(same) - len(kept), len(common) - len(same)))
+        for _k, a, b, kept, left_out, other_disease in sorted(pairs, key=lambda p: p[:3], reverse=True):
             first, second = sorted((a, b), key=lambda lab: (order.get((sheet, g, lab), 10 ** 6), lab))
             studies, written = [], []
             for aid in kept:
@@ -355,7 +362,8 @@ def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_
                 written += _spelt([r1, r2])
             out.append({"sheet": sheet, "group": g, "disease": disease or None,
                         "disease_spellings": disease_spellings(written), "a": first, "b": second,
-                        "k": len(studies), "excluded_composition": left_out, **pool_odds_ratios(studies)})
+                        "k": len(studies), "excluded_composition": left_out,
+                        "excluded_other_disease": other_disease, **pool_odds_ratios(studies)})
     out.sort(key=lambda e: (-e["k"], e["sheet"], e["group"], e["a"]))
     return out
 
@@ -678,9 +686,17 @@ def epi_params_to_prompt(block: dict[str, Any] | None) -> list[tuple[str, str]]:
     for name, v in sorted(params.items()):
         if not isinstance(v, dict) or not isinstance(v.get("value"), (int, float)):
             continue
-        ci = (f" (IC95 {_prompt_num(v.get('ci_low'))} a {_prompt_num(v.get('ci_high'))})"
-              if v.get("ci_low") is not None and v.get("ci_high") is not None else "")
         method = v.get("method") or (v.get("pooling") or {}).get("method")
+        # The interval is named for what it is. Only a random-effects pool has a 95% CI of
+        # its mean; the quality-weighted mean's interval is the spread of the studies (mean
+        # +/- 1.96 SD, seir_model.pool_weighted), and the narrative pass's is the model's.
+        ci_name, ci_note = {"random_effects": ("IC95", ""),
+                            "quality_weighted_mean": ("dispersion des etudes",
+                                                      ", moyenne +/- 1,96 ET, pas un IC95"),
+                            "narrative": ("intervalle donne par le modele", ", pas un IC95"),
+                            }.get(method, ("intervalle", ""))
+        ci = (f" ({ci_name} {_prompt_num(v.get('ci_low'))} a {_prompt_num(v.get('ci_high'))}{ci_note})"
+              if v.get("ci_low") is not None and v.get("ci_high") is not None else "")
         het = ((v.get("pooling") or {}).get("heterogeneity") or {}).get("I2")
         out.append((f"parametre {name}",
                     f"- {name} : {_prompt_num(v['value'])}{(' ' + v['unit']) if v.get('unit') else ''}{ci}, "
@@ -705,7 +721,8 @@ def analysis_to_prompt(pooled: dict[str, Any] | None, epi_block: dict[str, Any] 
                         "observations extraites et verifiees des articles pertinents"
                         + (f", {pooled.get('n_rows_used', 0)} lignes" if pooled else "") + ") :"),
             ("Consigne", "Ces estimations combinees sont les resultats chiffres de la revue : les citer telles "
-                         "quelles, avec leur intervalle a 95 %, leur nombre d'etudes (k) et leur heterogeneite "
+                         "quelles, avec leur intervalle sous le nom qu'il porte (IC95, ou dispersion des etudes, qui n'est "
+                         "pas un IC95), leur nombre d'etudes (k) et leur heterogeneite "
                          "(I2). Au-dela de I2 = 75 %, dire que les etudes divergent et ne pas presenter le chiffre "
                          "comme une valeur commune. Ne jamais presenter une etude seule comme une estimation "
                          "combinee, ni recalculer ces chiffres.")]

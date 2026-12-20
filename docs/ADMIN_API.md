@@ -173,7 +173,7 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 |--------|------|------|---------|
 | POST | `/scenarios/{id}/rerank` | ✅ | the Cohere cross-encoder rerank of the relevant subset, **off by default**: with `COHERE_RERANK_ENABLED` unset it spends nothing and says `skipped_disabled` (docs/ops-runbook.md, section 16) |
 | GET | `/scenarios/{id}/rerank/status` | open | the rerank job, the coverage counted in the database (`scorable`, `missing`, `disabled`, `unscorable`) and the articles still waiting for a similarity score |
-| GET | `/user-scenarios/{id}/learned-ranking` | open | the model trained on this scenario's own screening decisions (`api/learning.py`): decisions counted, representation, cross-validated AUC, how many relevant articles it still expects among the undecided, and the below-threshold articles it would include |
+| GET | `/user-scenarios/{id}/learned-ranking` | open | the model trained on this scenario's own screening decisions (`api/learning.py`): decisions counted, representation, cross-validated AUC, an estimate of how many relevant articles are left among the undecided (`expected_relevant_left`: the scores, fitted with balanced class weights, corrected back to the decisions' rate of inclusion and summed), and the below-threshold articles it would include |
 | POST | `/user-scenarios/{id}/learned-ranking/retrain` | ✅ | train now and score every article (`learned_score`); every decision endpoint already does it in the background, this is for decisions made before the feature existed or imported |
 
 ---

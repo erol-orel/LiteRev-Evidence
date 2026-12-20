@@ -799,7 +799,8 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                       </div>
                     </div>
                     {r.url && (
-                      <a href={r.url} target="_blank" rel="noopener noreferrer" className="shrink-0 text-[10px] text-brand-400 hover:text-brand-300">
+                      <a href={r.url} target="_blank" rel="noopener noreferrer" className="shrink-0 text-[10px] text-brand-400 hover:text-brand-300"
+                        aria-label={t("common.openArticleNewTab")} title={t("common.openArticleNewTab")}>
                         <ExternalLink size={10} />
                       </a>
                     )}

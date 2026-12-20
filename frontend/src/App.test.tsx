@@ -229,6 +229,56 @@ describe("the shell polls by the rules of pollJob (WP-23)", () => {
   });
 });
 
+describe("the poll of a pipeline stops when its scenario is gone", () => {
+  beforeEach(() => { vi.mocked(pollJob).mockClear(); });
+
+  /** The pollJob handle that reads this scenario's pipeline status. */
+  async function pipelinePoll(fetchMock: ReturnType<typeof vi.fn>) {
+    const reads = () => calls(fetchMock, "GET", "/pipeline/status").length;
+    const all = vi.mocked(pollJob).mock;
+    for (let i = 0; i < all.calls.length; i += 1) {
+      const o = all.calls[i][0];
+      if (o.read === fetchActivity) continue;
+      const n = reads();
+      await o.read().catch(() => undefined);
+      if (reads() > n) return { options: o, handle: all.results[i].value as ReturnType<typeof pollJob> };
+    }
+    return undefined;
+  }
+
+  it("ends on a 404: a deleted scenario will not come back", async () => {
+    const fetchMock = stubApi((url) => (url.includes("/pipeline/status") ? answer({ detail: "not found" }, 404) : undefined),
+      [{ ...SCENARIO, pipeline_status: "running" } as typeof SCENARIO]);
+    showApp();
+    fireEvent.click(tab(en.nav.scenarios));
+    await screen.findByText(SCENARIO.name);
+    await waitFor(() => expect(vi.mocked(pollJob).mock.calls.length).toBeGreaterThan(1));
+    const poll = await pipelinePoll(fetchMock);
+    expect(poll).toBeDefined();
+    await expect(poll!.handle.promise).resolves.toEqual({ kind: "cancelled" });
+  });
+
+  it("is cancelled when the scenario is deleted from its card", async () => {
+    const fetchMock = stubApi((url, init) => {
+      if (init?.method === "DELETE") return answer({ deleted: true, id: SCENARIO.id });
+      if (url.includes("/pipeline/status")) {
+        return answer({ scenario_id: SCENARIO.id, overall_status: "running", current_step: "embed", steps: {} });
+      }
+      return undefined;
+    }, [{ ...SCENARIO, pipeline_status: "running" } as typeof SCENARIO]);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    showApp();
+    fireEvent.click(tab(en.nav.scenarios));
+    await screen.findByText(SCENARIO.name);
+    await waitFor(() => expect(vi.mocked(pollJob).mock.calls.length).toBeGreaterThan(1));
+    const poll = await pipelinePoll(fetchMock);
+    expect(poll).toBeDefined();
+    fireEvent.click(screen.getByTitle(en.scenarios.deleteTooltip));
+    await waitFor(() => expect(screen.queryByText(SCENARIO.name)).not.toBeInTheDocument());
+    await expect(poll!.handle.promise).resolves.toEqual({ kind: "cancelled" });
+  });
+});
+
 describe("the scoring question of the search page (WP-23)", () => {
   const BASE = "(influenza OR \"avian flu\") AND (poultry OR backyard) AND (worker* OR farmer*) "
     + "AND (seroprevalence OR antibod* OR exposure) AND (\"risk factor\" OR occupational) "

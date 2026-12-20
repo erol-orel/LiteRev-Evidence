@@ -440,7 +440,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
           <button
             onClick={() => ask(question)}
             disabled={!question.trim()}
-            className="rounded-xl bg-brand-500 hover:bg-brand-400 text-forest-950 font-semibold px-4 text-xs transition disabled:opacity-50 shrink-0"
+            className="rounded-xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold px-4 text-xs transition disabled:opacity-50 shrink-0"
           >{t("scenarioDetail.rag.ask")}</button>
         )}
       </div>

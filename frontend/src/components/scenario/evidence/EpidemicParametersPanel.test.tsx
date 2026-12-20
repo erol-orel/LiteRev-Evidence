@@ -38,8 +38,20 @@ describe("each parameter says how it was pooled", () => {
   it("the fallback says why it is not a meta-analysis", () => {
     show({ value: 4.1, n_studies: 4, unit: "days", method: "quality_weighted_mean",
            pooling: { method: "quality_weighted_mean", k_with_uncertainty: 2, min_studies: 3 } }, "fr");
+    // Its interval is the spread of the studies, and it says so: not a 95% CI of the mean.
     expect(screen.getByTestId("epi-method").textContent).toBe(
-      "Moyenne pondérée par la qualité : 2 études sur 4 disent leur incertitude, une méta-analyse en demande 3");
+      "Moyenne pondérée par la qualité : 2 études sur 4 disent leur incertitude, une méta-analyse en demande 3"
+      + " · intervalle : la dispersion des études (moyenne ± 1,96 écart-type), pas un IC 95 % de la moyenne");
+  });
+
+  it("says how many studies had no quality score, and what they weigh", () => {
+    show({ value: 3.4, n_studies: 3, unit: "ratio", method: "quality_weighted_mean",
+           pooling: { method: "quality_weighted_mean", k_with_uncertainty: 0, min_studies: 3,
+                      quality: { role: "weights", n_unscored: 1, unscored_weight: "median_of_scored" },
+                      interval: "study_spread" } });
+    expect(screen.getByTestId("epi-method").textContent).toContain(
+      "interval: the spread of the studies (mean ± 1.96 SD), not a 95% CI of the mean"
+      + " · 1 without a quality score, weighted at the median of the scored studies");
   });
 
   it("a proportion reads as a percentage, a narrative value says so, and no method says nothing", () => {

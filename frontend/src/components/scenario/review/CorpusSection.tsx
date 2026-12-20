@@ -725,8 +725,12 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // once typing pauses: it is read at once.
   const firstLoad = useRef(true);
   const lastThreshold = useRef(threshold);
+  // Bumped on every change of the filter (threshold, search): a page read for an older one
+  // (`goToPage`, `rereadPage`) that lands after it is dropped, never merged into the new list.
+  const filterSeq = useRef(0);
   useEffect(() => {
     if (firstLoad.current) { firstLoad.current = false; return; }
+    filterSeq.current += 1;
     const sliding = lastThreshold.current !== threshold;
     lastThreshold.current = threshold;
     let cancelled = false;   // évite qu'une réponse lente d'un ancien état écrase un plus récent
@@ -856,6 +860,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
     if (!data || loadingMore) return;
     setLoadingMore(true);
     setPageError(null);
+    const seq = filterSeq.current;
     fetchScenarioCorpus(scenarioId, {
       ...pageOpts(p), abstractChars: ABSTRACT_EXCERPT_CHARS, pageOnly: true,
       ...(threshold != null ? { threshold } : {}), ...search,
@@ -863,27 +868,30 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
       // Une page suivante demandée avec `pageOnly` ne porte que ses articles : les
       // compteurs et les répartitions de la première restent.
       .then((next) => {
+        // The filter changed while this page was read: it is a page of the old list.
+        if (seq !== filterSeq.current) return;
         setData((prev) => (prev ? replaceCorpusPage(prev, next) : next));
         showPage(p);
         setExpandedId(null);
         listTop.current?.scrollIntoView?.({ block: "start" });
       })
-      .catch((e) => setPageError(errorText(e)))
+      .catch((e) => { if (seq === filterSeq.current) setPageError(errorText(e)); })
       .finally(() => setLoadingMore(false));
   };
   // A change to the corpus (decisions imported, papers added, a bulk exclusion): the page
   // shown is read again, whole; the last one if the list no longer reaches it.
   const rereadPage = () => {
     const p = pageRef.current;
+    const seq = filterSeq.current;
     const read = (q: number) => fetchScenarioCorpus(scenarioId, {
       ...pageOpts(q), abstractChars: ABSTRACT_EXCERPT_CHARS, ...(threshold != null ? { threshold } : {}), ...search });
     read(p)
       .then((d) => {
         const last = Math.max(0, Math.ceil((d.filtered_total ?? d.total) / CORPUS_PAGE_SIZE) - 1);
         if (d.articles.length > 0 || p <= last) return d;
-        return read(last).then((dl) => { showPage(last); return dl; });
+        return read(last).then((dl) => { if (seq === filterSeq.current) showPage(last); return dl; });
       })
-      .then(setData)
+      .then((d) => { if (seq === filterSeq.current) setData(d); })
       .catch(() => {});
   };
 

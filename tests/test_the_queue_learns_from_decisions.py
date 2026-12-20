@@ -88,6 +88,31 @@ def test_the_model_puts_the_like_of_what_was_included_first():
     assert few[0] > few[1] and auc_few is None                       # too few to measure
 
 
+def test_the_articles_expected_left_are_the_scores_corrected_for_the_balanced_weights():
+    """Balanced class weights multiply the odds of inclusion by n_excluded / n_included, so the
+    raw scores of a review with few inclusions sum to several times the relevant articles left.
+    Corrected for those weights, the sum comes back near the truth: an estimate, said as one."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("sklearn")
+    assert learning.prior_corrected(0.5, 1, 1) == pytest.approx(0.5)
+    assert learning.prior_corrected(0.5, 1, 9) == pytest.approx(0.1)      # odds 1 x 1/9
+    assert learning.prior_corrected(0.0, 1, 9) == 0.0 and learning.prior_corrected(1.0, 1, 9) == pytest.approx(1.0)
+    assert learning.prior_ratio(0, 5) == 1.0 and learning.prior_ratio(5, 0) == 1.0
+    # One included for twenty excluded, overlapping classes: decided and undecided alike.
+    rng = np.random.default_rng(1)
+
+    def draw(n_pos, n_neg):
+        return (np.vstack([rng.normal(1.0, 1.0, size=(n_pos, 2)), rng.normal(0.0, 1.0, size=(n_neg, 2))]),
+                [1] * n_pos + [0] * n_neg)
+    x_lab, y = draw(40, 800)
+    x_left, y_left = draw(40, 800)
+    scores, _ = learning.train_scores(x_lab, y, x_left, sparse=False)
+    truth, raw = sum(y_left), sum(scores)
+    corrected = sum(learning.prior_corrected(p, 40, 800) for p in scores)
+    assert raw > 4 * truth, "the balanced scores overstate the relevant articles left"
+    assert abs(corrected - truth) < 0.35 * truth, (corrected, truth)
+
+
 def test_a_pgvector_literal_is_read_as_floats():
     assert learning.parse_vector("[0.5,-1,2e-3]") == [0.5, -1.0, 0.002]
     assert learning.parse_vector(" [] ") == []

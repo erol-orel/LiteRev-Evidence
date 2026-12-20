@@ -373,7 +373,6 @@ function UmapScatterPlot({clusters,selectedCluster,onSelectCluster}:{clusters:Cl
     const hull=expandHull(convexHull(pts),16);
     if(hull.length>=3) hulls[c.cluster_id]=hull.map(p=>`${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
   });
-  const pastelColors=["rgba(52,211,153,0.13)","rgba(56,189,248,0.13)","rgba(167,139,250,0.13)","rgba(251,191,36,0.13)","rgba(244,114,182,0.13)","rgba(96,165,250,0.13)","rgba(45,212,191,0.13)","rgba(192,132,252,0.13)","rgba(251,113,133,0.13)"];
   return (
     <svg width="100%" viewBox={`0 0 ${W} ${H}`} className="overflow-visible">
       <defs>
@@ -388,7 +387,7 @@ function UmapScatterPlot({clusters,selectedCluster,onSelectCluster}:{clusters:Cl
       {Object.entries(hulls).map(([cid,pts])=>{
         const id=parseInt(cid),sel=selectedCluster===id;
         return(<polygon key={`h-${cid}`} points={pts}
-          fill={pastelColors[id%pastelColors.length]}
+          fill={getClusterColor(id,false)} fillOpacity={0.13}
           stroke={getClusterColor(id,false)} strokeWidth={sel?1.5:0.7}
           strokeOpacity={sel?0.55:0.2} strokeDasharray={sel?"none":"5,3"}
           className="transition-all duration-300 cursor-pointer" onClick={()=>onSelectCluster(id)}/>);
@@ -415,9 +414,13 @@ function UmapScatterPlot({clusters,selectedCluster,onSelectCluster}:{clusters:Cl
         const mx=pts.reduce((s,p)=>s+p.cx,0)/pts.length;
         const my=pts.reduce((s,p)=>s+p.cy,0)/pts.length;
         const sel=selectedCluster===c.cluster_id;
+        // A cluster's name is TEXT: the chart's ink, on a halo of the chart's surface over the
+        // points, so it reads at 4.5:1 in both themes. Its colour, a 400 shade at half opacity,
+        // was about 1.3:1 on the white chart of the light theme; the hull and the points keep it.
         return(<text key={`lbl-${c.cluster_id}`} x={mx} y={my} textAnchor="middle" dominantBaseline="middle"
-          fontSize="9" fontWeight="700" fill={getClusterColor(c.cluster_id,false)}
-          opacity={sel?1:0.5} letterSpacing="0.05em" className="pointer-events-none select-none uppercase">
+          fontSize="9" fontWeight="700" fill={chart.ink} fillOpacity={sel?1:0.75}
+          stroke={chart.surface} strokeWidth={2.5} strokeOpacity={0.8} paintOrder="stroke"
+          letterSpacing="0.05em" className="pointer-events-none select-none uppercase">
           {c.cluster_name.replace("Cluster ","C")}
         </text>);
       })}

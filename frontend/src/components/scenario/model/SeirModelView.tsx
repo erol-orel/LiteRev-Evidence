@@ -11,7 +11,8 @@ import {
   type SeirParamValue, type SeirOverride, type SeirCalibration, type ProvArticle,
 } from "../../../lib/api";
 import { useResourceCache } from "../../../lib/scenarioResource";
-import { _SEIR_COLOR, _SEIR_SERIES, _SEIR_SERIES_OPT, type SeirSeriesKey } from "../palettes";
+import { _SEIR_SERIES, _SEIR_SERIES_OPT, type SeirSeriesKey } from "../palettes";
+import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { ArticleSourceLink, LoadingSpinner, MoreList } from "../shared";
 import { EpiDrawNote, EpiMethodNote } from "../evidence/EpidemicParametersPanel";
 import { specKey, unitLabel, useDataConnectors } from "../sharedValues";
@@ -81,6 +82,9 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
   observed?: { day: number; value: number }[]; observedColor?: string; label?: string;
 }) {
   const { t } = useI18n();
+  // The date of the peak is TEXT: it takes the chart's ink, which reads in both themes; the
+  // series colour stays on the line, the band and the marker.
+  const chart = chartColors(useResolvedTheme());
   const median = (band?.median ?? []).map(Number);
   const lower = (band?.lower ?? []).map(Number);
   const upper = (band?.upper ?? []).map(Number);
@@ -166,7 +170,7 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
       {/* observed data overlay (real series, re-expressed in model units at the aligned day) */}
       {obs.map((p, k) => (
         <circle key={`obs${k}`} cx={xAt(p.day)} cy={yAt(p.value)} r={2.3}
-          fill={observedColor ?? "#f472b6"} fillOpacity={0.92} stroke="currentColor"
+          fill={observedColor ?? chart.observed} fillOpacity={0.92} stroke="currentColor"
           strokeWidth={0.3} strokeOpacity={0.25} />
       ))}
       {/* peak marker (median), labelled with its day/date */}
@@ -176,7 +180,7 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
         <>
           <circle cx={xAt(peakI)} cy={yAt(median[peakI])} r={2.6} fill={color} />
           <text x={Math.min(Math.max(xAt(peakI), padL + 16), W - padR - 16)} y={yAt(median[peakI]) - 6}
-            textAnchor="middle" fontSize={8.5} fill={color} fontFamily="monospace">{fmtX(dates[peakI])}</text>
+            textAnchor="middle" fontSize={8.5} fill={chart.ink} fontFamily="monospace">{fmtX(dates[peakI])}</text>
         </>
       )}
     </svg>
@@ -185,6 +189,8 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
 
 export function SeirModelView({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  // The series and the observed points take the theme's shades (`chartColors`).
+  const chart = chartColors(useResolvedTheme());
   const [proj, setProj] = useState<SeirProjection | null>(null);
   const [provIndex, setProvIndex] = useState<Record<string, ProvArticle>>({});
   const [loading, setLoading] = useState(true);
@@ -519,9 +525,9 @@ export function SeirModelView({ scenarioId }: { scenarioId: string }) {
               className={`rounded-full px-2 py-0.5 text-[10px] border transition ${activeSeries === k ? "border-white/30 bg-white/10 text-white" : "border-white/10 text-white/50 hover:bg-white/5"}`}>{seriesLabel[k]}</button>
           ))}
         </div>
-        {band && <SeirBandChart band={band} dates={proj.dates ?? []} color={_SEIR_COLOR[activeSeries]} lang={lang} yUnit={seriesUnit[activeSeries]}
+        {band && <SeirBandChart band={band} dates={proj.dates ?? []} color={chart.seir[activeSeries]} lang={lang} yUnit={seriesUnit[activeSeries]}
           label={seriesLabel[activeSeries]}
-          observed={proj.observed && proj.observed.column === activeSeries ? proj.observed.points : undefined} observedColor="#f472b6" />}
+          observed={proj.observed && proj.observed.column === activeSeries ? proj.observed.points : undefined} observedColor={chart.observed} />}
         {proj.observed && (
           <p className="text-[9px] text-faint mt-1">
             <span className="inline-block w-2 h-2 rounded-full bg-pink-400 mr-1 align-middle" />
