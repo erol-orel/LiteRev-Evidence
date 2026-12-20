@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ACCESS_KEY_REFUSED_EVENT,
+  acceptInvitation,
   replaceCorpusPage,
   askScenarioRagStreamFiltered,
   clearApiKey,
@@ -230,6 +232,49 @@ describe("API key storage", () => {
     expect(getApiKey()).toBe("");
     setApiKey("   ");                                              // blank = remove
     expect(hasApiKey()).toBe(false);
+  });
+
+  it("a new key replaces the stored one wherever it was kept", () => {
+    setApiKey("old-session-key", false);
+    setApiKey("new-key");                                           // "remember" ticked
+    expect(getApiKey()).toBe("new-key");
+    expect(sessionStorage.getItem("api_key")).toBeNull();
+    setApiKey("newer-session-key", false);
+    expect(localStorage.getItem("api_key")).toBeNull();
+    expect(getApiKey()).toBe("newer-session-key");
+    clearApiKey();
+  });
+});
+
+describe("a 401 asks for a key only when one was sent", () => {
+  it("says the key was refused on a call that sent one, not on a keyless call", async () => {
+    const heard = vi.fn();
+    globalThis.addEventListener(ACCESS_KEY_REFUSED_EVENT, heard);
+    try {
+      clearApiKey();
+      stubFetch(reply(401));
+      await safeFetch("/api/corpus/year-bounds");
+      expect(heard).not.toHaveBeenCalled();
+      setApiKey("revoked");
+      stubFetch(reply(401));
+      await safeFetch("/api/corpus/year-bounds");
+      expect(heard).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.removeEventListener(ACCESS_KEY_REFUSED_EVENT, heard);
+      clearApiKey();
+    }
+  });
+
+  it("joining by name sends no key, even with one stored", async () => {
+    setApiKey("someone-elses-key");
+    const fetchMock = stubFetch(reply(200, { key: "lrk_new" }), reply(200, { key: null }));
+    await acceptInvitation("lri_token", { name: "Bea", withKey: false });
+    const byName = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(Object.keys(byName).map((k) => k.toLowerCase())).not.toContain("x-api-key");
+    await acceptInvitation("lri_token", { withKey: true });
+    const withKey = (fetchMock.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
+    expect(withKey["X-API-Key"]).toBe("someone-elses-key");
+    clearApiKey();
   });
 });
 

@@ -43,6 +43,7 @@ from sqlalchemy import text
 from .codebook import find_variable, get_codebook, get_index, normalise, sheet_key
 from .core import _norm_lang, app, engine, logger, say, TwoLanguageError
 from .digest import _rows
+from .exports import _formula_safe
 from .extraction import COVERAGE_KEYS, _OBS_FROM
 from .geography import geography
 from .pico_map import FINDING_DIRECTIONS
@@ -1017,6 +1018,19 @@ def _csv_response(buf, filename: str) -> Response:
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+class _FormulaSafeWriter:
+    """A `csv.writer` whose every cell goes through `exports._formula_safe`, as the other
+    exports' cells do (audit A8-34): a label read from a paper (`-5 to 10`, `=HYPERLINK(...)`)
+    is written as text, never as a formula a spreadsheet would run."""
+
+    def __init__(self, buf):
+        import csv as _csv
+        self._w = _csv.writer(buf)
+
+    def writerow(self, row) -> None:
+        self._w.writerow([_formula_safe(v) for v in row])
+
+
 @app.get("/user-scenarios/{scenario_id}/variables-of-interest/crosstab/export")
 def export_variables_crosstab(scenario_id: str, rows: str = Query(..., max_length=80),
                               cols: str = Query(..., max_length=80),
@@ -1028,13 +1042,12 @@ def export_variables_crosstab(scenario_id: str, rows: str = Query(..., max_lengt
     totaux d'un axe sont des articles DISTINCTS et non la somme des cellules (cf.
     `cross_counts`), donc la dernière ligne et la dernière colonne ne s'additionnent pas :
     le CSV le dit en clair plutôt que de laisser quelqu'un chercher l'erreur."""
-    import csv as _csv
     import io as _io
 
     _get_user_scenario_or_404(scenario_id)
     grid = crosstab(scenario_id, rows, cols, lang)
     buf = _io.StringIO()
-    w = _csv.writer(buf)
+    w = _FormulaSafeWriter(buf)
     if not grid.get("complete"):
         w.writerow([grid.get("note") or grid.get("error") or "the grid could not be built"])
         return _csv_response(buf, f"crosstab-{rows}-x-{cols}-{scenario_id}.csv")
@@ -1063,13 +1076,12 @@ def export_variables_of_interest(scenario_id: str, lang: str = Query("en", max_l
 
     C'est la carte des manques sous la forme qu'un partenaire peut coller dans son tableur:
     « voilà les questions que la revue pose, et combien d'articles y répondent »."""
-    import csv as _csv
     import io as _io
 
     _get_user_scenario_or_404(scenario_id)
     reg = variables_of_interest(scenario_id, lang=lang)
     buf = _io.StringIO()
-    w = _csv.writer(buf)
+    w = _FormulaSafeWriter(buf)
     w.writerow(["variable", "name", "family", "filled_by", "cost", "type",
                 "papers_with_a_value", "out_of", "denominator", "n_values",
                 "values_shown", "unmapped"])

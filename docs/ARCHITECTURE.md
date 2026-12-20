@@ -184,6 +184,9 @@ erDiagram
   references, a paper's length) is kept even when neither its title nor its abstract
   is in it (another language or version of the record), logged `unconfirmed`; one
   stored before is relabelled `fulltext_refused`, kept, read by nothing.
+  A full-text link is followed only to public addresses: every redirect is followed
+  by hand (at most `FULLTEXT_MAX_REDIRECTS`), and a hop to a private, loopback,
+  link-local or metadata address is not requested (`pipeline.fulltext_url_refused`).
 - **Read once, one call at a time.** Each full-text attempt writes its outcome
   (`fulltext_outcome`: stored, not_found, error, refused); the extraction reads a
   paper once that outcome is definitive (`fulltext_settled_sql`), never from its

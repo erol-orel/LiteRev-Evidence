@@ -38,7 +38,9 @@ whose token is its credential too) alone answer without one. The key goes in the
   the double blind, the review of extracted data, the duplicates, the assistant), a **viewer**
   reads it as a read-only key would; the rest stays the owner's, 403 (`scenario_role`,
   `scenario_refusal`). A key made by accepting an invitation without one (`guest`) starts no
-  review of its own. A **read-only** user key
+  review of its own, and asks the assistant only inside a review where it is a reviewer
+  (`/ask/stream/filtered` without `scenario_id`: 403). A request without a key is not counted
+  among the refused keys that put an address on 429. A **read-only** user key
   (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
   that asks a recomputation. A plain GET that would produce on a cache miss what it shows
   (the recommended actions, the variables or the cluster summaries in the other language, the
@@ -114,7 +116,7 @@ returns these caps and the budget. This is the full federation: every database o
 |--------|------|------|-----------|
 | POST | `/user-scenarios/{id}/populate` | ✅ | `max_results` (default `LIVE_MAX_PER_SOURCE`), `include_live` (default true), `exclude_preprints`. The search is always exhaustive; an `exhaustive` parameter from an older caller is ignored |
 | GET | `/user-scenarios/{id}/populate/status` | open | `{status, phase, ingested, sources, rerank_status}` - poll until `status=done` |
-| POST | `/user-scenarios/{id}/articles/upload` | ✅ | multipart `files` (up to 50, 30 MB each): PDFs (text read with pdftotext, title/abstract/DOI guessed from the first pages and completed from Crossref when a DOI is found, full text kept), or reference files (RIS, BibTeX, PubMed nbib, CSV/TSV, Excel .xlsx with title, abstract, DOI, PMID, year columns; an .xlsx larger than 200 MB once unzipped, or one declaring an XML entity, is refused before it is read, `check_office_archive`). Each record joins the library (one row per work), the corpus, and `scenario_additions`, so a later search keeps it; `?include=true` marks it as included by hand. The cosine scoring of the new links starts at once. Returns a per-file and per-article report (`api/additions.py`) |
+| POST | `/user-scenarios/{id}/articles/upload` | ✅ | multipart `files` (up to 50, 30 MB each): PDFs (text read with pdftotext, title/abstract/DOI guessed from the first pages and completed from Crossref when a DOI is found, full text kept), or reference files (RIS, BibTeX, PubMed nbib, CSV/TSV, Excel .xlsx with title, abstract, DOI, PMID, year columns; an .xlsx larger than 200 MB once unzipped, or one declaring an XML entity, is refused before it is read, `check_office_archive`). Each record joins the library (one row per work), the corpus, and `scenario_additions`, so a later search keeps it; `?include=true` marks it as included by hand. A record that matches a library row another scenario links writes nothing on it (no abstract, no full text; `shared_text_kept` in the report), and a new row takes an `upload:` id, never a `pmid:` one. The cosine scoring of the new links starts at once. Returns a per-file and per-article report (`api/additions.py`) |
 | GET | `/user-scenarios/{id}/articles/added` | open | the papers added by hand to this scenario, with the file each came from (`live search panel` for a record added from the live search) and its screening status |
 | POST | `/user-scenarios/{id}/decisions/preview` | ✅ | multipart `file` (a screening export: CSV, Excel, or a reference file), optional `mapping` form field `{field: column}`: what importing its decisions WOULD do, record by record. Writes nothing. An unrecognised header comes back with `unreadable`, the column names, and a `suggested_mapping` a model proposed from the header (it maps columns, it never decides) |
 | POST | `/user-scenarios/{id}/decisions/import` | ✅ | applies them: each matched article gets the file's decision and reason, matched by DOI, then PMID, then normalised title. `?overwrite=true` lets the file win over a decision made here (otherwise a difference is reported as a conflict and left alone); `?add_missing=false` stops adding the inclusions this corpus does not hold. Records the import and schedules the learned ranking (`api/review_import.py`) |
@@ -187,7 +189,7 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests, once a day: a call that is not a dry run takes the day's lock that the API's worker also takes (07:10 in Geneva), and answers `already_ran_today` after it; `force=true` sends the due ones again |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
 | GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
-| DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab) |
+| DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab); the review's owner only, 403 for a reviewer or a viewer |
 | GET | `/alerts/unsubscribe?token=` | open (signed token) | the digest's unsubscribe link: a page (or JSON) that asks; 400 for a token that does not verify, 404 without `ALERT_UNSUBSCRIBE_SECRET` |
 | POST | `/alerts/unsubscribe?token=` | open (signed token) | the unsubscription itself: the page's button, or a mail client's one-click POST (WP-33) |
 

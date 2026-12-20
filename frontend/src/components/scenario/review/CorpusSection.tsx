@@ -302,6 +302,9 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
           {report.totals.fulltext_stored > 0 && (
             <p className="text-white/55">{fmt("scenarioDetail.corpus.addPapersFulltext", { n: report.totals.fulltext_stored })}</p>
           )}
+          {(report.totals.shared_text_kept ?? 0) > 0 && (
+            <p className="text-white/55">{fmt("scenarioDetail.corpus.addPapersSharedTextKept", { n: report.totals.shared_text_kept ?? 0 })}</p>
+          )}
           {(report.totals.added + report.totals.already_in_corpus) > 0 && (
             <p className={report.scoring_started ? "text-white/55" : "text-gold-300/80"}>
               {t(report.scoring_started ? "scenarioDetail.corpus.addPapersScoring" : "scenarioDetail.corpus.addPapersNoScoring")}

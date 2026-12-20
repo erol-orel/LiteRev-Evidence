@@ -1646,7 +1646,10 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                     authors=authors or None, journal=rec.get("journal") or None,
                     # Le type que la recherche écrit pour la facette des préprints.
                     source_type="preprint" if _src == "preprint" else "article",
-                    publication_type=rec.get("publication_type") or None)
+                    publication_type=rec.get("publication_type") or None,
+                    # Une notice venue du client ne complète pas une ligne qu'une autre
+                    # revue lit (`linked_to_another_scenario`).
+                    shared_text_of=scenario_id)
             except Exception as e:                               # noqa: BLE001 - une notice, dite
                 logger.warning(f"ingest_live_records {scenario_id}: {e}")
                 failed += 1
@@ -2468,6 +2471,21 @@ def _refresh_title_abstract_chunks(conn, doc_ids) -> list[int]:
         return []
 
 
+def linked_to_another_scenario(document_id: int, scenario_id: str) -> bool:
+    """Does a scenario other than `scenario_id` link this document (`article_scenarios`)?
+    Its text is then read by another review, and what one review adds by hand is not
+    written on it. A failure to tell answers True: nothing is written."""
+    try:
+        with engine.connect() as _c:
+            return bool(_c.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM article_scenarios "
+                "WHERE document_id = :d AND scenario_id <> :s)"),
+                {"d": document_id, "s": scenario_id}).scalar())
+    except Exception as e:                                   # noqa: BLE001 - nothing written
+        logger.warning(f"linked_to_another_scenario {document_id}: {e}")
+        return True
+
+
 def _ingest_doc_direct(
     source: str,
     title: str,
@@ -2482,8 +2500,18 @@ def _ingest_doc_direct(
     project_context: str = "literev",
     language: Any = None,
     publication_type: str | None = None,
+    insert_external_id: str | None = None,
+    shared_text_of: str | None = None,
 ) -> tuple[int | None, bool]:
     """INSERT SQL direct d'un document + chunk title_abstract.
+
+    `insert_external_id` : l'identifiant sous lequel une ligne NOUVELLE est rangée, quand il
+    n'est pas `external_id` (qui sert alors à retrouver la ligne existante seulement). Un
+    téléversement retrouve un article par son `pmid:`, mais ne range pas une notice que
+    personne n'a vérifiée sous cet identifiant (api/additions.py).
+    `shared_text_of` : le scénario qui ajoute la notice à la main. Une ligne existante
+    qu'un AUTRE scénario lie n'est alors pas complétée : ce que la notice apporte n'est
+    pas écrit sur un texte que d'autres revues lisent (`linked_to_another_scenario`).
 
     `language` : what the source says of the record's language ("eng", "en", a list, CORE's
     mapping), kept as given in `language` and normalised to ISO 639-1 in `language_iso`
@@ -2536,7 +2564,8 @@ def _ingest_doc_direct(
     # Un DOI manquant d'un côté, ou le même DOI, réunit encore (cf. _TITLE_MATCH_SQL et
     # l'index uq_litdoc_title_norm_doi) ; deux DOI du même travail aussi (plus bas).
     _has_tn = bool(title_norm and len(title_norm) >= 20)
-    _match_params = {"ctx": project_context, "eid": external_id,
+    _insert_eid = insert_external_id or external_id
+    _match_params = {"ctx": project_context, "eid": external_id, "ieid": _insert_eid,
                      "tn": title_norm, "has_tn": _has_tn,
                      "doi": doi, "has_doi": bool(doi)}
     try:
@@ -2544,7 +2573,7 @@ def _ingest_doc_direct(
             existing = _c.execute(text(f"""
                 SELECT id FROM literature_document
                 WHERE project_context = :ctx AND (
-                    external_id = :eid
+                    external_id = :eid OR external_id = :ieid
                     OR {_TITLE_MATCH_SQL}
                     OR (:has_doi AND doi = :doi))
                 ORDER BY {_MATCH_ORDER_SQL}, id
@@ -2580,6 +2609,9 @@ def _ingest_doc_direct(
         # corpus » l'écartait de toutes les recherches à venir, alors qu'Europe PMC ou
         # Crossref venaient précisément de le fournir dans la même fédération.
         # On ne REMPLACE rien : on ne comble que les champs vides.
+        # Une notice ajoutée à la main ne comble rien sur une ligne qu'un autre scénario lie.
+        if shared_text_of is not None and linked_to_another_scenario(existing, shared_text_of):
+            return (existing, False)
         if any((abstract, year, authors, journal, doi, _pmid, publication_type)) or lang_src == SOURCE_GIVEN:
             try:
                 with engine.begin() as _uc:
@@ -2650,7 +2682,7 @@ def _ingest_doc_direct(
             RETURNING id
         """), {
             "source": source, "title": title, "abstract": abstract,
-            "year": year, "url": url, "external_id": external_id,
+            "year": year, "url": url, "external_id": _insert_eid,
             "project_context": project_context, "source_type": source_type,
             "doi": doi, "authors": authors, "journal": journal,
             "title_norm": (title_norm or None), "pmid": _pmid, "ptype": publication_type,
@@ -2667,7 +2699,7 @@ def _ingest_doc_direct(
             doc_id = _c.execute(text(f"""
                 SELECT id FROM literature_document
                 WHERE project_context = :ctx AND (
-                    external_id = :eid
+                    external_id = :eid OR external_id = :ieid
                     OR (:has_tn AND title_norm = :tn)
                     OR (:has_doi AND doi = :doi))
                 ORDER BY {_MATCH_ORDER_SQL}, ({_TITLE_MATCH_SQL}) IS TRUE DESC, id

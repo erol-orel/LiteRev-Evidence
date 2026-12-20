@@ -47,6 +47,9 @@ export function setApiKey(key: string, persist = true): void {
     clearApiKey();
     return;
   }
+  // The new key replaces the stored one wherever it was kept: `getApiKey` reads the tab's
+  // store first, so an older key left there would still be sent.
+  clearApiKey();
   try {
     (persist ? localStorage : sessionStorage).setItem(API_KEY_STORAGE, trimmed);
   } catch {
@@ -94,11 +97,12 @@ function _backoffMs(resp: Response, attempt: number): number {
 export async function safeFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
-  opts: { retries?: number; retryOn5xx?: boolean; timeoutMs?: number } = {},
+  opts: { retries?: number; retryOn5xx?: boolean; timeoutMs?: number; withKey?: boolean } = {},
 ): Promise<Response> {
   const retries = opts.retries ?? 2;
   const allow5xx = opts.retryOn5xx ?? _isGet(init);
-  const keyed = _withAccessKey(input, init);
+  const keyed = _withAccessKey(input, init, opts.withKey ?? true);
+  const keySent = _sendsKey(keyed);
   // A read that hangs (an API that never answers, a connection the network dropped without
   // saying) left its spinner turning for ever. It now gives up after READ_TIMEOUT_MS and says
   // so. A caller with its own signal (the assistant's stream, a cancellable read) keeps it;
@@ -116,9 +120,11 @@ export async function safeFetch(
     const retryable =
       resp.status === 429 || (allow5xx && _RETRYABLE_5XX.has(resp.status));
     if (!retryable || attempt >= retries) {
-      if (resp.status === 401 && _isOwnApi(input) && !_urlOf(input).includes("/admin/")) {
+      if (resp.status === 401 && keySent && _isOwnApi(input) && !_urlOf(input).includes("/admin/")) {
         // Every API route needs a key since 31 October 2026 (api/core.py, `access_refusal`):
-        // a 401 means the key is missing, wrong or revoked, and the app asks for one.
+        // a 401 on a call that sent one means the key is wrong or revoked, and the app asks
+        // for another. A call sent without a key says nothing of a key: the access screen
+        // already stands in front when none is stored.
         globalThis.dispatchEvent?.(new CustomEvent(ACCESS_KEY_REFUSED_EVENT));
       }
       // A write the API accepted: the scenario page forgets what it kept for the scenario
@@ -175,10 +181,10 @@ const LANG_HEADER = "X-LiteRev-Lang";
  *  2026, and each user has its own (one key per user, scenarios not shared). The interface's
  *  language: the API wrote its refusals in French whatever the toggle said. A call that
  *  already sets a header keeps its own. */
-function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+function _withAccessKey(input: RequestInfo | URL, init?: RequestInit, withKey = true): RequestInit | undefined {
   if (!_isOwnApi(input)) return init;
   const added: Record<string, string> = { [LANG_HEADER]: currentLang() };
-  const key = getApiKey();
+  const key = withKey ? getApiKey() : "";
   if (key) added["X-API-Key"] = key;
   const given = init?.headers ?? (input instanceof Request ? input.headers : undefined);
   // The headers keep the shape the caller gave them (a plain object stays one).
@@ -191,6 +197,15 @@ function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestIn
   const present = new Set(Object.keys(entries).map((k) => k.toLowerCase()));
   const missing = Object.fromEntries(Object.entries(added).filter(([name]) => !present.has(name.toLowerCase())));
   return { ...(init ?? {}), headers: { ...entries, ...missing } };
+}
+
+/** Does this request carry an access key (`X-API-Key`, not empty)? */
+function _sendsKey(init: RequestInit | undefined): boolean {
+  const h = init?.headers;
+  if (!h) return false;
+  if (h instanceof Headers) return !!h.get("X-API-Key");
+  const entries: [string, string][] = Array.isArray(h) ? (h as [string, string][]) : Object.entries(h);
+  return entries.some(([name, value]) => name.toLowerCase() === "x-api-key" && !!value);
 }
 
 /** A GET export, downloaded with the key: a plain link cannot send it, and the export routes
@@ -1905,6 +1920,9 @@ export interface UploadedPaper {
   /** A reviewer had already decided on it: the decision was kept. */
   kept_decision?: boolean;
   fulltext_stored?: boolean;
+  /** The library's record is read by another review too: this file's abstract and full
+   *  text were not written on it. */
+  shared_text_kept?: boolean;
   /** For a PDF: where its title and abstract come from. */
   metadata_from?: "crossref" | "text" | null;
   error?: string | null;
@@ -1918,7 +1936,7 @@ export interface UploadPapersReport {
                  already_in_corpus: number; skipped: number; error?: string | null }>;
   totals: { records: number; added: number; new_documents: number; already_in_corpus: number;
             skipped: number; included: number; kept_decision: number; fulltext_stored: number;
-            files_failed: number };
+            files_failed: number; shared_text_kept?: number };
   /** The cosine scoring of the new links was started (false: a scoring already runs, or
    *  OpenAI is not configured; the corpus page triggers the next pass). */
   scoring_started: boolean;
@@ -7410,9 +7428,11 @@ export interface InvitationAccepted {
 export async function acceptInvitation(token: string, opts: { name?: string; withKey: boolean }): Promise<InvitationAccepted> {
   const headers: Record<string, string> = opts.withKey ? authHeaders({ "Content-Type": "application/json" })
                                                        : { "Content-Type": "application/json" };
+  // Joining by name sends no key at all, not even the one stored in this browser: the server
+  // would join the review under that key's identity instead (api/members.py, `accepting_caller`).
   const r = await safeFetch(`${API_BASE_URL}/invitations/accept`, {
     method: "POST", headers, body: JSON.stringify({ token, ...(opts.name ? { name: opts.name } : {}) }),
-  });
+  }, { withKey: opts.withKey });
   if (!r.ok) throw await fail(r);
   return r.json();
 }

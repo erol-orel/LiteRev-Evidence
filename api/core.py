@@ -1215,9 +1215,21 @@ def forget_access_cache() -> None:
         _member_roles.clear()
 
 
+def _schema_is_older(e: BaseException) -> bool:
+    """Is this database error a column or table the startup has not added yet (SQLSTATE
+    42703 or 42P01), and not a passing failure (a dropped connection, a timeout)."""
+    orig = getattr(e, "orig", None) or e
+    return (getattr(orig, "sqlstate", None) in ("42703", "42P01")
+            or type(orig).__name__ in ("UndefinedColumn", "UndefinedTable"))
+
+
 def resolve_caller(x_api_key: str | None) -> Caller | None:
     """The caller a key names, or None. The master key first, compared in bytes; a user key
-    by its hash, kept 30 s in memory (a revocation clears it)."""
+    by its hash, kept 30 s in memory (a revocation clears it).
+
+    A lookup that fails for any reason but an older schema (`_schema_is_older`) answers None,
+    and is not kept: the key is refused for this request rather than opened without its
+    restrictions (read-only, guest), and the next request asks the database again."""
     if key_is_valid(x_api_key):
         return MASTER_CALLER
     if not isinstance(x_api_key, str) or not x_api_key.startswith(USER_KEY_PREFIX) or len(x_api_key) > 200:
@@ -1237,11 +1249,18 @@ def resolve_caller(x_api_key: str | None) -> Caller | None:
             if row:
                 caller = Caller("user", row[0], row[1], bool(row[2]))
                 conn.execute(text("UPDATE api_users SET last_used_at = NOW() WHERE id = :id"), {"id": row[0]})
-    except Exception as e:                                   # noqa: BLE001 - no table yet: no user
+    except Exception as e:                                   # noqa: BLE001 - said below
+        if not _schema_is_older(e):
+            logger.warning(f"resolve_caller: the key could not be looked up, refused: {redact_keys(e)}")
+            return None
         logger.debug(f"resolve_caller: {e}")
         caller = _resolve_caller_without_flag(digest)
     if caller is not None:
-        previews, guest = _extras_of(caller.user_id)
+        try:
+            previews, guest = _extras_of(caller.user_id)
+        except Exception as e:                               # noqa: BLE001 - said below
+            logger.warning(f"resolve_caller: the key's flags could not be read, refused: {redact_keys(e)}")
+            return None
         caller = _replace(caller, previews=previews, guest=guest)
     with _access_lock:
         _user_keys[digest] = (now + _ACCESS_CACHE_TTL_S, caller)
@@ -1251,7 +1270,8 @@ def resolve_caller(x_api_key: str | None) -> Caller | None:
 def _extras_of(user_id: str | None) -> tuple[tuple[str, ...], bool]:
     """(the previews switched on for a user key, whether the key was made by an invitation),
     read apart from the key itself, like `_previews_of`: a database without `guest` yet gives
-    no guest, and the key opens as it did."""
+    no guest, and the key opens as it did. Any other failure is raised: `resolve_caller`
+    then refuses the key rather than open a guest key as a full one."""
     if not user_id:
         return (), False
     try:
@@ -1259,6 +1279,8 @@ def _extras_of(user_id: str | None) -> tuple[tuple[str, ...], bool]:
             row = conn.execute(text("SELECT previews, guest FROM api_users WHERE id = :id"),
                                {"id": user_id}).first()
     except Exception as e:                                   # noqa: BLE001 - no column yet
+        if not _schema_is_older(e):
+            raise
         logger.debug(f"_extras_of: {e}")
         return _previews_of(user_id), False
     if not row:
@@ -1652,9 +1674,14 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
     if user_key_failures.blocked(ip):
         return 429, say("Too many refused keys; try again later.",
                         "Trop de clés refusées ; réessayez plus tard.")
-    caller = resolve_caller(request.headers.get("x-api-key"))
+    sent = request.headers.get("x-api-key")
+    caller = resolve_caller(sent)
     if caller is None:
-        user_key_failures.record(ip)
+        # Only a key that was sent and refused counts: a request without one (the first page
+        # of a visitor who has not typed a key yet) is a 401 and nothing more, so that a room
+        # of first visitors behind one address does not lock that address out.
+        if sent:
+            user_key_failures.record(ip)
         return 401, say("An access key is required", "Une clé d'accès est requise")
     request.state.caller = caller
     if caller.kind == "master":

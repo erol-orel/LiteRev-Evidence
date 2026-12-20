@@ -200,7 +200,10 @@ export default function App() {
   // caché ne doit pas apparaître puis disparaître. Un serveur qui ne dit rien (plus ancien,
   // injoignable) le montre, avec son bandeau.
   const [terrainTab, setTerrainTab] = useState<"banner" | "hidden" | null>(null);
+  // No call before a key is stored: the access key screen stands in front, and a keyless call
+  // only answers 401 (the same holds for the activity and the year bounds below).
   useEffect(() => {
+    if (!apiKeySet) return;
     let alive = true;
     fetchSearchLimits().then((l) => {
       if (!alive) return;
@@ -211,7 +214,7 @@ export default function App() {
       if (hidden) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
     });
     return () => { alive = false; };
-  }, []);
+  }, [apiKeySet]);
   // Its data are illustrative, and the master's demonstration: a user key, which comes for its
   // own reviews, is not shown the tab (decided on 9 December 2026, lot A of the walk-through).
   const keyAccess = useKeyAccess();
@@ -311,6 +314,7 @@ export default function App() {
     () => readUrlParam("scenario"));
   const activityRef = useRef<ActivityItem[]>([]);
   useEffect(() => {
+    if (!apiKeySet) return;
     let alive = true;
     const job = pollJob({
       intervalMs: ACTIVITY_IDLE_MS, firstDelayMs: 0, pauseWhileHidden: true,
@@ -342,7 +346,7 @@ export default function App() {
       },
     });
     return () => { alive = false; job.cancel(); };
-  }, [currentSearchSid]);
+  }, [currentSearchSid, apiKeySet]);
   const openActivity = (a: ActivityItem) => {
     // La recherche lancée depuis cette session a ses résultats sur l'onglet Recherche ;
     // toute autre activité s'ouvre sur la page de son scénario (bannière de progression).
@@ -479,6 +483,7 @@ export default function App() {
   // venaient de /filters-options, sept balayages de la bibliothèque à chaque ouverture de
   // page pour sept listes dont six ne servaient à rien (audit A0-03).
   useEffect(() => {
+    if (!apiKeySet) return;
     getYearBounds()
       .then((opts) => {
         setFilterOptions(opts);
@@ -486,7 +491,7 @@ export default function App() {
         setYearRange([b.min, b.max]);
       })
       .catch((err) => console.error(err));
-  }, []);
+  }, [apiKeySet]);
 
   // Nettoyage au démontage : stopper tous les pollings de pipeline encore actifs.
   // Sans cela, ils continuent d'émettre des requêtes et de tenter des setState sur

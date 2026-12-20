@@ -281,3 +281,65 @@ def test_the_reviewer_s_allowlist_is_the_review_s_work():
                  "/invitations", "/codebook", "/bulk-exclusions", "/decisions/import", "/duplicate",
                  "/double-blind/resolve", "/outputs/rebuild", "/extraction/run"):
         assert not any(__import__("re").match(p, path) for p in allowed), path
+
+
+def test_a_guest_key_asks_the_assistant_only_inside_a_review_where_it_reviews(gate):
+    """A key made by an invitation spends on the assistant only inside a review where it is
+    a reviewer: without a scenario it is refused before any model call, and so is a viewer."""
+    rita = _join_without_a_key(gate)
+    r = gate.post("/ask/stream/filtered", json={"question": "what works?"}, headers=H(rita["key"]))
+    assert r.status_code == 403 and "invitation" in r.json()["detail"], r.text
+    paolo = _join_without_a_key(gate, role="viewer", name="Paolo")
+    r = gate.post("/ask/stream/filtered", json={"question": "what works?", "scenario_id": SID},
+                  headers=H(paolo["key"]))
+    assert r.status_code == 403 and "viewer" in r.json()["detail"], r.text
+
+
+def test_only_the_owner_changes_the_review_s_alert_subscriptions(gate, db_conn):
+    """A reviewer (with a key of its own, not a guest) cannot stop the owner's digests; the
+    owner can stop them."""
+    token = _invite(gate, "reviewer")["token"]
+    assert gate.post("/invitations/accept", json={"token": token}, headers=H(X_KEY)).status_code == 200
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO alert_subscriptions (email, scenario_id, frequency) VALUES "
+                    "('olga@example.org', %s, 'weekly') ON CONFLICT DO NOTHING", (SID,))
+    path = f"/alerts/unsubscribe?email=olga@example.org&scenario_id={SID}"
+    r = gate.delete(path, headers=H(X_KEY))
+    assert r.status_code == 403, r.text
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT is_active FROM alert_subscriptions WHERE scenario_id = %s", (SID,))
+        assert cur.fetchone()[0] is True
+    assert gate.delete(path, headers=H(O_KEY)).status_code == 200
+
+
+def test_a_user_key_subscribes_only_the_address_recorded_on_it(gate, db_conn):
+    """The digests go out from the project's mailbox: a user key subscribes the address the
+    owner recorded on it, never another; the master key subscribes any."""
+    body = {"email": "someone@example.org", "scenario_id": SID, "frequency": "daily"}
+    r = gate.post("/alerts/subscribe", json=body, headers=H(O_KEY))
+    assert r.status_code == 403 and "address" in r.json()["detail"], r.text
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE api_users SET email = 'Olga@Example.org' WHERE id = %s", (O,))
+    assert gate.post("/alerts/subscribe", json=body, headers=H(O_KEY)).status_code == 403
+    r = gate.post("/alerts/subscribe", json={**body, "email": "olga@example.org"}, headers=H(O_KEY))
+    assert r.status_code == 200, r.text
+    assert gate.post(f"/user-scenarios/{SID}/owner", json={"email": "someone@example.org"},
+                     headers=H(O_KEY)).status_code == 403
+    assert gate.post("/alerts/subscribe", json=body, headers=H(MASTER)).status_code == 200
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT email FROM alert_subscriptions WHERE scenario_id = %s ORDER BY email", (SID,))
+        assert [e for (e,) in cur.fetchall()] == ["olga@example.org", "someone@example.org"]
+
+
+def test_a_request_without_a_key_is_not_counted_as_a_refused_key(gate):
+    """A first visit sends calls before a key is typed: a 401 each, never a refused key, so a
+    room of first visitors behind one address does not lock it out. A wrong key still counts."""
+    C.user_key_failures.clear()
+    for _ in range(60):
+        assert gate.get("/user-scenarios").status_code == 401
+    assert C.user_key_failures.blocked("testclient") is False
+    assert gate.get("/user-scenarios", headers=H(O_KEY)).status_code == 200
+    for _ in range(50):
+        assert gate.get("/user-scenarios", headers=H("lrk_" + "w" * 43)).status_code == 401
+    assert C.user_key_failures.blocked("testclient") is True
+    C.user_key_failures.clear()

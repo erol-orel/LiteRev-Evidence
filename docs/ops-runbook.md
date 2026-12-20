@@ -402,7 +402,11 @@ notification to `.github/workflows/deploy.yml` (a final step with
 wire the exact step.)
 
 ### 7d. Email alerts to users: scheduled by the API (delivery 1)
-`POST /alerts/subscribe` stores a subscription; it sends nothing. The digests go out from
+`POST /alerts/subscribe` stores a subscription; it sends nothing. The master key subscribes any
+address; a user key subscribes only the address recorded on it in `#admin` (`api_users.email`),
+403 otherwise, and a key with none recorded is told to ask the owner for it
+(`alert_address_refusal`, `api/alerts.py`). Only the review's owner stops a subscription with a
+key (`DELETE /alerts/unsubscribe`); a reviewer or a viewer gets 403. The digests go out from
 the API's own background worker, every day at `ALERT_DIGESTS_SCHEDULE_AT` (07:10 in Geneva by
 default; section 30), which processes every subscription that is due by its frequency (daily /
 weekly / immediate) and writes `last_notified_at` only for the ones it actually sent. Each run
@@ -1954,10 +1958,21 @@ scenario it shows: the Demo video workflow films the site every night after a de
 
 - The library is shared: an article a user's search brings in is an article of the library, and
   another user's search can find it. A PDF added by hand to a scenario becomes such an article.
+  An upload (or a record added from the live panel) never writes on a library record that another
+  scenario links: that record keeps its abstract and full text, and the upload's report counts
+  it (`shared_text_kept`). A paper the library does not hold enters under an upload id of its own
+  (`external_id = upload:...`, `source = 'upload'`), never under the `pmid:` id of a PubMed record.
+- A key made by an invitation (`guest`) asks the assistant only inside a review where it is a
+  reviewer: `POST /ask/stream/filtered` without a `scenario_id` answers it 403.
+- A request without a key is a 401 and is not counted among the refused keys (50 refused keys
+  from one address in ten minutes give that address 429): a room of first visitors behind one
+  address does not lock it out. A key lookup that fails on the database (not an older schema)
+  refuses the key for that request and is not kept, rather than open it without its flags.
 - `/corpus/fulltext-stats` (the library's full-text coverage, no scenario in it) stays the
   master key's; the Stats tab shows its other panels to a user key.
 - `ACCESS_GATE=0` turns the gate off, for the test suite only (`tests/conftest.py`); a user key
-  then opens nothing, since nothing would bound it.
+  then opens nothing, since nothing would bound it. Unset, the gate is on, which production relies
+  on (`tests/test_a_key_spends_and_reaches_only_where_it_may.py`).
 
 ## 23. The Python versions are frozen (WP-27, 31 October 2026)
 

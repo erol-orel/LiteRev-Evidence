@@ -23,7 +23,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import RAG_MIN_SIMILARITY, _msg, app, engine, logger, require_scenario_access
+from .core import RAG_MIN_SIMILARITY, _msg, app, caller_of, engine, logger, require_scenario_access, say
 from .documents import _llm_lang_directive
 from .pico_map import ARTICLES_ARE_DATA, delimited
 from .scenario_store import (
@@ -493,6 +493,15 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
         and the streams of the other answers."""
         # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
         require_scenario_access(request, payload.scenario_id, need="review")
+        # Une clé reçue par invitation interroge l'assistant DANS une revue où elle est
+        # relectrice, jamais sur toute la bibliothèque : sans scénario nommé, rien ne bornait
+        # ce qu'elle dépense, un lecteur compris.
+        if not payload.scenario_id and caller_of(request).guest:
+            raise HTTPException(status_code=403, detail=say(
+                "A key made by an invitation asks the assistant inside a review it was invited to "
+                "as a reviewer: name that review.",
+                "Une clé reçue par invitation interroge l'assistant dans une revue où elle a été "
+                "invitée en relecture : nommez cette revue."))
         # Le scénario est vérifié AVANT l'appel d'embedding : une faute de frappe dans son
         # identifiant payait l'embedding et répondait « abaissez le seuil ».
         if scenario_id:

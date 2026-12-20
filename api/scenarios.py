@@ -74,7 +74,7 @@ from .search import (
     excludes_preprints,
     source_counters,
 )
-from .alerts import _clean_email, _ensure_alert_subscription
+from .alerts import _clean_email, _ensure_alert_subscription, alert_address_refusal
 from .concept_table import (check_concept_mode, concept_filter_sql, ensure_scenario_concepts,
                             parse_concept_param, scenario_synonyms)
 
@@ -1178,7 +1178,11 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             except Exception as _e:                          # noqa: BLE001 - jamais bloquant
                 logger.warning(f"scoring question à la création {new_id}: {_e}")
         # Propriétaire renseigné → l'abonner aux alertes de SON scénario (living review).
-        if payload.owner_email:
+        # Une clé d'utilisateur n'abonne que l'adresse enregistrée sur elle
+        # (`alert_address_refusal`) : une autre est gardée comme propriétaire, sans digest.
+        if payload.owner_email and alert_address_refusal(request, payload.owner_email):
+            logger.info(f"auto-subscribe owner {new_id}: not the address recorded on the key, not subscribed")
+        elif payload.owner_email:
             try:
                 _ensure_alert_subscription(conn, payload.owner_email, new_id)
             except Exception as _e:
@@ -1234,7 +1238,7 @@ class ScenarioOwnerIn(BaseModel):
 
 
 @app.post("/user-scenarios/{scenario_id}/owner")
-def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn,
+def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn, request: Request = None,
                             _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Attribue un propriétaire (email) à un scénario existant et l'abonne aux alertes
     de living review pour ce scénario. Permet à un utilisateur de « couvrir » ses
@@ -1244,6 +1248,10 @@ def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn,
         raise HTTPException(status_code=400, detail=say("Invalid email address.", "Adresse email invalide."))
     freq = payload.frequency if payload.frequency in ("daily", "weekly", "immediate") else "weekly"
     _get_user_scenario_or_404(scenario_id)
+    # Une clé d'utilisateur n'abonne que l'adresse enregistrée sur elle (api/alerts.py).
+    refused = alert_address_refusal(request, email)
+    if refused:
+        raise HTTPException(status_code=403, detail=refused)
     with engine.begin() as conn:
         conn.execute(text("UPDATE user_scenarios SET owner_email = :e, updated_at = NOW() WHERE id = :id"),
                      {"e": email, "id": scenario_id})

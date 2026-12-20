@@ -243,7 +243,7 @@ def test_the_bounds_are_positive_and_the_reader_never_uses_text():
     assert P.FULLTEXT_PDF_MAX_BYTES > 0 and P.FULLTEXT_PAGE_MAX_BYTES > 0
     src = inspect.getsource(P._extract_pdf_text_ft)
     assert "_r.text" not in src and "_read_bounded(" in src and "_announced_over(" in src
-    assert "with _requests.get(" in src, "the response is closed by its context manager"
+    assert "with _resp as _r:" in src, "the response is closed by its context manager"
 
 
 def test_a_host_that_does_not_answer_is_told_from_a_copy_that_does_not_read(monkeypatch):

@@ -567,6 +567,78 @@ def looks_like_article_text(txt: str) -> bool:
     return len(_found) >= ARTICLE_SECTION_MARKERS_MIN and "refer" in _found
 
 
+#: Les redirections qu'un lien de texte intégral peut suivre, chacune vérifiée.
+FULLTEXT_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _address_is_public(addr) -> bool:
+    """Une adresse joignable depuis Internet : ni privée, ni de bouclage, ni lien-local
+    (169.254.x, dont l'adresse des métadonnées d'un nuage), ni réservée, ni multicast."""
+    _mapped = getattr(addr, "ipv4_mapped", None)
+    if _mapped is not None:
+        addr = _mapped
+    return bool(addr.is_global) and not addr.is_multicast
+
+
+def fulltext_url_refused(url) -> bool:
+    """Vrai pour un lien que le téléchargement du texte intégral ne suit pas : hors http(s),
+    ou dont l'hôte est, ou se résout en, une adresse qui n'est pas publique
+    (`_address_is_public`). Les liens viennent de métadonnées de tiers (Unpaywall, Semantic
+    Scholar, OpenAlex) et de leurs redirections : sans cela, une redirection vers
+    127.0.0.1 ou 169.254.169.254 faisait parler le serveur à son propre réseau. Un hôte
+    qui ne se résout pas n'est pas refusé ici : la connexion échoue de toute façon."""
+    import ipaddress as _ipaddress
+    import socket as _socket
+    from urllib.parse import urlsplit as _urlsplit
+    _s = str(url or "")
+    if not _FULLTEXT_URL_RE.match(_s):
+        return True
+    try:
+        _parts = _urlsplit(_s)
+        _host = _parts.hostname
+        _port = _parts.port or (443 if _parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return True
+    if not _host:
+        return True
+    try:
+        _addrs = [_ipaddress.ip_address(_host)]
+    except ValueError:
+        try:
+            _infos = _socket.getaddrinfo(_host, _port, proto=_socket.IPPROTO_TCP)
+        except (OSError, UnicodeError):
+            return False
+        _addrs = []
+        for _info in _infos:
+            try:
+                _addrs.append(_ipaddress.ip_address(str(_info[4][0]).split("%")[0]))
+            except ValueError:
+                return True
+    return not _addrs or not all(_address_is_public(_a) for _a in _addrs)
+
+
+def _get_public_ft(url, **kwargs):
+    """La réponse (en flux) d'un lien de texte intégral, ou None : chaque saut de
+    redirection est suivi à la main et vérifié (`fulltext_url_refused`), au plus
+    FULLTEXT_MAX_REDIRECTS fois. Une redirection sans fin rend None, comme un refus."""
+    import requests as _requests
+    from urllib.parse import urljoin as _urljoin
+    _url = url
+    for _hop in range(FULLTEXT_MAX_REDIRECTS + 1):
+        if fulltext_url_refused(_url):
+            logger.info(redact_keys(f"_extract_pdf_text_ft: {_url} not followed (not a public address)"))
+            return None
+        _r = _requests.get(_url, allow_redirects=False, **kwargs)
+        _loc = (_r.headers.get("location") or _r.headers.get("Location")
+                if _r.status_code in _REDIRECT_STATUSES else None)
+        if not _loc:
+            return _r
+        _r.close()
+        _url = _urljoin(_url, _loc)
+    return None
+
+
 def _extract_pdf_text_ft(pdf_url, fails: list | None = None, service: str = "pdf"):
     """Le texte d'un lien de texte intégral, ou None : un PDF (annoncé tel, ou reconnu à
     ses premiers octets) lu par pdftotext depuis un fichier temporaire borné ; une page
@@ -586,8 +658,13 @@ def _extract_pdf_text_ft(pdf_url, fails: list | None = None, service: str = "pdf
     try:
         # 60 s pour le téléchargement, 120 s pour pdftotext : à 30 s chacun, les
         # gros PDF (suppléments, rapports) perdaient leur texte.
-        with _requests.get(pdf_url, timeout=60, stream=True,
-                           headers={"User-Agent": "LiteRev-Evidence/1.0"}) as _r:
+        # Chaque saut vérifié : aucune adresse privée, de bouclage ou lien-local
+        # (`_get_public_ft`).
+        _resp = _get_public_ft(pdf_url, timeout=60, stream=True,
+                               headers={"User-Agent": "LiteRev-Evidence/1.0"})
+        if _resp is None:
+            return None
+        with _resp as _r:
             if _r.status_code != 200:
                 if fails is not None and _ft_unanswered(_r):
                     fails.append(_ft_failure(service, _r))

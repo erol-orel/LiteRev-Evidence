@@ -238,7 +238,8 @@ def test_an_uploaded_reference_file_joins_the_corpus_and_is_remembered(seeded):
     body = r.json()
     assert body["files"][0]["kind"] == "ris" and body["files"][0]["records"] == 2
     assert body["totals"] == {"records": 2, "added": 2, "new_documents": 2, "already_in_corpus": 0, "skipped": 0,
-                              "included": 0, "kept_decision": 0, "fulltext_stored": 0, "files_failed": 0}
+                              "included": 0, "kept_decision": 0, "fulltext_stored": 0, "files_failed": 0,
+                              "shared_text_kept": 0}
     assert body["scoring_started"] is True and scored == [SID] and retrained == []
     links = _links(conn)
     assert len(links) == 2 and all(status is None for _, status, _, _ in links)
@@ -447,3 +448,49 @@ def test_the_upload_reads_one_file_then_processes_it(monkeypatch):
     r = client.post(f"/user-scenarios/{SID}/articles/upload", headers=KEY, files=files)
     assert r.status_code == 413 and "large.ris" in r.json()["detail"]
     assert log == [], "nothing read or added before every size was checked"
+
+
+OTHER = "papers-by-hand-other"
+
+
+def test_an_upload_writes_nothing_on_a_record_another_review_reads(seeded):
+    """The library is shared: a record another scenario links keeps its text when a file
+    brings an abstract or a full text for it, and the report says so. A paper the library
+    does not hold enters under an upload id, never under the `pmid:` id of a PubMed record."""
+    conn, _, _ = seeded
+    import main
+    title = "Knowledge and attitudes of farmers towards HPAI in Bavaria"
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (OTHER,))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (OTHER,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
+                    " VALUES (%s, 'Another review', 'hpai', 'boolean', '{}')", (OTHER,))
+        cur.execute("INSERT INTO literature_document (id, title, abstract, source, project_context, doi, title_norm)"
+                    " VALUES (990001, %s, NULL, 'pubmed', 'literev', '10.5555/byhand.csv.1', %s)",
+                    (title, main._normalize_title(title)))
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id) VALUES (%s, 990001)", (OTHER,))
+    try:
+        r = _client().post(f"/user-scenarios/{SID}/articles/upload", headers=KEY,
+                           files=[("files", ("refs.csv", CSV.encode("utf-8"), "text/csv")),
+                                  ("files", ("pubmed.nbib", NBIB.encode("utf-8"), "text/plain"))])
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["totals"]["shared_text_kept"] == 1, body["totals"]
+        kept = [a for a in body["articles"] if a.get("id") == 990001]
+        assert kept and kept[0]["shared_text_kept"] is True
+        with conn.cursor() as cur:
+            cur.execute("SELECT abstract FROM literature_document WHERE id = 990001")
+            assert cur.fetchone()[0] is None, "the other review's record is not filled from the file"
+            cur.execute("SELECT COUNT(*) FROM document_chunk WHERE document_id = 990001")
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT external_id, pmid, source FROM literature_document WHERE doi = '10.5555/byhand.nbib.1'")
+            ext, pmid, source = cur.fetchone()
+        assert ext.startswith("upload:") and pmid == "31234567" and source == "upload"
+        # The same file again finds the same rows: nothing is duplicated.
+        r2 = _client().post(f"/user-scenarios/{SID}/articles/upload", headers=KEY,
+                            files=[("files", ("pubmed.nbib", NBIB.encode("utf-8"), "text/plain"))])
+        assert r2.json()["totals"]["new_documents"] == 0
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (OTHER,))
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (OTHER,))

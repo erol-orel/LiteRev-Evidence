@@ -85,7 +85,7 @@ def test_the_fulltext_download_has_no_ncbi_call_of_its_own():
     assert "ncbi.nlm.nih.gov" not in inspect.getsource(P._run_user_scenario_full_pipeline)
     # Les gros PDF : 60 s pour les télécharger, 120 s pour pdftotext.
     pdf = inspect.getsource(P._extract_pdf_text_ft)
-    assert "_requests.get(pdf_url, timeout=60" in pdf
+    assert "_get_public_ft(pdf_url, timeout=60" in pdf
     pdftotext = pdf[pdf.index('["pdftotext"'):]
     assert "timeout=120" in pdftotext[:200]
 
