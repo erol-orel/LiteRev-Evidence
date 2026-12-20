@@ -468,8 +468,12 @@ def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str,
             change = CORPUS_KEPT
             for row in to_apply:
                 was = before.get(row["id"]) or (None, None, None, None, None)
+                # What the article said before, then what the import wrote over it: the undo
+                # puts the first back only while the article still says the second.
                 undo.append([row["id"], was[0], was[1], was[2],
-                             was[3].isoformat() if hasattr(was[3], "isoformat") else None, was[4]])
+                             was[3].isoformat() if hasattr(was[3], "isoformat") else None, was[4],
+                             {"status": row["decision"], "reason": row.get("reason"), "notes": note,
+                              "by": by}])
                 change = max(change, _write_ars_screening(conn, scenario_id, row["id"], row["decision"],
                                                           row.get("reason"), note, mark_moved=False,
                                                           by=by))
@@ -485,7 +489,7 @@ def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str,
         added = add_records(scenario_id, recs, filename, include=True, by=by)
         for done in added:
             if done.get("id") and done.get("included"):
-                undo.append([int(done["id"]), None, None, None])
+                undo.append([int(done["id"]), None, None, None, None, None, {"status": "included"}])
     report = {"counts": _counts(plan), "applied": applied, "added": len(added),
               "filename": filename, "at": datetime.now(timezone.utc).isoformat()}
     import_id = None
@@ -638,18 +642,35 @@ def list_decision_imports(scenario_id: str, limit: int = 20) -> dict[str, Any]:
          "report": r["report"]} for r in rows]}
 
 
+def _still_as_imported(entry: list, now: tuple | None, legacy_note: str) -> bool:
+    """Does the article still carry what the import wrote on it? `now` is its (status,
+    reason, notes, author) under the undo's lock. An entry records what the import wrote
+    (its seventh field); an entry written before that was kept is checked by what it can be:
+    a decision the import applied by the import's note, an inclusion it added by its status."""
+    if now is None:
+        return False
+    if len(entry) > 6 and isinstance(entry[6], dict):
+        wrote = entry[6]
+        fields = {"status": now[0], "reason": now[1], "notes": now[2], "by": now[3]}
+        return all(fields[k] == v for k, v in wrote.items() if k in fields)
+    return now[2] == legacy_note or (len(entry) <= 4 and now[0] == "included")
+
+
 @app.post("/user-scenarios/{scenario_id}/decisions/undo")
 def undo_decision_import(scenario_id: str, import_id: int | None = None, request: Request = None,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Put back what an import changed: the last one, or the one named.
 
-    Each article returns to the status, reason and notes it carried before. An article the
-    import ADDED to the corpus keeps its place and loses only its inclusion: removing a
-    paper from a corpus is not the reverse of deciding about it."""
+    Each article returns to the status, reason and notes it carried before, but only while it
+    still carries what the import wrote: an article decided again since (by hand, by the
+    reviewers, by a later import) keeps that later decision, and is counted in `kept`. An
+    import cannot be undone while a later import of the scenario stands: undo that one first.
+    An article the import ADDED to the corpus keeps its place and loses only its inclusion:
+    removing a paper from a corpus is not the reverse of deciding about it."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         row = conn.execute(text(f"""
-            SELECT id, undo, undone_at FROM scenario_decision_import
+            SELECT id, filename, undo, undone_at FROM scenario_decision_import
             WHERE scenario_id = :sid {"AND id = :iid" if import_id else "AND undone_at IS NULL"}
             ORDER BY id DESC LIMIT 1
         """), {"sid": scenario_id, **({"iid": int(import_id)} if import_id else {})}).mappings().first()
@@ -660,10 +681,37 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None, request
         raise HTTPException(status_code=409, detail=say("That import has already been undone.",
                                                         "Cet import a déjà été annulé."))
     entries = row["undo"] if isinstance(row["undo"], list) else json.loads(row["undo"] or "[]")
+    legacy_note = f"Imported from {(row['filename'] or '')[:120]}"
+    restored = kept = 0
     with engine.begin() as conn:
+        # One undo at a time per scenario, and never under a later import still standing.
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('decision_import:' || :sid))"),
+                     {"sid": scenario_id})
+        later = conn.execute(text("""
+            SELECT id FROM scenario_decision_import
+            WHERE scenario_id = :sid AND id > :i AND undone_at IS NULL ORDER BY id DESC LIMIT 1
+        """), {"sid": scenario_id, "i": int(row["id"])}).scalar()
+        if later is not None:
+            raise HTTPException(status_code=409, detail=say(
+                f"A later import (#{later}) still stands on this scenario: undo it first.",
+                f"Un import plus récent (n° {later}) tient encore sur ce scénario : annulez-le d'abord."))
+        if conn.execute(text("SELECT undone_at FROM scenario_decision_import WHERE id = :i FOR UPDATE"),
+                        {"i": int(row["id"])}).scalar() is not None:
+            raise HTTPException(status_code=409, detail=say("That import has already been undone.",
+                                                            "Cet import a déjà été annulé."))
+        ids = [int(e[0]) for e in entries]
+        current = {int(r[0]): (r[1], r[2], r[3], r[4]) for r in conn.execute(text("""
+            SELECT document_id, screening_status, screening_reason, screening_notes, screened_by
+            FROM article_scenarios
+            WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
+            FOR UPDATE
+        """), {"sid": scenario_id, "ids": ids}).all()} if ids else {}
         change = CORPUS_KEPT
         for entry in entries:
             doc_id, status, reason, notes = entry[:4]
+            if not _still_as_imported(entry, current.get(int(doc_id)), legacy_note):
+                kept += 1
+                continue
             # The date the article was screened before the import comes back with its
             # status. An entry written before the date was kept has four fields: a status
             # put back to "never screened" then gets no date, instead of today's (A4-34).
@@ -673,9 +721,11 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None, request
             author = entry[5] if len(entry) > 5 else (actor_of(request) if status else None)
             change = max(change, _write_ars_screening(conn, scenario_id, int(doc_id), status, reason,
                                                       notes, mark_moved=False, by=author, **when))
+            restored += 1
         mark_corpus_change(conn, scenario_id, change)
         conn.execute(text("UPDATE scenario_decision_import SET undone_at = NOW(), undone_by = :by "
                           "WHERE id = :i"), {"i": int(row["id"]), "by": actor_of(request)})
-    if entries:
+    if restored:
         schedule_retrain(scenario_id)
-    return {"scenario_id": scenario_id, "import_id": int(row["id"]), "restored": len(entries)}
+    return {"scenario_id": scenario_id, "import_id": int(row["id"]), "restored": restored,
+            "kept": kept}

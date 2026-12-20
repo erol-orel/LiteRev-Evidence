@@ -1807,6 +1807,18 @@ or `master` (`api/core.py`, `actor_of`): `article_scenarios.screened_by`, `revie
 `spec_decision`, `spec_decided_at`); the assistant's proposals carry `decided_by`. NULL is a
 write from before. The conflicts panel and the extraction review show the name.
 
+**A reviewer's seat is their key's** (20 December 2026). A double-blind seat (reviewer 1 or 2)
+belongs to the user key that registers it or first votes under its code
+(`scenario_reviewer.registered_by`): another user key is refused (403) on that code's votes,
+changes, queue and history, and one user key holds one seat (409). The master key acts for
+anyone and binds no seat; a seat it registered goes to the first user key that votes under it. At
+startup a seat registered before this goes to the one user key that cast its votes, when one
+did. The other reviewer's code is shown to the review's owner only, and the queue never carries
+the other reviewer's vote. An extraction-review label belongs, in its scenario, to the user key
+that first wrote under it (the master key's rows bind it to no one). A member refused on a seat
+that should be theirs: the owner reads `scenario_reviewer` for the review and, if it is wrong,
+sets `registered_by` to NULL so the right key takes it at its next vote.
+
 **Issuing a key.** Open the app with `#admin` (the admin key), section "Users and keys": a name
 and an optional email, then "Issue a key". The key is shown **once**: copy it and send it to the
 user. Only its SHA-256 and its first ten characters are kept (`api_users`). The user pastes it in

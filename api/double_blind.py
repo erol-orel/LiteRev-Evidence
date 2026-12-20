@@ -11,7 +11,8 @@ from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import actor_name_sql, actor_of, app, caller_may_review, caller_of, engine, require_api_key, say
+from .core import (MASTER_ACTOR, actor_name_sql, actor_of, app, caller_may_review, caller_of, caller_owns,
+                   engine, require_api_key, say)
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -59,6 +60,11 @@ def _ensure_reviewer_registry() -> None:
         """))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_scenario_reviewer_index "
                           "ON scenario_reviewer (scenario_id, reviewer_index)"))
+        # La clé d'utilisateur qui tient la place (`core.actor_of`, l'id de `api_users`) : un
+        # code n'est plus qu'une étiquette, la place est à cette clé. NULL : une place que la
+        # clé maîtresse a prise (elle agit pour qui elle veut et ne tient aucune place), ou
+        # d'avant cette colonne ; la première clé d'utilisateur qui y vote la prend.
+        conn.execute(text("ALTER TABLE scenario_reviewer ADD COLUMN IF NOT EXISTS registered_by VARCHAR(40)"))
         # Les articles servis comme ÉCHANTILLON D'AUDIT (sous le seuil), notés quand la
         # file les sert. C'est ce qui permet au kappa de séparer les populations même après
         # coup : un article de l'échantillon que les deux relecteurs incluent passe dans
@@ -86,11 +92,38 @@ def _ensure_reviewer_registry() -> None:
         """))
 
 
+def _bind_registered_seats() -> None:
+    """Les places enregistrées avant `registered_by` : chacune va à la clé d'utilisateur qui
+    a rendu ses votes, quand une seule clé les a rendus (`reviewer_N_by`) et que ce n'est pas
+    la clé maîtresse. Une place sans vote, ou aux votes de plusieurs clés, reste libre et va à
+    la première clé d'utilisateur qui y vote. Relancé, ne trouve plus rien à lier."""
+    with engine.begin() as conn:
+        for idx in (1, 2):
+            conn.execute(text(f"""
+                UPDATE scenario_reviewer sr SET registered_by = v.by
+                FROM (SELECT ars.scenario_id, MIN(ars.reviewer_{idx}_by) AS by
+                      FROM article_scenarios ars
+                      WHERE ars.reviewer_{idx}_by IS NOT NULL
+                        AND ars.scenario_id IN (SELECT scenario_id FROM scenario_reviewer
+                                                WHERE registered_by IS NULL AND reviewer_index = {idx})
+                      GROUP BY ars.scenario_id
+                      HAVING COUNT(DISTINCT ars.reviewer_{idx}_by) = 1
+                         AND MIN(ars.reviewer_{idx}_by) <> '{MASTER_ACTOR}') v
+                WHERE sr.registered_by IS NULL AND sr.reviewer_index = {idx}
+                  AND sr.scenario_id = v.scenario_id
+            """))
+
+
 try:
     _ensure_reviewer_registry()
 except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
     from .core import logger as _boot_logger
     _boot_logger.warning(f"_ensure_reviewer_registry: {_e}")
+try:
+    _bind_registered_seats()
+except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+    from .core import logger as _boot_logger
+    _boot_logger.warning(f"_bind_registered_seats: {_e}")
 
 
 def _normalise_reviewer_code(code: str | None) -> str:
@@ -109,38 +142,96 @@ def _normalise_reviewer_code(code: str | None) -> str:
 # le vote, la correction et l'historique les cherchaient au catalogue à chaque appel.
 
 
-def _reviewer_index_for_code(conn, scenario_id: str, code: str) -> int:
+def _seat_taken(index: int, code: str) -> HTTPException:
+    """403 : cette place est celle d'une autre clé."""
+    return HTTPException(
+        status_code=403,
+        detail=say(f"The code {code} (reviewer {index}) belongs to another member of this review: "
+                   "each reviewer votes and reads under their own code.",
+                   f"Le code {code} (relecteur {index}) appartient à un autre membre de cette revue : "
+                   "chaque relecteur vote et lit sous son propre code."))
+
+
+def _one_seat_per_key(index: int) -> HTTPException:
+    """409 : cette clé tient déjà l'autre place."""
+    return HTTPException(
+        status_code=409,
+        detail=say(f"Your key already holds reviewer {index}'s seat on this scenario: a double "
+                   "blind needs two different people.",
+                   f"Votre clé tient déjà la place du relecteur {index} sur ce scénario : un double "
+                   "aveugle demande deux personnes différentes."))
+
+
+def _reviewer_index_for_code(conn, scenario_id: str, code: str, actor: str = MASTER_ACTOR) -> int:
     """Le rôle de ce code DANS CE SCÉNARIO, attribué une fois pour toutes.
 
     Premier code enregistré : relecteur 1. Deuxième : relecteur 2. Un TROISIÈME est
     refusé, parce qu'un double aveugle à trois n'existe pas et qu'accepter le troisième
-    revenait à écraser le vote de l'un des deux."""
+    revenait à écraser le vote de l'un des deux.
+
+    La place est à la clé d'utilisateur qui l'a prise (`registered_by`, `actor` comme
+    `core.actor_of` le dit) : une autre clé d'utilisateur qui envoie ce code est refusée
+    (403), et une clé d'utilisateur ne tient pas les deux places (409). La clé maîtresse agit
+    pour qui elle veut, et la place qu'elle enregistre reste libre : la première clé
+    d'utilisateur qui y vote la prend.
+
+    Hors du cas de chaque vote (une place déjà à cette clé), le registre de CE scénario est
+    lu sous un verrou de transaction : deux premières inscriptions simultanées visaient
+    toutes deux la place 1, et la seconde tombait sur l'index unique, en 500."""
+    master = actor == MASTER_ACTOR
+    # Le cas de chaque vote, sans verrou : une place déjà enregistrée, à cette clé.
+    held = conn.execute(text("SELECT reviewer_index, registered_by FROM scenario_reviewer "
+                             "WHERE scenario_id = :sid AND reviewer_code = :code"),
+                        {"sid": scenario_id, "code": code}).first()
+    if held is not None and (master or held[1] == actor):
+        return int(held[0])
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('scenario_reviewer:' || :sid))"),
+                 {"sid": scenario_id})
     existing = conn.execute(text("""
-        SELECT reviewer_code, reviewer_index FROM scenario_reviewer
+        SELECT reviewer_code, reviewer_index, registered_by FROM scenario_reviewer
         WHERE scenario_id = :sid ORDER BY reviewer_index
     """), {"sid": scenario_id}).mappings().all()
     for row in existing:
-        if row["reviewer_code"] == code:
-            return int(row["reviewer_index"])
+        if row["reviewer_code"] != code:
+            continue
+        index = int(row["reviewer_index"])
+        if master or row["registered_by"] == actor:
+            return index
+        if row["registered_by"] is not None:
+            raise _seat_taken(index, code)
+        # Une place libre (prise par la clé maîtresse, ou d'avant `registered_by`) : à
+        # cette clé, sauf si elle tient déjà l'autre.
+        if any(r["registered_by"] == actor for r in existing):
+            raise _one_seat_per_key(3 - index)
+        conn.execute(text("UPDATE scenario_reviewer SET registered_by = :by "
+                          "WHERE scenario_id = :sid AND reviewer_code = :code AND registered_by IS NULL"),
+                     {"by": actor, "sid": scenario_id, "code": code})
+        return index
     if len(existing) >= 2:
-        codes = ", ".join(r["reviewer_code"] for r in existing)
+        # Les codes des autres ne sont dits qu'à la clé maîtresse.
+        codes = f" ({', '.join(r['reviewer_code'] for r in existing)})" if master else ""
         raise HTTPException(
             status_code=409,
-            detail=say(f"Two reviewers are already registered on this scenario ({codes}). "
+            detail=say(f"Two reviewers are already registered on this scenario{codes}. "
                        "A double blind has two.",
-                       f"Deux relecteurs sont déjà enregistrés sur ce scénario ({codes}). "
+                       f"Deux relecteurs sont déjà enregistrés sur ce scénario{codes}. "
                        "Un double aveugle en compte deux."))
+    if not master:
+        for r in existing:
+            if r["registered_by"] == actor:
+                raise _one_seat_per_key(int(r["reviewer_index"]))
     index = 2 if existing else 1
     conn.execute(text("""
-        INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)
-        VALUES (:sid, :code, :idx)
+        INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index, registered_by)
+        VALUES (:sid, :code, :idx, :by)
         ON CONFLICT (scenario_id, reviewer_code) DO NOTHING
-    """), {"sid": scenario_id, "code": code, "idx": index})
+    """), {"sid": scenario_id, "code": code, "idx": index, "by": None if master else actor})
     return index
 
 
-def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
-    """Le rôle de ce code dans ce scénario, EN LECTURE : 404 s'il n'a jamais été enregistré.
+def _reviewer_index_lookup(conn, scenario_id: str, code: str, actor: str = MASTER_ACTOR) -> int:
+    """Le rôle de ce code dans ce scénario, EN LECTURE : 404 s'il n'a jamais été enregistré,
+    403 quand la place est celle d'une autre clé d'utilisateur (la clé maîtresse lit tout).
 
     Une lecture n'inscrit personne. La file et l'historique passaient par
     `_reviewer_index_for_code`, qui enregistre un code inconnu : le premier GET avec un
@@ -148,7 +239,7 @@ def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
     était refusé. L'inscription reste au POST .../double-blind/register, qui porte la clé,
     et au premier vote."""
     row = conn.execute(text("""
-        SELECT reviewer_index FROM scenario_reviewer
+        SELECT reviewer_index, registered_by FROM scenario_reviewer
         WHERE scenario_id = :sid AND reviewer_code = :code
     """), {"sid": scenario_id, "code": code}).first()
     if row is None:
@@ -158,7 +249,22 @@ def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
                        "first (POST .../double-blind/register, with the key).",
                        f"Le code {code} n'est pas enregistré sur ce scénario : enregistrez-le "
                        "d'abord (POST .../double-blind/register, avec la clé)."))
+    if actor != MASTER_ACTOR and row[1] is not None and row[1] != actor:
+        raise _seat_taken(int(row[0]), code)
     return int(row[0])
+
+
+def visible_reviewer_codes(conn, scenario_id: str, request: Request | None) -> dict[int, str | None]:
+    """Les codes des deux places tels que CET appelant peut les voir : tous pour le
+    propriétaire de la revue (et la clé maîtresse), le sien seul pour un autre membre. Le
+    code d'un autre relecteur n'est pas montré aux membres."""
+    caller = caller_of(request)
+    owner = caller_owns(caller, scenario_id)
+    actor = actor_of(request)
+    seats = conn.execute(text("SELECT reviewer_index, reviewer_code, registered_by FROM scenario_reviewer "
+                              "WHERE scenario_id = :sid"), {"sid": scenario_id}).mappings().all()
+    return {int(s["reviewer_index"]): (s["reviewer_code"] if owner or s["registered_by"] == actor else None)
+            for s in seats}
 
 
 #: `screened_at` par défaut : maintenant pour une décision, NULL pour un statut effacé.
@@ -404,8 +510,8 @@ def submit_double_blind_decision(
 
         # Le rôle vient du REGISTRE du serveur, jamais du client. Un client qui se donne
         # son propre rôle finit par se le donner deux fois, et le deuxième relecteur
-        # écrase le premier.
-        reviewer = _reviewer_index_for_code(conn, scenario_id, code)
+        # écrase le premier. Et la place est à la clé qui l'a prise.
+        reviewer = _reviewer_index_for_code(conn, scenario_id, code, by)
         col_status = f"reviewer_{reviewer}_status"
         col_reason = f"reviewer_{reviewer}_reason"
 
@@ -500,22 +606,39 @@ def resolve_conflict(
                                                         "final_status doit être 'included' ou 'excluded'"))
 
     with engine.begin() as conn:
-        # Résolution PAR SCÉNARIO (autoritative) - l'UPDATE scopé sert aussi de
-        # contrôle d'appartenance (RETURNING vide ⇒ l'article n'est pas dans ce
-        # scénario ⇒ 404).
-        row = conn.execute(text("""
+        # Résolution PAR SCÉNARIO (autoritative). La paire est lue verrouillée : il faut un
+        # désaccord à arbitrer, et un article lu depuis en texte intégral ne se règle plus
+        # ici, comme au changement de vote : l'arbitrage réécrivait la décision du texte
+        # intégral sur le lien, et un conflit déjà arbitré, resté dans la liste, se faisait
+        # arbitrer de nouveau.
+        pair = conn.execute(text("""
+            SELECT reviewer_1_status, reviewer_2_status FROM article_scenarios
+            WHERE scenario_id = :scenario_id AND document_id = :article_id
+            FOR UPDATE
+        """), {"scenario_id": scenario_id, "article_id": article_id}).first()
+        if not pair:
+            raise HTTPException(status_code=404, detail=say("Article not found", "Article non trouvé"))
+        if not (pair[0] and pair[1] and pair[0] != pair[1]):
+            raise HTTPException(status_code=409, detail=say(
+                "No disagreement to arbitrate on this article: both reviewers must have voted, differently.",
+                "Aucun désaccord à arbitrer sur cet article : les deux relecteurs doivent avoir voté, "
+                "différemment."))
+        from .fulltext_stage import has_fulltext_votes
+        if has_fulltext_votes(conn, scenario_id, article_id):
+            raise HTTPException(status_code=409, detail=say(
+                "This record has full-text votes: its title-and-abstract arbitration no longer changes.",
+                "Cet article a des votes en texte intégral : son arbitrage sur titre et résumé ne "
+                "change plus."))
+        conn.execute(text("""
             UPDATE article_scenarios
             SET kappa_final_status = :final,
                 kappa_resolved = TRUE
             WHERE scenario_id = :scenario_id AND document_id = :article_id
-            RETURNING document_id
         """), {
             "final": final_status,
             "scenario_id": scenario_id,
             "article_id": article_id,
-        }).first()
-        if not row:
-            raise HTTPException(status_code=404, detail=say("Article not found", "Article non trouvé"))
+        })
         # Le dual-write global a été retiré ici aussi : un arbitrage rendu dans CETTE
         # revue décidait du sort de l'article dans toutes les autres.
         # Statut de screening de cette revue
@@ -630,9 +753,14 @@ def _kappa_stats(rows) -> dict[str, Any]:
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/conflicts")
-def get_user_scenario_conflicts(scenario_id: str) -> list[dict[str, Any]]:
-    """Conflits double-aveugle pour un scénario utilisateur. `audit_sample` dit si
-    l'article a été jugé comme échantillon d'audit, pris sous le seuil."""
+def get_user_scenario_conflicts(scenario_id: str, request: Request = None) -> list[dict[str, Any]]:
+    """Les conflits double-aveugle À ARBITRER d'un scénario utilisateur. `audit_sample` dit
+    si l'article a été jugé comme échantillon d'audit, pris sous le seuil.
+
+    Un désaccord arbitré (`kappa_resolved`) n'y est plus : la liste les gardait tous, le
+    compte « à résoudre » ne tombait jamais à zéro, et un conflit réglé se faisait arbitrer
+    de nouveau. Les codes des relecteurs ne sont montrés qu'au propriétaire de la revue ;
+    un autre membre ne voit que le sien (`visible_reviewer_codes`)."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
@@ -640,16 +768,8 @@ def get_user_scenario_conflicts(scenario_id: str) -> list[dict[str, Any]]:
                    ars.reviewer_1_status, ars.reviewer_1_reason,
                    ars.reviewer_2_status, ars.reviewer_2_reason, ars.kappa_final_status,
                    {_audit_recorded_sql('ars')} AS audit_sample,
-                   -- Qui a voté. Le panneau affichait déjà `reviewer_1_code` et
-                   -- `reviewer_2_code`, qui n'existaient nulle part : la ligne était
-                   -- donc toujours vide, et un conflit ne nommait personne.
-                   (SELECT reviewer_code FROM scenario_reviewer sr
-                     WHERE sr.scenario_id = ars.scenario_id AND sr.reviewer_index = 1)
-                       AS reviewer_1_code,
-                   (SELECT reviewer_code FROM scenario_reviewer sr
-                     WHERE sr.scenario_id = ars.scenario_id AND sr.reviewer_index = 2)
-                       AS reviewer_2_code,
-                   -- Et la clé derrière chaque vote (WP-39) : le nom de l'utilisateur, ou
+                   -- Qui a voté : les codes viennent après (`visible_reviewer_codes`),
+                   -- la clé derrière chaque vote (WP-39) : le nom de l'utilisateur, ou
                    -- 'master' ; NULL pour un vote rendu avant que la clé soit notée.
                    {actor_name_sql('ars.reviewer_1_by')} AS reviewer_1_by_name,
                    {actor_name_sql('ars.reviewer_2_by')} AS reviewer_2_by_name
@@ -659,9 +779,11 @@ def get_user_scenario_conflicts(scenario_id: str) -> list[dict[str, Any]]:
               AND ars.reviewer_1_status IS NOT NULL
               AND ars.reviewer_2_status IS NOT NULL
               AND ars.reviewer_1_status != ars.reviewer_2_status
+              AND ars.kappa_resolved IS NOT TRUE
             ORDER BY d.id
         """), {"sid": scenario_id}).mappings().all()
-    return [dict(r) for r in rows]
+        codes = visible_reviewer_codes(conn, scenario_id, request)
+    return [{**dict(r), "reviewer_1_code": codes.get(1), "reviewer_2_code": codes.get(2)} for r in rows]
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/queue")
@@ -704,7 +826,7 @@ def get_user_scenario_double_blind_queue(
     thr = _get_scenario_threshold(scenario_id)
     n_audit = _audit_sample_size(scenario_id)
     with engine.begin() as conn:
-        reviewer = _reviewer_index_lookup(conn, scenario_id, code)     # lecture : n'inscrit pas
+        reviewer = _reviewer_index_lookup(conn, scenario_id, code, actor_of(request))  # n'inscrit pas
         col = f"reviewer_{reviewer}_status"
         # Ce que CE relecteur n'a pas encore jugé : le sous-ensemble pertinent, plus
         # l'échantillon d'audit (le même pour les deux relecteurs).
@@ -785,7 +907,10 @@ def get_user_scenario_double_blind_queue(
         _counts = ("n_relevant_left", "n_audit_left", "n_suggested_left")
         counts = ({"relevant": page[0]["n_relevant_left"], "audit": page[0]["n_audit_left"],
                    "suggested": page[0]["n_suggested_left"]} if page else {})
-        rows = [{k: v for k, v in r.items() if k not in _counts} for r in page]
+        # Le vote de l'AUTRE relecteur n'est pas montré : c'est le double aveugle.
+        _hidden = (*_counts, f"reviewer_{3 - reviewer}_status")
+        rows = [{**{k: v for k, v in r.items() if k not in _hidden}, f"reviewer_{3 - reviewer}_status": None}
+                for r in page]
         # L'échantillon d'audit est ce que la file SERT comme tel : les articles d'audit de
         # cette page y sont notés, une fois (idempotent), et les suggestions du modèle de
         # cette page dans leur propre table, pour que le kappa range chaque paire sous la
@@ -825,6 +950,7 @@ def get_user_scenario_double_blind_queue(
 def register_user_scenario_reviewer(
     scenario_id: str,
     reviewer_code: str,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Enregistre un code relecteur sur ce scénario et renvoie SON rôle.
@@ -832,18 +958,18 @@ def register_user_scenario_reviewer(
     C'est le serveur qui décide, une fois pour toutes : le premier code enregistré est
     relecteur 1, le second relecteur 2, un troisième est refusé. Le client s'attribuait
     son rôle lui-même en lisant un `sessionStorage` propre à son onglet, donc deux
-    relecteurs sur deux machines recevaient tous deux le rôle 1."""
+    relecteurs sur deux machines recevaient tous deux le rôle 1.
+
+    La place est à la clé qui l'enregistre (`registered_by`). `registered` ne nomme le code
+    de l'autre relecteur qu'au propriétaire de la revue."""
     _get_user_scenario_or_404(scenario_id)
     code = _normalise_reviewer_code(reviewer_code)
     with engine.begin() as conn:
-        index = _reviewer_index_for_code(conn, scenario_id, code)
-        others = conn.execute(text("""
-            SELECT reviewer_index, reviewer_code FROM scenario_reviewer
-            WHERE scenario_id = :sid ORDER BY reviewer_index
-        """), {"sid": scenario_id}).mappings().all()
+        index = _reviewer_index_for_code(conn, scenario_id, code, actor_of(request))
+        codes = visible_reviewer_codes(conn, scenario_id, request)
     return {
         "scenario_id": scenario_id, "reviewer": index, "reviewer_code": code,
-        "registered": {int(r["reviewer_index"]): r["reviewer_code"] for r in others},
+        "registered": {i: c for i, c in sorted(codes.items()) if c is not None},
     }
 
 
@@ -876,7 +1002,8 @@ def change_user_scenario_double_blind_decision(
     code = _normalise_reviewer_code(payload.reviewer_code or "")
     by = actor_of(request)
     with engine.begin() as conn:
-        reviewer = _reviewer_index_for_code(conn, scenario_id, code)
+        # SA décision : la place de ce code doit être celle de la clé qui la change.
+        reviewer = _reviewer_index_for_code(conn, scenario_id, code, by)
         col = f"reviewer_{reviewer}"
         before = conn.execute(text(f"""
             SELECT {col}_status AS my_status, kappa_final_status, kappa_resolved
@@ -945,6 +1072,7 @@ def get_user_scenario_my_decisions(
     reviewer_code: str,
     limit: int = 200,
     offset: int = 0,
+    request: Request = None,
 ) -> dict[str, Any]:
     """Ce que CE relecteur a décidé, du plus récent au plus ancien, pour le relire et le
     changer.
@@ -959,7 +1087,8 @@ def get_user_scenario_my_decisions(
     thr = _get_scenario_threshold(scenario_id)
     gate = relevant_gate_sql("d", "ars", ":thr")
     with engine.begin() as conn:
-        reviewer = _reviewer_index_lookup(conn, scenario_id, code)     # lecture : n'inscrit pas
+        # Lecture, n'inscrit pas ; les votes d'une place ne sont lus que par sa clé.
+        reviewer = _reviewer_index_lookup(conn, scenario_id, code, actor_of(request))
         col, col_reason = f"reviewer_{reviewer}_status", f"reviewer_{reviewer}_reason"
         col_prefix = f"reviewer_{reviewer}"
         rows = conn.execute(text(f"""
