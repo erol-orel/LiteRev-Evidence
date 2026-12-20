@@ -1240,9 +1240,16 @@ def variable_evidence_counts(scenario_id: str, threshold: float,
 VARIABLES_CONTEXT_VERSION = "ctx-v9-whole-corpus-fingerprint"
 
 
-def _reusable_spec(scenario_id: str, evidence_fingerprint: str) -> tuple[dict | None, str | None]:
+def _reusable_spec(scenario_id: str, evidence_fingerprint: str,
+                   map_now: dict[str, int] | None = None) -> tuple[dict | None, str | None]:
     """Le spec déjà construit sur la MÊME évidence, s'il existe : le spec validé
-    (`variables_json`) d'abord, sinon la dernière proposition. Rend (spec, emplacement)."""
+    (`variables_json`) d'abord, sinon la dernière proposition. Rend (spec, emplacement).
+
+    La même évidence, c'est aussi la même lecture du corpus (`digest.map_state`, `map_now`) :
+    un spec écrit quand une partie des articles pertinents n'était pas encore lue (PICO,
+    résultats, concepts, fiches, textes intégraux où se lisent les paramètres) n'est plus
+    celui de ce corpus une fois la lecture finie, même si aucun identifiant n'a bougé."""
+    from .digest import map_state_moved
     with engine.connect() as _rc:
         _row = _rc.execute(text(
             "SELECT variables_json, variables_proposal_json FROM scenario_settings WHERE scenario_id = :sid"
@@ -1251,7 +1258,8 @@ def _reusable_spec(scenario_id: str, evidence_fingerprint: str) -> tuple[dict | 
         _cand = _row.get(_slot) if _row else None
         if (isinstance(_cand, dict)
                 and _cand.get("model_spec")
-                and _cand.get("_meta", {}).get("evidence_fingerprint") == evidence_fingerprint):
+                and _cand.get("_meta", {}).get("evidence_fingerprint") == evidence_fingerprint
+                and not map_state_moved(_cand.get("_meta", {}).get("map_state"), map_now)):
             return _cand, _slot
     return None, None
 
@@ -1329,7 +1337,9 @@ def _generate_variables_from_pico(scenario_id: str, persist: str = "active", lan
     evidence_fingerprint = _evidence_fingerprint(
         [a.get("id") for a in light if a.get("id") is not None],
         threshold, lang, VARIABLES_CONTEXT_VERSION)[:16]
-    _reused, _reused_slot = _reusable_spec(scenario_id, evidence_fingerprint)
+    from .digest import map_state
+    _map = map_state(scenario_id, threshold)
+    _reused, _reused_slot = _reusable_spec(scenario_id, evidence_fingerprint, _map)
     _beat("context")
 
     if _reused is None:
@@ -1651,6 +1661,10 @@ Retourne UNIQUEMENT le JSON valide."""
             "auto_generated": True,
             "validation_status": "pending",
             "evidence_fingerprint": evidence_fingerprint,
+            # Jusqu'où la lecture du corpus était allée (`digest.map_state`) : relu par
+            # `_reusable_spec`, un spec écrit sur une lecture partielle se refait une fois
+            # la lecture avancée.
+            "map_state": _map,
             "reused": _reused is not None,
             # Combien d'articles du corpus MESURENT un paramètre, combien en ont donné une
             # valeur, et ce que l'extraction n'a pas pu lire : l'onglet Modèle peut dire « 0

@@ -2963,6 +2963,7 @@ copyQuery: "Copier",
       briefNotGeneratedDefault: "Aucune note de synthèse à jour pour ce corpus et cette langue. Lancez-la avec le bouton ci-dessus.",
       briefStale: "Écrit le {when} sur {written} articles pertinents. Le corpus en porte {now} aujourd'hui.",
       briefOtherLanguage: "Il a été écrit dans l'autre langue de l'interface.",
+      briefMapMoved: "Une plus grande part de ces articles a été lue depuis (PICO, résultats, concepts, fiches d'étude ou textes intégraux).",
       briefStaleHow: "Il est montré tel qu'il a été écrit, parce qu'un rapport qu'on lit peut être jugé. Régénérez-le ci-dessus quand l'écart compte ; rien n'est perdu en attendant.",
       noBriefAvailable:
         "Aucun brief LLM disponible. Cliquez sur \"Régénérer brief\" pour lancer la génération.",

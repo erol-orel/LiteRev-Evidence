@@ -886,7 +886,7 @@ GitHub environment **production**; the rest are lines written by hand when neede
 | `LOCAL_LLM_API_KEY` | Its key, when it asks for one. Secret only. Masked by `redact_keys`. |
 | `LOCAL_LLM_MODEL` | The model it serves, as its `/models` lists it. Secret or variable. |
 | `LOCAL_LLM_MODEL_BULK`, `_WRITE`, `_CHAT` | A model per role, when they differ. |
-| `LOCAL_LLM_FALLBACK` | `on` (default): a call the node cannot answer goes to the role's own provider. `off`: it fails, and never leaves the university (real data). |
+| `LOCAL_LLM_FALLBACK` | `on` (default): a call the node cannot answer goes to the role's own provider. `off`: it fails, and never leaves the university (real data), and so does a role handed to the node while its address or model is missing from the canonical file (`local/<unset>`, a configuration error). |
 | `LOCAL_LLM_JSON` | `schema` (default: the JSON schema is sent as is), `object`, or `off`, for a server that refuses schemas. |
 | `LOCAL_LLM_REASONING_EFFORT` | An effort the model reads (gpt-oss: low, medium, high); unset, none is sent. |
 | `LOCAL_LLM_HEADROOM_TOKENS` | Tokens added to each answer's ceiling for the model's thinking (4000). |
@@ -910,7 +910,9 @@ the brake and the ceiling like any other, then go to the node, shaped for an ope
 Flex tier, no stored completions, `max_tokens` with the headroom), and are recorded at $0 under
 that name. A call the node cannot answer (unreachable, timeout, 5xx, 429, its key or its model
 refused, or a prompt too long for its window) goes to the role's own provider, and so do the
-next ones for the cooldown; a request it refused as malformed is charged to its article like
+next ones for the cooldown: the role's own model there (the brief to the write model, the
+assistant to the chat one), even when one `LOCAL_LLM_MODEL` serves every role, since the model
+name carries the role it was resolved for (`llm_usage.LocalModel`); a request it refused as malformed is charged to its article like
 any other. A refusal by the node never pauses OpenAI or Claude, and an OpenAI outage no longer
 holds the roles the node answers.
 
@@ -1888,7 +1890,13 @@ is, with its interval, its number of studies and its heterogeneity. The brief ke
 analysis's print beside the corpus's (`_analysis_fingerprint`): one written before the analysis,
 or before it moved, is written again at the next generation that is not forced (a pipeline, a
 rebuild); the page still judges it fresh on the corpus alone, so reading it never pays for the
-pooling.
+pooling. It also keeps how far the map had read the relevant subset (`_map_state`: the articles
+with their PICO, finding, concepts, study card and full text, `digest.map_state`, one SQL row),
+and so does the model spec (`_meta.map_state`): a brief or a spec written while part of the
+corpus was unread (a PICO step paused, the background worker still reading) is written again at
+the next generation that is not forced once the map has moved, and the page reads the brief as
+`stale` (`_map_moved`) until then. One written before this was kept is judged on the corpus
+alone.
 
 **How a review extracts: One Health or the study card** (9 December 2026). Each review has an
 **extraction profile** (`user_scenarios.extraction_profile`):

@@ -330,3 +330,153 @@ def test_the_actions_are_asked_again_shorter_when_the_answer_is_cut(monkeypatch)
     _fake_engine_begin(monkeypatch)
     assert main._generate_recommended_actions("usr-x", lang="fr") == ["a", "b"]
     assert len(calls) == 2 and "CUT OFF" in calls[1]["messages"][0]["content"]
+
+
+# ── The study card, the concepts' denominator, and the variables prompt ──────
+# CLAUDE.md names the study card and the variables spec among the extractions this rule
+# covers: the card pass keeps no default cap, and the spec writes over the whole digest
+# (audit, December 2026).
+
+def test_the_study_card_keeps_no_default_article_cap():
+    assert main.CARD_MAX_ARTICLES == 0
+
+
+def test_the_concept_counts_state_their_denominator():
+    d = dict(_DIGEST, n_with_concepts=400,
+             concepts={"intervention": [{"label": "insecticide-treated nets", "n": 120}]})
+    block = main.digest_to_prompt(d)
+    assert "400 annotes en concepts" in block.split("\n")[0]
+    assert "insecticide-treated nets (120) [base: 400 articles annotes sur 2732]" in block
+    note = main.digest_coverage_note(d, 30)
+    assert "dit sur combien d'articles il porte" in note
+
+
+def test_the_variables_prompt_carries_the_whole_corpus_not_the_sample(db_conn, monkeypatch):
+    import types
+
+    import llm_usage
+
+    _seed(db_conn)
+    try:
+        prompts: list[str] = []
+        spec = {"primary_outcome": {"name": "Dengue incidence", "task_type": "regression", "provenance": []},
+                "predictor_variables": [], "recommended_algorithm": {"primary": "Random forest",
+                                                                      "family": "random_forest", "provenance": []}}
+
+        def _create(**kw):
+            prompts.append("\n".join(m["content"] for m in kw["messages"]))
+            msg = types.SimpleNamespace(content=json.dumps(spec))
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_create)))
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+        monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **kw: client)
+        patch_app(monkeypatch, "corpus_digest", lambda sid, thr=None: dict(_DIGEST))
+        out = main._generate_variables_from_pico(SID, lang="fr")
+        assert "error" not in out, out
+        prompt = prompts[0]
+        assert "CORPUS COMPLET: 2732 articles pertinents" in prompt
+        assert "TOTALITE des 2732 articles" in prompt
+        assert "RESULTATS sur les 2732 articles pertinents" in prompt
+        assert "tiret cadratin" in prompt
+        # The map state it was written over is kept beside its fingerprint.
+        assert out["_meta"]["map_state"] == main.map_state(SID, 0.45)
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        _cleanup(db_conn)
+
+
+# ── A result written over a partly read corpus is not current once it is read ─
+
+def test_the_map_state_counts_what_the_map_has_read_of_the_relevant_subset(db_conn):
+    _seed(db_conn)
+    try:
+        state = main.map_state(SID, 0.45)
+        assert state == {"pico": 2, "findings": 0, "concepts": 2, "cards": 0, "fulltext": 0}
+        with db_conn.cursor() as cur:
+            # The background worker reads the rest: the ids do not move, the state does.
+            cur.execute("UPDATE literature_document SET pico_json = %s WHERE id IN (8102, 8103, 8111)",
+                        (_finding("increase"),))
+            # Excluded and below the threshold: never part of it.
+            cur.execute("UPDATE literature_document SET pico_json = %s WHERE id IN (8110, 8112)",
+                        (_finding("increase"),))
+        now = main.map_state(SID, 0.45)
+        assert now == {"pico": 5, "findings": 3, "concepts": 2, "cards": 0, "fulltext": 0}
+        assert main.map_state_moved(state, now) and not main.map_state_moved(now, dict(now))
+        assert not main.map_state_moved(None, now), "a result from before the state: judged on the corpus"
+        assert not main.map_state_moved(state, None), "a count that failed says nothing"
+    finally:
+        _cleanup(db_conn)
+
+
+def _brief_stubs(monkeypatch, cached: dict | None, state: dict):
+    import llm_usage
+
+    sample = [{"id": i, "title": f"Article {i}", "year": 2020, "abstract": "a", "has_pico": True,
+               "pico_json": {"O": "cases"}} for i in range(1, 41)]
+    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, *a, **k: sample)
+    patch_app(monkeypatch, "_get_scenario_name", lambda sid: "Dengue in Europe")
+    patch_app(monkeypatch, "_get_scenario_threshold", lambda sid: 0.45)
+    patch_app(monkeypatch, "corpus_digest", lambda sid, thr=None: dict(_DIGEST))
+    patch_app(monkeypatch, "analysis_prompt_block", lambda *a, **k: "")
+    patch_app(monkeypatch, "is_one_health", lambda sid: False)
+    patch_app(monkeypatch, "stored_llm_brief", lambda sid: dict(cached) if cached else None)
+    patch_app(monkeypatch, "map_state", lambda sid, thr=None: dict(state))
+    patch_app(monkeypatch, "with_resolved_references", lambda brief, sid, arts: brief)
+    captured = _CapturedLLM({"executive_summary": "x", "claims": []})
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda **kw: captured)
+    _fake_engine_begin(monkeypatch)
+    fp = main._evidence_fingerprint(list(range(1, 41)), 0.45, "en", main.BRIEF_CONTEXT_VERSION)
+    return captured, fp
+
+
+_PARTIAL = {"pico": 300, "findings": 280, "concepts": 250, "cards": 200, "fulltext": 40}
+_READ = {"pico": 2700, "findings": 2600, "concepts": 2650, "cards": 2500, "fulltext": 400}
+
+
+def test_a_brief_written_over_a_partly_read_corpus_is_written_again_once_it_is_read(monkeypatch):
+    cached = {"executive_summary": "old", "_corpus_fingerprint": None, "_analysis_fingerprint": "",
+              "_map_state": _PARTIAL}
+    captured, fp = _brief_stubs(monkeypatch, None, _READ)
+    cached["_corpus_fingerprint"] = fp
+    patch_app(monkeypatch, "stored_llm_brief", lambda sid: dict(cached))
+    brief = main._generate_evidence_brief_llm("usr-x", force=False, lang="en")
+    assert len(captured.prompts) == 1, "the brief of 300 read articles is not the brief of 2,700"
+    assert brief["_map_state"] == _READ
+    # The same state: the stored brief is current, no model call.
+    cached["_map_state"] = dict(_READ)
+    again = main._generate_evidence_brief_llm("usr-x", force=False, lang="en")
+    assert len(captured.prompts) == 1 and again["executive_summary"] == "old"
+    # A brief from before the state was kept: judged on the corpus alone, as before.
+    cached.pop("_map_state")
+    main._generate_evidence_brief_llm("usr-x", force=False, lang="en")
+    assert len(captured.prompts) == 1
+
+
+def test_the_page_says_a_brief_written_over_a_partly_read_corpus_is_stale(monkeypatch):
+    _, fp = _brief_stubs(monkeypatch, None, _READ)
+    cached = {"executive_summary": "old", "_corpus_fingerprint": fp, "_map_state": _PARTIAL}
+    patch_app(monkeypatch, "stored_llm_brief", lambda sid: dict(cached))
+    got = main.get_llm_evidence_brief("usr-x", lang="en")
+    assert got["stale"] is True and got["_map_moved"] is True
+    cached["_map_state"] = dict(_READ)
+    got = main.get_llm_evidence_brief("usr-x", lang="en")
+    assert got["stale"] is False and got["_map_moved"] is False
+
+
+def test_a_spec_written_over_a_partly_read_corpus_is_not_reused_once_it_is_read(db_conn):
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "
+                    "VALUES (%s, 'Dengue', 'dengue', NOW(), NOW()) ON CONFLICT (id) DO NOTHING", (SID,))
+        spec = {"model_spec": {"x": 1}, "_meta": {"evidence_fingerprint": "fp16", "map_state": _PARTIAL}}
+        cur.execute("INSERT INTO scenario_settings (scenario_id, variables_json) VALUES (%s, %s) "
+                    "ON CONFLICT (scenario_id) DO UPDATE SET variables_json = EXCLUDED.variables_json",
+                    (SID, json.dumps(spec)))
+    try:
+        assert main._reusable_spec(SID, "fp16", dict(_READ)) == (None, None)
+        assert main._reusable_spec(SID, "fp16", dict(_PARTIAL))[1] == "variables_json"
+        assert main._reusable_spec(SID, "fp16", None)[1] == "variables_json", "a count that failed"
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        _cleanup(db_conn)

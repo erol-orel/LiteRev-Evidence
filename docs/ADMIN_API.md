@@ -200,7 +200,7 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/user-scenarios` | open | list |
-| GET | `/costs/per-call` | open | the price of one call of each paid action on the models in force (`extraction`, `brief`, `cluster_summary`...): `usd`, `basis` (`measured`, the average over 30 days of at least 20 calls on that model, or `typical`), `calls_measured`, `model`; no model call, kept 10 minutes. The interface shows calls times this beside each paid button |
+| GET | `/costs/per-call` | open | the price of one call of each paid action on the models in force (`extraction`, `brief`, `cluster_summary`...): `usd`, `basis` (`measured`, the average over 30 days of at least 20 calls on that model, or `typical`), `calls_measured`, `model`, `flex` (a pass over the articles sent at OpenAI's Flex tier: its `<model>@flex` calls are counted, and it is priced at the Flex rate); no model call, kept 10 minutes. The interface shows calls times this beside each paid button |
 | GET | `/access/me` | open | what the key in hand may do: `role` (`master`, `user` or `read_only`), the same as `kind` (master or user) with `read_only`, the user's name; read once at start-up (`frontend/src/lib/access.ts`), the interface shows the master's actions on the whole server to the master key only and no write to a read-only key |
 | GET | `/user-scenarios/by-owner?owner=<email>` | ✅ | the scenarios of one owner's address |
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |

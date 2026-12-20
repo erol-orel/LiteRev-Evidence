@@ -5241,6 +5241,9 @@ export interface LlmEvidenceBrief {
   _lang_written?: string;
   _lang_asked?: string;
   _lang_mismatch?: boolean;
+  /** More of its relevant articles were read since it was written (PICO, findings, concepts,
+   *  study cards, full texts): the same articles, a digest that has moved. */
+  _map_moved?: boolean;
   key_references?: Array<{ title: string; year: number | null; journal: string; key_contribution: string }>;
   /**
    * One row per claim, with the certainty it is allowed to assert. `strength` is NOT

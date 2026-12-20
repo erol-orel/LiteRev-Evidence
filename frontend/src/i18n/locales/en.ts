@@ -2962,6 +2962,7 @@ copyQuery: "Copy",
       briefNotGeneratedDefault: "No up-to-date evidence brief for this corpus and language. Start the generation with the button above.",
       briefStale: "Written on {when} from {written} relevant articles. The corpus now holds {now}.",
       briefOtherLanguage: "It was written in the other interface language.",
+      briefMapMoved: "More of these articles have been read since (PICO, findings, concepts, study cards or full texts).",
       briefStaleHow: "It is shown as it was written, because a report that is read can be judged. Regenerate it above when the difference matters; nothing is lost in the meantime.",
       noBriefAvailable:
         "No LLM brief available. Click \"Regenerate brief\" to start generation.",

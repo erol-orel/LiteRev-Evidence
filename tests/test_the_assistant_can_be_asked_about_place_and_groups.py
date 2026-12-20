@@ -76,6 +76,40 @@ def test_the_groups_block_names_each_cluster_with_its_size(monkeypatch):
     assert '"x"' not in block and "1, 'y'" not in block, "coordinates are not context"
 
 
+def test_the_groups_block_says_how_many_articles_the_clustering_drew(monkeypatch):
+    """Above CLUSTER_MAX_DOCS the map draws the most relevant articles only: the block says how
+    many, so a group's size is never read as a share of the corpus (audit, December 2026)."""
+    clusters = [{"cluster_id": 0, "cluster_name": "Vector control", "n_docs": 1200, "summary": "Nets."}]
+    monkeypatch.setattr(C, "_load_cluster_names", lambda sid: {
+        "stale": False, "clusters": clusters, "n_docs": 3000, "n_docs_total": 9000,
+        "n_docs_left_out": 6000, "n_docs_capped": 5800, "n_docs_no_abstract": 200, "cluster_max_docs": 3000})
+    block = C.clusters_to_prompt("usr-x")
+    assert "3000 des 9000 articles pertinents" in block and "6000 sont hors de la carte" in block
+    assert "plafond de 3000" in block and "CLUSTER_MAX_DOCS" in block and "200 sans resume" in block
+    assert "aucune proportion" in block and "Vector control (1200 articles)" in block
+    # Every article on the map, or a cache from before the counts: no such sentence.
+    monkeypatch.setattr(C, "_load_cluster_names", lambda sid: {
+        "stale": False, "clusters": clusters, "n_docs": 1200, "n_docs_total": 1200, "n_docs_left_out": 0})
+    assert "hors de la carte" not in C.clusters_to_prompt("usr-x")
+    monkeypatch.setattr(C, "_load_cluster_names", lambda sid: {"stale": False, "clusters": clusters})
+    assert "hors de la carte" not in C.clusters_to_prompt("usr-x")
+
+
+def test_the_cluster_summary_prompt_asks_for_no_em_dash():
+    seen = {}
+
+    class _Client:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw):
+                    seen.update(kw)
+                    return type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "ok"})})]})
+
+    assert C._cluster_summary_llm(_Client, "t", [{"title": "a", "abstract": "b"}], "en") == "ok"
+    assert "tiret cadratin (em dash)" in seen["messages"][0]["content"]
+
+
 def test_no_clustering_computed_says_nothing(monkeypatch):
     monkeypatch.setattr(C, "_load_cluster_names", lambda sid: None)
     assert C.clusters_to_prompt("usr-x") == ""
