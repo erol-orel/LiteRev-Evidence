@@ -36,9 +36,9 @@ from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
-from .additions import (MAX_FILE_BYTES, MAX_RECORDS_PER_FILE, TABLE_COLUMNS, _clean, _fold_name,
-                        add_records, detect_kind, make_record, parse_bibtex, parse_nbib, parse_ris,
-                        year_of)
+from .additions import (MAX_FILE_BYTES, MAX_RECORDS_PER_FILE, OFFICE_MAX_UNZIPPED, TABLE_COLUMNS, _clean,
+                        _fold_name, add_records, check_office_archive, detect_kind, make_record, parse_bibtex,
+                        parse_nbib, parse_ris, year_of)
 from .core import (TwoLanguageError, actor_name_sql, actor_of, app, engine, logger, require_api_key,
                    say)
 from .documents import _normalize_doi, _normalize_title
@@ -188,6 +188,11 @@ def rows_from_table(data: bytes, kind: str) -> tuple[list[dict], list]:
     import io
     if kind == "xlsx":
         import pandas as pd
+        check_office_archive(data, TwoLanguageError(
+            f"Excel unreadable, or larger than {OFFICE_MAX_UNZIPPED // 1_000_000} MB once unzipped: "
+            "save it again as .xlsx, or as .csv",
+            f"Excel illisible, ou plus de {OFFICE_MAX_UNZIPPED // 1_000_000} Mo une fois décompressé : "
+            "enregistrez-le de nouveau en .xlsx, ou en .csv"))
         try:
             df = pd.read_excel(io.BytesIO(data), dtype=str)
         except Exception as e:                               # noqa: BLE001 - not a readable workbook

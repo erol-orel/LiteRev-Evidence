@@ -2408,7 +2408,9 @@ What the tab's API says (`api/terrain.py`), and what it no longer invents:
   example values, and the screen labels them so;
 - each call to a third-party service is kept ten minutes per point rounded to three decimals
   (about 110 m), a failure one minute: the tab used to call all five again at every opening and
-  every "Refresh";
+  every "Refresh". The cache holds at most `TERRAIN_CACHE_MAX_ENTRIES` (512) points, the expired
+  ones dropped first and then the oldest, and a latitude outside -90..90 or a longitude outside
+  -180..180 is a 422 that calls no one;
 - the climate card hands the Copernicus key (`CDS_API_KEY`) to the client as an argument: a GET
   used to write it to `~/.cdsapirc` of the service account and leave it there. After the deploy,
   delete that file if it exists, in the home of the account the service runs as
@@ -2749,7 +2751,11 @@ template"), and LiteRev fills it (`api/extraction_templates.py`):
    reference or link are filled from the article's record, never by the model. A sheet named like
    an instructions sheet (instructions, readme, codebook, lists, dropdown...) is offered left out.
    A hidden sheet is never filled. At most 12 sheets, 80 columns a sheet, 200 columns filled by the
-   model, 5 MB. `.xls` and `.csv` are refused with a sentence: save as `.xlsx`.
+   model, 5 MB, 60 MB once unzipped. `.xls` and `.csv` are refused with a sentence: save as `.xlsx`.
+   Every other reader of an uploaded `.xlsx` or `.docx` (articles, screening decisions, model
+   dataset, codebook annex) goes through the same guard before it reads the file
+   (`check_office_archive`, `api/additions.py`): 200 MB once unzipped by default, 60 MB for an
+   annex, 2000 parts, no XML entity.
 2. **Checked by the reviewer before anything is paid** (`PATCH`): a sheet left out or included,
    one row per paper or one row per finding (at most 15 per paper), and for each column what
    fills it (the paper, the record, nothing), the instruction the model gets and its allowed

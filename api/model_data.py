@@ -14,10 +14,12 @@ from typing import Any
 
 from fastapi import Depends, HTTPException, Query
 from fastapi import UploadFile, File
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from .additions import OFFICE_MAX_UNZIPPED, check_office_archive
 from .core import _msg, app, coded, engine, logger, require_api_key, say
 from .variables import _norm_col
 
@@ -255,6 +257,11 @@ def _assemble_connector_frames(frames: dict, mappings: list[dict], freq: str,
     return assembled, filled
 
 
+#: Les lignes d'un jeu de données au plus. Le fichier n'est lu que jusqu'à une de plus : le
+#: refus ne demande pas de tenir en mémoire tout ce qui dépasse.
+_MAX_DATASET_ROWS = 500_000
+
+
 @app.post("/scenarios/{scenario_id}/model/data")
 async def upload_model_dataset(
     scenario_id: str,
@@ -270,13 +277,12 @@ async def upload_model_dataset(
     Si les données suffisent (can_train) et auto_train, l'entraînement démarre
     automatiquement (upload -> entraînement -> modèle en ligne, sans étape manuelle).
     """
-    import io
-    import pandas as pd
-    from datetime import datetime, timezone
-
+    # Le fichier est lu ici ; sa lecture par pandas, sa validation, son écriture sur disque et
+    # en base bloquent (jusqu'à 25 Mo, 500 000 lignes) : elles vont dans le pool de threads,
+    # jamais sur la boucle, qui sert pendant ce temps toutes les autres requêtes.
+    spec = await run_in_threadpool(_get_model_spec, scenario_id)
     # Les messages d'erreur dans la langue de l'interface, qui les affiche tels quels :
     # l'interface anglaise lisait du français (audit A6-26).
-    spec = _get_model_spec(scenario_id)
     if not spec:
         raise HTTPException(status_code=400, detail=_msg(
             lang, "Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.",
@@ -303,13 +309,33 @@ async def upload_model_dataset(
         _mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
         raise HTTPException(status_code=413, detail=_msg(
             lang, f"Fichier trop volumineux (> {_mb} Mo).", f"File too large (> {_mb} MB)."))
+    return await run_in_threadpool(_store_model_dataset, scenario_id, filename, ext, content, spec,
+                                   auto_train, lang)
+
+
+def _store_model_dataset(scenario_id: str, filename: str, ext: str, content: bytes, spec: dict[str, Any],
+                         auto_train: bool, lang: str | None) -> dict[str, Any]:
+    """The uploaded dataset read, checked against the data template, stored and made active
+    (`upload_model_dataset`, which runs this in the thread pool)."""
+    import io
+    import pandas as pd
+    from datetime import datetime, timezone
+
+    data_template = spec.get("data_template") or {}
     try:
+        if ext == "xlsx":
+            # Un classeur bâti pour se décompresser en gigaoctets est refusé avant d'être lu.
+            check_office_archive(content, ValueError(_msg(
+                lang, "ce n'est pas un classeur .xlsx lisible, ou il dépasse "
+                      f"{OFFICE_MAX_UNZIPPED // 1_000_000} Mo une fois décompressé",
+                "this is not a readable .xlsx workbook, or it is larger than "
+                f"{OFFICE_MAX_UNZIPPED // 1_000_000} MB once unzipped")))
         if ext in ("xlsx", "xls"):
-            df = pd.read_excel(io.BytesIO(content))
+            df = pd.read_excel(io.BytesIO(content), nrows=_MAX_DATASET_ROWS + 1)
         else:
             # The blank template's description block (lines starting with #) may still head
             # the file: it is read past, never taken for the header.
-            df = pd.read_csv(io.BytesIO(without_leading_comments(content)))
+            df = pd.read_csv(io.BytesIO(without_leading_comments(content)), nrows=_MAX_DATASET_ROWS + 1)
     except Exception as e:
         raise HTTPException(status_code=400, detail=_msg(
             lang, f"Lecture du fichier impossible : {e}", f"The file cannot be read: {e}")) from e
@@ -317,7 +343,7 @@ async def upload_model_dataset(
     if len(df) == 0:
         raise HTTPException(status_code=400, detail=_msg(
             lang, "Le fichier ne contient aucune ligne.", "The file has no row."))
-    if len(df) > 500_000:
+    if len(df) > _MAX_DATASET_ROWS:
         raise HTTPException(status_code=400, detail=_msg(
             lang, "Fichier trop volumineux (> 500 000 lignes).", "File too large (> 500,000 rows)."))
 

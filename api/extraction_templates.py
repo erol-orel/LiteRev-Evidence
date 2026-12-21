@@ -50,10 +50,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import text
 
+from .additions import check_office_archive
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, actor_name_sql, actor_of, app, engine,
                    logger, redact_keys, register_job_registry, require_api_key, say)
 from .exports import ARTICLE_ID_PREFIX, article_ref
@@ -186,30 +188,14 @@ def _load_workbook(data: bytes, filename: str | None = None):
 #: What the parts of an uploaded workbook may hold once unzipped: a template is a few hundred
 #: kilobytes of XML, and a file built to expand into gigabytes is refused before it is read.
 _ARCHIVE_MAX_UNZIPPED = 60_000_000
-_ARCHIVE_MAX_PARTS = 2000
-_DTD = re.compile(rb"<!(?:DOCTYPE|ENTITY)", re.I)
 
 
 def _check_archive(data: bytes) -> None:
-    """Refuse a workbook that is not a sane zip of XML parts: too many parts, too large once
-    unzipped, or an XML part that declares a DOCTYPE or entities (an Excel file never does; an
-    entity is how an XML file is made to expand)."""
-    import zipfile
-    bad = _too("This file is not an Excel workbook LiteRev can read: save it again as .xlsx.",
-               "Ce fichier n'est pas un classeur Excel lisible : enregistrez-le de nouveau en .xlsx.")
-    try:
-        z = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile:
-        raise bad from None
-    with z:
-        infos = z.infolist()
-        if len(infos) > _ARCHIVE_MAX_PARTS or sum(i.file_size for i in infos) > _ARCHIVE_MAX_UNZIPPED:
-            raise bad
-        for i in infos:
-            if i.filename.lower().endswith((".xml", ".rels", ".vml")):
-                with z.open(i) as fh:
-                    if _DTD.search(fh.read(4096)):
-                        raise bad
+    """Refuse a workbook that is not a sane zip of XML parts (`check_office_archive`, the guard
+    every reader of an uploaded .xlsx or .docx shares), with the template's own bound."""
+    check_office_archive(data, _too("This file is not an Excel workbook LiteRev can read: save it again as .xlsx.",
+                                    "Ce fichier n'est pas un classeur Excel lisible : enregistrez-le de nouveau en .xlsx."),
+                         max_unzipped=_ARCHIVE_MAX_UNZIPPED)
 
 
 def _row_values(ws, r: int, max_col: int) -> list[str]:
@@ -1180,26 +1166,36 @@ def resume_requested_template_runs() -> dict[str, int]:
 #: The counts the panel polls during a run, kept this many seconds: listing the relevant papers
 #: of a large review at every poll costs more than a few seconds of staleness.
 _STATUS_TTL_S = 5.0
-_status_cache: dict[tuple, tuple[float, list[dict]]] = {}
+#: Only the counts are kept, one entry per review, and the entries past their TTL are swept at
+#: each write: the papers themselves (abstracts, readings) were kept before, per version of the
+#: template, and never left memory.
+_status_cache: dict[str, tuple[float, tuple, dict[str, int]]] = {}
+_status_cache_lock = threading.Lock()
 
 
 def _forget_status(scenario_id: str) -> None:
-    for k in [k for k in _status_cache if k[0] == scenario_id]:
-        _status_cache.pop(k, None)
+    with _status_cache_lock:
+        _status_cache.pop(scenario_id, None)
 
 
 def status(scenario_id: str, fresh: bool = False) -> dict[str, Any]:
     t = active_template(scenario_id)
     if t is None:
+        _forget_status(scenario_id)
         return {"scenario_id": scenario_id, "template": None, "counts": None, "job": _template_job_view(scenario_id)}
-    key = (scenario_id, int(t["id"]), t["spec_sha"])
-    hit = _status_cache.get(key)
-    if hit and not fresh and time.monotonic() - hit[0] < _STATUS_TTL_S:
-        papers = hit[1]
+    version = (int(t["id"]), t["spec_sha"])
+    with _status_cache_lock:
+        hit = _status_cache.get(scenario_id)
+    if hit and not fresh and hit[1] == version and time.monotonic() - hit[0] < _STATUS_TTL_S:
+        counts = hit[2]
     else:
-        papers = _papers(scenario_id, t)
-        _status_cache[key] = (time.monotonic(), papers)
-    return {"scenario_id": scenario_id, "template": _template_view(t), "counts": _template_counts(papers),
+        counts = _template_counts(_papers(scenario_id, t))
+        now = time.monotonic()
+        with _status_cache_lock:
+            for k in [k for k, v in _status_cache.items() if now - v[0] >= _STATUS_TTL_S]:
+                del _status_cache[k]
+            _status_cache[scenario_id] = (now, version, counts)
+    return {"scenario_id": scenario_id, "template": _template_view(t), "counts": dict(counts),
             "job": _template_job_view(scenario_id)}
 
 
@@ -1568,11 +1564,18 @@ async def upload_extraction_template(scenario_id: str, request: Request = None, 
     name, same header (`remap_readings`). When the new version asks something else of a paper,
     those papers are `stale`, read again only on request. A request to fill it is dropped: the
     reviewer checks the new reading before anything is paid. `replaced` says what was kept."""
+    data = await file.read(TEMPLATE_MAX_BYTES + 1)
+    # Reading the workbooks (the new one and the old), moving the readings already paid for and
+    # writing all block: the thread pool, never the event loop, which serves everyone else meanwhile.
+    return await run_in_threadpool(_store_uploaded_template, scenario_id, data, file.filename, actor_of(request))
+
+
+def _store_uploaded_template(scenario_id: str, data: bytes, filename: str | None, by: str | None) -> dict[str, Any]:
+    """`upload_extraction_template` past the read of the file: blocking, run in the thread pool."""
     _get_user_scenario_or_404(scenario_id)
     _refuse_while_running(scenario_id)
-    data = await file.read(TEMPLATE_MAX_BYTES + 1)
-    spec = parse_template(data, file.filename)
-    name = re.sub(r"\.(xlsx|xlsm)$", "", (file.filename or "Extraction template").strip(), flags=re.I)[:200]
+    spec = parse_template(data, filename)
+    name = re.sub(r"\.(xlsx|xlsm)$", "", (filename or "Extraction template").strip(), flags=re.I)[:200]
     old = active_template(scenario_id, with_file=True)
     replaced = None
     if old is not None:
@@ -1584,8 +1587,8 @@ async def upload_extraction_template(scenario_id: str, request: Request = None, 
         mapping = remap_readings(old["spec"], spec)
         replaced = {"corrections_carried": carried, "papers_kept": 0,
                     "columns_gone": _columns_gone(old["spec"], mapping)}
-    params = {"s": scenario_id, "n": name or "Extraction template", "f": (file.filename or "template.xlsx")[:255],
-              "b": data, "spec": json.dumps(spec, ensure_ascii=False), "sha": spec_sha(spec), "by": actor_of(request)}
+    params = {"s": scenario_id, "n": name or "Extraction template", "f": (filename or "template.xlsx")[:255],
+              "b": data, "spec": json.dumps(spec, ensure_ascii=False), "sha": spec_sha(spec), "by": by}
     with engine.begin() as c:
         if old is None:
             c.execute(text("""
@@ -1601,13 +1604,17 @@ async def upload_extraction_template(scenario_id: str, request: Request = None, 
             """), {**params, "id": int(old["id"])})
             done = c.execute(text("SELECT document_id, rows FROM template_extractions "
                                   "WHERE template_id = :t AND state = 'done'"), {"t": int(old["id"])}).mappings().all()
+            moved = []
             for r in done:
                 rows, n_values, n_found = remap_rows(_json(r["rows"]), mapping)
+                moved.append({"rows": json.dumps(rows, ensure_ascii=False), "nv": n_values, "nq": n_found,
+                              "t": int(old["id"]), "d": int(r["document_id"])})
+            if moved:
+                # One statement for every paper kept (executemany), not a round trip each.
                 c.execute(text("""
                     UPDATE template_extractions SET rows = CAST(:rows AS jsonb), n_values = :nv, n_quotes_found = :nq
                      WHERE template_id = :t AND document_id = :d
-                """), {"rows": json.dumps(rows, ensure_ascii=False), "nv": n_values, "nq": n_found,
-                       "t": int(old["id"]), "d": int(r["document_id"])})
+                """), moved)
             replaced["papers_kept"] = len(done)
     logger.info(f"extraction template uploaded for {scenario_id}: {len(spec['sheets'])} sheets, "
                 f"{len(extract_fields(spec))} columns to extract"
@@ -1646,6 +1653,7 @@ def delete_extraction_template(scenario_id: str, _: None = Depends(require_api_k
     _refuse_while_running(scenario_id)
     with engine.begin() as c:
         n = c.execute(text("DELETE FROM extraction_templates WHERE scenario_id = :s"), {"s": scenario_id}).rowcount
+    _forget_status(scenario_id)
     return {"scenario_id": scenario_id, "deleted": bool(n)}
 
 

@@ -391,8 +391,46 @@ def parse_csv(data: bytes) -> list[dict]:
     return parse_table_rows(rows, list(reader.fieldnames or []))
 
 
+#: What the parts of an uploaded Office file (.xlsx, .docx) may hold once unzipped, by
+#: default: a table of a few thousand records is tens of megabytes of XML, and a file built
+#: to expand into gigabytes is refused before a reader holds it in memory. The extraction
+#: template and the codebook annex pass a lower bound of their own.
+OFFICE_MAX_UNZIPPED = 200_000_000
+OFFICE_MAX_PARTS = 2000
+_DTD = re.compile(rb"<!(?:DOCTYPE|ENTITY)", re.I)
+
+
+def check_office_archive(data: bytes, refusal: Exception, max_unzipped: int | None = None,
+                         max_parts: int | None = None) -> None:
+    """Raise `refusal` for an Office file that is not a sane zip of XML parts: not a zip, too
+    many parts, too large once unzipped, or an XML part that declares a DOCTYPE or entities (an
+    Office file never does; an entity is how an XML file is made to expand). Every reader of an
+    uploaded .xlsx or .docx calls it first. The sizes are those the archive declares, which
+    `zipfile`, and so openpyxl and pandas, never read past. The bounds default to
+    OFFICE_MAX_UNZIPPED and OFFICE_MAX_PARTS."""
+    import zipfile
+    max_unzipped = OFFICE_MAX_UNZIPPED if max_unzipped is None else max_unzipped
+    max_parts = OFFICE_MAX_PARTS if max_parts is None else max_parts
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise refusal from None
+    with z:
+        infos = z.infolist()
+        if len(infos) > max_parts or sum(i.file_size for i in infos) > max_unzipped:
+            raise refusal
+        for i in infos:
+            if i.filename.lower().endswith((".xml", ".rels", ".vml")):
+                with z.open(i) as fh:
+                    if _DTD.search(fh.read(4096)):
+                        raise refusal
+
+
 def parse_xlsx(data: bytes) -> list[dict]:
     import pandas as pd
+    check_office_archive(data, ValueError(
+        f"not an Excel workbook LiteRev can read, or larger than {OFFICE_MAX_UNZIPPED // 1_000_000} MB "
+        "once unzipped: save it again as .xlsx, or as .csv"))
     df = pd.read_excel(io.BytesIO(data), dtype=str)
     df = df.where(df.notna(), None)
     return parse_table_rows(df.to_dict(orient="records"), [str(c) for c in df.columns])
