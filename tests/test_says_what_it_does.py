@@ -293,7 +293,7 @@ def test_health_says_which_models_are_running_and_in_what_shape():
 
     from api import system
 
-    src = inspect.getsource(system.health)
+    src = inspect.getsource(system._health_body)
     assert "models_in_use" in src
     assert "request_policy" in src
 

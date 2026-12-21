@@ -173,7 +173,7 @@ def test_a_switch_lifts_a_providers_pause_but_not_the_ceilings(admin, monkeypatc
 def test_health_says_the_provider_only_with_the_key():
     from api import system
     import inspect
-    src = inspect.getsource(system.health)
+    src = inspect.getsource(system._health_body)
     assert src.index('out["llm_provider"]') > src.index("if not full:"), "behind the key, like the models"
     client = _client()
     anonymous = client.get("/health")

@@ -5,7 +5,10 @@ tools and tests.
 """
 from __future__ import annotations
 
+import copy
 import os
+import threading
+import time
 from typing import Any
 
 from fastapi import Depends, Header, Query, Request
@@ -98,6 +101,32 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
     l'interroge, et faire échouer le déploiement sur une dégradation préexistante
     aggraverait la panne au lieu de la révéler. C'est `schema.ok` qu'il faut alerter."""
     full = key_is_valid(x_api_key)
+    if not full:
+        return _pulse_of_the_last_seconds()
+    return _health_body(full=True)
+
+
+# The keyless pulse is open and outside the rate limiter (a monitor and the deploy's smoke test
+# read it), so a burst of requests opened a database connection each. Every keyless request
+# within HEALTH_PULSE_TTL_S of the last one is served the same answer: one round trip per
+# window, whatever the traffic. An answer that failed is never kept.
+HEALTH_PULSE_TTL_S = 2.0
+_PULSE_LOCK = threading.Lock()
+_PULSE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
+
+
+def _pulse_of_the_last_seconds() -> dict[str, Any]:
+    with _PULSE_LOCK:
+        now = time.monotonic()
+        if _PULSE_CACHE["value"] is not None and now - _PULSE_CACHE["at"] < HEALTH_PULSE_TTL_S:
+            return copy.deepcopy(_PULSE_CACHE["value"])
+        value = _health_body(full=False)
+        _PULSE_CACHE.update(at=time.monotonic(), value=copy.deepcopy(value))
+        return value
+
+
+def _health_body(full: bool) -> dict[str, Any]:
+    """The body of /health: the pulse, and with the key the full table (see `health`)."""
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
         missing: list[str] = []
