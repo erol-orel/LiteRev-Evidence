@@ -66,7 +66,7 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  73,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
+  81,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
   `api/umap_projection.py`, 323 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
@@ -847,7 +847,7 @@ helpers that exist today:
 A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 **hand-rolled i18n** (no i18n dependency). The shell, its header and the search page are
-`frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
+`frontend/src/App.tsx` (about 2,000 lines), with the search page's results, progress and
 sub-queries in `frontend/src/components/search/`; the Scenarios and Library pages have a module
 each (the Library, `?tab=stats`, was called Corpus until 6 November 2026).
 The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 560
