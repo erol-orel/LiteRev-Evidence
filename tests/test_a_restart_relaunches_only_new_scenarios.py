@@ -189,6 +189,25 @@ def test_a_new_scenarios_interrupted_pipeline_and_search_are_relaunched(scenario
     assert launches == [("search", NEW)]
 
 
+def test_a_new_scenarios_search_cut_under_its_pipeline_is_run_again_by_the_pipeline(scenarios, launches):
+    """Both cut: the search was relaunched alone and the pipeline left `running`, counting on the
+    search to chain one. A search that ended unranked or failed chained none, and the card read
+    a pipeline running with no thread behind it until the next deploy. The pipeline resumes."""
+    _set(scenarios, NEW, "pipeline_status = 'running', populate_status = 'running'")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == [("pipeline", NEW)], "the pipeline, which runs the search again"
+    assert _row(scenarios, NEW, "pipeline_status, populate_status") == ("running", "error")
+    assert SC._user_scenario_pipeline_jobs[NEW]["resumed_from"] == "ingest"
+    launches.clear()
+    # Past its search: the pipeline resumes there, the search alone reads interrupted.
+    SC._user_scenario_pipeline_jobs.pop(NEW, None)
+    _set(scenarios, NEW, "pipeline_status = 'running', pipeline_step = 'pico', populate_status = 'running'")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == [("pipeline", NEW)]
+    assert _row(scenarios, NEW, "populate_status")[0] == "error"
+    assert _row(scenarios, NEW, "populate_interrupted_at")[0] is not None
+
+
 def test_a_new_scenario_is_young_and_has_never_finished_a_pipeline(scenarios, launches, monkeypatch):
     # A pipeline resumes whatever its scenario's age: three days old and never finished.
     _set(scenarios, NEW, "pipeline_status = 'running', created_at = NOW() - interval '3 days'")
@@ -649,6 +668,40 @@ def test_an_extraction_already_over_settles_the_run_at_once(scenarios, extractio
     P._persist_pipeline_end(NEW, "done", step="done", progress=100, extraction_left_running=True)
     assert EX.when_extraction_ends(NEW, lambda paused: P._close_pipeline_after_extraction(NEW, paused)) is False
     assert _row(scenarios, NEW, "pipeline_budget_paused_at")[0] is not None
+
+
+def test_a_restart_while_the_extraction_runs_does_not_lose_the_pipelines_end(scenarios, extraction_job):
+    """The pass ends with its extraction running, then a deploy restarts the API: the hook in memory
+    is gone, the extraction resumes from its request. Its end used to write nothing, so the
+    scenario never got `pipeline_done_at` nor its fingerprint and every pin relaunched a full paid
+    pass. The pass record keeps what that end needs, and the resume loop hooks it again."""
+    from datetime import datetime, timezone
+    EX, end = extraction_job
+    read_from = datetime.now(timezone.utc) - timedelta(minutes=5)
+    assert EX.start_extraction(NEW)["status"] == "started"
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100, extraction_left_running=True,
+                            done_sha="sha-of-the-pass", read_from=read_from)
+    awaits = _row(scenarios, NEW, "pipeline_pass->'awaits_extraction'")[0]
+    assert awaits["sha"] == "sha-of-the-pass" and awaits["read_from"] == read_from.isoformat()
+    # The restart: no hook of the pass in this process; the resumed job is the one running.
+    assert P.close_pipelines_after_their_extraction({NEW}) == 1
+    assert P.close_pipelines_after_their_extraction({NEW}) == 0, "one hook for one end"
+    assert _row(scenarios, NEW, "pipeline_done_at")[0] is None
+    end(NEW, None)
+    done_at, sha, awaits = _row(scenarios, NEW, "pipeline_done_at, pipeline_done_sha, "
+                                                "pipeline_pass->'awaits_extraction'")
+    assert done_at is not None and sha == "sha-of-the-pass" and awaits is None
+    assert NEW not in P._pipeline_end_hooked
+
+
+def test_a_pass_end_left_unwritten_with_no_extraction_left_to_resume_is_written_at_once(scenarios):
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100, extraction_left_running=True)
+    assert _row(scenarios, NEW, "pipeline_pass->'awaits_extraction'")[0] is not None
+    assert P.close_pipelines_after_their_extraction({NEW}) == 0, "its request resumes first"
+    assert _row(scenarios, NEW, "pipeline_done_at")[0] is None
+    assert P.close_pipelines_after_their_extraction(set()) == 1
+    assert _row(scenarios, NEW, "pipeline_done_at, pipeline_pass->'awaits_extraction'")[0] is not None
+    assert _row(scenarios, NEW, "pipeline_pass->'awaits_extraction'")[0] is None
 
 
 def test_the_pipeline_hands_its_end_to_an_extraction_it_left_running():

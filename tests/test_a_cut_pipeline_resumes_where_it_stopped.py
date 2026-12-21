@@ -148,6 +148,20 @@ def test_a_cut_pass_resumes_once_a_chat_call_is_answered_or_after_its_wait():
     assert SB.provider_resume_due(many, at + timedelta(seconds=SB.PIPELINE_RESUME_MAX_WAIT_S)), "a ceiling on the wait"
 
 
+def test_a_pass_cut_again_waits_its_doubled_wait_whatever_answers_meanwhile():
+    """llm_usage mixes every provider's answers: once a resume was cut again at the same step, an
+    answer from another provider (OpenAI answering while the local server that holds the bulk
+    role is down) must not bring the pass back every minute."""
+    at = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+    again = {"from": "pico", "why": "provider", "at": at.isoformat(), "fruitless": 1}
+    answered = at + timedelta(seconds=30)
+    assert not SB.provider_resume_due(again, at + timedelta(minutes=1), last_answered=answered)
+    assert not SB.provider_resume_due(again, at + timedelta(seconds=2 * SB.PIPELINE_RESUME_WAIT_S - 1),
+                                      last_answered=answered)
+    assert SB.provider_resume_due(again, at + timedelta(seconds=2 * SB.PIPELINE_RESUME_WAIT_S),
+                                  last_answered=answered)
+
+
 # ── The base: a pass, its record, its cut, its resume ────────────────────────
 
 def _forget(cur) -> None:

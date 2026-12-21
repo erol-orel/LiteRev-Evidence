@@ -1714,9 +1714,11 @@ def _relaunch_orphans(only: str | None = None) -> None:
     déploiement, non, et une journée de déploiements ne doit pas faire abandonner un pipeline
     qui avance.
 
-    Les recherches orphelines (populate 'running') : celles d'un scénario NEUF sont relancées
-    (le pipeline complet enchaîne ensuite) ; celles d'un scénario existant sont marquées
-    interrompues, sauf quand son pipeline, coupé à sa recherche, reprend : il la refait.
+    Les recherches orphelines (populate 'running') : quand le pipeline du scénario a été coupé
+    lui aussi, quel que soit l'âge du scénario, il reprend, et refait la recherche s'il était à
+    elle (sinon la recherche seule est marquée interrompue). Autrement, celles d'un scénario
+    NEUF sont relancées (le pipeline complet enchaîne ensuite) ; celles d'un scénario existant
+    sont marquées interrompues.
     RESUME_ON_STARTUP=0 : rien ne reprend, les recherches marquées 'error', les pipelines
     interrompus. Une ligne de journal par décision. `only`
     restreint à un scénario (tests)."""
@@ -1751,21 +1753,28 @@ def _relaunch_orphans(only: str | None = None) -> None:
     # scénario NEUF sont RELANCÉES, même requête et même langue, plutôt que passées à
     # 'error' - la page de recherche qui les attendait retrouve un job en cours, et le
     # pipeline complet enchaîne ensuite comme après toute recherche. Celles d'un scénario
-    # existant sont marquées interrompues, sauf sous un pipeline repris à sa recherche.
+    # existant sont marquées interrompues. Sous un pipeline coupé lui aussi, quel que soit
+    # l'âge : le pipeline reprend, et la refait s'il était à elle.
     _relaunched_pop: set[str] = set()
     if _pop_orphan_rows:
         if _startup_flag("RESUME_ON_STARTUP"):
             for _po in _pop_orphan_rows:
+                # Its pipeline was cut too, whatever the scenario's age: the pipeline resumes, and
+                # runs the search again when it was cut at its search. A new scenario's search was
+                # relaunched alone and its pipeline left out, as though the search would chain
+                # one: a search that ended unranked, failed or ran with AUTO_PIPELINE_AFTER_SEARCH=0
+                # chained none, and the pipeline read `running` with no thread behind it.
+                _age = "scénario neuf" if _po["is_new"] else "scénario existant"
+                if _po["id"] in _resume_from and _resume_from[_po["id"]] == "ingest":
+                    _search_cut_under_its_pipeline(_po["id"])
+                    logger.warning(f"Startup: recherche {_po['id']} ({_age}) coupée sous son "
+                                   f"pipeline → refaite par le pipeline qui reprend.")
+                    continue
+                if _po["id"] in _resume_from:
+                    # The pipeline resumes past its search: the search alone is cut.
+                    _mark_search_interrupted(_po["id"], _po.get("pipeline_lang"))
+                    continue
                 if not _po["is_new"]:
-                    if _po["id"] in _resume_from and _resume_from[_po["id"]] == "ingest":
-                        _search_cut_under_its_pipeline(_po["id"])
-                        logger.warning(f"Startup: recherche {_po['id']} (scénario existant) coupée sous son "
-                                       f"pipeline → refaite par le pipeline qui reprend.")
-                        continue
-                    if _po["id"] in _resume_from:
-                        # The pipeline resumes past its search: the search alone is cut.
-                        _mark_search_interrupted(_po["id"], _po.get("pipeline_lang"))
-                        continue
                     _leave_interrupted(_po["id"], "recherche", _po.get("pipeline_lang"))
                     _relaunched_pop.add(_po["id"])            # ni relancée, ni reprise en pipeline
                     continue
@@ -1793,8 +1802,8 @@ def _relaunch_orphans(only: str | None = None) -> None:
                 """), _params)
             logger.warning(f"Startup: {len(_pop_orphan_rows)} populate(s) orphelin(s) reinitialisé(s) à 'error'.")
 
-    # Reprendre les pipelines interrompus (sauf ceux dont la recherche vient d'être relancée :
-    # le pipeline enchaînera à la fin de celle-ci, ou marquée interrompue avec lui).
+    # Reprendre les pipelines interrompus (sauf ceux dont la recherche vient d'être relancée,
+    # ou marquée interrompue, seule : leur pipeline n'était pas coupé, cf. plus haut).
     _orphan_rows = [r for r in _orphan_rows if r["id"] not in _relaunched_pop]
     if not _orphan_rows:
         return
@@ -2069,7 +2078,8 @@ def relaunch_unranked_pipelines(now: float | None = None) -> list[str]:
 # ─── Pipelines que le fournisseur d'IA a coupés (crédit, quota, panne) ───────────────
 #: The wait before a pipeline the provider cut resumes when nothing shows it answers again (no
 #: chat call answered since the cut), doubled at each resume it cut again at the same step, up to
-#: PIPELINE_RESUME_MAX_WAIT_S. A chat call answered since the cut resumes it at once.
+#: PIPELINE_RESUME_MAX_WAIT_S. A chat call answered since the cut resumes it at once, at its first
+#: cut only: once a resume was cut again, the doubled wait alone decides.
 PIPELINE_RESUME_WAIT_S = 1800
 PIPELINE_RESUME_MAX_WAIT_S = 6 * 3600
 #: How often the background worker looks for them (its cycle is 30 s).
@@ -2090,18 +2100,23 @@ def _when(value):
 
 
 def provider_resume_due(mark: dict, now, last_answered=None) -> bool:
-    """Is the pipeline the provider cut (`mark`, its `pipeline_resume`) due to resume? Yes once a
-    chat call was answered after the cut (`last_answered`, the latest such answer): the provider
-    answers again. Otherwise once PIPELINE_RESUME_WAIT_S has passed since the cut, doubled per
-    fruitless resume (`fruitless`) up to PIPELINE_RESUME_MAX_WAIT_S: a provider nobody else
-    calls is tried again now and then, and a refused call costs nothing. Pure."""
+    """Is the pipeline the provider cut (`mark`, its `pipeline_resume`) due to resume? At its
+    first cut, yes once a chat call was answered after the cut (`last_answered`, the latest such
+    answer): the provider answers again. Otherwise once PIPELINE_RESUME_WAIT_S has passed since
+    the cut, doubled per fruitless resume (`fruitless`) up to PIPELINE_RESUME_MAX_WAIT_S: a
+    provider nobody else calls is tried again now and then, and a refused call costs nothing.
+
+    Once a resume was cut again at the same step (`fruitless` > 0), an answer no longer shortens
+    the wait: `llm_usage` mixes every provider's answers (OpenAI, Claude, the local server), so
+    an answer from another one says nothing of the one that cut the pass, and a pass whose bulk
+    role sat on a server that was down came back every minute while the others answered. Pure."""
     from datetime import timedelta as _td
     at = _when((mark or {}).get("at"))
     if at is None:
         return True
-    if last_answered is not None and last_answered > at:
-        return True
     fruitless = max(0, int((mark or {}).get("fruitless") or 0))
+    if fruitless == 0 and last_answered is not None and last_answered > at:
+        return True
     wait = min(PIPELINE_RESUME_WAIT_S * (2 ** min(fruitless, 16)), PIPELINE_RESUME_MAX_WAIT_S)
     return now >= at + _td(seconds=wait)
 

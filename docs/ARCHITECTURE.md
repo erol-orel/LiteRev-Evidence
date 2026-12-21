@@ -264,7 +264,8 @@ erDiagram
   the background worker). A search alone is relaunched for NEW scenarios only: never
   through a full pipeline (`pipeline_done_at`) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago. An existing scenario's is marked interrupted,
-  leaves `/activity`, and is relaunched from the scenario's card. With
+  leaves `/activity`, and is relaunched from the scenario's card. A search cut with its
+  pipeline, whatever the scenario's age, is run again by the pipeline's resume. With
   `RESUME_ON_STARTUP=0` nothing resumes: the cut pipelines are marked interrupted too.
 - **A day of OpenAI chat calls costs ten dollars at most; the embeddings are never
   capped.** Every metered call asks `llm_usage.check_allowed` first; once the chat calls

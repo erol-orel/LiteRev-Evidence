@@ -330,7 +330,7 @@
     {
      "mailto": "literev@gesica.ch",
      "page": 1,
-     "per-page": 5,
+     "per-page": 200,
      "search": "(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
      "sort": "relevance_score:desc"
     }

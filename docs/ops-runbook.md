@@ -133,7 +133,10 @@ In platform.openai.com:
   it. An extraction the pipeline left running in the background (past
   `PIPELINE_EXTRACTION_WAIT_S`) settles the run when it ends: stopped by the ceiling, the
   run waits for the budget by the same rule; otherwise the pipeline counts as finished
-  (`pipeline_done_at`). The ceiling no longer stops a scoring pass, which only embeds; a
+  (`pipeline_done_at`, with its fingerprint). What that end needs is kept in the pass record
+  (`pipeline_pass.awaits_extraction`), so a restart in between does not lose it: the
+  extraction resumes from its request and its end writes the pipeline's
+  (`close_pipelines_after_their_extraction`, at each look of `resume_requested_extractions`). The ceiling no longer stops a scoring pass, which only embeds; a
   scoring pass refused for another reason every next batch would meet (the brake, a refused
   key, a quota) stops at the first refused batch, charges no attempt to any article, and
   re-arms after the pause. A pipeline whose chat steps the ceiling refused still waits for
@@ -147,7 +150,9 @@ In platform.openai.com:
   named). Never the daily ceiling, which does not count the embeddings. It used to say
   "OpenAI key unavailable?" whatever had happened. The search page says each kind of pause in
   its own language and keeps the raw English reason only as a technical detail, where it
-  alone says which key, model or pause.
+  alone says which key, model or pause. A search whose corpus assembly failed (the local
+  match or the corpus write cut by the database) ends `error`, with `corpus assembly failed`
+  and the cause in its job, never `done`: it is relaunched from its card.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`, the chat spend
   the ceiling compares, also `chat_cost_today_usd`; `embedding_cost_today_usd`, never capped;
@@ -563,8 +568,9 @@ Then:
   relaunches (section 27). An existing scenario's interrupted search is not relaunched:
   it is marked interrupted (`populate_status` error and `populate_interrupted_at`, cleared by
   the next search or pipeline), leaves `/activity`, its card says so, and "Rebuild
-  everything" on the card runs it again; a search its pipeline was running is run again by the
-  pipeline's resume. On the deploy that adds `pipeline_done_at`, a
+  everything" on the card runs it again; a search cut with its pipeline, a new scenario's as an
+  existing one's, is run again by the pipeline's resume (marked interrupted alone when the
+  pipeline was past its search), never relaunched apart from it. On the deploy that adds `pipeline_done_at`, a
   one-time backfill dates it for every scenario whose pipeline status is done or that holds
   an LLM brief, recommended actions or variables, and, for one older than 48 hours, a
   clustering or an evidence portrait (the search and the Evidence tab write those before
@@ -1416,10 +1422,12 @@ search or a backfill came out thin. What was found, looking everywhere:
   a DOI lookup 1 or 2: a full-text backfill asking CORE for every paper would spend the
   searches' day. Below `CORE_FULLTEXT_RESERVE` (0.5) of CORE's window, the full-text step leaves
   CORE out until the instant CORE names (`_core_budget_note`).
-- *While CORE is left out*, its silence no longer holds a paper with a DOI that every other
-  service answered for (`core_silence_ignored`): it is settled, read from its full text found
-  elsewhere or from its abstract, instead of waiting six hours and only in reviews that had run
-  an extraction. A CORE record, or a paper without a DOI, still waits: only CORE holds its text.
+- *While CORE is left out on its silences* (its breaker open, `core_down`), its silence no longer
+  holds a paper with a DOI that every other service answered for (`core_silence_ignored`): it is
+  settled, read from its full text found elsewhere or from its abstract, instead of waiting six
+  hours and only in reviews that had run an extraction. A CORE record, or a paper without a DOI,
+  still waits: only CORE holds its text. CORE held back for its budget reserve alone is not down:
+  the paper stays `unanswered` and is asked again once the reserve lifts.
   A search tries CORE once while it is known down, instead of a minute of retries.
 - *The key lived in the wrong file.* `CORE_API_KEY` was only in `/opt/literev-api/secrets.env`,
   read last and described above as stale copies: a cleanup would have switched CORE off without
@@ -2852,7 +2860,10 @@ question, threshold, language, nature) and the date its incremental reads start 
   section 4). The background worker (`resume_cut_pipelines`, at most once a minute) resumes it
   from that step as soon as a chat call was answered after the cut (`llm_usage`, the embeddings
   left out), or else after 30 minutes (`PIPELINE_RESUME_WAIT_S`), doubled at each resume the
-  provider cut again at the same step (`fruitless`), up to 6 hours. Nothing while the
+  provider cut again at the same step (`fruitless`), up to 6 hours. A pass cut again
+  (`fruitless` 1 or more) waits that doubled wait whatever answers meanwhile: `llm_usage` mixes
+  every provider, and an answer from OpenAI says nothing of the local server or of Claude when
+  that is the one down, so such a pass no longer comes back every minute. Nothing while the
   provider's pause, the ceiling or the brake refuses calls. The mark is cleared before the
   launch, so a pass resumes once; a click on "Rebuild everything" clears it too.
 

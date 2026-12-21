@@ -2785,8 +2785,11 @@ def _pipeline_awaits_its_extraction(scenario_id: str, query: str | None, lang: s
     de nouveau, le PICO et les métadonnées des nouveaux liens, le clustering et les
     générateurs, pour retrouver la même extraction partielle et finir de la même façon
     (audit A4-22). Lu en mémoire : l'entrée n'existe que tant que la fin de l'extraction n'a
-    pas tout écrit, et seulement pour le job de ce passage-là ; un redémarrage l'efface avec
-    l'extraction, et l'épinglage relance. Faux au moindre doute."""
+    pas tout écrit, et seulement pour le job de ce passage-là. Un redémarrage l'efface :
+    l'extraction reprend alors de sa demande, et sa fin écrit la date et l'empreinte du passage,
+    gardées dans son relevé (`pipeline_pass.awaits_extraction`,
+    pipeline.close_pipelines_after_their_extraction) ; jusque-là, l'épinglage relance. Faux au
+    moindre doute."""
     with _pipeline_jobs_lock:
         entry = _pipelines_awaiting_extraction.get(scenario_id)
         job = _user_scenario_pipeline_jobs.get(scenario_id)

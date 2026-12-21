@@ -127,6 +127,35 @@ def test_a_populate_that_raised_reads_error_in_the_database(scenario, monkeypatc
     assert all(i["scenario_id"] != SID for i in SC.get_activity()["running"])
 
 
+def test_a_failed_corpus_assembly_ends_the_search_in_error_not_done(scenario, monkeypatch):
+    """The assembly (the local match, the corpus written) sat in a try of its own that only
+    logged: a dropped connection there left the federation's links and the stale ones, and the
+    search still ended "done" with PRISMA figures for a corpus never assembled."""
+    import requests
+
+    def _offline(*a, **k):
+        raise requests.ConnectionError("offline in the tests")
+    monkeypatch.setattr(requests, "get", _offline)
+    monkeypatch.setattr(requests, "post", _offline)
+    monkeypatch.setattr(P, "_ncbi_get", _offline)
+    monkeypatch.setattr(P, "FETCH_RETRY_BACKOFF_S", (0.0, 0.0, 0.0))
+
+    def _cut(*a, **k):
+        raise RuntimeError("server closed the connection unexpectedly")
+    monkeypatch.setattr(P, "_set_scenario_corpus", _cut)
+    with scenario.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', populate_status = 'running' "
+                    "WHERE id = %s", (SID,))
+    now = time.time()
+    SC._user_scenario_populate_jobs[SID] = {"status": "running", "started_at": now, "heartbeat": now,
+                                            "ingested": 0, "errors": 0, "total_found": 0, "sources": {}}
+    assert P._run_user_scenario_populate(SID, "nothing matches this", {}, 10) == 0
+    job = SC._user_scenario_populate_jobs[SID]
+    assert job["status"] == "error" and "corpus assembly failed" in job["error"]
+    assert "closed the connection" in job["error"]
+    assert _row(scenario, "populate_status") == ("error",)
+
+
 # ── A4-05: the startup relaunch has a budget ─────────────────────────────────
 
 def test_a_row_restarted_three_times_is_marked_failed_at_startup(scenario, monkeypatch):

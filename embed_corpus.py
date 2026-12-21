@@ -22,11 +22,14 @@ if not DB_URL:
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
-# text-embedding-3-small : max 8192 tokens
-# 1 token ≈ 3–4 chars en anglais, mais certains chunks contiennent du HTML/XML dense
-# On tronque à 7500 tokens via tiktoken (fallback : 20 000 chars)
-MAX_TOKENS = 7_500
-MAX_CHARS_FALLBACK = 20_000
+# Un morceau s'embède ICI exactement comme le worker de l'API l'embède
+# (api/documents._embed_one_call) : le même modèle (`llm_usage.model_for("embedding")`,
+# EMBEDDING_MODEL) et la même troncature (8000 tokens cl100k, sinon 6000 caractères), le texte
+# tel quel. Un seuil dur se pose sur le cosinus : ce script écrivait text-embedding-3-small en
+# dur et remplaçait les sauts de ligne, et un morceau qu'il atteignait avant le worker n'avait
+# pas le score que le worker lui aurait donné.
+MAX_TOKENS = 8_000
+MAX_CHARS_FALLBACK = 6_000
 
 try:
     import tiktoken
@@ -38,8 +41,9 @@ except ImportError:
 
 
 def truncate_text(text_to_embed: str) -> str:
-    """Tronque le texte à MAX_TOKENS tokens (ou MAX_CHARS_FALLBACK chars si tiktoken absent)."""
-    cleaned = text_to_embed.replace("\n", " ").strip()
+    """Tronque le texte à MAX_TOKENS tokens (ou MAX_CHARS_FALLBACK chars si tiktoken absent),
+    comme api/documents._truncate_to_tokens, sans rien y changer d'autre."""
+    cleaned = text_to_embed
     if _USE_TIKTOKEN:
         tokens = _enc.encode(cleaned)
         if len(tokens) > MAX_TOKENS:
@@ -53,13 +57,14 @@ def truncate_text(text_to_embed: str) -> str:
 
 
 def generate_embedding(client, text_to_embed: str) -> list[float]:
-    """Génère un embedding 1536-dim via l'API OpenAI (text-embedding-3-small)."""
+    """Génère un embedding 1536-dim via l'API OpenAI, avec le modèle d'embedding de l'API."""
+    import llm_usage as _llm_usage
     cleaned = truncate_text(text_to_embed)
-    if not cleaned:
+    if not cleaned.strip():
         return [0.0] * 1536
     response = client.embeddings.create(
         input=[cleaned],
-        model="text-embedding-3-small",
+        model=_llm_usage.model_for("embedding"),
     )
     return response.data[0].embedding
 
