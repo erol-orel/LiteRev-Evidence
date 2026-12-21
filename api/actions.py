@@ -16,6 +16,7 @@ from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
 from .pico_map import json_completion
+from .digest import map_state
 from llm_usage import model_for as _model
 from llm_usage import writing_effort as _writing_effort
 
@@ -31,7 +32,7 @@ ACTIONS_CONTEXT_VERSION = "actions-v1-digest-and-twenty"
 
 
 def _actions_fingerprint(doc_ids: list, threshold: float | None, lang: str | None,
-                         pico_ids: list | None = None) -> str:
+                         pico_ids: list | None = None, map_now: dict | None = None) -> str:
     """L'empreinte de ce que les actions lisent : TOUS les articles pertinents (le digest
     du prompt les agrège tous), ceux d'entre eux qui portent un PICO (les lignes
     reproduites et les résultats du digest en viennent), le seuil, la langue. Inchangée,
@@ -43,6 +44,9 @@ def _actions_fingerprint(doc_ids: list, threshold: float | None, lang: str | Non
     changer l'empreinte, et des actions qui ne l'avaient jamais lu se disaient à jour
     (revue de WP-08)."""
     _ids = [str(i) for i in doc_ids] + [f"pico:{i}" for i in (pico_ids or [])]
+    # Ce que le digest lit d'autre que le PICO (concepts, fiches, textes intégraux) : un
+    # compte de plus change le digest sans changer aucun identifiant (`digest.map_state`).
+    _ids += [f"map:{k}={v}" for k, v in sorted((map_now or {}).items())]
     return _evidence_fingerprint(_ids, threshold, lang, ACTIONS_CONTEXT_VERSION)[:16]
 
 
@@ -122,7 +126,8 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
     _lang_norm = _norm_lang(lang) or "fr"
     _fp = _actions_fingerprint([a["id"] for a in relevant if a.get("id") is not None], _thr, _lang_norm,
                                pico_ids=[a["id"] for a in relevant
-                                         if a.get("has_pico") and a.get("id") is not None])
+                                         if a.get("has_pico") and a.get("id") is not None],
+                               map_now=map_state(scenario_id, _thr))
     if not force:
         with engine.connect() as conn:
             _prev = conn.execute(text(

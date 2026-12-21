@@ -7227,7 +7227,7 @@ export interface ScenarioOutput {
   over?: "corpus" | "relevant";
   generated_at: string | null;
   /** Un CODE, traduit par l'interface (`readiness.why.*`), jamais une phrase du serveur. */
-  why: "corpus_moved" | "no_date" | "date_unreadable" | "not_measured" | null;
+  why: "corpus_moved" | "no_date" | "date_unreadable" | "not_measured" | "map_moved" | null;
   /** `free` ne dépense rien, `one_call` un appel, `one_pass` un appel PAR ARTICLE. */
   cost: "free" | "one_call" | "one_pass";
   stage: string;

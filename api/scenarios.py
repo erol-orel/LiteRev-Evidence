@@ -59,7 +59,7 @@ from .scenario_store import (
     set_scenario_exclude_preprints,
     unmark_scenario_deleted,
 )
-from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_decision_sql,
+from .schema_boot import (INTERRUPTED_STEP, STARTUP_DDL_LOCK_TIMEOUT, _exec_ddl_isolated, budget_resume_decision_sql,
                           budget_resume_sql, interrupted_message, record_tombstone,
                           relaunch_new_scenario_hours)
 from .search import (
@@ -97,6 +97,9 @@ def _ensure_user_scenarios_table() -> None:
     `article_scenarios`, que les ALTER plus bas visent aussi, existe déjà : elle naît en tête
     du DDL de api/schema_boot.py, qui précède ce module."""
     with engine.begin() as conn:
+        # Les CREATE TABLE IF NOT EXISTS d'une table qui existe ne prennent aucun verrou de
+        # table ; la limite borne le cas d'une base neuve à moitié créée (audit, décembre 2026).
+        conn.execute(text(f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"))
         # Table des dossiers
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS user_scenario_folders (
@@ -122,15 +125,16 @@ def _ensure_user_scenarios_table() -> None:
                 updated_at  TIMESTAMP    DEFAULT NOW()
             )
         """))
-        # Ajouter folder_id si la table existait déjà sans cette colonne
-        conn.execute(text("""
-            ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS folder_id VARCHAR(40)
-            REFERENCES user_scenario_folders(id) ON DELETE SET NULL
-        """))
         # Colonnes du pipeline d'ingestion/populate (sur tables préexistantes).
         # NB : exécutées hors de cette transaction, une par une (cf. _exec_ddl_isolated),
         # pour qu'un ALTER en échec n'annule pas les CREATE TABLE ci-dessus.
         _pipeline_ddl = (
+            # folder_id si la table existait déjà sans cette colonne. Ici et non dans la
+            # transaction ci-dessus : `_exec_ddl_isolated` ne l'envoie que si la colonne
+            # manque, et sous lock_timeout ; envoyé à chaque démarrage, cet ALTER prenait un
+            # verrou ACCESS EXCLUSIVE sur user_scenarios sans limite (audit, décembre 2026).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS folder_id VARCHAR(40) "
+            "REFERENCES user_scenario_folders(id) ON DELETE SET NULL",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS populate_status VARCHAR(20)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_status VARCHAR(20)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_step VARCHAR(80)",

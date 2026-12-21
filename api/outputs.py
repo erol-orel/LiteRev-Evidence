@@ -41,7 +41,7 @@ from fastapi import Depends, HTTPException, Query
 
 from .core import (_norm_lang, app, both, engine, logger, pick, require_api_key,
                    register_job_registry, say)
-from .digest import _rows
+from .digest import _rows, map_state, map_state_moved
 from .enrichment import pico_extractable_sql
 from .extraction import extraction_possible_sql
 from .knowledge_graph import concepts_annotatable_sql
@@ -80,15 +80,20 @@ WHY_CORPUS_MOVED = "corpus_moved"           # le corpus a bougé après sa const
 WHY_NO_DATE = "no_date"                     # rien n'a noté quand il a été construit
 WHY_DATE_UNREADABLE = "date_unreadable"     # une date qu'on ne sait pas lire
 WHY_NOT_MEASURED = "not_measured"           # la lecture a échoué : on ne sait pas
-WHY_CODES = (WHY_CORPUS_MOVED, WHY_NO_DATE, WHY_DATE_UNREADABLE, WHY_NOT_MEASURED)
+WHY_MAP_MOVED = "map_moved"                 # plus d'articles ont été lus depuis sa rédaction
+WHY_CODES = (WHY_CORPUS_MOVED, WHY_NO_DATE, WHY_DATE_UNREADABLE, WHY_NOT_MEASURED, WHY_MAP_MOVED)
 
 
 def _artefact(key: str, column: str, stamp: str, stage: str, cost: str,
               name_en: str, name_fr: str, rebuild: str, tab: str,
-              needs: str | None = None) -> dict[str, Any]:
+              needs: str | None = None, map_path: str | None = None) -> dict[str, Any]:
+    """`map_path` : où l'artefact range l'état de la lecture sur lequel il a été écrit
+    (`digest.map_state`), quand il en range un. Le rapport et la spec en dépendent : écrits
+    pendant que 300 des 2 700 articles pertinents étaient lus, ils ne sont plus ceux des
+    2 700 une fois le reste lu, alors qu'aucun article n'a changé de côté."""
     return {"key": key, "shape": ARTEFACT, "column": column, "stamp": stamp,
             "stage": stage, "cost": cost, "name_en": name_en, "name_fr": name_fr,
-            "rebuild": rebuild, "tab": tab, "needs": needs}
+            "rebuild": rebuild, "tab": tab, "needs": needs, "map_path": map_path}
 
 
 def _coverage(key: str, expr: str, over: str, stage: str, cost: str,
@@ -153,7 +158,8 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     _artefact("brief_report", "evidence_brief_llm_json", "brief_generated_at",
               "evidence", ONE_CALL,
               "Evidence report", "Rapport de preuves",
-              "POST /scenarios/{id}/evidence-brief/generate", "evidence"),
+              "POST /scenarios/{id}/evidence-brief/generate", "evidence",
+              map_path="evidence_brief_llm_json -> '_map_state'"),
     # Le calcul (embeddings en cache, UMAP, HDBSCAN) ne dépense rien, mais les RÉSUMÉS
     # de clusters sont un appel par groupe, soit une douzaine : ce n'est pas gratuit, et
     # l'annoncer gratuit est précisément le genre de bouton qui dépense sans prévenir.
@@ -183,7 +189,7 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "variables", ONE_CALL,
               "Variables and model spec", "Variables et spec du modèle",
               "POST /scenarios/{id}/variables/generate", "variables",
-              needs=CAP_MODEL),
+              needs=CAP_MODEL, map_path="variables_json -> '_meta' -> 'map_state'"),
     # Produit à la demande dans son onglet, et non par le pipeline : d'où `on_demand`.
     _artefact("seir", "seir_projection_json", SEIR_CURRENT_AT,
               "on_demand", FREE,
@@ -377,6 +383,8 @@ def _settings(conn, scenario_id: str) -> dict[str, Any]:
             continue
         cols.append(f"jsonb_typeof({o['column']}) = 'object' AS has_{o['key']}")
         cols.append(f"{o['stamp']} AS at_{o['key']}")
+        if o.get("map_path"):
+            cols.append(f"{o['map_path']} AS map_{o['key']}")
     rows = _rows(conn, f"""
         SELECT {', '.join(cols)}, similarity_threshold_set_at, corpus_moved_at
         FROM scenario_settings WHERE scenario_id = :sid
@@ -385,7 +393,8 @@ def _settings(conn, scenario_id: str) -> dict[str, Any]:
 
 
 def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int],
-              touched, caps: frozenset, unread: set[str] | None = None) -> dict[str, Any]:
+              touched, caps: frozenset, unread: set[str] | None = None,
+              map_now: dict[str, int] | None = None) -> dict[str, Any]:
     """L'état d'UN résultat. PUR (les deux lectures sont déjà faites).
 
     `unread` nomme les formes dont la lecture a échoué : leurs lignes valent `unknown`,
@@ -418,6 +427,8 @@ def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int
             state, because = STALE, WHY_CORPUS_MOVED
         elif not when:
             state, because = STALE, (WHY_DATE_UNREADABLE if at else WHY_NO_DATE)
+        elif o.get("map_path") and map_state_moved(settings.get(f"map_{o['key']}"), map_now):
+            state, because = STALE, WHY_MAP_MOVED
         return {**out, "state": state, "n": None, "of": None, "n_done": None,
                 "generated_at": when.isoformat() if when else None, "why": because}
 
@@ -488,9 +499,13 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     touched = max([t for t in (_naive(settings.get("corpus_moved_at")),
                                _naive(settings.get("similarity_threshold_set_at"))) if t],
                   default=None)
+    # L'état de la lecture, une requête de plus, seulement quand un artefact en a rangé un.
+    map_now = None
+    if any(o.get("map_path") and settings.get(f"map_{o['key']}") for o in OUTPUTS):
+        map_now = map_state(scenario_id, thr)
     rows = []
     for o in OUTPUTS:
-        state = _state_of(o, settings, counts, touched, caps, unread)
+        state = _state_of(o, settings, counts, touched, caps, unread, map_now)
         state["name"] = o["name_en"] if english else o["name_fr"]
         rows.append(state)
 
