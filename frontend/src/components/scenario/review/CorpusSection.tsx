@@ -352,7 +352,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ImportDecisionsReport | null>(null);
   const [result, setResult] = useState<ImportDecisionsResult | null>(null);
-  const [undone, setUndone] = useState<number | null>(null);
+  const [undone, setUndone] = useState<{ n: number; kept: number } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const K = (k: string) => `scenarioDetail.corpus.${k}`;
   const fmt = (k: string, vars: Record<string, string | number>) =>
@@ -385,7 +385,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
     setBusy("undo"); setError(null);
     try {
       const r = await undoDecisionImport(scenarioId);
-      setUndone(r.restored); setResult(null); onApplied();
+      setUndone({ n: r.restored, kept: r.kept ?? 0 }); setResult(null); onApplied();
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -437,7 +437,8 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
         </button>
       </div>
       {error && <p className="text-[11px] text-rose-300">{t(K("importFailed"))} : {error}</p>}
-      {undone != null && <p className="text-[11px] text-brand-300">{fmt("importUndone", { n: undone })}</p>}
+      {undone != null && <p className="text-[11px] text-brand-300">{fmt("importUndone", { n: undone.n })}</p>}
+      {undone != null && undone.kept > 0 && <p className="text-[11px] text-white/55">{fmt("importUndoneKept", { n: undone.kept })}</p>}
       {report && (
         <div className="space-y-1 text-[11px]">
           {report.unreadable ? (
