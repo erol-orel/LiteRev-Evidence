@@ -2,7 +2,7 @@ import os
 import sys
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 from alembic import context
 
 # Un seul endroit décide d'où vient la configuration : env_files.CANONICAL, le fichier
@@ -51,6 +51,13 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        # A migration waits at most this long for a table lock, then fails: the deploy logs
+        # it and goes on (deploy.sh, step 5), and the app applies its guarded DDL at boot.
+        # Without it, an ALTER queued behind a long read held every later query on that
+        # table behind it, the live API's included, for as long as the read ran.
+        connection.execute(text("SELECT set_config('lock_timeout', :t, false)"),
+                           {"t": os.environ.get("ALEMBIC_LOCK_TIMEOUT", "10s")})
+        connection.commit()
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
