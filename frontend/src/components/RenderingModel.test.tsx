@@ -260,8 +260,8 @@ describe("the double-blind panel after a vote (A8-15)", () => {
   const D = en.scenarioDetail.doubleBlind;
 
   function openPanel(vote: (init?: RequestInit) => Promise<Response>) {
-    localStorage.setItem("literev_reviewer_code", "R-1234");
-    localStorage.setItem("literev_reviewer_role", "1");
+    localStorage.setItem(`literev_reviewer_code:${SID}`, "R-1234");
+    localStorage.setItem(`literev_reviewer_role:${SID}`, "1");
     let voted = false;
     const fetchMock = stubServer(async (url, init) => {
       if (url.includes("/double-blind/decision") && init?.method === "POST") {

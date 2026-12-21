@@ -13,6 +13,9 @@ import {
   changeDoubleBlindDecision, fetchMyDoubleBlindDecisions, type KappaStats, type MyDecisions,
 } from "../../../lib/api";
 import { withQueued, withoutQueued } from "../../../lib/doubleBlindQueue";
+import {
+  clearReviewerIdentity, legacyReviewerCode, readReviewerIdentity, saveReviewerIdentity,
+} from "../../../lib/reviewerIdentity";
 import { actorLabel } from "../../../lib/actor";
 import { KeyedDownloadLink } from "../../KeyedDownloadLink";
 import { ArticleIdChip } from "../../ArticleIdChip";
@@ -21,9 +24,6 @@ import { FullTextStage } from "./FullTextStage";
 
 // ─── Section: Double-aveugle Screening + Kappa ────────────────────────────────
 
-// Reviewer code storage key
-const REVIEWER_CODE_KEY = 'literev_reviewer_code';
-const REVIEWER_ROLE_KEY = 'literev_reviewer_role';
 /** Taille de l'échantillon d'audit quand on l'allume, MIROIR de `AUDIT_SAMPLE_DEFAULT`
  *  dans api/double_blind.py. */
 const AUDIT_SAMPLE_SIZE = 100;
@@ -74,15 +74,22 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   // The screening stage shown: the title-and-abstract double blind, or the full-text stage
   // of the records it retained (api/fulltext_stage.py). Same reviewers, same codes.
   const [stage, setStage] = React.useState<"title_abstract" | "full_text">("title_abstract");
-  const [reviewerCode, setReviewerCode] = React.useState<string>(
-    () => localStorage.getItem(REVIEWER_CODE_KEY) ?? ''
-  );
-  const [reviewerRole, setReviewerRole] = React.useState<1|2|null>(
-    () => { const r = localStorage.getItem(REVIEWER_ROLE_KEY); return r ? (parseInt(r) as 1|2) : null; }
-  );
-  const [codeInput, setCodeInput] = React.useState('');
+  // The code and the role are kept PER SCENARIO (lib/reviewerIdentity): the server gives
+  // the role per scenario, and one global pair showed, on a second review, the role of the
+  // first and an empty panel.
+  const [reviewerCode, setReviewerCode] = React.useState<string>(() => readReviewerIdentity(scenarioId).code);
+  const [reviewerRole, setReviewerRole] = React.useState<1|2|null>(() => readReviewerIdentity(scenarioId).role);
+  const [codeInput, setCodeInput] = React.useState(() => readReviewerIdentity(scenarioId).code ? '' : legacyReviewerCode());
   const [codeError, setCodeError] = React.useState('');
   const [queue, setQueue] = React.useState<DoubleBlindQueue | null>(null);
+  // Why the queue could not be read (a code not registered on THIS review, a seat that is
+  // another member's): said, instead of an empty panel.
+  const [queueError, setQueueError] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    const id = readReviewerIdentity(scenarioId);
+    setReviewerCode(id.code); setReviewerRole(id.role);
+    setCodeInput(id.code ? '' : legacyReviewerCode()); setCodeError('');
+  }, [scenarioId]);
   const [auditError, setAuditError] = React.useState<string | null>(null);
   const reviewer: 1|2 = reviewerRole ?? 1;
   // Le relecteur vote sur le résumé ENTIER, que le serveur envoie : il était coupé à
@@ -107,8 +114,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
     const normalized = code.startsWith('R-') ? code : `R-${code}`;
     try {
       const res = await registerDoubleBlindReviewer(scenarioId, normalized);
-      localStorage.setItem(REVIEWER_CODE_KEY, normalized);
-      localStorage.setItem(REVIEWER_ROLE_KEY, String(res.reviewer));
+      saveReviewerIdentity(scenarioId, normalized, res.reviewer);
       setReviewerCode(normalized);
       setReviewerRole(res.reviewer);
       setCodeError('');
@@ -118,8 +124,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   };
 
   const handleResetCode = () => {
-    localStorage.removeItem(REVIEWER_CODE_KEY);
-    localStorage.removeItem(REVIEWER_ROLE_KEY);
+    clearReviewerIdentity(scenarioId);
     setReviewerCode('');
     setReviewerRole(null);
     setCodeInput('');
@@ -132,22 +137,39 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const readSeq = React.useRef(0);
   const reload = React.useCallback(() => {
     const mine = ++readSeq.current;
+    let queueFailed: string | null = null;
     Promise.all([
       fetchKappaStats(scenarioId),
       fetchDoubleBlindConflicts(scenarioId),
       // Le lot à juger : sans lui, le panneau n'offrait aucun moyen de voter, donc
       // aucun conflit ne pouvait apparaître et aucun kappa ne pouvait être calculé.
-      reviewerCode ? fetchDoubleBlindQueue(scenarioId, reviewerCode).catch(() => null) : null,
+      reviewerCode ? fetchDoubleBlindQueue(scenarioId, reviewerCode)
+        .catch((e) => { queueFailed = errorText(e); return null; })
+        : null,
       reviewerCode ? fetchMyDoubleBlindDecisions(scenarioId, reviewerCode).catch(() => null) : null,
     ]).then(([k, c, q, d]) => {
       if (readSeq.current !== mine) return;
-      setKappa(k); setConflicts(c); setQueue(q); setMyDecisions(d);
+      setKappa(k); setConflicts(c); setQueue(q); setMyDecisions(d); setQueueError(queueFailed);
     })
       .catch(() => {})
       .finally(() => { if (readSeq.current === mine) setLoading(false); });
   }, [scenarioId, reviewerCode]);
 
   React.useEffect(() => { reload(); }, [reload]);
+
+  // The code kept here, registered on this review (a code kept before the identity was kept
+  // per review, or a registry emptied since): the server answers its role, or why not.
+  const registerHere = async () => {
+    try {
+      const res = await registerDoubleBlindReviewer(scenarioId, reviewerCode);
+      saveReviewerIdentity(scenarioId, reviewerCode, res.reviewer);
+      setReviewerRole(res.reviewer);
+      setQueueError(null);
+      reload();
+    } catch (e) {
+      setQueueError(errorText(e));
+    }
+  };
 
   // What a vote, a change or an arbitration has to say, said in the section: it was an
   // `alert()`, which stopped the page until dismissed and left nothing on screen after.
@@ -425,6 +447,15 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
           Il n'existait aucun moyen de voter : les deux seuls boutons du panneau
           étaient ceux d'arbitrage, et la liste des conflits ne se remplit que si les
           deux relecteurs ont voté. Le kappa affiché ne pouvait donc jamais exister. */}
+      {reviewerCode && !queue && queueError && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gold-500/25 bg-gold-500/5 px-3 py-2 text-[11px] leading-5 text-gold-300">
+          <span>{queueError}</span>
+          <button type="button" onClick={registerHere}
+            className="shrink-0 rounded-lg border border-brand-500/30 bg-brand-500/15 px-3 py-1 text-[10px] font-semibold text-brand-300 hover:bg-brand-500/25 transition">
+            {t("scenarioDetail.doubleBlind.registerHere").replace("{code}", reviewerCode)}
+          </button>
+        </div>
+      )}
       {reviewerCode && queue && (
         <div className="space-y-3">
           <p className="text-[10px] font-bold uppercase tracking-wider text-brand-300">

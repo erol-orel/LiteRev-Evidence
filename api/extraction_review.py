@@ -17,9 +17,11 @@ An observation's status over all its reviewers is `unreviewed`, `accepted`, `edi
 `rejected`, or `conflict` when one reviewer keeps it and another rejects it. A conflict is
 never resolved silently: the row is neither used nor dropped until a person decides.
 
-A reviewer is a name typed in the interface, a label for attribution and agreement, not an
-identity check. Behind it, each row keeps the key that wrote it (`written_by`, WP-39): the id
-of a user key, or 'master' for the master key (`core.actor_of`).
+A reviewer is a name typed in the interface, a label for attribution and agreement. Each row
+keeps the key that wrote it (`written_by`, WP-39): the id of a user key, or 'master' for the
+master key (`core.actor_of`), and a label belongs, in its scenario, to the user key that first
+wrote under it (`claim_label`): another user key cannot decide, change or clear under it. The
+master key acts for anyone, and what it writes binds the label to no one.
 """
 from __future__ import annotations
 
@@ -34,8 +36,8 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import text
 
 from .codebook import CODEBOOK_SHEETS, annotate, clean_label, get_index
-from .core import (TwoLanguageError, actor_name_sql, actor_of, app, engine, logger, require_api_key,
-                   say)
+from .core import (MASTER_ACTOR, TwoLanguageError, actor_name_sql, actor_of, app, engine, logger,
+                   require_api_key, say)
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 from .schema_boot import _exec_ddl_isolated
@@ -334,6 +336,29 @@ def _observations_of(conn, scenario_id: str, article_id: int) -> list[dict] | No
     return [o for o in obs if isinstance(o, dict)] if isinstance(obs, list) else []
 
 
+def claim_label(conn, scenario_id: str, reviewer: str, actor: str) -> None:
+    """Refuse (403) a write under `reviewer` when the label is another user key's in this
+    scenario: a row under it carries another user's `written_by`. The master key writes under
+    any label, and neither its rows nor a row written before `written_by` existed bind the
+    label to anyone. Taken under a transaction
+    lock on (scenario, label), so that two keys starting the same label at once cannot both
+    have it."""
+    if actor == MASTER_ACTOR:
+        return
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('extraction_review:' || :sid || ':' || :r))"),
+                 {"sid": scenario_id, "r": reviewer})
+    other = conn.execute(text(
+        "SELECT 1 FROM extraction_review WHERE scenario_id = :sid AND reviewer = :r "
+        "AND written_by IS NOT NULL AND written_by NOT IN (:by, :master) LIMIT 1"),
+        {"sid": scenario_id, "r": reviewer, "by": actor, "master": MASTER_ACTOR}).first()
+    if other:
+        raise HTTPException(status_code=403, detail=say(
+            f"The reviewer name \"{reviewer}\" belongs to another member of this review: "
+            "review under your own name.",
+            f"Le nom de relecteur « {reviewer} » appartient à un autre membre de cette revue : "
+            "relisez sous votre propre nom."))
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Endpoints
 # ─────────────────────────────────────────────────────────────────────────────
@@ -364,6 +389,7 @@ def review_observation(scenario_id: str, article_id: int, payload: dict[str, Any
         raise HTTPException(status_code=404, detail=say("No such observation in this extraction.",
                                                         "Cette observation n'est pas dans l'extraction."))
     with engine.begin() as conn:
+        claim_label(conn, scenario_id, reviewer, actor_of(request))
         if status == "clear":
             conn.execute(text("DELETE FROM extraction_review WHERE scenario_id = :sid AND document_id = :d "
                               "AND obs_key = :k AND reviewer = :r"),
@@ -415,6 +441,7 @@ def review_bulk(scenario_id: str, article_id: int, payload: dict[str, Any],
     reviews = load_reviews([article_id], scenario_id)
     done = 0
     with engine.begin() as conn:
+        claim_label(conn, scenario_id, reviewer, actor_of(request))
         for k in chosen:
             if any(r["reviewer"] == reviewer for r in reviews.get((article_id, k), [])):
                 continue

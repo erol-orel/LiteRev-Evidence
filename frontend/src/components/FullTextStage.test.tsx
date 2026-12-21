@@ -125,8 +125,8 @@ describe("the full-text queue", () => {
 
 describe("the Double-blind sub-tab", () => {
   it("switches between the title-and-abstract stage and the full-text stage", async () => {
-    localStorage.setItem("literev_reviewer_code", "R-1");
-    localStorage.setItem("literev_reviewer_role", "1");
+    localStorage.setItem(`literev_reviewer_code:${SID}`, "R-1");
+    localStorage.setItem(`literev_reviewer_role:${SID}`, "1");
     renderIn("fr", <DoubleBlindSection scenarioId={SID} />);
     const stages = await screen.findByRole("group", { name: fr.scenarioDetail.fullText.stageSwitch });
     const full = within(stages).getByRole("button", { name: fr.scenarioDetail.fullText.stageFullText });

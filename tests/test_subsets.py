@@ -820,3 +820,27 @@ def test_the_geography_panel_offers_the_narrowing_in_both_languages():
             seen.setdefault(k, {})[loc] = set(re.findall(r"\{(\w+)\}", line))
     for k in keys:
         assert seen[k]["fr"] == seen[k]["en"], f"{k}: placeholders différents entre fr et en"
+
+
+def test_an_inclusion_made_while_the_plan_was_computed_is_not_covered(seeded, monkeypatch):
+    """The plan is computed outside the write transaction: an article a reviewer includes in
+    between keeps its inclusion, the rule the plan applies, checked again on the locked rows."""
+    import api.subsets as S
+    real = S._build_plan
+
+    def plan_then_a_reviewer_includes(scenario_id, payload):
+        plan = real(scenario_id, payload)
+        with seeded.cursor() as cur:
+            cur.execute("UPDATE article_scenarios SET screening_status = 'included',"
+                        " screening_reason = 'included by hand meanwhile'"
+                        " WHERE scenario_id = %s AND document_id = 9603", (SID,))
+        return plan
+
+    monkeypatch.setattr(S, "_build_plan", plan_then_a_reviewer_includes)
+    out = _client().post(f"/user-scenarios/{SID}/subset/apply", json={"clusters": [0]}, headers=HDR).json()
+    assert 9603 in out["exclude_sample"], "the plan was computed before the inclusion"
+    assert out["included_since"] == 1 and out["applied"] == 1
+    with seeded.cursor() as cur:
+        cur.execute("SELECT screening_status, screening_reason, prior_screening_status FROM article_scenarios"
+                    " WHERE scenario_id = %s AND document_id = 9603", (SID,))
+        assert cur.fetchone() == ("included", "included by hand meanwhile", None)

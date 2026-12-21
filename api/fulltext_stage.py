@@ -35,7 +35,8 @@ from sqlalchemy import text
 
 from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key, say
 from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code,
-                           _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening)
+                           _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening,
+                           visible_reviewer_codes)
 from .scenario_store import (_get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
                              relevance_order_sql)
 
@@ -218,7 +219,7 @@ def submit_fulltext_vote(
                 "and abstract (its decision is included) is read in full.",
                 "Cet article n'est pas à l'étape du texte intégral : seul un article retenu sur "
                 "titre et résumé (sa décision est included) se lit en entier."))
-        reviewer = _reviewer_index_for_code(conn, scenario_id, code)
+        reviewer = _reviewer_index_for_code(conn, scenario_id, code, by)   # la place de cette clé
         col = f"reviewer_{reviewer}"
         conn.execute(text("INSERT INTO fulltext_screening (scenario_id, document_id) VALUES (:sid, :doc)"
                           " ON CONFLICT DO NOTHING"), params)
@@ -368,7 +369,7 @@ def get_fulltext_kappa(scenario_id: str) -> dict[str, Any]:
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/fulltext/conflicts")
-def get_fulltext_conflicts(scenario_id: str) -> list[dict[str, Any]]:
+def get_fulltext_conflicts(scenario_id: str, request: Request = None) -> list[dict[str, Any]]:
     """The full-text disagreements, arbitrated or not (`final_status`), with each vote's reason
     and the codes and names behind them, as the first stage's conflicts panel shows them."""
     _get_user_scenario_or_404(scenario_id)
@@ -378,10 +379,6 @@ def get_fulltext_conflicts(scenario_id: str) -> list[dict[str, Any]]:
                    ft.reviewer_1_status, ft.reviewer_1_reason,
                    ft.reviewer_2_status, ft.reviewer_2_reason,
                    ft.final_status, ft.final_reason, ft.resolved,
-                   (SELECT reviewer_code FROM scenario_reviewer sr
-                     WHERE sr.scenario_id = ft.scenario_id AND sr.reviewer_index = 1) AS reviewer_1_code,
-                   (SELECT reviewer_code FROM scenario_reviewer sr
-                     WHERE sr.scenario_id = ft.scenario_id AND sr.reviewer_index = 2) AS reviewer_2_code,
                    {actor_name_sql('ft.reviewer_1_by')} AS reviewer_1_by_name,
                    {actor_name_sql('ft.reviewer_2_by')} AS reviewer_2_by_name
             FROM fulltext_screening ft
@@ -391,11 +388,14 @@ def get_fulltext_conflicts(scenario_id: str) -> list[dict[str, Any]]:
               AND ft.reviewer_1_status <> ft.reviewer_2_status
             ORDER BY ft.final_status IS NOT NULL, d.id
         """), {"sid": scenario_id}).mappings().all()
-    return [dict(r) for r in rows]
+        # The other reviewer's code is shown to the review's owner only.
+        codes = visible_reviewer_codes(conn, scenario_id, request)
+    return [{**dict(r), "reviewer_1_code": codes.get(1), "reviewer_2_code": codes.get(2)} for r in rows]
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/fulltext/queue")
-def get_fulltext_queue(scenario_id: str, reviewer_code: str, limit: int = 25) -> dict[str, Any]:
+def get_fulltext_queue(scenario_id: str, reviewer_code: str, limit: int = 25,
+                       request: Request = None) -> dict[str, Any]:
     """The records retained at title and abstract that THIS reviewer has not yet read in full,
     in the order of relevance, each with what it takes to read it: whether LiteRev holds its
     full text (`fulltext_held`, read in the app from /documents/{id}), its open-access address
@@ -404,7 +404,7 @@ def get_fulltext_queue(scenario_id: str, reviewer_code: str, limit: int = 25) ->
     _get_user_scenario_or_404(scenario_id)
     code = _normalise_reviewer_code(reviewer_code)
     with engine.connect() as conn:
-        reviewer = _reviewer_index_lookup(conn, scenario_id, code)
+        reviewer = _reviewer_index_lookup(conn, scenario_id, code, actor_of(request))
         col = f"reviewer_{reviewer}_status"
         page = conn.execute(text(f"""
             SELECT d.id, d.title, d.abstract, d.year, d.journal, d.doi, d.pmid, d.url, d.oa_url,

@@ -974,12 +974,18 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any], request: Re
                 screened_at = NOW(),
                 screened_by = :by
             WHERE scenario_id = :sid AND document_id = ANY(:ids)
+              -- La règle du plan, revue sur les lignes verrouillées : le plan est calculé
+              -- hors de cette transaction, et un article inclus depuis (à la main, par
+              -- l'accord des deux relecteurs) garde son inclusion.
+              AND screening_status IS DISTINCT FROM 'included'
         """), {"sid": scenario_id, "ids": ids, "reason": reason, "by": actor_of(request)}).rowcount or 0
         if _was != relevant_ids_among(conn, scenario_id, ids):
             _reset_corpus_caches(conn, scenario_id)
     logger.info(f"subset apply {scenario_id}: {n} articles excluded ({reason}); "
                 f"{plan['kept_manual']} inclusion(s) manuelle(s) laissée(s) en place")
     return {**_public(plan), "applied": int(n), "status": "applied", "reason": reason,
+            # Les articles du plan inclus entre le calcul du plan et l'écriture : laissés.
+            "included_since": len(ids) - int(n),
             "caveat": ("Ce découpage porte sur les articles pertinents au seuil "
                        f"{plan['meta']['threshold']}. Abaisser le seuil ensuite fera entrer "
                        "des articles que cette sélection n'a jamais jugés.")}

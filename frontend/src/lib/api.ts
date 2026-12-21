@@ -2026,7 +2026,7 @@ export async function importDecisions(
 /** Put back what the last import changed. */
 export async function undoDecisionImport(
   scenarioId: string,
-): Promise<{ import_id: number; restored: number }> {
+): Promise<{ import_id: number; restored: number; kept?: number }> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/decisions/undo`, {
     method: "POST", headers: authHeaders(),
@@ -3777,7 +3777,9 @@ export async function fetchDoubleBlindQueue(
 /** Register a reviewer code on a scenario and get back THE role the server assigns:
  *  first code registered is reviewer 1, second is reviewer 2, a third is refused (409).
  *  The role used to be decided by the browser from a per-tab sessionStorage, so two
- *  reviewers on two machines both became reviewer 1 and the second overwrote the first. */
+ *  reviewers on two machines both became reviewer 1 and the second overwrote the first.
+ *  The seat is the key's that registers it; `registered` names the other reviewer's code to
+ *  the review's owner only. */
 export async function registerDoubleBlindReviewer(
   scenarioId: string,
   reviewerCode: string,

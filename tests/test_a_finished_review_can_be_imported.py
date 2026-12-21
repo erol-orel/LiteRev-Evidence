@@ -422,8 +422,43 @@ def test_an_undo_entry_written_before_the_date_was_kept_still_undoes(seeded):
         cur.execute("SELECT undo FROM scenario_decision_import WHERE id = %s", (done["import_id"],))
         (undo,) = cur.fetchone()
         undo = undo if isinstance(undo, list) else json.loads(undo)
-        assert all(len(e) == 6 for e in undo), "status, reason, notes, date and author (WP-39)"
+        assert all(len(e) == 7 for e in undo), "status, reason, notes, date, author (WP-39), what was written"
         cur.execute("UPDATE scenario_decision_import SET undo = %s WHERE id = %s",
                     (json.dumps([e[:4] for e in undo]), done["import_id"]))
     assert c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).status_code == 200
     assert _screened(conn, 970001) == (None, None)
+
+
+# ── The undo puts back only what still carries the import ────────────────────
+# It wrote each article's former decision back whatever had happened since: a decision a
+# reviewer made by hand weeks after the import was erased, and undoing an older import under
+# a newer one put back a state from before the newer one.
+
+def test_an_undo_keeps_a_decision_made_after_the_import(seeded):
+    conn, _retrained = seeded
+    c = _client()
+    done = c.post(f"/user-scenarios/{SID}/decisions/import", headers=KEY,
+                  files=_file(FOUR_DECISIONS)).json()
+    assert done["applied"] == 4 and _status(conn, 970001)[0] == "included"
+    r = c.post(f"/user-scenarios/{SID}/articles/970001/screen?status=excluded&reason=read%20in%20full",
+               headers=KEY)
+    assert r.status_code == 200, r.text
+    undone = c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY)
+    assert undone.status_code == 200, undone.text
+    assert (undone.json()["restored"], undone.json()["kept"]) == (3, 1)
+    assert _status(conn, 970001) == ("excluded", "read in full"), "the later decision was erased"
+    assert _status(conn, 970002)[0] is None, "an article left as the import wrote it is put back"
+
+
+def test_an_older_import_is_not_undone_under_a_later_one(seeded):
+    _conn, _retrained = seeded
+    c = _client()
+    first = c.post(f"/user-scenarios/{SID}/decisions/import", headers=KEY, files=_file(FOUR_DECISIONS)).json()
+    second = c.post(f"/user-scenarios/{SID}/decisions/import", headers=KEY, files=_file(EXPORT)).json()
+    assert first["import_id"] and second["import_id"] and second["import_id"] > first["import_id"]
+    r = c.post(f"/user-scenarios/{SID}/decisions/undo?import_id={first['import_id']}", headers=KEY)
+    assert r.status_code == 409, r.text
+    assert str(second["import_id"]) in r.json()["detail"]
+    assert c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).json()["import_id"] == second["import_id"]
+    r = c.post(f"/user-scenarios/{SID}/decisions/undo?import_id={first['import_id']}", headers=KEY)
+    assert r.status_code == 200, r.text
