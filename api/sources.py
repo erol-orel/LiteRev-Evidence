@@ -2486,6 +2486,57 @@ def linked_to_another_scenario(document_id: int, scenario_id: str) -> bool:
         return True
 
 
+def _take_over_an_uploaded_row(doc_id: int, *, source: str, source_type: str, external_id: str | None,
+                               project_context: str, abstract: str | None, year: int | None,
+                               url: str | None, authors: str | None, journal: str | None,
+                               doi: str | None, pmid: str | None,
+                               publication_type: str | None) -> bool:
+    """A row a reviewer uploaded (`source = 'upload'`) that a real source now finds takes
+    that source's record: what the source gives replaces what the file said, and the row
+    takes the source's name and identifier, so that it reads as checked from then on.
+
+    An uploaded record is nobody's check: its abstract, authors or year come from a file.
+    The usual merge only fills EMPTY fields, so the file's text stayed on a row that every
+    review the search links then reads. A field the source leaves empty keeps the file's
+    value. The identifier is taken only when no other row holds it (the unique index on
+    project, identifier and source). The `title_abstract` chunk is rebuilt when the abstract
+    changed (`_refresh_title_abstract_chunks`). Returns whether the row was taken over."""
+    try:
+        with engine.begin() as c:
+            took = c.execute(text("""
+                UPDATE literature_document d SET
+                    abstract = COALESCE(NULLIF(btrim(COALESCE(CAST(:abstract AS text), '')), ''), d.abstract),
+                    year     = COALESCE(CAST(:year AS integer), d.year),
+                    url      = COALESCE(NULLIF(btrim(COALESCE(CAST(:url AS text), '')), ''), d.url),
+                    authors  = COALESCE(NULLIF(btrim(COALESCE(CAST(:authors AS text), '')), ''), d.authors),
+                    journal  = COALESCE(NULLIF(btrim(COALESCE(CAST(:journal AS text), '')), ''), d.journal),
+                    doi      = COALESCE(NULLIF(btrim(COALESCE(CAST(:doi AS text), '')), ''), d.doi),
+                    pmid     = COALESCE(NULLIF(btrim(COALESCE(CAST(:pmid AS text), '')), ''), d.pmid),
+                    publication_type = COALESCE(NULLIF(btrim(COALESCE(CAST(:ptype AS text), '')), ''),
+                                                d.publication_type),
+                    source_type = :stype,
+                    source = CASE WHEN free.ok THEN :source ELSE d.source END,
+                    external_id = CASE WHEN free.ok THEN :eid ELSE d.external_id END
+                FROM (SELECT CAST(:eid AS text) IS NOT NULL AND NOT EXISTS (
+                          SELECT 1 FROM literature_document o
+                           WHERE o.project_context = :ctx AND o.external_id = :eid
+                             AND o.source = :source AND o.id <> :id) AS ok) free
+                WHERE d.id = :id AND d.source = 'upload'
+                RETURNING d.id
+            """), {"id": doc_id, "abstract": abstract, "year": year, "url": url,
+                   "authors": authors, "journal": journal, "doi": doi, "pmid": pmid,
+                   "ptype": publication_type, "stype": source_type, "source": source,
+                   "eid": external_id, "ctx": project_context}).scalar()
+            if took is None:
+                return False
+            if abstract:
+                _refresh_title_abstract_chunks(c, [doc_id])
+        return True
+    except Exception as e:                                   # noqa: BLE001 - the merge goes on
+        logger.warning(f"_ingest_doc_direct reprise de la notice téléversée {doc_id}: {e}")
+        return False
+
+
 def _ingest_doc_direct(
     source: str,
     title: str,
@@ -2612,6 +2663,12 @@ def _ingest_doc_direct(
         # Une notice ajoutée à la main ne comble rien sur une ligne qu'un autre scénario lie.
         if shared_text_of is not None and linked_to_another_scenario(existing, shared_text_of):
             return (existing, False)
+        if source != "upload":
+            _take_over_an_uploaded_row(existing, source=source, source_type=source_type,
+                                       external_id=_insert_eid, project_context=project_context,
+                                       abstract=abstract, year=year, url=url, authors=authors,
+                                       journal=journal, doi=doi, pmid=_pmid,
+                                       publication_type=publication_type)
         if any((abstract, year, authors, journal, doi, _pmid, publication_type)) or lang_src == SOURCE_GIVEN:
             try:
                 with engine.begin() as _uc:

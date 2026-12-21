@@ -3161,13 +3161,16 @@ When the timeout fires, the start goes on: the log says `verrou non obtenu en 5s
 prochain démarrage`, the statement is counted in `/health` `schema.ok` (so a deploy that brings a
 new column during the dump rolls back instead of serving without it), and the next start runs it
 again. If it happens, restart the API once the dump is over (`journalctl -u literev-backup.service`
-says when it ended). The few statements that `api/scenarios.py` sends in its own transaction
-(the `user_scenarios` table and its `folder_id`) and the Alembic step of `deploy.sh` still wait
-without a limit: do not merge between 02:30 and 02:50 UTC.
+says when it ended). The statements that `api/scenarios.py` sends in its own transaction (the
+`user_scenarios` table) run under the same `lock_timeout`, and its `folder_id` column goes through
+`_exec_ddl_isolated`. The Alembic step of `deploy.sh` waits at most `ALEMBIC_LOCK_TIMEOUT`
+(`alembic/env.py`, 10 s by default) for a lock, then fails; the deploy logs it and goes on, and
+the app applies its guarded DDL at boot. Still, avoid merging between 02:30 and 02:50 UTC.
 
 **A manual `VACUUM (ANALYZE)` of the three busiest tables.** On 20 December production showed
 that autovacuum had not run since 9 December on `document_search`, `article_scenarios` and
-`search_returned_docs`: 79 000 dead rows against 4 700 live in `document_search`. Dead rows make
+`search_returned_docs`: 79 000 dead rows in `document_search`, whose stale statistics counted 4 700
+live rows when it holds about 2.6 million. Dead rows make
 every scan read pages of nothing, and stale statistics make the planner guess. On
 `literev-db-01`, as `postgres`, in `psql` on the database (each `VACUUM` runs on its own, outside
 a transaction; it blocks no read and no write, but avoid 02:30 to 02:50 UTC, when the dump reads
