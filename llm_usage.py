@@ -214,9 +214,27 @@ def local_roles() -> tuple[str, ...]:
         return ()
 
 
+class LocalModel(str):
+    """A local model name (`local/<name>`) that remembers the role it was resolved for. The
+    deployment names one LOCAL_LLM_MODEL for every role, so the name alone cannot say whether a
+    request was the brief's or an extraction's: the fallback reads `role` and sends the request
+    to that role's own model on the provider in force, never to the bulk one by default. It is a
+    plain `str` everywhere else (equality, JSON, the database, provenance)."""
+    role: str | None = None
+
+    def __new__(cls, value: str, role: str | None = None):
+        out = super().__new__(cls, value)
+        out.role = role
+        return out
+
+    def __reduce__(self):
+        return (LocalModel, (str(self), self.role))
+
+
 def local_model_for(role: str) -> str | None:
-    """The local server's model of a chat role (`local/<name>`), whatever the panel says; None
-    for the embedding role, or when no server or no model is named on this server."""
+    """The local server's model of a chat role (`local/<name>`, a `LocalModel` carrying the
+    role), whatever the panel says; None for the embedding role, or when no server or no model
+    is named on this server."""
     _role_entry(role)
     if role not in CHAT_ROLES:
         return None
@@ -224,7 +242,7 @@ def local_model_for(role: str) -> str | None:
     if not local_provider.base_url():
         return None
     name = local_provider.served_model(role)
-    return f"{local_provider.PREFIX}{name}" if name else None
+    return LocalModel(f"{local_provider.PREFIX}{name}", role) if name else None
 
 
 def local_models() -> dict[str, str | None]:
@@ -256,13 +274,31 @@ def model_for(role: str) -> str:
     can change between two calls, from the admin panel.
 
     A chat role the panel hands to the local server (LLM_LOCAL_ROLES) names its local model
-    first, when this server names one (`local_model_for`)."""
+    first, when this server names one (`local_model_for`). When it names none (the server or
+    the model was taken out of the canonical file by hand), the role goes to the provider in
+    force only if LOCAL_LLM_FALLBACK allows it, with a warning; with the fallback off it names
+    an unset local model, whose call fails on the local server's configuration error and never
+    leaves the university."""
     _role_entry(role)
     if role in local_roles():
         local = local_model_for(role)
         if local:
             return local
+        if role in CHAT_ROLES:
+            import local_provider                            # no SDK at import
+            if not local_provider.fallback_allowed():
+                _warn_once(f"local-unset:{role}", f"LLM_LOCAL_ROLES hands the {role} role to the local "
+                           "server, but LOCAL_LLM_BASE_URL or its model is not set and LOCAL_LLM_FALLBACK "
+                           "is off: its calls fail")
+                return LocalModel(f"{local_provider.PREFIX}{LOCAL_MODEL_UNSET}", role)
+            _warn_once(f"local-unset:{role}", f"LLM_LOCAL_ROLES hands the {role} role to the local server, "
+                       "but LOCAL_LLM_BASE_URL or its model is not set: its calls go to the provider in force")
     return remote_model_for(role)
+
+
+#: The model name `model_for` gives a role handed to an unnamed local server when the fallback
+#: is off (`local/<unset>`): its call fails, it never goes to a paid provider.
+LOCAL_MODEL_UNSET = "<unset>"
 
 
 def models_in_use() -> dict[str, str]:
@@ -319,9 +355,15 @@ def provider_of(model: str | None) -> str:
 
 
 def local_role_of(model: str | None) -> str | None:
-    """The chat role whose local model this is (bulk first, then chat, then write), or None."""
+    """The chat role whose local model this is, or None: the role a `LocalModel` was resolved
+    for, else the one role whose local model has this name. When several roles share the name
+    (one LOCAL_LLM_MODEL for all) and the role was lost, the dearest of them (write, then chat,
+    then bulk): a brief is never handed to the bulk model for want of knowing it was a brief."""
+    tagged = getattr(model, "role", None)
+    if tagged in CHAT_ROLES:
+        return tagged
     name = str(model or "").strip().lower()
-    for role in ("bulk", "chat", "write"):
+    for role in ("write", "chat", "bulk"):
         if (local_model_for(role) or "").lower() == name:
             return role
     return None

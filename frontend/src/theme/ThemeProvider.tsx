@@ -162,13 +162,25 @@ export function useResolvedTheme(): ResolvedTheme {
  * Les couleurs des séries catégorielles (clusters, types de concepts) ne changent pas : des
  * nuances moyennes pleines, lisibles sur les deux fonds, et les changer casserait la
  * correspondance avec les légendes déjà publiées.
+ *
+ * `seir` est la série unique de la projection SEIR (une à la fois, sans légende à garder) :
+ * ses nuances 400 tombaient entre 1.7 et 2.1:1 sur le blanc du thème clair, où elles passent
+ * à la nuance 600 (au moins 3:1, celle d'un trait). `observed` est le point des données
+ * réelles posées dessus. Un TEXTE du graphique (la date du pic) prend `ink`, jamais la
+ * couleur de la série.
  */
 export function chartColors(theme: ResolvedTheme) {
   return theme === "light"
     ? { ink: "#0b1a12", surface: "#ffffff", edge: "#2d7a52", noise: "#64748b",
-        forecast: "#0284c7", holdout: "#d97706", highlight: "#d97706", critical: "#e11d48" }
+        forecast: "#0284c7", holdout: "#d97706", highlight: "#d97706", critical: "#e11d48",
+        seir: { incidence: "#0284c7", prevalence: "#7c3aed", cumulative: "#059669", deaths: "#dc2626",
+                vaccinated: "#0d9488", quarantined: "#d97706", r_eff: "#c026d3" },
+        observed: "#db2777" }
     : { ink: "#ffffff", surface: "#070f0a", edge: "#9be7c4", noise: "#94a3b8",
-        forecast: "#38bdf8", holdout: "#fbbf24", highlight: "#fbbf24", critical: "#fb7185" };
+        forecast: "#38bdf8", holdout: "#fbbf24", highlight: "#fbbf24", critical: "#fb7185",
+        seir: { incidence: "#38bdf8", prevalence: "#a78bfa", cumulative: "#34d399", deaths: "#f87171",
+                vaccinated: "#2dd4bf", quarantined: "#fbbf24", r_eff: "#f0abfc" },
+        observed: "#f472b6" };
 }
 
 /** The type of what `chartColors` returns, for a helper that takes it. */

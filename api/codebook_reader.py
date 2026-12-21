@@ -31,8 +31,9 @@ import zipfile
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 
-from .additions import MAX_FILE_BYTES, PdfReaderMissing, _decode, pdf_text
+from .additions import MAX_FILE_BYTES, PdfReaderMissing, _decode, check_office_archive, pdf_text
 from .codebook import CODEBOOK_SHEETS, get_codebook, validate_nodes
 from .core import TwoLanguageError, _env_int, app, logger, require_api_key, say
 from .scenario_store import _get_user_scenario_or_404
@@ -45,6 +46,10 @@ ANNEX_MAX_CHARS = _env_int("CODEBOOK_ANNEX_MAX_CHARS", 60000, 2000)
 #: Le plafond de la réponse. Un codebook de deux cents lignes tient largement dedans.
 _MAX_TOKENS = _env_int("CODEBOOK_ANNEX_MAX_TOKENS", 8000, 1000)
 _TIMEOUT_S = 240.0
+#: Ce qu'un .docx ou un .xlsx d'annexe peut peser une fois décompressé : quelques pages font
+#: quelques centaines de kilo-octets de XML, et un fichier bâti pour gonfler est refusé avant
+#: d'être lu (`check_office_archive`).
+ANNEX_MAX_UNZIPPED = 60_000_000
 #: Ce qu'on rend du texte lu, pour que le relecteur voie SUR QUOI la proposition porte.
 _PREVIEW_CHARS = 1200
 
@@ -62,6 +67,11 @@ def _docx_text(data: bytes) -> str:
                                "ce fichier n'est pas un .docx (un .docx est un zip) : enregistrez-le "
                                "de nouveau en .docx depuis Word, ou collez le tableau dans un .csv") from None
     with z:
+        # Un .docx bâti pour se décompresser en gigaoctets est refusé avant d'être lu.
+        check_office_archive(data, TwoLanguageError(
+            "this .docx is not one LiteRev can read: save it again from Word as .docx",
+            "ce .docx n'est pas lisible : enregistrez-le de nouveau en .docx depuis Word"),
+            max_unzipped=ANNEX_MAX_UNZIPPED)
         if "word/document.xml" not in z.namelist():
             raise TwoLanguageError("this .docx has no word/document.xml",
                                    "ce .docx n'a pas de word/document.xml")
@@ -82,6 +92,10 @@ def _xlsx_text(data: bytes) -> str:
         raise TwoLanguageError("spreadsheets cannot be read on this server: save the sheet as .csv",
                                "les classeurs ne se lisent pas sur ce serveur : enregistrez la "
                                "feuille en .csv") from None
+    check_office_archive(data, TwoLanguageError(
+        "this spreadsheet is not one LiteRev can read: save it again as .xlsx",
+        "ce classeur n'est pas lisible : enregistrez-le de nouveau en .xlsx"),
+        max_unzipped=ANNEX_MAX_UNZIPPED)
     try:
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as e:                                       # noqa: BLE001
@@ -278,6 +292,13 @@ def read_annex(filename: str, data: bytes, lang: str = "en",
             "warnings": warnings, "stored": False}
 
 
+def _read_for_scenario(scenario_id: str, filename: str, data: bytes, lang: str) -> dict[str, Any]:
+    """`read_annex` for a review, its current vocabulary named. Blocking (the database, the
+    parse, the model call): the route runs it in the thread pool."""
+    return read_annex(filename, data, lang,
+                      existing=(get_codebook(scenario_id) or {}).get("nodes") or [])
+
+
 @app.post("/user-scenarios/{scenario_id}/codebook/read")
 async def read_codebook_annex(scenario_id: str, request: Request,
                               filename: str = Query("annex.docx", max_length=200),
@@ -290,7 +311,7 @@ async def read_codebook_annex(scenario_id: str, request: Request,
     read and what was dropped; `PUT /codebook` stores them once a person has approved
     them. The review's current vocabulary is read, and named in the prompt, so that a row
     it already has comes back under the key in use rather than beside it."""
-    _get_user_scenario_or_404(scenario_id)
+    await run_in_threadpool(_get_user_scenario_or_404, scenario_id)
     data = await request.body()
     # La même limite que le téléversement d'articles : une annexe de codebook tient en
     # quelques pages, et un fichier de cette taille est autre chose.
@@ -298,9 +319,10 @@ async def read_codebook_annex(scenario_id: str, request: Request,
         raise HTTPException(status_code=413,
                             detail=say(f"larger than {MAX_FILE_BYTES // (1024 * 1024)} MB",
                                        f"plus de {MAX_FILE_BYTES // (1024 * 1024)} Mo"))
+    # La lecture du fichier et l'appel au modèle (jusqu'à _TIMEOUT_S) bloquent : ils vont dans
+    # le pool de threads, jamais sur la boucle, qui sert pendant ce temps tous les autres.
     try:
-        return read_annex(filename, data, lang,
-                          existing=(get_codebook(scenario_id) or {}).get("nodes") or [])
+        return await run_in_threadpool(_read_for_scenario, scenario_id, filename, data, lang)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
     except HTTPException:

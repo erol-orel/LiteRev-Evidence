@@ -567,6 +567,78 @@ def looks_like_article_text(txt: str) -> bool:
     return len(_found) >= ARTICLE_SECTION_MARKERS_MIN and "refer" in _found
 
 
+#: Les redirections qu'un lien de texte intégral peut suivre, chacune vérifiée.
+FULLTEXT_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _address_is_public(addr) -> bool:
+    """Une adresse joignable depuis Internet : ni privée, ni de bouclage, ni lien-local
+    (169.254.x, dont l'adresse des métadonnées d'un nuage), ni réservée, ni multicast."""
+    _mapped = getattr(addr, "ipv4_mapped", None)
+    if _mapped is not None:
+        addr = _mapped
+    return bool(addr.is_global) and not addr.is_multicast
+
+
+def fulltext_url_refused(url) -> bool:
+    """Vrai pour un lien que le téléchargement du texte intégral ne suit pas : hors http(s),
+    ou dont l'hôte est, ou se résout en, une adresse qui n'est pas publique
+    (`_address_is_public`). Les liens viennent de métadonnées de tiers (Unpaywall, Semantic
+    Scholar, OpenAlex) et de leurs redirections : sans cela, une redirection vers
+    127.0.0.1 ou 169.254.169.254 faisait parler le serveur à son propre réseau. Un hôte
+    qui ne se résout pas n'est pas refusé ici : la connexion échoue de toute façon."""
+    import ipaddress as _ipaddress
+    import socket as _socket
+    from urllib.parse import urlsplit as _urlsplit
+    _s = str(url or "")
+    if not _FULLTEXT_URL_RE.match(_s):
+        return True
+    try:
+        _parts = _urlsplit(_s)
+        _host = _parts.hostname
+        _port = _parts.port or (443 if _parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return True
+    if not _host:
+        return True
+    try:
+        _addrs = [_ipaddress.ip_address(_host)]
+    except ValueError:
+        try:
+            _infos = _socket.getaddrinfo(_host, _port, proto=_socket.IPPROTO_TCP)
+        except (OSError, UnicodeError):
+            return False
+        _addrs = []
+        for _info in _infos:
+            try:
+                _addrs.append(_ipaddress.ip_address(str(_info[4][0]).split("%")[0]))
+            except ValueError:
+                return True
+    return not _addrs or not all(_address_is_public(_a) for _a in _addrs)
+
+
+def _get_public_ft(url, **kwargs):
+    """La réponse (en flux) d'un lien de texte intégral, ou None : chaque saut de
+    redirection est suivi à la main et vérifié (`fulltext_url_refused`), au plus
+    FULLTEXT_MAX_REDIRECTS fois. Une redirection sans fin rend None, comme un refus."""
+    import requests as _requests
+    from urllib.parse import urljoin as _urljoin
+    _url = url
+    for _hop in range(FULLTEXT_MAX_REDIRECTS + 1):
+        if fulltext_url_refused(_url):
+            logger.info(redact_keys(f"_extract_pdf_text_ft: {_url} not followed (not a public address)"))
+            return None
+        _r = _requests.get(_url, allow_redirects=False, **kwargs)
+        _loc = (_r.headers.get("location") or _r.headers.get("Location")
+                if _r.status_code in _REDIRECT_STATUSES else None)
+        if not _loc:
+            return _r
+        _r.close()
+        _url = _urljoin(_url, _loc)
+    return None
+
+
 def _extract_pdf_text_ft(pdf_url, fails: list | None = None, service: str = "pdf"):
     """Le texte d'un lien de texte intégral, ou None : un PDF (annoncé tel, ou reconnu à
     ses premiers octets) lu par pdftotext depuis un fichier temporaire borné ; une page
@@ -586,8 +658,13 @@ def _extract_pdf_text_ft(pdf_url, fails: list | None = None, service: str = "pdf
     try:
         # 60 s pour le téléchargement, 120 s pour pdftotext : à 30 s chacun, les
         # gros PDF (suppléments, rapports) perdaient leur texte.
-        with _requests.get(pdf_url, timeout=60, stream=True,
-                           headers={"User-Agent": "LiteRev-Evidence/1.0"}) as _r:
+        # Chaque saut vérifié : aucune adresse privée, de bouclage ou lien-local
+        # (`_get_public_ft`).
+        _resp = _get_public_ft(pdf_url, timeout=60, stream=True,
+                               headers={"User-Agent": "LiteRev-Evidence/1.0"})
+        if _resp is None:
+            return None
+        with _resp as _r:
             if _r.status_code != 200:
                 if fails is not None and _ft_unanswered(_r):
                     fails.append(_ft_failure(service, _r))
@@ -822,6 +899,15 @@ def core_paused(now: float | None = None) -> bool:
         return (_t.monotonic() if now is None else now) < float(_core_breaker["paused_until"])
 
 
+def core_down(now: float | None = None) -> bool:
+    """Is CORE left out because it stopped answering (CORE_BREAKER_FAILS calls in a row without
+    an answer), not because the full-text step leaves the rest of its budget to the searches
+    (`_core_budget_note`, which pauses CORE after an answer, so with no failure counted)?"""
+    with _core_breaker_lock:
+        failed = int(_core_breaker["fails"]) >= CORE_BREAKER_FAILS
+    return failed and core_paused(now)
+
+
 def _core_note(answered: bool, now: float | None = None) -> None:
     """One call to CORE's API: an answer closes the breaker, a call without one counts, and
     CORE_BREAKER_FAILS of them in a row leave CORE out for CORE_BREAKER_PAUSE_S. After the
@@ -863,13 +949,18 @@ def core_silence_ignored(unanswered: list[str], row) -> bool:
     everything for weeks in November 2026 ("Azure search failed with status code: 503": its
     search backend out of capacity), and every paper not found elsewhere waited on it, asked
     again six hours later, and only in reviews that had run an extraction. The price: a paper
-    whose only open copy is in CORE is read from its abstract."""
+    whose only open copy is in CORE is read from its abstract.
+
+    Never while CORE is only held back for its budget reserve (`_core_budget_note`): CORE answers,
+    and the paper waits for the reserve to lift (`core_down`, not `core_paused`). Settled then,
+    the papers whose only open copy is in CORE were read from their abstract for good every day
+    the reserve was reached."""
     if not unanswered or not all(str(u).startswith("core_api:") for u in unanswered):
         return False
     get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
     if not (get("doi") or "").strip() or str(get("external_id") or "").startswith("core:"):
         return False
-    return core_paused()
+    return core_down()
 
 
 def _core_budget_note(resp, now: float | None = None) -> None:
@@ -2887,7 +2978,12 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
             while _oa_fetched < _oa_limit:
                 if run.budget_exhausted():
                     break  # budget fédération dépassé - on arrête de paginer
-                _oa_batch = min(200, _oa_limit - _oa_fetched)
+                # Le passage en texte intégral page par NUMÉRO : OpenAlex y lit le décalage
+                # (page - 1) × per-page, donc un per-page réduit à la dernière page relisait des
+                # rangs déjà lus et laissait la fin hors d'atteinte. Il garde 200 et la dernière
+                # page est coupée ici ; les passages par curseur demandent juste ce qui manque.
+                _oa_room = _oa_limit - _oa_fetched
+                _oa_batch = 200 if _pass == "fulltext_top" else min(200, _oa_room)
 
                 def _oa_send(request, label, _first=(_oa_fetched == 0)):
                     """La page, réessayée comme toutes ; un refus (4xx) à la PREMIÈRE page
@@ -2927,6 +3023,13 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
                             logger.warning(f"OpenAlex populate {run.scenario_id}: requête refusée ({oa_resp.status_code}, "
                                            f"{_count_operators(_ox_q)} opérateurs) ; coupée en deux et relancée")
                             break
+                    if oa_resp.status_code == 429:
+                        # Un 429 (la limite par seconde, ou « Insufficient budget » sans clé)
+                        # n'est pas un filtre refusé : `with_retries` l'a déjà réessayé, la
+                        # source échoue sur lui et reprend de sa position. Lu comme un refus du
+                        # filtre, il envoyait le booléen dans le texte intégral, jusqu'au
+                        # plafond de la stratégie, et la carte ne disait plus « titre et résumé ».
+                        oa_resp.raise_for_status()
                     if _pass == "scoped":
                         # Le filtre titre+résumé refusé : toute la recherche par défaut, et
                         # la carte ne dit plus « titre et résumé ». Pas de mise en cache :
@@ -2952,13 +3055,16 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
                     break
                 # Une notice rendue par les deux passages n'est ingérée qu'une fois.
                 _oa_docs = []
-                for _d in _oa_got.records:
+                _oa_records, _oa_read = _oa_got.records, _oa_got.raw_count
+                if _pass == "fulltext_top" and _oa_read > _oa_room:
+                    _oa_records, _oa_read = _oa_records[:_oa_room], _oa_room   # la dernière page, coupée
+                for _d in _oa_records:
                     if _d["external_id"] not in _seen:
                         _seen.add(_d["external_id"])
                         _oa_docs.append(_d)
                 count += run.ingest_parsed("openalex", _oa_docs, boolean_native=_ox_native)  # source-union si booléen
-                _oa_fetched += _oa_got.raw_count
-                _oa_total[0] += _oa_got.raw_count
+                _oa_fetched += _oa_read
+                _oa_total[0] += _oa_read
                 if _pass == "fulltext_top":
                     if _oa_got.raw_count < _oa_batch or _oa_fetched >= _oa_limit:
                         break
@@ -4566,8 +4672,19 @@ def _run_user_scenario_populate(
                        f"les {len(_keep)} liens d'avant la recherche restent" if _keep is not None else ""))
     except Exception as _e_corpus:
         logger.warning(f"Rebuild corpus {scenario_id}: {_e_corpus}")
+        _assembly_error = _e_corpus
+    else:
+        _assembly_error = None
 
     try:
+        # Un assemblage qui a échoué (la base coupée, un délai dépassé pendant l'appariement
+        # local) ne finit pas « done » : les liens de la fédération restaient, les liens
+        # périmés aussi, les correspondances de la bibliothèque manquaient, et la carte, le
+        # statut et les chiffres PRISMA disaient une recherche aboutie. Elle finit en erreur,
+        # par le gestionnaire de fin ci-dessous, et se relance depuis sa carte.
+        if _assembly_error is not None:
+            raise RuntimeError(f"corpus assembly failed: {type(_assembly_error).__name__}: "
+                               f"{_assembly_error}") from _assembly_error
         # ── Les notices SANS résumé RESTENT au corpus ────────────────────────
         # Elles en étaient retirées ici (2 434 sur HPAI_last : les notices Crossref,
         # Semantic Scholar et OpenAlex que les éditeurs livrent sans résumé, les lettres,
@@ -5320,6 +5437,8 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                     _write_run_sha(_conn, scenario_id, None)
                 elif extraction_left_running or resume_mark:
                     _write_run_sha(_conn, scenario_id, None)
+                    if extraction_left_running:
+                        _mark_awaiting_extraction(_conn, scenario_id, done_sha, read_from)
                 else:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
                                        "pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL, "
@@ -5393,6 +5512,75 @@ def _write_run_sha(conn, scenario_id: str, sha: str | None, read_from=None) -> N
         logger.warning(f"Pipeline {scenario_id}: empreinte du passage non écrite: {_e}")
 
 
+def _mark_awaiting_extraction(conn, scenario_id: str, done_sha: str | None, read_from) -> None:
+    """What the end of a pass that left its extraction running needs to write that end later,
+    kept in its record (`pipeline_pass.awaits_extraction`: `sha`, `read_from` ISO): the hook in
+    memory goes with the process, while the extraction's request survives a restart and
+    resumes (extraction.resume_requested_extractions). Without this, a pass whose extraction a
+    deploy cut never got `pipeline_done_at` nor its fingerprint, and every pin relaunched a full
+    paid pass on an unchanged corpus. Under a savepoint; never blocking."""
+    _rf = read_from.isoformat() if hasattr(read_from, "isoformat") else read_from
+    try:
+        with conn.begin_nested():
+            conn.execute(text(
+                "UPDATE user_scenarios SET pipeline_pass = COALESCE(pipeline_pass, '{}'::jsonb) "
+                "|| jsonb_build_object('awaits_extraction', CAST(:a AS jsonb)) WHERE id = :sid"),
+                {"sid": scenario_id, "a": json.dumps({"sha": done_sha, "read_from": _rf})})
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: pass awaiting its extraction not recorded: {_e}")
+
+
+#: The scenarios whose pass end waits on an extraction hook in THIS process (the pass's own, or
+#: one `close_pipelines_after_their_extraction` set after a restart): never two hooks for one end.
+_pipeline_end_hooked: set[str] = set()
+
+
+def close_pipelines_after_their_extraction(requested: set[str]) -> int:
+    """The passes that ended leaving their extraction running and whose end is still unwritten
+    (`pipeline_pass.awaits_extraction`, status `done`) with no hook in this process: a restart
+    took the hook. Their end is written when their extraction ends: a hook on the job running
+    now (the request resumed after the restart), or at once when none runs and no request is
+    left to resume (`requested`: the scenarios whose request still resumes by itself), as the
+    hook would have when the job ended. Called by the extraction's resume loop, after it started
+    the due requests. Returns how many passes it hooked or closed. Never raises."""
+    from .extraction import extraction_running, when_extraction_ends  # lazy, like the extraction step
+    try:
+        with engine.connect() as _c:
+            rows = _c.execute(text(
+                "SELECT id, pipeline_pass->'awaits_extraction' AS a FROM user_scenarios "
+                "WHERE pipeline_status = 'done' AND pipeline_pass->'awaits_extraction' IS NOT NULL")).all()
+    except Exception as _e:                                   # noqa: BLE001 - the next look
+        logger.warning(f"close_pipelines_after_their_extraction: {_e}")
+        return 0
+    count = 0
+    for sid, awaits in rows:
+        sid = str(sid)
+        awaits = awaits if isinstance(awaits, dict) else {}
+        running = extraction_running(sid)
+        with _pipeline_jobs_lock:
+            if sid in _pipeline_end_hooked or (not running and sid in requested):
+                continue
+            _pipeline_end_hooked.add(sid)
+
+        def _at_the_end(_paused, _sid=sid, _a=awaits):
+            try:
+                _close_pipeline_after_extraction(_sid, _paused, done_sha=_a.get("sha"),
+                                                 read_from=_read_mark_of(_a.get("read_from")))
+            finally:
+                with _pipeline_jobs_lock:
+                    _pipeline_end_hooked.discard(_sid)
+        try:
+            when_extraction_ends(sid, _at_the_end)
+            count += 1
+            logger.info(f"Pipeline {sid}: its end, cut by a restart while its extraction ran, is written "
+                        + ("when the resumed extraction ends." if running else "now."))
+        except Exception as _e:                               # noqa: BLE001 - one scenario never stops the others
+            with _pipeline_jobs_lock:
+                _pipeline_end_hooked.discard(sid)
+            logger.warning(f"close_pipelines_after_their_extraction {sid}: {_e}")
+    return count
+
+
 def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
                                      done_sha: str | None = None, read_from=None) -> None:
     """La fin, en base, d'un pipeline qui a laissé son extraction tourner en arrière-plan,
@@ -5432,6 +5620,9 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
             _stopped_at = None
     try:
         with engine.begin() as _conn:
+            # Its record no longer waits: this end is written (or a newer pass owns the row).
+            _conn.execute(text("UPDATE user_scenarios SET pipeline_pass = pipeline_pass - 'awaits_extraction' "
+                               "WHERE id = :sid AND pipeline_pass IS NOT NULL"), {"sid": scenario_id})
             if refused:
                 hit = _conn.execute(text(
                     _hold_mark_sql() + " WHERE id = :sid AND pipeline_status = 'done' RETURNING id"),
@@ -6801,12 +6992,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     _close_pipeline_after_extraction(scenario_id, _paused, done_sha=_done_sha,
                                                      read_from=_read_from)
                 finally:
+                    with _pipeline_jobs_lock:
+                        _pipeline_end_hooked.discard(scenario_id)
                     # Écrite ou non, la fin est maintenant dans la base, que l'épinglage lit :
                     # l'entrée de CE passage s'efface, jamais celle d'un passage plus récent.
                     if _entry is not None:
                         with _pipeline_jobs_lock:
                             if _pipelines_awaiting_extraction.get(scenario_id) is _entry:
                                 _pipelines_awaiting_extraction.pop(scenario_id, None)
+            with _pipeline_jobs_lock:
+                _pipeline_end_hooked.add(scenario_id)
             if when_extraction_ends(scenario_id, _at_the_extraction_end):
                 logger.info(f"Pipeline complet {scenario_id}: l'extraction continue en arrière-plan ; sa fin "
                             f"dira si le pipeline est allé au bout ou attend le budget du lendemain.")

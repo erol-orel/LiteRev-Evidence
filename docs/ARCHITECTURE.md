@@ -66,7 +66,7 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  73,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
+  81,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
   `api/umap_projection.py`, 323 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
@@ -184,6 +184,9 @@ erDiagram
   references, a paper's length) is kept even when neither its title nor its abstract
   is in it (another language or version of the record), logged `unconfirmed`; one
   stored before is relabelled `fulltext_refused`, kept, read by nothing.
+  A full-text link is followed only to public addresses: every redirect is followed
+  by hand (at most `FULLTEXT_MAX_REDIRECTS`), and a hop to a private, loopback,
+  link-local or metadata address is not requested (`pipeline.fulltext_url_refused`).
 - **Read once, one call at a time.** Each full-text attempt writes its outcome
   (`fulltext_outcome`: stored, not_found, error, refused); the extraction reads a
   paper once that outcome is definitive (`fulltext_settled_sql`), never from its
@@ -261,7 +264,8 @@ erDiagram
   the background worker). A search alone is relaunched for NEW scenarios only: never
   through a full pipeline (`pipeline_done_at`) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago. An existing scenario's is marked interrupted,
-  leaves `/activity`, and is relaunched from the scenario's card. With
+  leaves `/activity`, and is relaunched from the scenario's card. A search cut with its
+  pipeline, whatever the scenario's age, is run again by the pipeline's resume. With
   `RESUME_ON_STARTUP=0` nothing resumes: the cut pipelines are marked interrupted too.
 - **A day of OpenAI chat calls costs ten dollars at most; the embeddings are never
   capped.** Every metered call asks `llm_usage.check_allowed` first; once the chat calls
@@ -334,8 +338,12 @@ erDiagram
   only, its SD and n or its IQR or range and n (Wan et al. 2014), for a proportion its n
   (binomial), and nothing more for R0, whose SD or range is a spread of estimates; quality
   is a sensitivity analysis beside it (an unscored study takes the median score). Under
-  three, the quality-weighted mean (`seir_model.pool_weighted`) stays, and the parameter
-  says which method it used (`method`, `pooling`). The value served to the model comes
+  three, the quality-weighted mean (`seir_model.pool_weighted`) stays, an unscored study
+  weighted at the median score of the scored ones (`pooling.quality.n_unscored` says how
+  many), and the parameter says which method it used (`method`, `pooling`). Its interval
+  is the spread of the studies (mean +/- 1.96 SD, `pooling.interval: study_spread`), not a
+  95% CI of the mean, and the panel, the SEIR tab and the brief's prompt
+  (`api/pooling.epi_params_to_prompt`) name it so; only a random-effects pool's is an IC95. The value served to the model comes
   from real studies, each one clickable. The SEIR ensemble draws each pooled parameter,
   on its own scale, from mu +/- 1.96 sqrt(tau2 + se^2), never narrower than its interval
   (`draw_low`, `draw_high`, which the SEIR tab shows), and its interval when it has none;
@@ -715,7 +723,8 @@ graph LR
 **Startup (`api.schema_boot.startup_event`, run by the app's `lifespan` in
 `api/core.py`).** Runs `SELECT 1`, then in a background thread builds performance
 indexes - including the pgvector **HNSW** approximate-nearest-neighbor index on
-`document_chunk.embedding` (so semantic search stays fast), and the partial indexes
+`document_chunk.embedding` (so semantic search stays fast; the hand-built duplicate
+`document_chunk_embedding_hnsw` is dropped once this one is valid, `DUPLICATE_INDEXES`), and the partial indexes
 whose predicates are the background worker's own selections (`worker_indexes`), all
 `CONCURRENTLY IF NOT EXISTS`, so no write waits for a build. It also **recovers orphaned
 jobs**: any scenario left `running`/`starting` from a previous process (threads die on
@@ -727,7 +736,9 @@ scenario (the shared gate, with each scenario's own threshold): a whole corpus i
 summarized only by an explicit `POST /pico/extract` with `scope=all`. The schema is
 created and extended by idempotent DDL run at import time, before the server serves:
 `schema_boot.ensure_startup_schema()` (one statement per transaction, a failure recorded
-in `/health` `schema.ok`), then the few modules that still create their own tables at
+in `/health` `schema.ok`; an `ADD COLUMN IF NOT EXISTS` whose columns all exist is not sent,
+and the others wait at most 5 s for their table, `STARTUP_DDL_LOCK_TIMEOUT`, so a start
+during the nightly `pg_dump` is not held), then the few modules that still create their own tables at
 import (e.g. `_ensure_user_scenarios_table`). No route creates a table or a column.
 
 **One family of routes.** Every scenario's routes live under `/user-scenarios/{id}/*`
@@ -836,7 +847,7 @@ helpers that exist today:
 A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 **hand-rolled i18n** (no i18n dependency). The shell, its header and the search page are
-`frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
+`frontend/src/App.tsx` (about 2,000 lines), with the search page's results, progress and
 sub-queries in `frontend/src/components/search/`; the Scenarios and Library pages have a module
 each (the Library, `?tab=stats`, was called Corpus until 6 November 2026).
 The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 560

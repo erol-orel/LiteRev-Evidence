@@ -976,10 +976,17 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
     _analysis_block = analysis_prompt_block(scenario_id, is_one_health(scenario_id))
     _analysis_fp = (hashlib.sha256(_analysis_block.encode("utf-8")).hexdigest()[:16]
                     if _analysis_block else "")
+    # How far the map has read this subset (PICO, findings, concepts, cards, full texts): the
+    # digest the brief is written over moves with it while no relevant id does. A brief written
+    # while part of the corpus was unread is not this corpus's brief once it is read; kept
+    # beside the fingerprint, like the analysis's (`digest.map_state`).
+    from .digest import map_state, map_state_moved
+    _map = map_state(scenario_id, threshold)
     if not force:
         _cached = stored_llm_brief(scenario_id)
         if (_cached and _cached.get("_corpus_fingerprint") == _brief_fp
-                and (_cached.get("_analysis_fingerprint") or "") == _analysis_fp):
+                and (_cached.get("_analysis_fingerprint") or "") == _analysis_fp
+                and not map_state_moved(_cached.get("_map_state"), _map)):
             # Confirmé : ce rapport est bien celui que ce corpus produit, et on vient de le
             # vérifier. La date le dit, sans appel de modèle.
             #
@@ -1262,6 +1269,8 @@ Retourne UNIQUEMENT le JSON valide."""
         brief["_corpus_fingerprint"] = _brief_fp
         # And the analysis it cites, read with the key above (empty without one).
         brief["_analysis_fingerprint"] = _analysis_fp
+        # And how far the map had read the subset (None when the count failed).
+        brief["_map_state"] = _map
         # Ce SUR QUOI il a été écrit, pour pouvoir le servir daté quand le corpus a bougé
         # plutôt que de le jeter : « écrit le 18 octobre sur 1 019 articles » se lit, une
         # page vide ne se lit pas.
@@ -1427,9 +1436,14 @@ def get_llm_evidence_brief(scenario_id: str, lang: str | None = Query(None)) -> 
                                      BRIEF_CONTEXT_VERSION) if articles else ""
 
     if brief:
-        fresh = brief.get("_corpus_fingerprint") == _want_fp
+        # The corpus, and how far the map has read it: a brief written over a part of the
+        # subset still unread is not current once the rest is read (`digest.map_state`).
+        from .digest import map_state, map_state_moved
+        _map_moved = bool(articles) and map_state_moved(brief.get("_map_state"), map_state(scenario_id, threshold))
+        fresh = brief.get("_corpus_fingerprint") == _want_fp and not _map_moved
         brief["_cached"] = True
         brief["stale"] = not fresh
+        brief["_map_moved"] = _map_moved
         if not fresh:
             # Ce qui a changé, dit en chiffres : le relecteur décide de régénérer ou non.
             brief["_corpus_now"] = len(articles)

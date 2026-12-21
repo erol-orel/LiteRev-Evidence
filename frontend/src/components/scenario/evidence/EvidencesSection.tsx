@@ -551,6 +551,7 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
                     : "?")
                   .replace("{written}", llmData._corpus_n != null ? String(llmData._corpus_n) : "?")
                   .replace("{now}", llmData._corpus_now != null ? String(llmData._corpus_now) : "?")}
+                {llmData._map_moved && " " + t("scenarioDetail.evidences.briefMapMoved")}
                 {llmData._lang_mismatch && " " + t("scenarioDetail.evidences.briefOtherLanguage")}
               </p>
               <p className="mt-0.5 text-[10px] text-muted">{t("scenarioDetail.evidences.briefStaleHow")}</p>

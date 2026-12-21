@@ -250,7 +250,9 @@ def test_under_three_studies_with_an_uncertainty_the_quality_weighted_mean_stays
     assert r0["method"] == "quality_weighted_mean"
     assert r0["value"] == pytest.approx(old["value"]) and r0["ci_low"] == pytest.approx(old["ci_low"])
     assert r0["pooling"] == {"method": "quality_weighted_mean", "k_with_uncertainty": 2, "min_studies": 3,
-                             "reason": "fewer_studies_with_uncertainty", "quality": {"role": "weights"}}
+                             "reason": "fewer_studies_with_uncertainty",
+                             "quality": {"role": "weights", "n_unscored": 0, "unscored_weight": "median_of_scored"},
+                             "interval": "study_spread"}
     assert "scale" not in r0 and "pi_low" not in r0
     one = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs[:1]}},
                                             {1}, quality)["params"]["r0"]
@@ -498,3 +500,23 @@ def test_a_linear_interval_is_drawn_as_before():
     assert d.scale == "linear" and d.sd() == pytest.approx(1.0 / (2 * 1.959963984540054))
     rng_a, rng_b = random.Random(1), random.Random(1)
     assert d.sample(rng_a) == pytest.approx(rng_b.gauss(2.5, d.sd()))
+
+
+def test_an_unscored_study_weighs_the_median_of_the_scored_ones_never_more():
+    """Two scored studies (0.7) say 2.0 and 2.2, an unscored one 6.0. The unscored study took
+    1.0, above every real score (0..1), and pulled the mean to 3.725; at the median of the
+    scored it weighs as they do, the plain mean 3.4, and the pooling says how many were filled."""
+    obs = [{"article_id": 1, "value": 2.0}, {"article_id": 2, "value": 2.2}, {"article_id": 3, "value": 6.0}]
+    for unscored in ({1: 0.7, 2: 0.7}, {1: 0.7, 2: 0.7, 3: None}, {1: 0.7, 2: 0.7, 3: 0.0}):
+        p = sm.pool_weighted(obs, unscored)
+        assert p["value"] == pytest.approx(3.4) and p["n_unscored"] == 1
+        r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
+                                               {1, 2, 3}, unscored)["params"]["r0"]
+        assert r0["value"] == pytest.approx(3.4)
+        assert r0["pooling"]["quality"]["n_unscored"] == 1
+    # The median of the scored, not their mean: 0.2, 0.4 and 0.9 give 0.4 to the unscored.
+    p = sm.pool_weighted(obs + [{"article_id": 4, "value": 4.0}], {1: 0.2, 2: 0.4, 4: 0.9})
+    assert p["value"] == pytest.approx((2.0 * 0.2 + 2.2 * 0.4 + 6.0 * 0.4 + 4.0 * 0.9) / 1.9)
+    # Nobody scored: equal weights, the plain mean.
+    assert sm.pool_weighted(obs, {})["value"] == pytest.approx(3.4)
+    assert sm.pool_weighted(obs, {})["n_unscored"] == 3

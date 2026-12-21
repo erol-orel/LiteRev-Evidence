@@ -1077,7 +1077,14 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
                     pooling = {"method": method, "k_with_uncertainty": len(_effects),
                                "min_studies": RE_MIN_STUDIES,
                                "reason": "fewer_studies_with_uncertainty",
-                               "quality": {"role": "weights"}}
+                               # Une étude sans score pèse la médiane des notées : dit à
+                               # côté de la valeur, avec combien.
+                               "quality": {"role": "weights",
+                                           "n_unscored": pooled.get("n_unscored", 0),
+                                           "unscored_weight": "median_of_scored"},
+                               # L'intervalle est la dispersion des études (moyenne ± 1.96
+                               # écart-type), pas un IC 95 % de la moyenne.
+                               "interval": "study_spread"}
                     # L'IC du pool est moyenne ± 1.96·écart-type : sur une dispersion
                     # inter-études large il descend sous zéro, ce qui n'a de sens pour
                     # AUCUNE de ces grandeurs (R0, durées, létalité sont ≥ 0).
@@ -1255,11 +1262,16 @@ def population_for_geography_in_text(text) -> tuple[float, str] | None:
 
 def pool_weighted(observations, quality_by_id=None) -> dict | None:
     """Agrège des observations PAR ÉTUDE ``{"article_id", "value"}`` en une estimation
-    PONDÉRÉE PAR LA QUALITÉ : moyenne pondérée + IC 95 % ≈ moyenne ± 1.96·écart-type
-    pondéré (dispersion inter-études). Poids = ``quality_by_id[article_id]`` (> 0),
-    défaut 1.0 si absent/nul. Renvoie ``{value, ci_low, ci_high, n_studies, provenance}``
-    ou None si aucune observation numérique valide. PUR (aucune I/O)."""
-    pts: list[tuple[float, float, int | None]] = []
+    PONDÉRÉE PAR LA QUALITÉ : moyenne pondérée + intervalle = moyenne ± 1.96·écart-type
+    pondéré. Cet intervalle est la DISPERSION des études, pas un IC 95 % de la moyenne : il
+    est nommé ainsi partout où il est montré (`api/pooling.py`, l'onglet SEIR).
+    Poids = ``quality_by_id[article_id]`` (> 0). Une étude SANS score (absent, nul) prend la
+    MÉDIANE des scores des études notées du même pool, comme `_quality_multipliers` : elle
+    prenait 1.0, plus que tout score réel (ils sont dans 0..1), si bien qu'un article que
+    personne n'avait noté pesait plus que chaque étude notée. Sans aucune étude notée, tous
+    les poids valent 1.0 (moyenne simple). Renvoie ``{value, ci_low, ci_high, n_studies,
+    provenance, n_unscored}`` ou None si aucune observation numérique valide. PUR."""
+    pts: list[tuple[float, float | None, int | None]] = []
     for o in observations or []:
         if not isinstance(o, dict):
             continue
@@ -1270,14 +1282,8 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
             aid: int | None = int(o.get("article_id"))
         except (TypeError, ValueError):
             aid = None
-        w = 1.0
-        if aid is not None and quality_by_id:
-            try:
-                qf = float(quality_by_id.get(aid))
-                if qf > 0:
-                    w = qf
-            except (TypeError, ValueError):
-                pass
+        # None = pas de score : comblé plus bas par la médiane des études notées.
+        w = _quality_score(aid, quality_by_id)
         pts.append((v, w, aid))
     if not pts:
         return None
@@ -1292,8 +1298,8 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
     # rien ne permet de les rattacher les unes aux autres.
     _by_article: dict[int, list[float]] = {}
     _order: list[int] = []
-    _weight: dict[int, float] = {}
-    _anon: list[tuple[float, float, None]] = []
+    _weight: dict[int, float | None] = {}
+    _anon: list[tuple[float, float | None, None]] = []
     for _v, _w, _a in pts:
         if _a is None:
             _anon.append((_v, _w, None))
@@ -1304,6 +1310,12 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
             _weight[_a] = _w
         _by_article[_a].append(_v)
     pts = [(sum(_by_article[a]) / len(_by_article[a]), _weight[a], a) for a in _order] + _anon
+    # Une étude sans score : la médiane des études notées de CE pool, ni favorisée ni
+    # pénalisée ; aucune notée : 1.0 pour toutes, la moyenne simple.
+    _scored = [w for _v, w, _a in pts if w is not None]
+    _fill = statistics.median(_scored) if _scored else 1.0
+    n_unscored = sum(1 for _v, w, _a in pts if w is None)
+    pts = [(v, w if w is not None else _fill, a) for v, w, a in pts]
     sw = sum(w for _v, w, _a in pts)
     if sw <= 0:
         return None
@@ -1323,6 +1335,7 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
         "ci_high": (mean + _Z * sd) if sd > 0 else None,
         "n_studies": len(pts),
         "provenance": prov,
+        "n_unscored": n_unscored,
     }
 
 

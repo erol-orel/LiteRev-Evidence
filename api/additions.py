@@ -51,7 +51,7 @@ from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
 from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, has_abstract,
                              has_abstract_sql, in_gate_sql, mark_corpus_change)
-from .sources import _ingest_doc_direct
+from .sources import _ingest_doc_direct, linked_to_another_scenario
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
 #: a few megabytes; a batch of PDFs is a few dozen files of a few megabytes each.
@@ -391,8 +391,46 @@ def parse_csv(data: bytes) -> list[dict]:
     return parse_table_rows(rows, list(reader.fieldnames or []))
 
 
+#: What the parts of an uploaded Office file (.xlsx, .docx) may hold once unzipped, by
+#: default: a table of a few thousand records is tens of megabytes of XML, and a file built
+#: to expand into gigabytes is refused before a reader holds it in memory. The extraction
+#: template and the codebook annex pass a lower bound of their own.
+OFFICE_MAX_UNZIPPED = 200_000_000
+OFFICE_MAX_PARTS = 2000
+_DTD = re.compile(rb"<!(?:DOCTYPE|ENTITY)", re.I)
+
+
+def check_office_archive(data: bytes, refusal: Exception, max_unzipped: int | None = None,
+                         max_parts: int | None = None) -> None:
+    """Raise `refusal` for an Office file that is not a sane zip of XML parts: not a zip, too
+    many parts, too large once unzipped, or an XML part that declares a DOCTYPE or entities (an
+    Office file never does; an entity is how an XML file is made to expand). Every reader of an
+    uploaded .xlsx or .docx calls it first. The sizes are those the archive declares, which
+    `zipfile`, and so openpyxl and pandas, never read past. The bounds default to
+    OFFICE_MAX_UNZIPPED and OFFICE_MAX_PARTS."""
+    import zipfile
+    max_unzipped = OFFICE_MAX_UNZIPPED if max_unzipped is None else max_unzipped
+    max_parts = OFFICE_MAX_PARTS if max_parts is None else max_parts
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise refusal from None
+    with z:
+        infos = z.infolist()
+        if len(infos) > max_parts or sum(i.file_size for i in infos) > max_unzipped:
+            raise refusal
+        for i in infos:
+            if i.filename.lower().endswith((".xml", ".rels", ".vml")):
+                with z.open(i) as fh:
+                    if _DTD.search(fh.read(4096)):
+                        raise refusal
+
+
 def parse_xlsx(data: bytes) -> list[dict]:
     import pandas as pd
+    check_office_archive(data, ValueError(
+        f"not an Excel workbook LiteRev can read, or larger than {OFFICE_MAX_UNZIPPED // 1_000_000} MB "
+        "once unzipped: save it again as .xlsx, or as .csv"))
     df = pd.read_excel(io.BytesIO(data), dtype=str)
     df = df.where(df.notna(), None)
     return parse_table_rows(df.to_dict(orient="records"), [str(c) for c in df.columns])
@@ -670,11 +708,17 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
     change = CORPUS_KEPT
     pmid, doi = rec.get("pmid"), rec.get("doi")
     ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
+    # The PMID or the DOI finds the paper when the library holds it. A paper it does not hold
+    # enters under an upload id of its own, `source = 'upload'`: a record nobody checked does
+    # not take the `pmid:` id that a later PubMed search would merge into. Nor does a record
+    # write on a row another scenario links: that text is read by other reviews
+    # (`shared_text_of`, `linked_to_another_scenario`).
     try:
         doc_id, is_new = _ingest_doc_direct(
             source="upload", title=rec["title"], abstract=rec.get("abstract"), year=rec.get("year"),
             url=rec.get("url"), external_id=ext_id, doi=doi, authors=rec.get("authors"),
-            journal=rec.get("journal"))
+            journal=rec.get("journal"), insert_external_id=f"upload:{digest}:{i}",
+            shared_text_of=scenario_id)
     except Exception as e:                                   # noqa: BLE001 - one record, said
         logger.warning(f"add_records {scenario_id}: {e}")
         out.append({"title": rec["title"], "status": "failed", "error": str(e)[:200], "file": filename})
@@ -683,6 +727,10 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
         out.append({"title": rec["title"], "status": "failed", "error": "not ingested", "file": filename})
         return CORPUS_KEPT
     included, kept_decision, fulltext_stored = False, False, False
+    # The library's row is another review's too: what this record brings (its abstract, its
+    # full text) is not written on it, and the report says so.
+    shared = (not is_new and bool(rec.get("abstract") or rec.get("fulltext"))
+              and linked_to_another_scenario(doc_id, scenario_id))
     with engine.begin() as c:
         # A link made without a score stays outside the gate, unless the threshold is zero:
         # the gate says whether it moved the relevant subset (`in_gate_sql`).
@@ -711,7 +759,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
                                                           f"Added by hand from {filename[:120]}",
                                                           mark_moved=False, by=by))
                 included = True
-    if rec.get("fulltext"):
+    if rec.get("fulltext") and not shared:
         try:
             # A text HELD is a stored chunk (`has_fulltext_chunk`), never the `has_fulltext`
             # flag, which a link found by Unpaywall set with no text behind it: such an
@@ -738,7 +786,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
                 "status": "added" if linked is not None else "already_in_corpus",
                 "new_document": bool(is_new), "included": included, "kept_decision": kept_decision,
                 "fulltext_stored": fulltext_stored, "metadata_from": rec.get("metadata_from"),
-                "file": filename})
+                "shared_text_kept": shared, "file": filename})
     return change
 
 
@@ -786,6 +834,7 @@ def _upload_summary(scenario_id: str, include: bool, reports: list[dict], articl
         "included": sum(1 for a in articles if a.get("included")),
         "kept_decision": sum(1 for a in articles if a.get("kept_decision")),
         "fulltext_stored": sum(1 for a in articles if a.get("fulltext_stored")),
+        "shared_text_kept": sum(1 for a in articles if a.get("shared_text_kept")),
         "files_failed": sum(1 for r in reports if r["error"] and r["records"] == 0),
     }
     scoring_started = False

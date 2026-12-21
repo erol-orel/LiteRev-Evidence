@@ -133,7 +133,10 @@ In platform.openai.com:
   it. An extraction the pipeline left running in the background (past
   `PIPELINE_EXTRACTION_WAIT_S`) settles the run when it ends: stopped by the ceiling, the
   run waits for the budget by the same rule; otherwise the pipeline counts as finished
-  (`pipeline_done_at`). The ceiling no longer stops a scoring pass, which only embeds; a
+  (`pipeline_done_at`, with its fingerprint). What that end needs is kept in the pass record
+  (`pipeline_pass.awaits_extraction`), so a restart in between does not lose it: the
+  extraction resumes from its request and its end writes the pipeline's
+  (`close_pipelines_after_their_extraction`, at each look of `resume_requested_extractions`). The ceiling no longer stops a scoring pass, which only embeds; a
   scoring pass refused for another reason every next batch would meet (the brake, a refused
   key, a quota) stops at the first refused batch, charges no attempt to any article, and
   re-arms after the pause. A pipeline whose chat steps the ceiling refused still waits for
@@ -147,7 +150,9 @@ In platform.openai.com:
   named). Never the daily ceiling, which does not count the embeddings. It used to say
   "OpenAI key unavailable?" whatever had happened. The search page says each kind of pause in
   its own language and keeps the raw English reason only as a technical detail, where it
-  alone says which key, model or pause.
+  alone says which key, model or pause. A search whose corpus assembly failed (the local
+  match or the corpus write cut by the database) ends `error`, with `corpus assembly failed`
+  and the cause in its job, never `done`: it is relaunched from its card.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`, the chat spend
   the ceiling compares, also `chat_cost_today_usd`; `embedding_cost_today_usd`, never capped;
@@ -402,7 +407,11 @@ notification to `.github/workflows/deploy.yml` (a final step with
 wire the exact step.)
 
 ### 7d. Email alerts to users: scheduled by the API (delivery 1)
-`POST /alerts/subscribe` stores a subscription; it sends nothing. The digests go out from
+`POST /alerts/subscribe` stores a subscription; it sends nothing. The master key subscribes any
+address; a user key subscribes only the address recorded on it in `#admin` (`api_users.email`),
+403 otherwise, and a key with none recorded is told to ask the owner for it
+(`alert_address_refusal`, `api/alerts.py`). Only the review's owner stops a subscription with a
+key (`DELETE /alerts/unsubscribe`); a reviewer or a viewer gets 403. The digests go out from
 the API's own background worker, every day at `ALERT_DIGESTS_SCHEDULE_AT` (07:10 in Geneva by
 default; section 30), which processes every subscription that is due by its frequency (daily /
 weekly / immediate) and writes `last_notified_at` only for the ones it actually sent. Each run
@@ -559,8 +568,9 @@ Then:
   relaunches (section 27). An existing scenario's interrupted search is not relaunched:
   it is marked interrupted (`populate_status` error and `populate_interrupted_at`, cleared by
   the next search or pipeline), leaves `/activity`, its card says so, and "Rebuild
-  everything" on the card runs it again; a search its pipeline was running is run again by the
-  pipeline's resume. On the deploy that adds `pipeline_done_at`, a
+  everything" on the card runs it again; a search cut with its pipeline, a new scenario's as an
+  existing one's, is run again by the pipeline's resume (marked interrupted alone when the
+  pipeline was past its search), never relaunched apart from it. On the deploy that adds `pipeline_done_at`, a
   one-time backfill dates it for every scenario whose pipeline status is done or that holds
   an LLM brief, recommended actions or variables, and, for one older than 48 hours, a
   clustering or an evidence portrait (the search and the Evidence tab write those before
@@ -876,7 +886,7 @@ GitHub environment **production**; the rest are lines written by hand when neede
 | `LOCAL_LLM_API_KEY` | Its key, when it asks for one. Secret only. Masked by `redact_keys`. |
 | `LOCAL_LLM_MODEL` | The model it serves, as its `/models` lists it. Secret or variable. |
 | `LOCAL_LLM_MODEL_BULK`, `_WRITE`, `_CHAT` | A model per role, when they differ. |
-| `LOCAL_LLM_FALLBACK` | `on` (default): a call the node cannot answer goes to the role's own provider. `off`: it fails, and never leaves the university (real data). |
+| `LOCAL_LLM_FALLBACK` | `on` (default): a call the node cannot answer goes to the role's own provider. `off`: it fails, and never leaves the university (real data), and so does a role handed to the node while its address or model is missing from the canonical file (`local/<unset>`, a configuration error). |
 | `LOCAL_LLM_JSON` | `schema` (default: the JSON schema is sent as is), `object`, or `off`, for a server that refuses schemas. |
 | `LOCAL_LLM_REASONING_EFFORT` | An effort the model reads (gpt-oss: low, medium, high); unset, none is sent. |
 | `LOCAL_LLM_HEADROOM_TOKENS` | Tokens added to each answer's ceiling for the model's thinking (4000). |
@@ -900,7 +910,9 @@ the brake and the ceiling like any other, then go to the node, shaped for an ope
 Flex tier, no stored completions, `max_tokens` with the headroom), and are recorded at $0 under
 that name. A call the node cannot answer (unreachable, timeout, 5xx, 429, its key or its model
 refused, or a prompt too long for its window) goes to the role's own provider, and so do the
-next ones for the cooldown; a request it refused as malformed is charged to its article like
+next ones for the cooldown: the role's own model there (the brief to the write model, the
+assistant to the chat one), even when one `LOCAL_LLM_MODEL` serves every role, since the model
+name carries the role it was resolved for (`llm_usage.LocalModel`); a request it refused as malformed is charged to its article like
 any other. A refusal by the node never pauses OpenAI or Claude, and an OpenAI outage no longer
 holds the roles the node answers.
 
@@ -1412,10 +1424,12 @@ search or a backfill came out thin. What was found, looking everywhere:
   a DOI lookup 1 or 2: a full-text backfill asking CORE for every paper would spend the
   searches' day. Below `CORE_FULLTEXT_RESERVE` (0.5) of CORE's window, the full-text step leaves
   CORE out until the instant CORE names (`_core_budget_note`).
-- *While CORE is left out*, its silence no longer holds a paper with a DOI that every other
-  service answered for (`core_silence_ignored`): it is settled, read from its full text found
-  elsewhere or from its abstract, instead of waiting six hours and only in reviews that had run
-  an extraction. A CORE record, or a paper without a DOI, still waits: only CORE holds its text.
+- *While CORE is left out on its silences* (its breaker open, `core_down`), its silence no longer
+  holds a paper with a DOI that every other service answered for (`core_silence_ignored`): it is
+  settled, read from its full text found elsewhere or from its abstract, instead of waiting six
+  hours and only in reviews that had run an extraction. A CORE record, or a paper without a DOI,
+  still waits: only CORE holds its text. CORE held back for its budget reserve alone is not down:
+  the paper stays `unanswered` and is asked again once the reserve lifts.
   A search tries CORE once while it is known down, instead of a minute of retries.
 - *The key lived in the wrong file.* `CORE_API_KEY` was only in `/opt/literev-api/secrets.env`,
   read last and described above as stale copies: a cleanup would have switched CORE off without
@@ -1698,7 +1712,10 @@ The `<digest>` is the digest of the rule the index serves (`abstract_backfill_to
 and drops the old one. `ix_article_scenarios_scenario` and `ix_litdoc_is_duplicate` are
 dropped at startup (the first repeats the head of the primary key, the second indexed a
 boolean false on nearly every row), and so is `ix_litdoc_scenario_type` since 16 December 2026
-(the alert digests' legacy `scenario_type` branch, which read it, is gone).
+(the alert digests' legacy `scenario_type` branch, which read it, is gone). Since 20 December
+2026 the archived duplicate of the HNSW index, `document_chunk_embedding_hnsw`, is dropped too,
+once its startup twin is valid, and a startup statement waits at most 5 s for its table
+(section 39).
 
 To check, on the database (read-only):
 
@@ -1876,7 +1893,13 @@ is, with its interval, its number of studies and its heterogeneity. The brief ke
 analysis's print beside the corpus's (`_analysis_fingerprint`): one written before the analysis,
 or before it moved, is written again at the next generation that is not forced (a pipeline, a
 rebuild); the page still judges it fresh on the corpus alone, so reading it never pays for the
-pooling.
+pooling. It also keeps how far the map had read the relevant subset (`_map_state`: the articles
+with their PICO, finding, concepts, study card and full text, `digest.map_state`, one SQL row),
+and so does the model spec (`_meta.map_state`): a brief or a spec written while part of the
+corpus was unread (a PICO step paused, the background worker still reading) is written again at
+the next generation that is not forced once the map has moved, and the page reads the brief as
+`stale` (`_map_moved`) until then. One written before this was kept is judged on the corpus
+alone.
 
 **How a review extracts: One Health or the study card** (9 December 2026). Each review has an
 **extraction profile** (`user_scenarios.extraction_profile`):
@@ -1954,10 +1977,21 @@ scenario it shows: the Demo video workflow films the site every night after a de
 
 - The library is shared: an article a user's search brings in is an article of the library, and
   another user's search can find it. A PDF added by hand to a scenario becomes such an article.
+  An upload (or a record added from the live panel) never writes on a library record that another
+  scenario links: that record keeps its abstract and full text, and the upload's report counts
+  it (`shared_text_kept`). A paper the library does not hold enters under an upload id of its own
+  (`external_id = upload:...`, `source = 'upload'`), never under the `pmid:` id of a PubMed record.
+- A key made by an invitation (`guest`) asks the assistant only inside a review where it is a
+  reviewer: `POST /ask/stream/filtered` without a `scenario_id` answers it 403.
+- A request without a key is a 401 and is not counted among the refused keys (50 refused keys
+  from one address in ten minutes give that address 429): a room of first visitors behind one
+  address does not lock it out. A key lookup that fails on the database (not an older schema)
+  refuses the key for that request and is not kept, rather than open it without its flags.
 - `/corpus/fulltext-stats` (the library's full-text coverage, no scenario in it) stays the
   master key's; the Stats tab shows its other panels to a user key.
 - `ACCESS_GATE=0` turns the gate off, for the test suite only (`tests/conftest.py`); a user key
-  then opens nothing, since nothing would bound it.
+  then opens nothing, since nothing would bound it. Unset, the gate is on, which production relies
+  on (`tests/test_a_key_spends_and_reaches_only_where_it_may.py`).
 
 ## 23. The Python versions are frozen (WP-27, 31 October 2026)
 
@@ -2408,7 +2442,9 @@ What the tab's API says (`api/terrain.py`), and what it no longer invents:
   example values, and the screen labels them so;
 - each call to a third-party service is kept ten minutes per point rounded to three decimals
   (about 110 m), a failure one minute: the tab used to call all five again at every opening and
-  every "Refresh";
+  every "Refresh". The cache holds at most `TERRAIN_CACHE_MAX_ENTRIES` (512) points, the expired
+  ones dropped first and then the oldest, and a latitude outside -90..90 or a longitude outside
+  -180..180 is a 422 that calls no one;
 - the climate card hands the Copernicus key (`CDS_API_KEY`) to the client as an argument: a GET
   used to write it to `~/.cdsapirc` of the service account and leave it there. After the deploy,
   delete that file if it exists, in the home of the account the service runs as
@@ -2749,7 +2785,11 @@ template"), and LiteRev fills it (`api/extraction_templates.py`):
    reference or link are filled from the article's record, never by the model. A sheet named like
    an instructions sheet (instructions, readme, codebook, lists, dropdown...) is offered left out.
    A hidden sheet is never filled. At most 12 sheets, 80 columns a sheet, 200 columns filled by the
-   model, 5 MB. `.xls` and `.csv` are refused with a sentence: save as `.xlsx`.
+   model, 5 MB, 60 MB once unzipped. `.xls` and `.csv` are refused with a sentence: save as `.xlsx`.
+   Every other reader of an uploaded `.xlsx` or `.docx` (articles, screening decisions, model
+   dataset, codebook annex) goes through the same guard before it reads the file
+   (`check_office_archive`, `api/additions.py`): 200 MB once unzipped by default, 60 MB for an
+   annex, 2000 parts, no XML entity.
 2. **Checked by the reviewer before anything is paid** (`PATCH`): a sheet left out or included,
    one row per paper or one row per finding (at most 15 per paper), and for each column what
    fills it (the paper, the record, nothing), the instruction the model gets and its allowed
@@ -2831,7 +2871,10 @@ question, threshold, language, nature) and the date its incremental reads start 
   section 4). The background worker (`resume_cut_pipelines`, at most once a minute) resumes it
   from that step as soon as a chat call was answered after the cut (`llm_usage`, the embeddings
   left out), or else after 30 minutes (`PIPELINE_RESUME_WAIT_S`), doubled at each resume the
-  provider cut again at the same step (`fruitless`), up to 6 hours. Nothing while the
+  provider cut again at the same step (`fruitless`), up to 6 hours. A pass cut again
+  (`fruitless` 1 or more) waits that doubled wait whatever answers meanwhile: `llm_usage` mixes
+  every provider, and an answer from OpenAI says nothing of the local server or of Claude when
+  that is the one down, so such a pass no longer comes back every minute. Nothing while the
   provider's pause, the ceiling or the brake refuses calls. The mark is cleared before the
   launch, so a pass resumes once; a click on "Rebuild everything" clears it too.
 
@@ -3085,3 +3128,84 @@ write a small file without `>`. An SSH session from a workstation has none of th
   account several times a day (`journalctl -g postgres`). Keys only, or port 22 limited to the
   owner's network and the app server in the Hetzner firewall.
 - `*** System restart required ***`: a kernel update waits for a reboot of `literev-db-01`.
+
+## 39. Database upkeep: the duplicate HNSW index, the startup's locks, a manual VACUUM (20 December 2026)
+
+**The duplicate HNSW index goes at startup.** `document_chunk` carried two identical HNSW
+indexes on `embedding` (`vector_cosine_ops`): `ix_doc_chunk_embedding_hnsw`, which the startup
+builds (`_ensure_performance_indexes`), and `document_chunk_embedding_hnsw`, built once by hand
+with `scripts/archive/_build_hnsw.py`. 33 GB each, neither scanned since 9 December, and every
+embedding written paid for both. The API's background thread now drops the archived one
+(`DUPLICATE_INDEXES`, `api/schema_boot.py`) with `DROP INDEX CONCURRENTLY IF EXISTS`, which
+blocks no read and no write, and only once `ix_doc_chunk_embedding_hnsw` exists and is valid;
+otherwise it leaves both and logs `document_chunk_embedding_hnsw kept: its twin ... is missing or
+invalid`. The drop waits for the transactions already open on `document_chunk`, then frees the
+33 GB at once. To check, after the first start that carries it (read-only):
+
+```sql
+SELECT indexrelid::regclass, indisvalid, pg_size_pretty(pg_relation_size(indexrelid))
+  FROM pg_index WHERE indrelid = 'document_chunk'::regclass;
+```
+
+`document_chunk_embedding_hnsw` is gone, `ix_doc_chunk_embedding_hnsw` is there and valid. A
+restart during the drop can leave it invalid: the next start drops it again.
+
+**The startup DDL waits 5 seconds for a table, never longer.** `ALTER TABLE ... ADD COLUMN IF
+NOT EXISTS` takes the table to itself before it checks whether the column exists, so behind the
+nightly `pg_dump` (02:30 UTC, about 12 minutes, a read lock on every table, section 25) a restart
+used to hold `import main`, `/health` and the deploy until the dump ended. Now
+`_exec_ddl_isolated` does not send a statement whose columns all exist (it reads
+`information_schema`, which takes no lock), so a normal start takes no exclusive lock at all, and
+runs every other statement under `SET LOCAL lock_timeout = '5s'` (`STARTUP_DDL_LOCK_TIMEOUT`).
+When the timeout fires, the start goes on: the log says `verrou non obtenu en 5s ... réessayée au
+prochain démarrage`, the statement is counted in `/health` `schema.ok` (so a deploy that brings a
+new column during the dump rolls back instead of serving without it), and the next start runs it
+again. If it happens, restart the API once the dump is over (`journalctl -u literev-backup.service`
+says when it ended). The few statements that `api/scenarios.py` sends in its own transaction
+(the `user_scenarios` table and its `folder_id`) and the Alembic step of `deploy.sh` still wait
+without a limit: do not merge between 02:30 and 02:50 UTC.
+
+**A manual `VACUUM (ANALYZE)` of the three busiest tables.** On 20 December production showed
+that autovacuum had not run since 9 December on `document_search`, `article_scenarios` and
+`search_returned_docs`: 79 000 dead rows against 4 700 live in `document_search`. Dead rows make
+every scan read pages of nothing, and stale statistics make the planner guess. On
+`literev-db-01`, as `postgres`, in `psql` on the database (each `VACUUM` runs on its own, outside
+a transaction; it blocks no read and no write, but avoid 02:30 to 02:50 UTC, when the dump reads
+the disk):
+
+```sql
+-- before: dead rows, and when each table was last vacuumed and analyzed
+SELECT relname, n_live_tup, n_dead_tup, last_vacuum, last_autovacuum, last_analyze, last_autoanalyze
+  FROM pg_stat_user_tables
+ WHERE relname IN ('document_search', 'article_scenarios', 'search_returned_docs');
+
+VACUUM (ANALYZE, VERBOSE) document_search;
+VACUUM (ANALYZE, VERBOSE) article_scenarios;
+VACUUM (ANALYZE, VERBOSE) search_returned_docs;
+```
+
+Then the same `SELECT`: `n_dead_tup` near zero, `last_vacuum` and `last_analyze` today. If
+`VERBOSE` says `... are dead but not yet removable`, a transaction older than those rows holds
+them: find it with
+`SELECT pid, state, xact_start, backend_xmin, left(query, 80) FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY xact_start;`
+(an `idle in transaction` session of a script, a forgotten `psql`), end it, and vacuum again.
+
+**Why autovacuum did not run, and what to look for.** In the PostgreSQL log of `literev-db-01`
+(`/var/log/postgresql/postgresql-14-main.log`):
+
+- `canceling autovacuum task` followed by `automatic vacuum of table "...document_search"`: a
+  statement that wanted a stronger lock (a DDL at a start, a `TRUNCATE`, a `CREATE INDEX`) made
+  autovacuum give up. Once in a while is normal; on every attempt, the table is never cleaned.
+- nothing at all about the tables: autovacuum logs its runs only with
+  `log_autovacuum_min_duration` set. `ALTER SYSTEM SET log_autovacuum_min_duration = '10s';
+  SELECT pg_reload_conf();` makes each run longer than 10 s write one line (no restart).
+- `SHOW autovacuum;` and `SHOW track_counts;` both `on`; `SELECT relname, reloptions FROM pg_class
+  WHERE relname IN (...)` shows no `autovacuum_enabled=false`.
+- `SELECT pid, xact_start, query FROM pg_stat_activity WHERE backend_type = 'autovacuum worker';`
+  lists the workers at work: a single worker stuck on `document_chunk` (110 GB) for hours leaves
+  the others waiting while `autovacuum_max_workers` (3 by default) are busy.
+
+Read the `SELECT` on `pg_stat_user_tables` again a week later. If the dead rows climb back with
+no autovacuum, lower the threshold of these small, much rewritten tables, for example
+`ALTER TABLE document_search SET (autovacuum_vacuum_scale_factor = 0.05);`, and write it down
+here.

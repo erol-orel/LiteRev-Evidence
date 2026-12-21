@@ -119,6 +119,32 @@ describe("the review's own extraction template", () => {
     expect(notice).toContain("Columns of the earlier file that this one no longer has: 1.");
   });
 
+  it("keeps the papers of the filter chosen when an older filter's read answers last", async () => {
+    primeKeyAccess("master");
+    const paper = (id: number, state: string) => ({ id, ref: `P${id}`, title: `Paper of ${state}`, year: 2020,
+      state, source: "abstract", n_values: null, n_quotes_found: null, error: null, sheets: null });
+    let releaseDone!: () => void;
+    const doneHeld = new Promise<void>((r) => { releaseDone = r; });
+    const json = (out: unknown) => new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/papers") && u.includes("state=done")) {
+        await doneHeld;                                    // the first filter's read is slow
+        return json({ total: 1, papers: [paper(1, "done")] });
+      }
+      if (u.includes("/papers")) return json({ total: 1, papers: [paper(2, "given_up")] });
+      return json({ ...STATUS, counts: { ...STATUS.counts!, done: 1, given_up: 1 } });
+    }));
+    wrap();
+    const select = await screen.findByRole("combobox", { name: /^Papers/ });
+    fireEvent.change(select, { target: { value: "given_up" } });
+    await waitFor(() => expect(screen.getByText("Paper of given_up")).toBeTruthy());
+    releaseDone();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByText("Paper of done")).toBeNull();
+    expect(screen.getByText("Paper of given_up")).toBeTruthy();
+  });
+
   it("counts the papers a run reads", () => {
     expect(papersToRead(STATUS.counts)).toBe(12);
     expect(papersToRead({ ...STATUS.counts!, stale: 3 }, true)).toBe(15);

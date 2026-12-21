@@ -19,9 +19,10 @@ import {
   fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
   assignScenarioToFolder, hasApiKey, invitationTokenFromHash, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
   type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
-  previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus,
+  previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus, ApiError,
 } from "./lib/api";
 import { pollDelay, pollJob, POLL_MAX_ERRORS, type PollHandle } from "./lib/poll";
+import { latestOnly } from "./lib/latestOnly";
 import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QUESTION_MIN_CHARS, useScoringQuestion } from "./lib/useScoringQuestion";
 import { QueryProposal } from "./components/QueryProposal";
@@ -200,7 +201,10 @@ export default function App() {
   // caché ne doit pas apparaître puis disparaître. Un serveur qui ne dit rien (plus ancien,
   // injoignable) le montre, avec son bandeau.
   const [terrainTab, setTerrainTab] = useState<"banner" | "hidden" | null>(null);
+  // No call before a key is stored: the access key screen stands in front, and a keyless call
+  // only answers 401 (the same holds for the activity and the year bounds below).
   useEffect(() => {
+    if (!apiKeySet) return;
     let alive = true;
     fetchSearchLimits().then((l) => {
       if (!alive) return;
@@ -211,7 +215,7 @@ export default function App() {
       if (hidden) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
     });
     return () => { alive = false; };
-  }, []);
+  }, [apiKeySet]);
   // Its data are illustrative, and the master's demonstration: a user key, which comes for its
   // own reviews, is not shown the tab (decided on 9 December 2026, lot A of the walk-through).
   const keyAccess = useKeyAccess();
@@ -294,6 +298,9 @@ export default function App() {
   const [showNewReview, setShowNewReview] = useState(false);
   const [pipelineStatuses, setPipelineStatuses] = useState<Record<string, UserScenarioPipelineStatus>>({});
   const pipelinePollRef = useRef<Record<string, PollHandle<UserScenarioPipelineStatus>>>({});
+  // The detail request the panel waits for: the answer to any other (an article clicked
+  // before, the automatic load of the first result) is dropped when it lands last.
+  const [detailRequest] = useState(latestOnly);
 
   // ── Activité globale : recherches / pipelines en cours, visibles sur TOUTES les pages ──
   // Une recherche continue côté serveur quand on change d'onglet ; sans cet indicateur
@@ -311,6 +318,7 @@ export default function App() {
     () => readUrlParam("scenario"));
   const activityRef = useRef<ActivityItem[]>([]);
   useEffect(() => {
+    if (!apiKeySet) return;
     let alive = true;
     const job = pollJob({
       intervalMs: ACTIVITY_IDLE_MS, firstDelayMs: 0, pauseWhileHidden: true,
@@ -342,7 +350,7 @@ export default function App() {
       },
     });
     return () => { alive = false; job.cancel(); };
-  }, [currentSearchSid]);
+  }, [currentSearchSid, apiKeySet]);
   const openActivity = (a: ActivityItem) => {
     // La recherche lancée depuis cette session a ses résultats sur l'onglet Recherche ;
     // toute autre activité s'ouvre sur la page de son scénario (bannière de progression).
@@ -479,6 +487,7 @@ export default function App() {
   // venaient de /filters-options, sept balayages de la bibliothèque à chaque ouverture de
   // page pour sept listes dont six ne servaient à rien (audit A0-03).
   useEffect(() => {
+    if (!apiKeySet) return;
     getYearBounds()
       .then((opts) => {
         setFilterOptions(opts);
@@ -486,7 +495,7 @@ export default function App() {
         setYearRange([b.min, b.max]);
       })
       .catch((err) => console.error(err));
-  }, []);
+  }, [apiKeySet]);
 
   // Nettoyage au démontage : stopper tous les pollings de pipeline encore actifs.
   // Sans cela, ils continuent d'émettre des requêtes et de tenter des setState sur
@@ -662,12 +671,15 @@ export default function App() {
     setSelectedResult(result);
     setSelectedDocument(null);
     setDetailLoading(true);
+    const mine = detailRequest.begin();
     try {
-      setSelectedDocument(await fetchDocumentDetail(result.documentId));
+      const detail = await fetchDocumentDetail(result.documentId);
+      // Another article was selected meanwhile: its metadata must not show under this one.
+      if (mine()) setSelectedDocument(detail);
     } catch (err) {
       console.error(err);
     } finally {
-      setDetailLoading(false);
+      if (mine()) setDetailLoading(false);
     }
   }
 
@@ -739,6 +751,8 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
+    detailRequest.reset();
+    setDetailLoading(false);
     try {
       // Mode booléen : on traduit d'abord la requête en langage naturel en une
       // requête booléenne. C'est CETTE requête qui définit le corpus, donc on la
@@ -1037,7 +1051,12 @@ export default function App() {
     const job = pollJob({
       intervalMs: PIPELINE_POLL_MS,
       maxErrors: Infinity,
-      read: () => fetchUserScenarioPipelineStatus(scenarioId),
+      // A 404 is no restart: the scenario is gone (deleted here or in another tab), and it
+      // will not come back. The poll stops there instead of asking every 15 s for ever.
+      read: () => fetchUserScenarioPipelineStatus(scenarioId).catch((e: unknown) => {
+        if (e instanceof ApiError && e.status === 404) job.cancel();
+        throw e;
+      }),
       running: (status) => !(status.overall_status === 'done' || status.overall_status === 'error'
                              || status.overall_status === 'not_started'),
       onStatus: (status) => setPipelineStatuses(prev => ({ ...prev, [scenarioId]: status })),
@@ -1201,6 +1220,9 @@ export default function App() {
 
   async function handleDeleteSavedSearch(id: string) {
     await deleteUserScenario(id);
+    // Its pipeline's poll would read a scenario that no longer exists.
+    pipelinePollRef.current[id]?.cancel();
+    delete pipelinePollRef.current[id];
     setUserScenarios(prev => prev.filter(s => s.id !== id));
     setSavedSearches(prev => prev.filter(s => s.id !== id));
   }
@@ -1251,6 +1273,8 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
+    detailRequest.reset();
+    setDetailLoading(false);
     const b = yearSliderBounds(filterOptions?.year);
     setYearRange([b.min, b.max]);
   }

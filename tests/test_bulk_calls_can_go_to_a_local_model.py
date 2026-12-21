@@ -155,6 +155,41 @@ def test_without_the_fallback_a_call_fails_and_never_leaves_the_university(local
     assert openai.chat_calls == []
 
 
+def test_a_write_or_chat_call_falls_back_to_its_own_model_not_the_bulk_one(local, monkeypatch):
+    """One LOCAL_LLM_MODEL serves every role, so the name alone cannot tell a brief from an
+    extraction: the fallback reads the role the model was resolved for (audit, December 2026)."""
+    monkeypatch.setattr(llm_usage, "local_roles", lambda: ("bulk", "write", "chat"))
+    monkeypatch.setenv("LLM_MODEL_BULK", "bulk-model")
+    monkeypatch.setenv("LLM_MODEL_WRITE", "write-model")
+    monkeypatch.setenv("LLM_MODEL_CHAT", "chat-model")
+
+    def unreachable(**kwargs):
+        raise APIConnectionError("Connection error.")
+    local.node.chat.completions.create = unreachable
+    openai = FakeOpenAI()
+    llm_usage.instrument(openai, "evidence_brief")
+    for role in ("write", "chat", "bulk"):
+        assert llm_usage.model_for(role) == LOCAL, "the same local name for every role"
+        _ask(openai, role)
+    assert [c["model"] for c in openai.chat_calls] == ["write-model", "chat-model", "bulk-model"]
+    # A name that lost its role (a plain string) shared by several roles goes to the dearest.
+    assert llm_usage.local_role_of(str(LOCAL)) == "write"
+    assert llm_usage.local_role_of(llm_usage.model_for("bulk")) == "bulk"
+
+
+def test_a_local_role_without_a_server_never_leaves_the_university_when_the_fallback_is_off(local, monkeypatch):
+    monkeypatch.delenv("LOCAL_LLM_BASE_URL")
+    assert llm_usage.model_for("bulk") == "gpt-5.6-luna", "fallback on: the provider in force"
+    monkeypatch.setenv("LOCAL_LLM_FALLBACK", "off")
+    assert llm_usage.model_for("bulk") == "local/" + llm_usage.LOCAL_MODEL_UNSET
+    openai = FakeOpenAI()
+    llm_usage.instrument(openai, "pico")
+    with pytest.raises(llm_usage.LLMProviderError) as caught:
+        _ask(openai)
+    assert caught.value.provider == "local" and caught.value.category == "configuration"
+    assert openai.chat_calls == [] and local.node.chat_calls == []
+
+
 def test_a_malformed_request_is_not_sent_elsewhere_but_a_prompt_too_long_is(local):
     class BadRequestError(Exception):
         status_code = 400

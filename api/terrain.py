@@ -37,6 +37,8 @@ from typing import Any
 
 import requests
 
+from fastapi import Query
+
 from .core import app, logger, say
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -61,8 +63,18 @@ TERRAIN_CACHE_TTL_S = 600.0
 TERRAIN_CACHE_FAILURE_TTL_S = 60.0
 #: Trois décimales, environ 110 m : deux ouvertures de l'onglet tombent sur la même clé.
 _COORD_DECIMALS = 3
+#: Au plus tant de clés gardées : une clé est une coordonnée, et un appelant qui parcourt la
+#: carte en ajouterait une par point, pour la vie du processus. Au-delà, les entrées échues
+#: partent d'abord, puis les plus anciennes.
+TERRAIN_CACHE_MAX_ENTRIES = 512
 _TERRAIN_CACHE: dict[tuple, tuple[float, Any]] = {}
 _TERRAIN_CACHE_LOCK = threading.Lock()
+
+
+#: Une latitude et une longitude possibles, et rien d'autre : une valeur hors de la Terre ne
+#: part pas chez un service tiers et ne prend pas de place dans le cache.
+_LAT = {"ge": -90.0, "le": 90.0}
+_LON = {"ge": -180.0, "le": 180.0}
 
 
 def _coord(v: float) -> float:
@@ -85,6 +97,12 @@ def _cached(key: tuple, fetch: Callable[[], Any]) -> Any:
         value = None
     ttl = TERRAIN_CACHE_TTL_S if value is not None else TERRAIN_CACHE_FAILURE_TTL_S
     with _TERRAIN_CACHE_LOCK:
+        _TERRAIN_CACHE.pop(key, None)
+        if len(_TERRAIN_CACHE) >= TERRAIN_CACHE_MAX_ENTRIES:
+            for k in [k for k, (until, _) in _TERRAIN_CACHE.items() if until <= now]:
+                del _TERRAIN_CACHE[k]
+            while len(_TERRAIN_CACHE) >= TERRAIN_CACHE_MAX_ENTRIES:
+                del _TERRAIN_CACHE[next(iter(_TERRAIN_CACHE))]
         _TERRAIN_CACHE[key] = (now + ttl, value)
     return value
 
@@ -136,7 +154,7 @@ def meteo_alerts(temp: float | None, wind: float | None) -> tuple[str, list[str]
 
 
 @app.get("/terrain/meteo")
-def get_terrain_meteo(lat: float = 46.2044, lon: float = 6.1432) -> dict[str, Any]:
+def get_terrain_meteo(lat: float = Query(46.2044, **_LAT), lon: float = Query(6.1432, **_LON)) -> dict[str, Any]:
     """La météo du point (Open-Meteo, proxy public de MeteoSwiss), et les alertes que ses
     valeurs déclenchent. Injoignable, l'API rend des champs vides et le dit."""
     lat, lon = _coord(lat), _coord(lon)
@@ -188,8 +206,8 @@ _ASSUMED_BORDER_DELAY_MIN = 3.5
 
 @app.get("/terrain/geo")
 def get_terrain_geo(
-    orig_lat: float = 46.2044, orig_lon: float = 6.1432,
-    dest_lat: float = 46.1925, dest_lon: float = 6.2388
+    orig_lat: float = Query(46.2044, **_LAT), orig_lon: float = Query(6.1432, **_LON),
+    dest_lat: float = Query(46.1925, **_LAT), dest_lon: float = Query(6.2388, **_LON)
 ) -> dict[str, Any]:
     """Le trajet routier entre deux points (OSRM / OpenStreetMap), corrigé par deux constantes
     supposées (trafic, passage de la frontière). Une estimation, et rien de plus : aucune
@@ -416,7 +434,7 @@ def get_terrain_demographics(postal_code: str = "74100") -> dict[str, Any]:
 
 
 @app.get("/terrain/pharmacies")
-def get_terrain_pharmacies(lat: float = 46.2044, lon: float = 6.1432) -> dict[str, Any]:
+def get_terrain_pharmacies(lat: float = Query(46.2044, **_LAT), lon: float = Query(6.1432, **_LON)) -> dict[str, Any]:
     """Les pharmacies dans un rayon de 2 km (OpenStreetMap, Overpass). Aucun flux de ruptures
     de médicaments n'est branché (ANSM, Swissmedic) : la liste des alertes est vide et le dit,
     au lieu des deux alertes d'exemple qu'elle portait. Overpass injoignable, aucune pharmacie
@@ -470,7 +488,7 @@ def get_terrain_informal_signals() -> dict[str, Any]:
 
 
 @app.get("/terrain/climate")
-def get_terrain_climate(lat: float = 46.2044, lon: float = 6.1432) -> dict[str, Any]:
+def get_terrain_climate(lat: float = Query(46.2044, **_LAT), lon: float = Query(6.1432, **_LON)) -> dict[str, Any]:
     """
     Endpoint P5 : Intégration Copernicus Climate Data Store (CDS) - ERA5 & Projections Climatiques.
     Permet de récupérer les anomalies de température, vagues de chaleur et risques climatiques (inondations, canicules)

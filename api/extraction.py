@@ -2107,6 +2107,22 @@ def resume_requested_extractions(force: bool = False) -> dict[str, int]:
         logger.warning(f"resume_requested_extractions: {e}")
         return out
     now = _now_utc()
+    try:
+        _resume_requests(rows, now, out)
+    finally:
+        # The pipelines whose pass ended while this extraction ran, and whose end a restart left
+        # unwritten: it is written when the resumed extraction ends (pipeline.py).
+        try:
+            from .pipeline import close_pipelines_after_their_extraction  # lazy: pipeline imports this module
+            close_pipelines_after_their_extraction(
+                {str(sid) for sid, rec in rows if isinstance(rec, dict) and not rec.get("gave_up")})
+        except Exception as e:                               # noqa: BLE001 - the next look
+            logger.warning(f"resume_requested_extractions: pipeline ends: {e}")
+    return out
+
+
+def _resume_requests(rows, now, out: dict[str, int]) -> None:
+    """The loop of `resume_requested_extractions` over the stored requests."""
     for sid, rec in rows:
         sid = str(sid)
         if not isinstance(rec, dict) or rec.get("gave_up"):
@@ -2149,7 +2165,6 @@ def resume_requested_extractions(force: bool = False) -> dict[str, int]:
                         f"{rec.get('remaining')} left)")
         else:
             out["waiting"] += 1
-    return out
 
 
 def stop_extraction(scenario_id: str) -> dict[str, Any]:
@@ -2306,6 +2321,12 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
 
     threading.Thread(target=_run, daemon=True, name=f"extraction-{scenario_id}").start()
     return {"status": "started"}
+
+
+def extraction_running(scenario_id: str) -> bool:
+    """Does an extraction job run for the scenario in this process?"""
+    with _jobs_lock:
+        return bool((_jobs.get(scenario_id) or {}).get("running"))
 
 
 def extraction_paused_at(scenario_id: str) -> float | None:

@@ -115,3 +115,22 @@ def test_the_patterns_catch_what_the_audit_found():
     assert ISO_SLICE.search("{r.published_at.slice(0, 10)}")
     assert LITERAL_LABEL.search('role="img" aria-label="SEIR projection"')
     assert not LITERAL_LABEL.search('title="NUTS 0"')
+
+
+#: A link whose only child is an icon (`<a href=...><ExternalLink size={10} /></a>`): a lucide
+#: icon is aria-hidden, so the link has no name unless its opening tag gives one.
+ICON_ONLY_LINK = re.compile(r"<a\b((?:[^>{}]|\{[^{}]*\})*)>\s*<([A-Z]\w*)\b[^<>]*/>\s*</a>", re.S)
+
+
+def test_a_link_drawn_as_an_icon_only_has_a_name():
+    """The concept map's article links and the query hits' links were an ExternalLink icon
+    alone: a screen reader announced "link", or the raw URL. Each takes `aria-label` from the
+    locales (`common.openArticleNewTab`)."""
+    offenders = []
+    for f in _sources((".tsx",)):
+        text = f.read_text(encoding="utf-8")
+        for m in ICON_ONLY_LINK.finditer(text):
+            if "aria-label" not in m.group(1):
+                offenders.append(f"{f.relative_to(ROOT)}:{text.count(chr(10), 0, m.start()) + 1}: {m.group(0)[:90]}")
+    assert not offenders, "an icon-only link without a name:\n" + "\n".join(offenders)
+    assert ICON_ONLY_LINK.search('<a href={href} target="_blank" className="x"><ExternalLink size={10} /></a>')

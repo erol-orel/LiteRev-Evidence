@@ -133,8 +133,11 @@ def test_while_core_is_down_a_paper_with_a_doi_is_settled_without_it(monkeypatch
     others = ["unpaywall:not_oa(is_oa=False)", "openalex:not_oa(is_oa=False)"]
     # CORE silent, its breaker still closed: the paper waits, as before.
     assert _outcome(monkeypatch, paper, others + ["core_api:http_500"]) == "error"
-    # CORE left out: the others answered, the paper has a DOI: settled, none found.
-    P._core_breaker["paused_until"] = float("inf")
+    # CORE held back for its budget reserve only (it answers): the paper waits for it.
+    P._core_breaker.update(fails=0, paused_until=float("inf"))
+    assert _outcome(monkeypatch, paper, others + ["core_api:paused"]) == "error"
+    # CORE left out on its silences: the others answered, the paper has a DOI: settled, none found.
+    P._core_breaker.update(fails=P.CORE_BREAKER_FAILS, paused_until=float("inf"))
     assert _outcome(monkeypatch, paper, others + ["core_api:paused"]) == "not_found"
     # A CORE record keeps waiting: only CORE holds its text.
     assert _outcome(monkeypatch, {"id": 2, "doi": "10.1000/abc", "external_id": "core:77"},
@@ -193,6 +196,7 @@ def test_the_full_text_step_leaves_half_of_cores_budget_to_the_searches(core):
                                         "X-RateLimit-Retry-After": at})
     P._core_budget_note(low, now=0.0)
     assert 590 <= P._core_breaker["paused_until"] <= 610, "until the instant CORE names"
+    assert P.core_paused(now=1.0) and not P.core_down(now=1.0), "held for its reserve, not down"
     P.core_breaker_reset()
     P._core_budget_note(_Said(200, {}, {"X-RateLimit-Limit": "x"}))
     assert not P.core_paused(), "headers it cannot read change nothing"

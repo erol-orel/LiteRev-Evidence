@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import (InMemoryRateLimiter, _FailedAttempts, _msg, app, client_ip, engine, logger,
+from .core import (InMemoryRateLimiter, _FailedAttempts, _msg, app, caller_of, client_ip, engine, logger,
                    public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql, TwoLanguageError,
                    say)
 from .scenario_store import (_get_scenario_name, _get_scenario_threshold, relevance_order_sql,
@@ -60,6 +60,42 @@ def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: st
     """), {"email": email, "scenario_id": scenario_id, "frequency": frequency})
 
 
+def _key_email(user_id: str | None) -> str | None:
+    """The address recorded on a user key (`api_users.email`, written when the key was issued
+    from #admin), normalised, or None."""
+    if not user_id:
+        return None
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT email FROM api_users WHERE id = :id"), {"id": user_id}).first()
+    except Exception as e:                                   # noqa: BLE001 - no address known
+        logger.debug(f"_key_email: {e}")
+        return None
+    return _clean_email(row[0]) if row else None
+
+
+def alert_address_refusal(request: Request | None, email: str | None) -> str | None:
+    """Why this key may not send LiteRev's digests to `email`, or None when it may.
+
+    The master key subscribes any address. A user key subscribes only the address recorded
+    on it (`api_users.email`): the digests go out from the project's mailbox, and an address
+    nobody confirmed would receive mail it never asked for. A key with no address recorded
+    asks the owner to record one in #admin."""
+    caller = caller_of(request)
+    if caller.kind != "user":
+        return None
+    own = _key_email(caller.user_id)
+    if own and own == _clean_email(email):
+        return None
+    if not own:
+        return say("No email address is recorded on this key: ask the owner to record yours "
+                   "on it, then subscribe that address.",
+                   "Aucune adresse email n'est enregistrée sur cette clé : demandez au "
+                   "propriétaire d'y enregistrer la vôtre, puis abonnez cette adresse.")
+    return say("This key subscribes only the email address recorded on it.",
+               "Cette clé n'abonne que l'adresse email enregistrée sur elle.")
+
+
 class AlertSubscriptionIn(BaseModel):
     email: str = Field(..., max_length=255)
     scenario_id: str = Field(..., min_length=1, max_length=100)
@@ -99,6 +135,9 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
     # Une clé d'utilisateur : ses scénarios seulement (un autre n'existe pas pour elle, 404).
     require_scenario_access(request, scenario_id)
     email = _clean_email(payload.email) or payload.email
+    refused = alert_address_refusal(request, email)
+    if refused:
+        raise HTTPException(status_code=403, detail=refused)
     with engine.begin() as conn:
         _ensure_alert_subscription(conn, email, scenario_id, payload.frequency)
         # S'abonner à SON scénario = en devenir propriétaire (si aucun), pour que la living
@@ -146,11 +185,13 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
 
 
 @app.delete("/alerts/unsubscribe")
-def unsubscribe_alerts(email: str, scenario_id: str, lang: str | None = None,
+def unsubscribe_alerts(email: str, scenario_id: str, lang: str | None = None, request: Request = None,
                        _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Désabonnement des alertes email, avec une clé : l'onglet Alertes d'un scénario. Le
-    gate a vérifié que la clé voit `scenario_id` (une clé d'utilisateur : ses scénarios).
+    """Désabonnement des alertes email, avec une clé : l'onglet Alertes d'un scénario. Les
+    abonnements d'une revue sont ceux de son propriétaire, comme l'abonnement lui-même : un
+    relecteur ou un lecteur est refusé (403), une clé qui ne voit pas la revue aussi (404).
     Sans clé, le lien signé du digest (`unsubscribe_by_token`, plus bas)."""
+    require_scenario_access(request, scenario_id)
     # subscribe stocke l'email NORMALISÉ (_clean_email : trim + minuscule). Comparer
     # l'email brut échouait silencieusement (0 ligne) tout en renvoyant "unsubscribed"
     # → l'utilisateur continuait de recevoir les digests.

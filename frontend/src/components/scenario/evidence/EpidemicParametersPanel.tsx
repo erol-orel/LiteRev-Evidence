@@ -54,6 +54,11 @@ export function EpiMethodNote({ p }: {
       .replace("{k}", String(pl.k_with_uncertainty ?? 0))
       .replace("{n}", String(p.n_studies ?? "-"))
       .replace("{min}", String(pl.min_studies ?? 3)));
+    // Its interval is the spread of the studies, not a 95% CI of the mean: said so.
+    parts.push(t(`${key}.studySpread`));
+    if (pl.quality?.n_unscored) {
+      parts.push(t(`${key}.unscoredAtMedian`).replace("{n}", String(pl.quality.n_unscored)));
+    }
   } else {
     parts.push(t(`${key}.method.${method}`));
   }

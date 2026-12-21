@@ -194,6 +194,29 @@ def test_no_white_is_written_out_for_a_chart():
     assert not offenders, "du blanc écrit en dur, invisible en thème clair :\n" + "\n".join(offenders)
 
 
+#: A colour written out in an SVG colour attribute, or as the fallback of one: `fill="#f472b6"`,
+#: `stroke={"#38bdf8"}`, `fill={x ?? "#f472b6"}`, `fill="rgba(52,211,153,0.13)"`.
+SVG_LITERAL = re.compile(r"""\b(?:fill|stroke|stopColor|floodColor|observedColor|color)=\{?\s*["'](?:#[0-9a-fA-F]{3,8}|rgba?\()"""
+                         r"""|\?\?\s*["']#[0-9a-fA-F]{3,8}["']""")
+
+
+def test_no_colour_is_written_out_in_an_svg_attribute():
+    """An SVG attribute cannot read a CSS variable, so a chart takes its colours from
+    `chartColors(useResolvedTheme())`. The SEIR projection drew its series and the date of its
+    peak in 400 shades written out (1.7 to 2.1:1 on the white chart of the light theme), and the
+    clustering map its hulls in literal rgba: neither followed the theme."""
+    offenders = []
+    for f in _tsx_files():
+        for n, line in enumerate(f.read_text(encoding="utf-8").split("\n"), 1):
+            if SVG_LITERAL.search(line):
+                offenders.append(f"{f.relative_to(ROOT)}:{n}: {line.strip()[:100]}")
+    assert not offenders, "une couleur écrite en dur dans un attribut SVG :\n" + "\n".join(offenders)
+    assert SVG_LITERAL.search('fill={observedColor ?? "#f472b6"}')
+    assert SVG_LITERAL.search('observedColor="#f472b6" />')
+    assert SVG_LITERAL.search('<polygon fill="rgba(52,211,153,0.13)"')
+    assert not SVG_LITERAL.search("fill={chart.ink} stroke={color}")
+
+
 def test_black_only_dims_the_page_behind_a_dialog():
     """`bg-black/20` faisait un creux sombre en mode sombre et une tache grise en clair :
     un panneau prend l'encre du thème (`bg-white/5`). Le noir reste pour le voile derrière

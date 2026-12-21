@@ -10,10 +10,7 @@ export const _SEIR_SERIES = ["incidence", "prevalence", "cumulative", "deaths", 
 // Séries optionnelles n'apparaissant que si le modèle a le compartiment (V / Q).
 export const _SEIR_SERIES_OPT = ["vaccinated", "quarantined"] as const;
 export type SeirSeriesKey = typeof _SEIR_SERIES[number] | typeof _SEIR_SERIES_OPT[number];
-export const _SEIR_COLOR: Record<SeirSeriesKey, string> = {
-  incidence: "#38bdf8", prevalence: "#a78bfa", cumulative: "#34d399", deaths: "#f87171",
-  vaccinated: "#2dd4bf", quarantined: "#fbbf24", r_eff: "#f0abfc",
-};
+// The colour of each series, in each theme: `chartColors(useResolvedTheme()).seir`.
 
 // Palette de couleurs pour les clusters
 const CLUSTER_VIVID = [

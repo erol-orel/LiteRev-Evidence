@@ -864,7 +864,7 @@ export function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: 
             <button
               onClick={handleUpload}
               disabled={uploading}
-              className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-brand-500 hover:bg-brand-400 text-forest-950 font-semibold py-2 text-xs transition disabled:opacity-50"
+              className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold py-2 text-xs transition disabled:opacity-50"
             >
               <RotateCcw size={12} className={uploading ? "animate-spin" : ""} />
               {uploading ? t("scenarioDetail.variables.importing") : t("scenarioDetail.variables.launchImport")}
@@ -1043,7 +1043,7 @@ function AutoFetchPanel({ scenarioId, spec, onFetched }: {
         {t(`${AF}.autoTrain`)}
       </label>
       <button onClick={doFetch} disabled={fetching}
-        className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-brand-500 hover:bg-brand-400 text-forest-950 font-semibold py-2 text-xs transition disabled:opacity-50">
+        className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold py-2 text-xs transition disabled:opacity-50">
         {fetching ? <Loader2 size={12} className="animate-spin" /> : <Database size={12} />}
         {fetching ? t(`${AF}.fetching`) : t(`${AF}.fetch`)}
       </button>

@@ -361,7 +361,12 @@ def run_recorded_populate(monkeypatch) -> dict:
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         with lock:
-            ingested.setdefault(bound.arguments["source"], []).append(dict(bound.arguments))
+            # Les options de l'envoi à la main (`insert_external_id`, `shared_text_of`) ne
+            # concernent pas la recherche : laissées à None, elles ne font pas partie de
+            # l'enregistrement d'avant leur ajout.
+            row = {k: v for k, v in bound.arguments.items()
+                   if not (k in ("insert_external_id", "shared_text_of") and v is None)}
+            ingested.setdefault(bound.arguments["source"], []).append(row)
         return real_ingest(*args, **kwargs)
     monkeypatch.setattr(P, "_ingest_doc_direct", _recording_ingest)
 

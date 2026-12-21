@@ -422,7 +422,8 @@ def _cluster_summary_llm(client, title: str | None, docs: list, lang: str | None
             f"Scénario : {title or 'scénario'}.\n"
             f"Articles représentatifs du cluster :\n{llm_ctx}\n\n"
             f"Rédigez un résumé concis (3-4 phrases, max 120 mots) {lang_word} : "
-            f"thématique commune, évidences clés, valeur opérationnelle pour la pratique clinique et la santé publique."
+            f"thématique commune, évidences clés, valeur opérationnelle pour la pratique clinique et la santé publique. "
+            f"Ne pas utiliser de tiret cadratin (em dash) : une virgule, deux-points ou un tiret simple (-)."
         ) + _llm_lang_directive(lang)}],
         # 120 mots en français dépassent 200 jetons au compteur de Claude : le 30 octobre
         # 2026 un résumé de Haiku s'arrêtait au milieu d'une phrase. Un plafond ne se paie pas.
@@ -940,8 +941,10 @@ def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = Non
 
 def _load_cluster_names(scenario_id: str) -> dict | None:
     """The clusters of the cached clustering, by name, size and summary only, with when it
-    was built and whether the corpus has moved since: {"clusters", "built_at", "stale",
-    "corpus_moved_at"}, or None when nothing fresh is cached. Never raises.
+    was built and whether the corpus has moved since, and how many articles it drew:
+    {"clusters", "built_at", "stale", "corpus_moved_at", "n_docs", "n_docs_total",
+    "n_docs_left_out", "n_docs_capped", "n_docs_no_abstract", "cluster_max_docs"} (the counts
+    None on a cache that predates them), or None when nothing fresh is cached. Never raises.
 
     `_load_viz_cache` hands over the whole cache, every point of every cluster (megabytes on
     a large corpus), for a prompt that reads four fields of each cluster: the database now
@@ -956,6 +959,10 @@ def _load_cluster_names(scenario_id: str) -> dict | None:
                                       'n_docs', c->'n_docs', 'summary', c->'summary') ORDER BY k)
                            FROM jsonb_array_elements({_jc}->'clusters') WITH ORDINALITY AS t(c, k))
                        END AS clusters,
+                       {_jc}->'n_docs' AS n_docs, {_jc}->'n_docs_total' AS n_docs_total,
+                       {_jc}->'n_docs_left_out' AS n_docs_left_out, {_jc}->'n_docs_capped' AS n_docs_capped,
+                       {_jc}->'n_docs_no_abstract' AS n_docs_no_abstract,
+                       {_jc}->'cluster_max_docs' AS cluster_max_docs,
                        {_at} AS at, corpus_moved_at AS moved
                 FROM scenario_settings WHERE scenario_id = :sid AND {_jc} IS NOT NULL
             """), {"sid": scenario_id}).mappings().first()
@@ -973,7 +980,40 @@ def _load_cluster_names(scenario_id: str) -> dict | None:
     return {"clusters": [c for c in (row["clusters"] or []) if isinstance(c, dict)],
             "built_at": row["at"].isoformat() if row["at"] else None,
             "stale": is_stale(row["at"], row["moved"]),
-            "corpus_moved_at": row["moved"].isoformat() if row["moved"] else None}
+            "corpus_moved_at": row["moved"].isoformat() if row["moved"] else None,
+            **{k: _count(row[k]) for k in _DRAWN_KEYS}}
+
+
+#: What `_load_cluster_names` says of the articles the clustering drew, from its cache.
+_DRAWN_KEYS = ("n_docs", "n_docs_total", "n_docs_left_out", "n_docs_capped", "n_docs_no_abstract",
+               "cluster_max_docs")
+
+
+def _count(value) -> int | None:
+    try:
+        return None if value is None or isinstance(value, bool) else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _drawn_note(cached: dict) -> str:
+    """The sentence of the block that says how many relevant articles the clustering drew, when
+    some were left out (the CLUSTER_MAX_DOCS cap, or no abstract): the groups are a projection,
+    not the corpus, and their sizes are no share of it. "" when every article is on the map."""
+    left = cached.get("n_docs_left_out")
+    drawn, total = cached.get("n_docs"), cached.get("n_docs_total")
+    if not left or drawn is None or total is None:
+        return ""
+    why = []
+    if cached.get("n_docs_capped"):
+        why.append(f"{cached['n_docs_capped']} au-dela du plafond de {cached.get('cluster_max_docs')} "
+                   "articles les plus pertinents (CLUSTER_MAX_DOCS)")
+    if cached.get("n_docs_no_abstract"):
+        why.append(f"{cached['n_docs_no_abstract']} sans resume")
+    reason = f" ({'; '.join(why)})" if why else ""
+    return (f"ATTENTION : ce clustering porte sur {drawn} des {total} articles pertinents ; {left} sont "
+            f"hors de la carte{reason}. Les tailles des groupes ne sont pas des parts du corpus : n'en "
+            "tirer aucune proportion du corpus pertinent, et le dire si la question en demande une.\n")
 
 
 def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
@@ -1006,7 +1046,7 @@ def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
                  "leurs tailles decrivent le corpus d'avant, pas le sous-ensemble pertinent actuel. Le "
                  "dire dans toute reponse qui s'appuie sur eux.\n")
     block = ("GROUPES THEMATIQUES (clustering de la projection, calcule sur le sous-ensemble "
-             f"pertinent ; {len(clusters)} groupes). Un groupe nomme \"Unclassified\" ou "
+             f"pertinent ; {len(clusters)} groupes). " + _drawn_note(cached) + "Un groupe nomme \"Unclassified\" ou "
              "\"Background noise\" rassemble les articles que l'algorithme n'a pas groupes, ce "
              "n'est pas un theme. Les groupes sont numerotes par l'algorithme et affiches par "
              "taille : citer le NOM, jamais une position dans une liste.\n" + stale + "\n".join(lines))

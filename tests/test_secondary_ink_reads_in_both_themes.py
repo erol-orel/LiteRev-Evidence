@@ -229,3 +229,50 @@ def test_text_colours_read_their_own_variables():
     for mode, block in (("dark", _block("dark")), ("light", _block("light"))):
         assert re.search(r"--t-brand-300:\s*\d+", block), f"no text variables in the {mode} block"
     assert css.count("--t-amber-400:") == 2
+
+
+#: A solid fill (`bg-brand-500`, no alpha, no state prefix) and the plain text on it
+#: (`text-forest-950`, `text-onsolid`) in the same class string.
+SOLID_FILL = re.compile(r"(?<![:\w/-])bg-([a-z]{3,12})-([1-9]00)(?![/\w])")
+SOLID_TEXT = re.compile(r"(?<![:\w/-])text-(?:([a-z]{3,12})-(50|[1-9]00|950)|(onsolid))(?![/\w-])")
+
+
+#: Solid fills known to read under 4.5:1 with their text, each with why it stays for now. A
+#: fill listed here and fixed must leave the list (the test says so).
+SOLID_KNOWN_LOW = {
+    ("frontend/src/components/scenario/review/CorpusFilters.tsx", "bg-rose-500"):
+        "the bulk exclusion's red: white on rose-500 is 3.7:1 in both themes, and no shade of a "
+        "red hue both themes share reaches 4.5:1 under white; a design decision, reported",
+}
+
+
+def _class_strings(text: str) -> list[tuple[int, str]]:
+    return [(text.count("\n", 0, m.start()) + 1, m.group(1))
+            for m in re.finditer(r"className=(\"[^\"]*\"|\{`[^`]*`\}|\{[^{}]*\})", text)]
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_the_text_of_a_solid_button_reaches_4_5_to_1(mode: str):
+    """`text-forest-950` on `bg-brand-500` was 3.6:1 in the dark theme, and on `bg-gold-400`
+    3.5:1 in the light one: the generator steps a coloured text against the page and its
+    surfaces, never against a solid fill. The text of every solid fill is checked here, in
+    both themes, as the theme paints it (`--t-` for the text, `--c-` for the fill, white for
+    `text-onsolid`)."""
+    block = _block(mode)
+    low, known = [], set()
+    for f in sorted(p for p in SRC.rglob("*.tsx") if ".test." not in p.name):
+        for line, cls in _class_strings(f.read_text(encoding="utf-8")):
+            fills = SOLID_FILL.findall(cls)
+            texts = SOLID_TEXT.findall(cls)
+            if len(fills) != 1 or len(texts) != 1 or fills[0][0] in ("white", "black"):
+                continue
+            (hue, shade), (t_hue, t_shade, onsolid) = fills[0], texts[0]
+            fg = (255, 255, 255) if onsolid else _triplet(block, f"t-{t_hue}-{t_shade}")
+            ratio = contrast(fg, _triplet(block, f"c-{hue}-{shade}"))
+            where = (str(f.relative_to(ROOT)), f"bg-{hue}-{shade}")
+            if ratio < MINIMUM and where in SOLID_KNOWN_LOW:
+                known.add(where)
+            elif ratio < MINIMUM:
+                low.append(f"{f.relative_to(ROOT)}:{line}: {ratio:.2f}:1 ({cls.strip()[:80]})")
+    assert low == [], f"text on a solid fill under {MINIMUM}:1 in the {mode} theme:\n" + "\n".join(low)
+    assert known == set(SOLID_KNOWN_LOW), f"fixed, so out of SOLID_KNOWN_LOW: {set(SOLID_KNOWN_LOW) - known}"

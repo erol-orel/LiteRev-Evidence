@@ -453,6 +453,42 @@ def _study_card(conn, scenario_id: str, thr: float, top: int) -> dict[str, Any]:
     return out
 
 
+def map_state(scenario_id: str, threshold: float | None = None) -> dict[str, int] | None:
+    """How far the MAP half has read the relevant subset: how many relevant articles carry
+    their PICO, their finding, their concepts, their study card, and a full text. One SQL row.
+
+    What the brief and the model spec are written over (this digest, the epidemiological
+    parameters read in the full texts) moves when these counts move, though no relevant id
+    does: a brief written while 300 of 2,700 articles were read is not the brief of the 2,700
+    once the background worker has read them. The two generators keep it beside their corpus
+    fingerprint, and a result written over another state is no longer current (audit,
+    December 2026). None when the count fails: the caller then judges on the corpus alone."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    try:
+        with engine.connect() as conn:
+            head = _rows(conn, f"""
+                SELECT COUNT(*) FILTER (WHERE d.pico_json IS NOT NULL) AS pico,
+                       COUNT(*) FILTER (WHERE d.pico_json->>'finding_direction' IS NOT NULL) AS findings,
+                       COUNT(*) FILTER (WHERE d.concepts_json IS NOT NULL) AS concepts,
+                       COUNT(*) FILTER (WHERE jsonb_typeof(d.pico_json->'study_card') = 'object') AS cards,
+                       COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS fulltext
+                {_relevant()}
+            """, scenario_id, thr)
+    except Exception as e:                                   # noqa: BLE001 - never blocks a page
+        logger.warning(f"map_state {scenario_id}: {e}")
+        return None
+    return {k: int(v or 0) for k, v in (head[0] if head else {}).items()}
+
+
+def map_state_moved(written: Any, now: dict[str, int] | None) -> bool:
+    """True when a result written over the map state `written` is not the result of `now`.
+    A result written before the state was kept (`written` None), or a count that failed
+    (`now` None), says nothing: judged on the corpus alone, as before."""
+    if not isinstance(written, dict) or now is None:
+        return False
+    return {k: int(written.get(k) or 0) for k in now} != now
+
+
 def study_card_digest(scenario_id: str, threshold: float | None = None, top: int = CARD_TOP) -> dict[str, Any]:
     """The study card of the WHOLE relevant subset, for the page: how many articles carry
     their card, and what the cards say. `complete` is False when a count failed, and nothing
@@ -856,7 +892,8 @@ def digest_to_prompt(digest: dict, max_chars: int = PROMPT_BLOCK_CHARS) -> str:
         "Corpus",
         f"CORPUS COMPLET: {d['n_articles']} articles pertinents "
         f"(seuil {d.get('threshold')}), dont {d.get('n_included') or 0} inclus par un relecteur, "
-        f"{d.get('n_with_pico') or 0} avec PICO extrait, {d.get('n_with_fulltext') or 0} avec texte integral.")]
+        f"{d.get('n_with_pico') or 0} avec PICO extrait, {d.get('n_with_concepts') or 0} annotes en concepts, "
+        f"{d.get('n_with_fulltext') or 0} avec texte integral.")]
     sections += _findings_sections(d)
     card = study_card_prompt(d.get("study_card"), d["n_articles"])
     if card:
@@ -875,12 +912,16 @@ def digest_to_prompt(digest: dict, max_chars: int = PROMPT_BLOCK_CHARS) -> str:
         sections[-1] = (sections[-1][0], sections[-1][1] + f" (+{_more_designs} more)")
     _dist("Pays", d.get("by_country"))
     totals = d.get("concepts_total") or {}
+    # Le dénominateur des concepts : les articles annotés, pas tout le corpus. Une passe de
+    # concepts arrêtée en route en laisse une partie sans annotation, et « 120 » sur 400
+    # annotés n'est pas « 120 » sur 2 700 (audit, décembre 2026).
+    _base = f" [base: {d.get('n_with_concepts') or 0} articles annotes sur {d['n_articles']}]"
     for t, items in (d.get("concepts") or {}).items():
         if items:
             more = int(totals.get(t) or len(items)) - len(items)
             sections.append((f"Concepts [{t}]", f"Concepts [{t}]: "
                              + ", ".join(f"{i['label']} ({i['n']})" for i in items)
-                             + (f" (+{more} more)" if more > 0 else "")))
+                             + (f" (+{more} more)" if more > 0 else "") + _base))
     _dist("Revues", (d.get("by_journal") or [])[:6])
     _dist("Annees recentes", (d.get("by_year") or [])[:8], lambda r: f"{r['value']}: {r['n']}")
     return fit_prompt_sections(sections, max_chars, mandatory=1)
@@ -914,7 +955,9 @@ def digest_coverage_note(digest: dict, n_verbatim: int,
                 f"ces {n_verbatim} articles etablissent, et dis explicitement que la vue "
                 f"d'ensemble du corpus n'etait pas disponible.")
     n = digest.get("n_articles") or 0
-    return (f"Les chiffres ci-dessus portent sur la TOTALITE des {n} articles pertinents. "
+    return (f"Les chiffres ci-dessus portent sur la TOTALITE des {n} articles pertinents; un "
+            f"compteur lu sur une partie seulement (PICO, concepts, fiches, resultats) dit sur "
+            f"combien d'articles il porte, et une part se calcule sur ce nombre-la. "
             f"Les {n_verbatim} articles reproduits ensuite en sont {chosen_by}; ils ne sont "
             f"choisis ni pour leur qualite ni pour leurs citations, et ne forment pas un "
             f"echantillon representatif. Ils servent a citer et a illustrer: tes conclusions, y "

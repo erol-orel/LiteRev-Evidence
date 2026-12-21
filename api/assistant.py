@@ -18,11 +18,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import RAG_MIN_SIMILARITY, _msg, app, engine, logger, require_scenario_access
+from .core import RAG_MIN_SIMILARITY, _msg, app, caller_of, engine, logger, require_scenario_access, say
 from .documents import _llm_lang_directive
 from .pico_map import ARTICLES_ARE_DATA, delimited
 from .scenario_store import (
@@ -469,8 +470,6 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
     `sources`, then the tokens, then `cut` when the answer reached its ceiling, and `done`,
     or `error` instead of `done`. The retrieval and the prompt are the shared ones
     (`retrieve`, `prompt_blocks`): the papers a reviewer included come first."""
-    # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
-    require_scenario_access(request, payload.scenario_id, need="review")
     from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI
 
     question = payload.question.strip()
@@ -485,76 +484,100 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
 
     if not question:
         raise HTTPException(status_code=422, detail=_msg(lang, "question est requis", "a question is required"))
-    # Le scénario est vérifié AVANT l'appel d'embedding : une faute de frappe dans son
-    # identifiant payait l'embedding et répondait « abaissez le seuil ».
-    if scenario_id:
-        _get_user_scenario_or_404(scenario_id)
 
-    threshold = _get_scenario_threshold(scenario_id) if scenario_id else DEFAULT_SIMILARITY_THRESHOLD
+    def _before_the_stream():
+        """Everything the answer needs before its first token: the access check, the counts over
+        the relevant subset, the embedding call and the retrieval, the digest. All of it blocks
+        (the database, a synchronous HTTP call of up to 90 s), so the route runs it in the
+        thread pool: on the event loop it would freeze every other request, /health included,
+        and the streams of the other answers."""
+        # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
+        require_scenario_access(request, payload.scenario_id, need="review")
+        # Une clé reçue par invitation interroge l'assistant DANS une revue où elle est
+        # relectrice, jamais sur toute la bibliothèque : sans scénario nommé, rien ne bornait
+        # ce qu'elle dépense, un lecteur compris.
+        if not payload.scenario_id and caller_of(request).guest:
+            raise HTTPException(status_code=403, detail=say(
+                "A key made by an invitation asks the assistant inside a review it was invited to "
+                "as a reviewer: name that review.",
+                "Une clé reçue par invitation interroge l'assistant dans une revue où elle a été "
+                "invitée en relecture : nommez cette revue."))
+        # Le scénario est vérifié AVANT l'appel d'embedding : une faute de frappe dans son
+        # identifiant payait l'embedding et répondait « abaissez le seuil ».
+        if scenario_id:
+            _get_user_scenario_or_404(scenario_id)
 
-    # Compteurs « articles utilisés / avec texte intégral » à afficher sous la
-    # réponse IA - MÊMES définitions que la vue Preuves (sous-ensemble PERTINENT du
-    # scénario : ≥ seuil OU inclus). Volontairement PAS dérivés de `sources`, qui
-    # sont des chunks plafonnés à top_k et ne refléteraient pas le nb d'articles.
-    # Ce qu'un relecteur veut savoir sous une réponse : sur combien d'articles elle porte,
-    # ce que la machine a LU de chacun (texte intégral, résumé, titre seul), combien de
-    # passages ces articles représentent et combien la réponse en a pris. Les trois états
-    # de lecture sont exclusifs et leur somme est le nombre d'articles pertinents : un
-    # texte intégral contient déjà le titre et le résumé, il ne se compte pas deux fois.
-    papers_used = 0
-    papers_with_fulltext = 0
-    papers_abstract_only = 0
-    papers_title_only = 0
-    chunks_total = 0
-    if scenario_id:
-        try:
-            _gate = relevant_gate_sql('d', 'ars', ':thr')
-            # A full text held: the stored flag the database keeps (`has_fulltext_chunk`), as
-            # the readiness panel and the extraction read it, legacy `full_text` chunks
-            # included; a per-row probe of document_chunk here killed parallel plans.
-            _has_ft = has_fulltext_chunk_sql("d")
-            _has_abs = has_abstract_sql("d")
-            with engine.connect() as _cc:
-                _cnt = _cc.execute(text(f"""
-                    SELECT
-                        COUNT(*) FILTER (WHERE {_gate}) AS relevant,
-                        COUNT(*) FILTER (WHERE {_gate} AND {_has_ft}) AS relevant_with_fulltext,
-                        COUNT(*) FILTER (WHERE {_gate} AND NOT {_has_ft}
-                                         AND {_has_abs}) AS relevant_abstract_only,
-                        COUNT(*) FILTER (WHERE {_gate} AND NOT {_has_ft}
-                                         AND NOT {_has_abs}) AS relevant_title_only
-                    FROM article_scenarios ars
-                    JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid
-                """), {"sid": scenario_id, "thr": threshold}).mappings().fetchone()
-                if _cnt:
-                    papers_used = int(_cnt["relevant"] or 0)
-                    papers_with_fulltext = int(_cnt["relevant_with_fulltext"] or 0)
-                    papers_abstract_only = int(_cnt["relevant_abstract_only"] or 0)
-                    papers_title_only = int(_cnt["relevant_title_only"] or 0)
-                # Le vivier réel de la recherche vectorielle : les passages PORTEURS D'UN
-                # VECTEUR des articles pertinents. Un passage sans vecteur n'est jamais
-                # candidat, le dire autrement gonflerait le dénominateur.
-                chunks_total = int(_cc.execute(text(f"""
-                    SELECT COUNT(*)
-                    FROM document_chunk c
-                    JOIN literature_document d ON d.id = c.document_id
-                    JOIN article_scenarios ars ON ars.document_id = d.id
-                                              AND ars.scenario_id = :sid
-                    WHERE c.embedding IS NOT NULL AND {_gate}
-                """), {"sid": scenario_id, "thr": threshold}).scalar() or 0)
-        except Exception as _e_cnt:
-            logger.warning(f"ask_stream_filtered counts {scenario_id}: {_e_cnt}")
+        threshold = _get_scenario_threshold(scenario_id) if scenario_id else DEFAULT_SIMILARITY_THRESHOLD
 
-    # La recherche et le prompt de toutes les routes de l'assistant. UN extrait par article,
-    # le plus proche de la question : sans lui, les `top_k` meilleurs passages pouvaient tous
-    # venir de deux ou trois articles très découpés, et la réponse reposait sur trois papiers
-    # tout en s'affichant sous « 2 170 articles pertinents ». Le digest (tout le sous-ensemble
-    # pertinent, en SQL) porte les chiffres, les extraits portent les citations.
-    retrieval = retrieve(scenario_id, question, top_k, threshold=threshold,
-                         project_context=project_context, purpose="ask_stream_filtered")
+        # Compteurs « articles utilisés / avec texte intégral » à afficher sous la
+        # réponse IA - MÊMES définitions que la vue Preuves (sous-ensemble PERTINENT du
+        # scénario : ≥ seuil OU inclus). Volontairement PAS dérivés de `sources`, qui
+        # sont des chunks plafonnés à top_k et ne refléteraient pas le nb d'articles.
+        # Ce qu'un relecteur veut savoir sous une réponse : sur combien d'articles elle porte,
+        # ce que la machine a LU de chacun (texte intégral, résumé, titre seul), combien de
+        # passages ces articles représentent et combien la réponse en a pris. Les trois états
+        # de lecture sont exclusifs et leur somme est le nombre d'articles pertinents : un
+        # texte intégral contient déjà le titre et le résumé, il ne se compte pas deux fois.
+        papers_used = 0
+        papers_with_fulltext = 0
+        papers_abstract_only = 0
+        papers_title_only = 0
+        chunks_total = 0
+        if scenario_id:
+            try:
+                _gate = relevant_gate_sql('d', 'ars', ':thr')
+                # A full text held: the stored flag the database keeps (`has_fulltext_chunk`), as
+                # the readiness panel and the extraction read it, legacy `full_text` chunks
+                # included; a per-row probe of document_chunk here killed parallel plans.
+                _has_ft = has_fulltext_chunk_sql("d")
+                _has_abs = has_abstract_sql("d")
+                with engine.connect() as _cc:
+                    _cnt = _cc.execute(text(f"""
+                        SELECT
+                            COUNT(*) FILTER (WHERE {_gate}) AS relevant,
+                            COUNT(*) FILTER (WHERE {_gate} AND {_has_ft}) AS relevant_with_fulltext,
+                            COUNT(*) FILTER (WHERE {_gate} AND NOT {_has_ft}
+                                             AND {_has_abs}) AS relevant_abstract_only,
+                            COUNT(*) FILTER (WHERE {_gate} AND NOT {_has_ft}
+                                             AND NOT {_has_abs}) AS relevant_title_only
+                        FROM article_scenarios ars
+                        JOIN literature_document d ON d.id = ars.document_id
+                        WHERE ars.scenario_id = :sid
+                    """), {"sid": scenario_id, "thr": threshold}).mappings().fetchone()
+                    if _cnt:
+                        papers_used = int(_cnt["relevant"] or 0)
+                        papers_with_fulltext = int(_cnt["relevant_with_fulltext"] or 0)
+                        papers_abstract_only = int(_cnt["relevant_abstract_only"] or 0)
+                        papers_title_only = int(_cnt["relevant_title_only"] or 0)
+                    # Le vivier réel de la recherche vectorielle : les passages PORTEURS D'UN
+                    # VECTEUR des articles pertinents. Un passage sans vecteur n'est jamais
+                    # candidat, le dire autrement gonflerait le dénominateur.
+                    chunks_total = int(_cc.execute(text(f"""
+                        SELECT COUNT(*)
+                        FROM document_chunk c
+                        JOIN literature_document d ON d.id = c.document_id
+                        JOIN article_scenarios ars ON ars.document_id = d.id
+                                                  AND ars.scenario_id = :sid
+                        WHERE c.embedding IS NOT NULL AND {_gate}
+                    """), {"sid": scenario_id, "thr": threshold}).scalar() or 0)
+            except Exception as _e_cnt:
+                logger.warning(f"ask_stream_filtered counts {scenario_id}: {_e_cnt}")
+
+        # La recherche et le prompt de toutes les routes de l'assistant. UN extrait par article,
+        # le plus proche de la question : sans lui, les `top_k` meilleurs passages pouvaient tous
+        # venir de deux ou trois articles très découpés, et la réponse reposait sur trois papiers
+        # tout en s'affichant sous « 2 170 articles pertinents ». Le digest (tout le sous-ensemble
+        # pertinent, en SQL) porte les chiffres, les extraits portent les citations.
+        retrieval = retrieve(scenario_id, question, top_k, threshold=threshold,
+                             project_context=project_context, purpose="ask_stream_filtered")
+        prompt = prompt_blocks(scenario_id, threshold, question, retrieval, lang)
+        counts = {"papers_used": papers_used, "papers_with_fulltext": papers_with_fulltext,
+                  "papers_abstract_only": papers_abstract_only, "papers_title_only": papers_title_only,
+                  "chunks_total": chunks_total}
+        return threshold, counts, retrieval, prompt
+
+    threshold, counts, retrieval, prompt = await run_in_threadpool(_before_the_stream)
     sources = retrieval.sources
-    prompt = prompt_blocks(scenario_id, threshold, question, retrieval, lang)
 
     async def event_generator():
         import json as _json2
@@ -562,13 +585,13 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
         # réponse cite RÉELLEMENT. Les deux nombres étaient confondus : l'interface
         # annonçait « 2 170 articles » sous une réponse écrite sur douze extraits.
         meta_event = ("event: meta\ndata: "
-                      + _json2.dumps({"papers_used": papers_used,
-                                      "papers_with_fulltext": papers_with_fulltext,
+                      + _json2.dumps({"papers_used": counts["papers_used"],
+                                      "papers_with_fulltext": counts["papers_with_fulltext"],
                                       # Les deux autres états de lecture, exclusifs du
                                       # premier : résumé seul, puis titre seul. Les trois
                                       # font le nombre d'articles pertinents.
-                                      "papers_abstract_only": papers_abstract_only,
-                                      "papers_title_only": papers_title_only,
+                                      "papers_abstract_only": counts["papers_abstract_only"],
+                                      "papers_title_only": counts["papers_title_only"],
                                       # Le nombre d'articles RAPATRIÉS pour composer la
                                       # réponse, qui n'est pas le nombre d'articles
                                       # qu'elle cite. Ce compte s'appelait
@@ -580,7 +603,7 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
                                       # offrent, et ceux que cette réponse a pris. La
                                       # requête en prend UN par article, donc le second
                                       # est aussi le nombre d'articles rapatriés.
-                                      "chunks_total": chunks_total,
+                                      "chunks_total": counts["chunks_total"],
                                       "chunks_used": len(retrieval.rows),
                                       "digest_complete": prompt.digest_complete,
                                       "threshold": round(float(threshold), 2)})

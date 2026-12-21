@@ -128,6 +128,28 @@ describe("what the charts read", () => {
     expect(chartColors("light").noise).not.toBe(chartColors("dark").noise);
   });
 
+  it("draws the SEIR series at 3:1 at least, and its text in ink at 4.5:1, on both chart surfaces", () => {
+    const lum = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const ratio = (a: string, b: string) => {
+      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    for (const theme of ["light", "dark"] as const) {
+      const c = chartColors(theme);
+      // A line and a marker: 3:1 (WCAG 1.4.11). The 400 shades were 1.7 to 2.1:1 on white.
+      for (const [series, colour] of Object.entries({ ...c.seir, observed: c.observed })) {
+        expect(ratio(colour, c.surface), `${theme} ${series}`).toBeGreaterThanOrEqual(3);
+      }
+      // The date of the peak is text, in ink.
+      expect(ratio(c.ink, c.surface)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(chartColors("light").seir.quarantined).not.toBe(chartColors("dark").seir.quarantined);
+  });
+
   it("resolves a plain choice without asking the system", () => {
     expect(resolveTheme("light")).toBe("light");
     expect(resolveTheme("dark")).toBe("dark");
