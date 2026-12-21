@@ -184,8 +184,12 @@ In platform.openai.com:
 
   Watch `embedding_cost_today_usd` (on `/llm-usage`, and beside the bar in the monitor), and
   pull the brake if it runs away.
-- Belt-and-suspenders already in code: set `PICO_AUTOEXTRACT_ENABLED=0` in
-  `/etc/literev-api.env` (+ restart) to hard-stop the background PICO worker instantly.
+- Belt-and-suspenders already in code: turn `PICO_AUTOEXTRACT_ENABLED` off in the admin
+  monitor's Limits section (section 10a, or `PUT /admin/limits`) to stop the background PICO
+  worker, at once and without a restart. A value stored there wins over
+  `/etc/literev-api.env`, so editing the file and restarting does nothing while an override
+  is set (`GET /admin/limits` says `source`), and the restart cuts the searches and
+  pipelines in flight. The file is for a server with no override.
 - Faster, from the app: the owner's admin monitor (section 10a) shows the spend live and has
   an emergency brake (`OPENAI_PAUSED`) that refuses every paid OpenAI call at once, and lets
   the ceiling and a few other limits be changed without a restart.
@@ -288,9 +292,12 @@ required for the app to run - they're guardrails.
 - `scripts/bench_scenario.py` times every read endpoint of the scenario page for
   one scenario. On the server, read-only, against the running API:
   ```bash
-  cd /opt/literev-api && .venv/bin/python3 scripts/bench_scenario.py \
+  cd /opt/literev-api && LITEREV_API_KEY=$(sudo sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'") \
+      .venv/bin/python3 scripts/bench_scenario.py \
       --base http://127.0.0.1:8000 --scenario usr-xxxxxxxxxxxx --read-only
   ```
+  Every route needs a key (section 22): without `LITEREV_API_KEY` (or `WRITE_API_KEY`) every
+  line reads 401.
   It prints one line per endpoint (ms, KB, status), sorted by time, and flags
   anything slower than 2 s or larger than 2 MB. Locally, `--seed 25000` builds a
   synthetic 25,000-article scenario first (that run found the 27 MB search-page
@@ -351,9 +358,11 @@ required for the app to run - they're guardrails.
   embedding status, clustering sizes and language, threshold, cached artefacts)
   and prints OK / WARN / FAIL per check. Read-only, GET endpoints only:
   ```bash
-  cd /opt/literev-api && .venv/bin/python3 scripts/audit_scenario.py \
+  cd /opt/literev-api && LITEREV_API_KEY=$(sudo sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'") \
+      .venv/bin/python3 scripts/audit_scenario.py \
       --base http://127.0.0.1:8000 --scenario usr-xxxxxxxxxxxx --lang en
   ```
+  Like the bench, it needs the key: without it every check meets a 401.
   While a search or pipeline is running for that scenario, disagreements are
   reported as WARN (expected) rather than FAIL; rerun when it ends.
 
@@ -583,8 +592,11 @@ Then:
   section 4) refuses every OpenAI chat call once the Geneva day's chat calls have cost that
   much, assistant included (searches are still scored: the embeddings are never capped): on
   the day of a presentation, read `cost_today_usd` on `/llm-usage` in the
-  morning, and raise the ceiling in `/etc/literev-api.env` (then restart) before the
-  session rather than during it;
+  morning, and raise the ceiling in the admin monitor's Limits section (section 10a, or
+  `PUT /admin/limits`) before the session rather than during it: it takes effect at once,
+  with no restart. Not in `/etc/literev-api.env`: a ceiling set from the panel wins over the
+  file until it is reset there, and the restart would cut the work in flight on the day of
+  the presentation;
 - hard-reload the browser once before presenting when a deploy happened since the
   last visit, and record a short screen capture of the flows as a network fallback.
 
@@ -1975,8 +1987,13 @@ tested) to `deploy.sh` as `DEPLOY_SHA`; `deploy.sh` checks that commit out inste
 the head of `main`, and refuses one that is not on `main`. A merge that lands during a deploy
 is installed by its own run, after this one (the concurrency group). Its log says so when
 `main` is already further. The manual `deploy` command passes nothing and installs the head of
-`main`. Re-running an older deploy run from the Actions tab installs that older commit: a way
-back that needs no SSH.
+`main`. Re-running an older deploy run from the Actions tab no longer installs that older
+commit: `deploy.sh` refuses a `DEPLOY_SHA` that is an ancestor of the commit in service
+(`ÉCHEC - ... est plus ancien que le commit en service`), and nothing is touched, since the
+run would otherwise go green with production taken back past every merge since. Re-running a
+run whose commit is the one in service, or a newer one, goes on as before. The way back is
+`deploy.sh --rollback` (below); to install one older commit of `main` on purpose, on the
+server: `cd /opt/literev-api && sudo DEPLOY_SHA=<full sha> DEPLOY_ALLOW_OLDER=1 bash deploy.sh`.
 
 **The version before.** `deploy.sh` notes the commit it replaces in
 `/opt/literev-api/.git/literev-deploy-prev`. It goes back to it, with that commit's
@@ -2012,7 +2029,16 @@ ssh-keyscan -t ed25519 SERVER_ADDRESS           # the server's public address
 compare the fingerprint (`ssh-keygen -lf -` on that output) with the server's own,
 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, and save the line as `DEPLOY_HOST_KEY`.
 Unset, the first key met is accepted as before, and each run warns with the fingerprint it
-saw. A rebuilt server has a new key: update `DEPLOY_HOST_KEY` with it, or every deploy fails.
+saw, in its log and in its summary. That fallback checks nothing: a runner starts with no
+`known_hosts`, and the deploy then sends the production keys (OpenAI, Claude, SMTP, admin,
+CORE...) over that connection. Once `DEPLOY_HOST_KEY` is set, set the variable
+`DEPLOY_REQUIRE_HOST_KEY=1` in the same environments: a run that finds no host key then
+fails before it connects or sends anything, instead of warning. It is not on by default
+because the repository cannot tell whether "production" holds `DEPLOY_HOST_KEY` today, and
+a hard failure would stop every deploy. **Operator action**: check that `DEPLOY_HOST_KEY`
+is set in "production" and "production-admin" (a run's log says `Host key pinned from
+DEPLOY_HOST_KEY`, or warns), then set `DEPLOY_REQUIRE_HOST_KEY=1`. A rebuilt server has a
+new key: update `DEPLOY_HOST_KEY` with it, or every deploy fails.
 
 **The workflows.** `permissions: contents: read` on both (no write token reaches a step);
 `timeout-minutes` 60 for CI, 45 for the deploy and the server command. The server command's
@@ -2095,13 +2121,24 @@ stays: xgboost requires it. The list before is in
   their reviews, codebooks, users and keys (hashed), and the articles with their metadata;
 - where: `/var/backups/literev/literev-<UTC stamp>.dump`, folder `700`, root only; the newest 7
   are kept, and a dump is refused when less than 40 GB would be left;
-- checked: the archive is read back in full (`pg_restore -f /dev/null` decompresses every
-  block) and its table-data entries counted; `/var/backups/literev/last-status.json` says
-  `ok`, the file, its size, the time it took and the count, or the step that failed;
+- checked: the archive is written as `.dump.partial`, read back in full (`pg_restore -f
+  /dev/null` decompresses every block) and its table-data entries counted, and only then takes
+  its `.dump` name; the rotation runs after that, so an archive that does not read back never
+  pushes a good one out, and a failed night removes its partial file.
+  `/var/backups/literev/last-status.json` says `ok`, the file, its size, the time it took and
+  the count, or `"ok": false` with the step that failed, whatever stopped the script (a night
+  that failed never leaves the previous night's `ok` in place);
+- the connection: `DB_URL` is read from `/etc/literev-api.env` the way the API reads it
+  (`KEY=value`, an optional `export`, one pair of quotes), never sourced as shell: the deploy
+  writes the secrets in that file raw, and a `$`, a space or a `;` in one of them broke a
+  sourced read;
 - the first one, on 3 November 2026 at 22:44 UTC: 4.6 GB, 12 minutes, 40 tables with data,
   read back in full; seven nights take about 32 GB of the 120 GB free;
 - read it: `cat /var/backups/literev/last-status.json`, `systemctl list-timers literev-backup.timer`,
-  `journalctl -u literev-backup.service`; run one now: `systemctl start literev-backup.service`.
+  `journalctl -u literev-backup.service`; run one now: `systemctl start literev-backup.service`;
+- the deploy does not install it: after a change to `scripts/literev_backup.sh`, copy it by
+  hand, `sudo install -m 700 /opt/literev-api/scripts/literev_backup.sh /usr/local/sbin/literev-backup.sh`,
+  then run one now and read the status.
 
 To restore, into an EMPTY database (never over the live one): create it with the pgvector
 extension, then `pg_restore --no-owner -d <that database> /var/backups/literev/<file>`, then
@@ -2333,10 +2370,12 @@ answers are a setting, not a code change:
   search page. The routes `/terrain/*` still answer, for a script.
 
 Set it in `/etc/literev-api.env` and restart the service. The screen reads it at load in
-`GET /search/limits` (`terrain_tab`), which needs no key:
+`GET /search/limits` (`terrain_tab`), which, like every route but `/health`, needs a key
+(section 22):
 
 ```bash
-curl -s localhost:8000/search/limits | jq .terrain_tab
+KEY=$(sudo sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'")
+curl -s -H "X-API-Key: $KEY" localhost:8000/search/limits | jq .terrain_tab
 ```
 
 What the tab's API says (`api/terrain.py`), and what it no longer invents:

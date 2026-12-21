@@ -12,8 +12,9 @@ name: Demo video
 #   that sees the filmed scenario, and DEMO_TTS_API_KEY, the narration. Without either, the
 #   run says so and stops there: the video the site plays stays as it is;
 # - from the Actions tab, with these inputs:
-#     base_url  a deployment to film, read-only (https://literev-scenario.com); empty for the
-#               local demo on its synthetic corpus
+#     base_url  the deployment to film, read-only: https://literev-scenario.com and no other,
+#               since the tour sends it the production read-only key; empty for the local
+#               demo on its synthetic corpus
 #     scenario  the scenario to film on that deployment (required with base_url)
 #     commit    put the six files the site plays into docs/demo/ and push them to the branch
 #               the workflow was started on (a separate job: see "commit" below)
@@ -29,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       base_url:
-        description: "Deployment to film, read-only (empty: the local demo on its synthetic corpus)"
+        description: "Deployment to film, read-only: https://literev-scenario.com only (empty: the local demo on its synthetic corpus)"
         type: string
         default: ""
       scenario:
@@ -144,6 +145,7 @@ jobs:
           HAS_READ_KEY: ${{ secrets.DEMO_READ_ONLY_KEY != '' }}
           HAS_VOICE: ${{ secrets.DEMO_TTS_API_KEY != '' }}
           NIGHT_SHA: ${{ steps.since.outputs.sha }}
+          PRODUCTION_URL: https://literev-scenario.com
         run: |
           if [ "$AFTER_DEPLOY" = true ] && [ -z "$NIGHT_SHA" ]; then
             echo "filmed=none" >> "$GITHUB_OUTPUT"
@@ -154,10 +156,12 @@ jobs:
             echo "filmed=local" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          case "$BASE_URL" in
-            https://*) ;;
-            *) echo "::error::base_url must be an https:// address"; exit 1 ;;
-          esac
+          # The tour sends the read-only key of "production" to the address filmed, and
+          # `publish` puts what it served on the site: the production site alone is filmed.
+          if [ "$BASE_URL" != "$PRODUCTION_URL" ]; then
+            echo "::error::base_url must be the production site, $PRODUCTION_URL (or empty, for the local demo): the tour sends it the read-only key of \"production\""
+            exit 1
+          fi
           if ! printf '%s' "$SCENARIO" | grep -Eq '^[A-Za-z0-9_-]+$'; then
             echo "::error::a scenario id (letters, digits, - and _) is required with base_url"
             exit 1
@@ -342,7 +346,8 @@ jobs:
   # and runs no third-party code. On the server (scripts/demo_publish.sh), the files go to
   # /var/lib/literev-demo, kept across deploys (deploy.sh copies them over the build's), and
   # next to the site the visitors load, each file replaced in one rename. The site serves
-  # /demo/ without a cache, so the next opening of the video plays the new one.
+  # /demo/ with `Cache-Control: no-cache` (deploy.sh, step 7 d): the browser revalidates by
+  # the ETag, so the next opening of the video plays the new one.
   publish:
     name: Put the videos on the site
     needs: render
@@ -389,6 +394,7 @@ jobs:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY || vars.DEPLOY_HOST_KEY }}
+          REQUIRE_HOST_KEY: ${{ vars.DEPLOY_REQUIRE_HOST_KEY }}
         run: bash scripts/ssh_to_server.sh
 
       - name: Copy them to the server

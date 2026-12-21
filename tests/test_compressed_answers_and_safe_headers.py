@@ -503,6 +503,7 @@ def nginx_step(tmp_path):
     script = tmp_path / "step7.sh"
     # REPO_DIR and VENV_PY come from the top of deploy.sh: the step runs the site tool.
     script.write_text(f"set -euo pipefail\nREPO_DIR={ROOT}\nVENV_PY={sys.executable}\n"
+                      "NGINX_ROOT=/var/www/literev-frontend\n"
                       + _step7().replace("/etc/nginx", str(etc)), encoding="utf-8")
     calls = tmp_path / "calls.log"
 
@@ -655,13 +656,17 @@ def test_the_site_s_own_add_header_blocks_get_the_snippet(nginx_step):
     assert text.count(f"include {snippet};") == 3, "not in /api/, not in the port-80 block"
     # Before the block's first add_header, at its indentation; nothing else moved.
     assert f"        include {snippet};\n        add_header Cache-Control \"no-cache" in text
-    assert text.replace(f"        include {snippet};\n", "") == _SITE
+    # Step d) adds the demo video's location to the server block that serves the site, once.
+    demo = etc / "snippets" / "literev-demo.conf"
+    assert text.count(f"    include {demo};\n    location /api/ {{") == 1
+    assert "location ^~ /demo/ {" in demo.read_text(encoding="utf-8")
+    assert text.replace(f"        include {snippet};\n", "").replace(f"    include {demo};\n", "") == _SITE
     assert (etc / "sites-enabled" / "literev").is_symlink(), "written through the link"
     assert "bloc sans les en-têtes" in done.stdout and "location /assets/" in done.stdout
     assert "OK - en-têtes dans les blocs du site" in done.stdout
     assert "NOTE" not in done.stdout
     # Validated before every reload, nginx never restarted.
-    assert calls.count("systemctl reload nginx") == 3, calls
+    assert calls.count("systemctl reload nginx") == 4, calls
     for i, call in enumerate(calls):
         if call == "systemctl reload nginx":
             assert calls[i - 1] == "nginx -t", calls
@@ -676,7 +681,7 @@ def test_the_site_edit_is_made_once(nginx_step):
     done, calls = run()
     assert done.returncode == 0, done.stderr
     assert calls == [], calls
-    assert done.stdout.count("déjà en place") == 3, done.stdout
+    assert done.stdout.count("déjà en place") == 4, done.stdout
     assert "bloc sans les en-têtes" not in done.stdout
     assert site.read_text(encoding="utf-8") == after_first
 
@@ -704,12 +709,16 @@ def test_a_refused_site_edit_is_put_back_and_named(nginx_step):
     site = _install_site(etc)
     done, calls = run(fail_site=True)
     assert done.returncode == 0, "the step never fails the deploy"
-    assert site.read_text(encoding="utf-8") == _SITE, "the site file is put back byte for byte"
+    demo = f"    include {etc / 'snippets' / 'literev-demo.conf'};\n"
+    # The headers' edit is put back byte for byte; the demo video's location (step d), which
+    # the stand-in accepts, is the only line added.
+    assert site.read_text(encoding="utf-8").replace(demo, "") == _SITE, "the site file is put back"
     assert (etc / "sites-enabled" / "literev").is_symlink()
     assert "en-têtes dans les blocs du site non écrit, ou refusé par nginx -t" in done.stdout
     assert "[emerg] stand-in refusal" in done.stdout
-    # The snippets were validated and loaded; the site edit was not, and nothing reloaded it.
-    assert calls.count("systemctl reload nginx") == 2, calls
+    # The snippets were validated and loaded, then the demo location; the headers' site edit
+    # was not, and nothing reloaded it.
+    assert calls.count("systemctl reload nginx") == 3, calls
     note = done.stdout[done.stdout.index("NOTE"):]
     for block in ("location /assets/", "location ~* \\.(png|jpg|svg)$", "location /"):
         assert block in note, (block, note)

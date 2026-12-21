@@ -739,3 +739,119 @@ def test_a_deploy_keeps_the_video_filmed_after_the_one_before():
     swapped = deploy.index('mv "$STAGING" "$NGINX_ROOT"')
     assert staged < kept < swapped
     assert 'DEMO_PUBLISHED="${DEMO_PUBLISHED:-/var/lib/literev-demo}"' in deploy
+
+
+def _what_to_film(**env):
+    """Runs the render job's "What to film" step, as the runner runs it, with these variables."""
+    import subprocess
+    import textwrap
+    with open(WORKFLOW, encoding="utf-8") as f:
+        workflow = f.read()
+    step = workflow[workflow.index("id: what"):]
+    step = step[:step.index("\n      - ", 1)]
+    script = textwrap.dedent(step[step.index("run: |") + len("run: |"):].strip("\n"))
+    production = re.search(r"PRODUCTION_URL: (\S+)", step).group(1)
+    out = os.path.join(env.pop("tmp"), "out")
+    full = {**os.environ, "GITHUB_OUTPUT": out, "PRODUCTION_URL": production, "AFTER_DEPLOY": "false",
+            "HAS_READ_KEY": "true", "HAS_VOICE": "true", "NIGHT_SHA": "", "SCENARIO": "usr-dcee3a83fb30",
+            **env}
+    r = subprocess.run(["bash", "-e", "-c", script], env=full, capture_output=True, text=True, timeout=30)
+    filmed = open(out).read() if os.path.exists(out) else ""
+    return r, filmed
+
+
+@pytest.mark.parametrize("url", ["https://their-host.example", "https://literev-scenario.com.evil.example",
+                                 "http://literev-scenario.com", "https://literev-scenario.com/x"])
+def test_the_read_only_key_goes_to_the_production_site_only(tmp_path, url):
+    """The tour sends DEMO_READ_ONLY_KEY to base_url, and publish puts what it filmed on the
+    site: any other address is refused before anything runs."""
+    r, filmed = _what_to_film(tmp=str(tmp_path), BASE_URL=url)
+    assert r.returncode != 0 and "base_url must be the production site" in r.stdout
+    assert "filmed=site" not in filmed
+
+
+def test_the_production_site_and_the_local_demo_are_filmed(tmp_path):
+    r, filmed = _what_to_film(tmp=str(tmp_path), BASE_URL="https://literev-scenario.com")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "filmed=site" in filmed
+    (tmp_path / "out").unlink()
+    r, filmed = _what_to_film(tmp=str(tmp_path), BASE_URL="")
+    assert r.returncode == 0 and "filmed=local" in filmed
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The site serves /demo/ revalidated (not no-store) and its subtitles as text/vtt
+# ─────────────────────────────────────────────────────────────────────────────
+_DEMO_SITE = """server {
+    server_name literev-scenario.com;
+    root /var/www/literev-frontend;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8000/;
+    }
+
+    location ~* \\.(png|jpg|svg)$ {
+        add_header Cache-Control "public"; # images
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+    }
+
+    listen 443 ssl; # managed by Certbot
+}
+server {
+    if ($host = literev-scenario.com) {
+        return 301 https://$host$request_uri;
+    } # managed by Certbot
+    listen 80;
+    return 404; # managed by Certbot
+}
+"""
+
+
+def _demo(tmp_path, text):
+    import subprocess
+    site = tmp_path / "literev"
+    site.write_text(text, encoding="utf-8")
+    return subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "nginx_site_headers.py"), "demo",
+                           "--conf-dir", str(tmp_path), "--snippet", "/etc/nginx/snippets/literev-demo.conf",
+                           "--root", "/var/www/literev-frontend", str(site)],
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_the_demo_location_goes_into_the_server_block_that_serves_the_site(tmp_path):
+    r = _demo(tmp_path, _DEMO_SITE)
+    assert r.returncode == 0, r.stderr
+    out = r.stdout
+    assert out.count("include /etc/nginx/snippets/literev-demo.conf;") == 1
+    assert "    include /etc/nginx/snippets/literev-demo.conf;\n    location /api/ {" in out
+    # the certbot block, which serves no root, is left as it was; nothing else moved
+    assert out.replace("    include /etc/nginx/snippets/literev-demo.conf;\n", "") == _DEMO_SITE
+    again = _demo(tmp_path, out)
+    assert again.returncode == 0 and again.stdout == out, "a second deploy adds nothing"
+
+
+def test_a_site_with_its_own_demo_location_is_left_alone_and_named(tmp_path):
+    own = _DEMO_SITE.replace("    location / {", "    location /demo/ {\n        expires 1h;\n    }\n\n    location / {")
+    r = _demo(tmp_path, own)
+    assert r.returncode == 0 and r.stdout == own
+    assert "location /demo/" in r.stderr
+
+
+def test_the_deploy_serves_the_demo_revalidated_and_its_subtitles_as_webvtt():
+    """The site's `/` sets no-store, so each opening of the video downloaded its 17-19 MB
+    again, and nginx's mime.types has no vtt. deploy.sh writes a `location ^~ /demo/` (the
+    image regex does not take the posters) with no-cache, revalidated by the ETag, and the
+    three types the folder holds, through the same nginx -t safety net."""
+    with open(os.path.join(ROOT, "deploy.sh"), encoding="utf-8") as f:
+        deploy = f.read()
+    block = deploy[deploy.index("# d) La vidéo de démo"):deploy.index("# ── 8. Redémarrage API")]
+    location = block[block.index("location ^~ /demo/ {"):block.index("NGINX\n)")]
+    assert 'add_header Cache-Control "no-cache";' in location and "no-store" not in location
+    assert "text/vtt vtt;" in location and "video/mp4 mp4;" in location and "image/jpeg jpg" in location
+    assert "include $NGINX_HEADERS_SNIPPET;" in location, "a location with its own add_header inherits none"
+    assert 'NGINX_DEMO_LOCATION="/etc/nginx/snippets/literev-demo.conf"' in block
+    assert '"$NGINX_SITE_TOOL" demo' in block and '--root "$NGINX_ROOT"' in block
+    assert 'install_nginx_files "vidéo de démo' in block and "|| true" in block

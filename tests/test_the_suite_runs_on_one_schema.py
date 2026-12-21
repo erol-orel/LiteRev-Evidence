@@ -51,6 +51,26 @@ def test_the_session_runs_on_a_database_of_its_own(test_database):
         test_database.database, original)
 
 
+def test_a_database_that_cannot_be_created_never_leaves_db_url_on_the_one_named(monkeypatch):
+    """A role without CREATEDB reaches the server and fails only the CREATE: the session must
+    not go on with DB_URL on that database, where `import main` runs its startup DDL."""
+    import conftest
+
+    def refused(raw):
+        raise RuntimeError("permission denied to create database\nDETAIL: more")
+
+    named = "postgresql+psycopg://app:pw@127.0.0.1:5432/production_like"
+    monkeypatch.setenv("DB_URL", named)
+    monkeypatch.setattr(conftest.throwaway_db, "create", refused)
+    for key, value in list(conftest._SESSION_DB.items()):
+        monkeypatch.setitem(conftest._SESSION_DB, key, value)
+    conftest.pytest_configure(None)
+    assert os.environ["DB_URL"] == conftest.UNREACHABLE_DB_URL
+    assert conftest._SESSION_DB["error"] == "permission denied to create database"
+    with pytest.raises(pytest.skip.Exception, match="No throwaway database could be created"):
+        conftest._no_database_skip()
+
+
 def _rows(conn, sql, *args):
     with conn.cursor() as cur:
         cur.execute(sql, args)

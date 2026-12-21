@@ -194,6 +194,21 @@ checkout_deploy_target() {
       echo "  ÉCHEC - $DEPLOY_SHA n'est pas un commit de main : rien n'est déployé"
       return 1
     fi
+    # Re-running an older run of "CI / Deploy" passes that run's commit: one main has gone past
+    # since, and that a deploy installed already. Installing it would take production back
+    # without a word (the run green). Refused, unless DEPLOY_ALLOW_OLDER=1 asks for it by name;
+    # the supported way back is `deploy.sh --rollback`.
+    if [ "$DEPLOY_SHA" != "$DEPLOY_PREV_SHA" ] \
+        && git merge-base --is-ancestor "$DEPLOY_SHA" "$DEPLOY_PREV_SHA" 2>/dev/null; then
+      if [ "${DEPLOY_ALLOW_OLDER:-}" != 1 ]; then
+        echo "  ÉCHEC - $(git rev-parse --short "$DEPLOY_SHA") est plus ancien que le commit en service,"
+        echo "  $(git rev-parse --short "$DEPLOY_PREV_SHA") : rien n'est déployé (une ancienne run relancée ?). Pour revenir"
+        echo "  en arrière : deploy.sh --rollback, ou DEPLOY_ALLOW_OLDER=1 avec ce DEPLOY_SHA"
+        return 1
+      fi
+      echo "  NOTE - DEPLOY_ALLOW_OLDER=1 : retour demandé à $(git rev-parse --short "$DEPLOY_SHA"),"
+      echo "  plus ancien que le commit en service, $(git rev-parse --short "$DEPLOY_PREV_SHA")"
+    fi
     target=$DEPLOY_SHA
   fi
   git reset -q --hard "$target"
@@ -502,6 +517,45 @@ fi
 NGINX_SNIPPET="/etc/nginx/conf.d/literev-uploads.conf"
 NGINX_BODY_LIMIT="client_max_body_size 32m;"
 install_nginx_files "taille d'un envoi ($NGINX_BODY_LIMIT)" "$NGINX_SNIPPET" "$NGINX_BODY_LIMIT" || true
+
+# d) La vidéo de démo (/demo/, scripts/demo_publish.sh). Le bloc `/` du site pose
+# `Cache-Control: no-cache, no-store` : chaque ouverture de la vidéo retéléchargeait ses
+# 17 à 19 Mo, et nginx servait ses sous-titres .vtt en application/octet-stream (son
+# mime.types n'a pas vtt), qu'un navigateur strict refuse comme piste. Les fichiers sont
+# remplacés par un rename : `no-cache` (revalidé par l'ETag, 304 quand rien n'a changé)
+# suffit pour que la nouvelle vidéo soit jouée à l'ouverture suivante. La location est un
+# fichier écrit ici, inclus dans le bloc server du site qui sert $NGINX_ROOT
+# (scripts/nginx_site_headers.py demo) ; un bloc qui a déjà sa propre location /demo/ est
+# laissé tel quel et nommé. `^~` : les locations regex des images ne la prennent pas.
+# Même filet : nginx -t avant le reload, fichiers d'avant remis sur un refus.
+NGINX_DEMO_LOCATION="/etc/nginx/snippets/literev-demo.conf"
+NGINX_DEMO=$(cat <<NGINX
+# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée.
+# Inclus par deploy.sh dans le bloc server du site (docs/INFRASTRUCTURE.md).
+location ^~ /demo/ {
+    include $NGINX_HEADERS_SNIPPET;
+    types { video/mp4 mp4; text/vtt vtt; image/jpeg jpg jpeg; }
+    add_header Cache-Control "no-cache";
+}
+NGINX
+)
+if [ ${#nginx_site_files[@]} -gt 0 ] && [ -f "$NGINX_HEADERS_SNIPPET" ]; then
+  nginx_demo_args=()
+  for f in "${nginx_site_files[@]}"; do
+    if nginx_edited=$("$VENV_PY" -I "$NGINX_SITE_TOOL" demo --conf-dir /etc/nginx \
+        --snippet "$NGINX_DEMO_LOCATION" --root "$NGINX_ROOT" "$f" 2> >(sed 's/^/  NOTE : /')); then
+      [ "$nginx_edited" = "$(cat "$f")" ] || nginx_demo_args+=("$f" "$nginx_edited")
+    else
+      echo "  AVERTISSEMENT : $f illisible, location /demo/ non ajoutée."
+    fi
+  done
+  install_nginx_files "vidéo de démo (cache revalidé, sous-titres text/vtt)" \
+    "$NGINX_DEMO_LOCATION" "$NGINX_DEMO" ${nginx_demo_args[@]+"${nginx_demo_args[@]}"} || true
+  if ! grep -qsF "$NGINX_DEMO_LOCATION" "${nginx_site_files[@]}"; then
+    echo "  NOTE : aucun bloc server du site n'inclut $NGINX_DEMO_LOCATION (aucun ne pose"
+    echo "  root $NGINX_ROOT ?) : /demo/ reste servi par le bloc / du site."
+  fi
+fi
 
 # ── 8. Redémarrage API + health check bloquant ────────────────
 echo "[8/8] Redémarrage API..."

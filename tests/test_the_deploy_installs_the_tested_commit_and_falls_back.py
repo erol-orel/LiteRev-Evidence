@@ -73,7 +73,7 @@ def repos(tmp_path):
 
 def _run(script: str, env: dict | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
     full = {**os.environ, **(env or {})}
-    for k in ("DEPLOY_SHA", "DEPLOY_PREV_SHA", "DEPLOY_REEXEC"):
+    for k in ("DEPLOY_SHA", "DEPLOY_PREV_SHA", "DEPLOY_REEXEC", "DEPLOY_ALLOW_OLDER"):
         if env is None or k not in env:
             full.pop(k, None)
     return subprocess.run(["bash", "-c", script], cwd=cwd, env=full, capture_output=True, text=True,
@@ -120,6 +120,32 @@ def test_relaunched_by_an_older_deploy_script_the_replaced_commit_is_orig_head(r
     r = _checkout(repos, DEPLOY_SHA=repos["C"], DEPLOY_REEXEC="1")
     assert r.returncode == 0, r.stdout + r.stderr
     assert (repos["tmp"] / "prev").read_text().strip() == repos["A"]
+
+
+def test_a_re_run_of_an_older_deploy_never_takes_production_back(repos):
+    """Re-running an older "CI / Deploy" run passes its old commit: refused, nothing moves."""
+    _git(repos["server"], "reset", "-q", "--hard", repos["C"])
+    r = _checkout(repos, DEPLOY_SHA=repos["B"])
+    assert r.returncode != 0
+    assert "plus ancien que le commit en service" in r.stdout and "rien n'est déployé" in r.stdout
+    assert _git(repos["server"], "rev-parse", "HEAD") == repos["C"]
+    assert not (repos["tmp"] / "prev").exists()
+
+
+def test_an_older_commit_asked_by_name_is_installed(repos):
+    _git(repos["server"], "reset", "-q", "--hard", repos["C"])
+    r = _checkout(repos, DEPLOY_SHA=repos["B"], DEPLOY_ALLOW_OLDER="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _git(repos["server"], "rev-parse", "HEAD") == repos["B"]
+    assert "DEPLOY_ALLOW_OLDER=1" in r.stdout
+
+
+def test_the_same_commit_deployed_again_is_not_an_older_one(repos):
+    """A failed run re-run while its commit is live (or the re-exec's second pass) goes on."""
+    _git(repos["server"], "reset", "-q", "--hard", repos["B"])
+    r = _checkout(repos, DEPLOY_SHA=repos["B"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _git(repos["server"], "rev-parse", "HEAD") == repos["B"]
 
 
 def _checkout_with_refusals(repos, refusals: int, **env) -> subprocess.CompletedProcess:
@@ -402,10 +428,12 @@ def host_key(tmp_path):
     return (tmp_path / "hk.pub").read_text().split()[:2]
 
 
-def _setup(tmp_path, host_key_value: str | None, host: str = "203.0.113.9"):
+def _setup(tmp_path, host_key_value: str | None, host: str = "203.0.113.9", **extra: str):
     env = {**os.environ, "SSH_KEY": "-----BEGIN KEY-----\nx\n-----END KEY-----", "DEPLOY_HOST": host,
-           "DEPLOY_USER": "deployer", "SSH_DIR": str(tmp_path / "ssh")}
+           "DEPLOY_USER": "deployer", "SSH_DIR": str(tmp_path / "ssh"), **extra}
     env.pop("HOST_KEY", None)
+    if "REQUIRE_HOST_KEY" not in extra:
+        env.pop("REQUIRE_HOST_KEY", None)
     if host_key_value is not None:
         env["HOST_KEY"] = host_key_value
     return subprocess.run(["bash", str(ROOT / "scripts" / "ssh_to_server.sh")], env=env,
@@ -442,3 +470,26 @@ def test_without_a_host_key_the_first_one_is_accepted_with_a_warning(tmp_path):
     assert "::warning::DEPLOY_HOST_KEY is not set" in r.stdout
     assert "StrictHostKeyChecking accept-new" in (tmp_path / "ssh" / "config").read_text()
     assert "127.0.0.1" not in r.stdout + r.stderr
+
+
+def test_a_required_host_key_that_is_missing_stops_before_any_connection(tmp_path):
+    """DEPLOY_REQUIRE_HOST_KEY=1: no pinned key, no SSH entry, so no secret is ever sent."""
+    r = _setup(tmp_path, None, host="127.0.0.1", REQUIRE_HOST_KEY="1")
+    assert r.returncode != 0 and "::error::DEPLOY_HOST_KEY is not set" in r.stdout
+    assert not (tmp_path / "ssh" / "config").exists()
+    assert "127.0.0.1" not in r.stdout + r.stderr
+
+
+def test_without_a_host_key_the_run_summary_says_it_was_not_checked(tmp_path):
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen is needed")
+    summary = tmp_path / "summary.md"
+    r = _setup(tmp_path, None, host="127.0.0.1", GITHUB_STEP_SUMMARY=str(summary))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "host key was not checked" in summary.read_text()
+
+
+@pytest.mark.parametrize("name", ["deploy.yml", "server-command.yml", "demo-video.yml"])
+def test_every_workflow_can_require_the_host_key(name):
+    text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+    assert "REQUIRE_HOST_KEY: ${{ vars.DEPLOY_REQUIRE_HOST_KEY }}" in text

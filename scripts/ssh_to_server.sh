@@ -7,10 +7,17 @@
 # key, as `ssh-keyscan -t ed25519 <host>` prints it from a trusted machine, with or without its
 # host field, one line per key). With it, a server that answers with another key is refused
 # (StrictHostKeyChecking yes). Without it, the first key met is accepted, as the workflows did
-# before (accept-new), with a warning that prints its fingerprint, to compare and set.
+# before (accept-new), with a warning that prints its fingerprint, to compare and set. A runner
+# starts with no known_hosts, so accept-new verifies nothing, and the deploy then sends the
+# production keys over that connection: the warning is repeated in the run's summary, and
+# REQUIRE_HOST_KEY=1 (the variable DEPLOY_REQUIRE_HOST_KEY of the environment) turns the
+# missing key into a failure before anything is sent. It is not the default yet because the
+# repository cannot tell whether "production" holds DEPLOY_HOST_KEY today: a hard failure would
+# stop every deploy (docs/ops-runbook.md, section 24).
 #
-# Inputs (environment): SSH_KEY, DEPLOY_HOST, DEPLOY_USER, HOST_KEY (optional), SSH_DIR
-# (default ~/.ssh, for the tests). Prints no secret: the host name stays out of every line.
+# Inputs (environment): SSH_KEY, DEPLOY_HOST, DEPLOY_USER, HOST_KEY (optional),
+# REQUIRE_HOST_KEY (optional, 1 to refuse without HOST_KEY), SSH_DIR (default ~/.ssh, for the
+# tests). Prints no secret: the host name stays out of every line.
 set -euo pipefail
 
 : "${SSH_KEY:?SSH_KEY (secret DEPLOY_SSH_KEY) is empty}"
@@ -43,10 +50,21 @@ if [ -n "${HOST_KEY:-}" ]; then
   checking=yes
   echo "Host key pinned from DEPLOY_HOST_KEY: $(ssh-keygen -lf "$KNOWN" | awk '{print $2, $NF}' | paste -sd ' ')"
 else
+  if [ "${REQUIRE_HOST_KEY:-}" = 1 ]; then
+    echo "::error::DEPLOY_HOST_KEY is not set and DEPLOY_REQUIRE_HOST_KEY=1: the server's host key cannot be checked, so nothing is sent (docs/ops-runbook.md, section 24)."
+    exit 1
+  fi
   checking=accept-new
   seen=$(ssh-keyscan -T 10 -t ed25519 "$DEPLOY_HOST" 2>/dev/null | ssh-keygen -lf - 2>/dev/null \
     | awk '{print $2, $NF}' | paste -sd ' ' || true)
   echo "::warning::DEPLOY_HOST_KEY is not set: the server's host key is accepted on first sight. Key seen now: ${seen:-none read}. Compare it with the server's own (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) and set DEPLOY_HOST_KEY to its public line (docs/ops-runbook.md, section 24)."
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+      echo "### The server's host key was not checked"
+      echo ""
+      echo "DEPLOY_HOST_KEY is not set in this environment: this run accepted whatever host key answered (key seen: ${seen:-none read}) and sent its secrets over that connection. Set DEPLOY_HOST_KEY, then DEPLOY_REQUIRE_HOST_KEY=1 (docs/ops-runbook.md, section 24)."
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
 fi
 
 cat > "$D/config" <<EOF

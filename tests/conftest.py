@@ -9,17 +9,22 @@ builds: `tests/throwaway_db.py`) and points `DB_URL` at it, so that `main.engine
 connection a test opens reach that database and never the one `DB_URL` named. It is dropped at
 the end of the session (`LITEREV_KEEP_TEST_DB=1` keeps it, to look at after a failure). After
 each test the tables it wrote to are emptied, and a test that changed the schema fails.
-Without a reachable server the pure tests still run and the integration tests skip
-(`db_conn`, `engine`).
+Without a reachable server, or without the right to create a database there, `DB_URL` is
+pointed at a server that does not answer (never left on the database it named, which `import
+main` would migrate), the pure tests still run and the integration tests skip (`db_conn`,
+`engine`), saying why the throwaway database could not be created.
 
 `LITEREV_TEST_ORDER=reverse` runs the test files in reverse order (the tests of one file keep
 theirs): the suite passes both ways, which is what says it does not depend on its order.
 """
 import os
 
+#: A database URL nothing answers: the session's DB_URL when no throwaway database exists.
+UNREACHABLE_DB_URL = "postgresql+psycopg://u:p@127.0.0.1:1/nodb"
+
 # Must be set BEFORE `import main` anywhere in the session.
 os.environ.setdefault("WRITE_API_KEY", "test-write-key")
-os.environ.setdefault("DB_URL", "postgresql+psycopg://u:p@127.0.0.1:1/nodb")  # unreachable dummy
+os.environ.setdefault("DB_URL", UNREACHABLE_DB_URL)
 os.environ.setdefault("OPENAI_API_KEY", "")
 # No background side effects in the tests: no UMAP warm-up at startup, no automatic
 # full pipeline after a corpus build (the tests stub or drive the workers themselves).
@@ -74,6 +79,10 @@ def pytest_configure(config):
         url, has_vector = throwaway_db.create(raw)
     except Exception as e:                                    # no server, or no right to create
         _SESSION_DB["error"] = (str(e).splitlines() or [type(e).__name__])[0]
+        # Never the database DB_URL named: `import main` would run its startup DDL and its
+        # one-time migrations there (a role without CREATEDB reaches it and fails only the
+        # CREATE). The session goes on against a server that does not answer.
+        os.environ["DB_URL"] = UNREACHABLE_DB_URL
         return
     _SESSION_DB.update(url=url, original=raw, has_vector=has_vector)
     os.environ["DB_URL"] = url.render_as_string(hide_password=False)
@@ -154,7 +163,7 @@ def test_database():
 
 
 def _no_database_skip():
-    pytest.skip(f"No reachable Postgres at DB_URL ({_SESSION_DB['error']}); "
+    pytest.skip(f"No throwaway database could be created next to DB_URL ({_SESSION_DB['error']}); "
                 "skipping integration tests.")
 
 
