@@ -367,6 +367,21 @@ def _rate_limits_start_empty():
 
 
 @pytest.fixture(autouse=True)
+def _health_pulse_starts_empty():
+    """Each test reads a /health pulse of its own: the keyless body is kept for two seconds
+    (`api.system._PULSE_CACHE`), and a test that changes the schema state then asks /health
+    would otherwise read the answer a test before it was served."""
+    try:
+        from api import system
+    except Exception:                                        # pragma: no cover - no fastapi
+        yield
+        return
+    system._PULSE_CACHE["value"] = None
+    yield
+    system._PULSE_CACHE["value"] = None
+
+
+@pytest.fixture(autouse=True)
 def _no_openai_pause_carried_over():
     """Each test starts with no OpenAI pause, and leaves none behind.
 

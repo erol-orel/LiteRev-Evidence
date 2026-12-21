@@ -88,7 +88,7 @@ auth=(-H "X-API-Key: $KEY")                          # used by the examples belo
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| GET | `/health` | open; detail with key | the pulse to anyone: `status`, `database`, `schema` (ok, missing tables, count of dropped DDL) and the boolean-search engine; with the key, also `process`, `rate_limit`, `models`, `llm_requests`, `config` and the text of the dropped DDL |
+| GET | `/health` | open; detail with key | the pulse to anyone (one answer kept 2 s, so a burst costs one database round trip): `status`, `database`, `schema` (ok, missing tables, count of dropped DDL) and the boolean-search engine; with the key, also `process`, `rate_limit`, `models`, `llm_requests`, `config` and the text of the dropped DDL |
 | GET | `/sources/health?query=cardiac%20arrest&timeout=12` | key | per-source live probe (status, latency, count; `timeout` 1 to 30 s) - diagnose slow/broken sources. Seven outbound requests per call, two under the server's keys, hence the key |
 | GET | `/search/limits` | open | the per-source caps this server applies (standard, exhaustive, relevance-ranked passes), as the search screen states them |
 | GET | `/corpus/stats` | open | global corpus counts |
