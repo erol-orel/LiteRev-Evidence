@@ -118,6 +118,10 @@ def test_a_rule_is_made_of_what_a_record_lacks():
     assert B.bulk_criteria(None, "other", None) == ["language_other"]
     assert B.bulk_criteria(True, "other", True) == ["language_other"], "has-filters only narrow"
     assert B.bulk_criteria(True, "en", True) == []
+    # A full text not held is a report not retrieved (PRISMA 2020), never a reason to exclude
+    # on title and abstract: the filter narrows another rule, and makes none.
+    assert B.bulk_criteria(None, None, False) == []
+    assert B.bulk_criteria(False, None, False) == ["no_abstract"]
     assert B.bulk_reason(["no_abstract"]) == "No abstract"
     assert B.bulk_reason(["no_abstract", "language_other"]) == "No abstract; Language other than English"
     assert SS.corpus_filter_conditions() == []

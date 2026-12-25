@@ -118,6 +118,7 @@ BULK_REASONS = {
     "no_abstract": "No abstract",
     "language_other": "Language other than English",
     "language_unknown": "Language not determined",
+    # Recorded by the exclusions made before 25 December 2026, and no longer a criterion.
     "no_fulltext": "No full text available",
     "eligibility_period": "Outside the review's period",
     "eligibility_language": "Language not among the review's languages",
@@ -141,10 +142,12 @@ def bulk_criteria(abstract: bool | None, language: str | None, fulltext: bool | 
                   concepts: list[tuple[str, str]] | None = None,
                   eligibility: str | None = None) -> list[str]:
     """The exclusion criteria these filters make, in BULK_REASONS order: what a record
-    lacks (an abstract, a full text), or a language other than English, or none known, or a
+    lacks (an abstract), or a language other than English, or none known, or a
     criterion of the review it fails (`eligibility`). A filter on what a record HAS (an
     abstract, English, a full text) narrows the records a criterion reaches but is no
-    criterion itself: excluding every English record is not a screening rule. The concepts
+    criterion itself: excluding every English record is not a screening rule. Nor is a full
+    text not held (owner's decision, 25 December 2026): PRISMA 2020 counts it as a report not
+    retrieved, at the full-text stage, never as an exclusion on title and abstract. The concepts
     picked (`concepts`) are the criterion only when no other filter makes one: beside one,
     they narrow it. Pure."""
     out: list[str] = []
@@ -154,8 +157,6 @@ def bulk_criteria(abstract: bool | None, language: str | None, fulltext: bool | 
         out.append("language_other")
     elif language == "unknown":
         out.append("language_unknown")
-    if fulltext is False:
-        out.append("no_fulltext")
     if eligibility:
         out.append(f"eligibility_{eligibility}")
     if not out and concepts:
@@ -487,7 +488,7 @@ def apply_bulk_exclusion(scenario_id: str, payload: BulkExclusionIn, request: Re
             raise HTTPException(status_code=422, detail=coded(
                 "bulk_no_criterion",
                 "A bulk exclusion needs an exclusion criterion: no abstract, a language other "
-                "than English, an undetermined language, no full text, a criterion of the "
+                "than English, an undetermined language, a criterion of the "
                 "review, or concepts picked."))
         if plan["blocked"] == "languages_pending":
             raise HTTPException(status_code=409, detail=coded(
