@@ -109,7 +109,7 @@ def test_a_ris_file_is_read_record_by_record():
         "Environmental persistence of H5N8 in poultry manure in winter"]       # "A" has no usable title
     first, second = recs
     assert first["doi"] == "10.5555/byhand.t.1" and first["year"] == 2019
-    assert first["authors"] == "Rossi, Maria, Bianchi, Luca" and first["journal"] == "Zoonoses and Public Health"
+    assert first["authors"] == "Rossi, Maria; Bianchi, Luca" and first["journal"] == "Zoonoses and Public Health"
     assert first["abstract"].endswith("The seroprevalence was low but not null.")   # continuation line kept
     assert first["url"] == "https://doi.org/10.5555/byhand.t.1"
     assert second["year"] == 2021 and second["abstract"].startswith("Virus survival") and second["journal"] == "Veterinary Research"
@@ -119,7 +119,7 @@ def test_a_bibtex_file_is_read_with_its_braces_and_authors():
     recs = A.parse_bibtex(BIBTEX)
     assert len(recs) == 2
     assert recs[0]["title"] == "Seroprevalence of avian influenza among poultry cullers in Lombardy"
-    assert recs[0]["authors"] == "Rossi, Maria, Bianchi, Luca"
+    assert recs[0]["authors"] == "Rossi, Maria; Bianchi, Luca"
     assert recs[0]["abstract"] == "Antibodies against H5N1 in cullers & veterinarians."
     assert recs[0]["doi"] == "10.5555/byhand.x.1" and recs[0]["year"] == 2019
     assert recs[1]["title"] == "Biosecurity practices on Belgian farms"

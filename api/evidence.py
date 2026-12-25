@@ -784,7 +784,7 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Qu
     row = _get_user_scenario_or_404(scenario_id)
     from datetime import datetime as _dt, timezone as _tz
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.lib import colors
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
@@ -839,12 +839,15 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Qu
 
     _buf = _io.BytesIO()
     _doc = SimpleDocTemplate(_buf, pagesize=A4, rightMargin=2*cm, leftMargin=2*cm, topMargin=2*cm, bottomMargin=2*cm)
-    _styles = getSampleStyleSheet()
+    # A Unicode face, not Helvetica (Latin-1 only): "β", "≥" and "Łódź" print as written.
+    from .pdf_fonts import pdf_bold_font, pdf_font, unicode_styles
+    _styles = unicode_styles()
+    _bold = pdf_bold_font()
     _dark_green = colors.HexColor("#1a3a2a")
     _brand_green = colors.HexColor("#22c55e")
     _light_text = colors.HexColor("#374151")
-    _title_style = ParagraphStyle("UT", parent=_styles["Title"], fontSize=22, textColor=_dark_green, spaceAfter=6, fontName="Helvetica-Bold")
-    _h2_style = ParagraphStyle("UH2", parent=_styles["Heading2"], fontSize=13, textColor=_dark_green, spaceBefore=14, spaceAfter=4, fontName="Helvetica-Bold")
+    _title_style = ParagraphStyle("UT", parent=_styles["Title"], fontSize=22, textColor=_dark_green, spaceAfter=6, fontName=_bold)
+    _h2_style = ParagraphStyle("UH2", parent=_styles["Heading2"], fontSize=13, textColor=_dark_green, spaceBefore=14, spaceAfter=4, fontName=_bold)
     _body_style = ParagraphStyle("UB", parent=_styles["Normal"], fontSize=9, textColor=_light_text, spaceAfter=4, leading=14)
     _small_style = ParagraphStyle("US", parent=_styles["Normal"], fontSize=7, textColor=colors.HexColor("#6b7280"), spaceAfter=2)
 
@@ -870,7 +873,7 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Qu
                    [T["period"], f"{_year_min} – {_year_max}"]]
     _st = Table(_stats_data, colWidths=[10*cm, 6*cm])
     _st.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
-                              ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("FONTSIZE", (0,0), (-1,-1), 9),
+                              ("FONTNAME", (0,0), (-1,-1), pdf_font()), ("FONTNAME", (0,0), (-1,0), _bold), ("FONTSIZE", (0,0), (-1,-1), 9),
                               ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.HexColor("#f9fafb"), colors.white]),
                               ("GRID", (0,0), (-1,-1), 0.5, colors.HexColor("#e5e7eb")), ("PADDING", (0,0), (-1,-1), 6)]))
     _story.append(_st)
@@ -880,7 +883,7 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Qu
         _dd = [[T["design"], T["count"]]] + [[design_label(str(d["design"]), want), str(d["n"])] for d in study_designs]
         _dt_ = Table(_dd, colWidths=[10*cm, 6*cm])
         _dt_.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
-                                  ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("FONTSIZE", (0,0), (-1,-1), 9),
+                                  ("FONTNAME", (0,0), (-1,-1), pdf_font()), ("FONTNAME", (0,0), (-1,0), _bold), ("FONTSIZE", (0,0), (-1,-1), 9),
                                   ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.HexColor("#f9fafb"), colors.white]),
                                   ("GRID", (0,0), (-1,-1), 0.5, colors.HexColor("#e5e7eb")), ("PADDING", (0,0), (-1,-1), 6)]))
         _story.append(_dt_)

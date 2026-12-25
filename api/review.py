@@ -996,7 +996,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "below_not_yet": "Below the similarity threshold: excluded by the tool once the queue is finished",
         "no_abstract_not_yet": "Without an abstract, in no screening queue",
         "not_scored": "Without a similarity score yet",
-        "reason_other": "Other reasons ({n})",
+        "reason_other": "Other reasons ({n})", "no_reason": "(no reason given)",
         "not_assessed": "Full-text eligibility not yet assessed",
         "retained": "Records retained at title and abstract",
         "ret_reviewer": "Included by a reviewer",
@@ -1068,7 +1068,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "below_not_yet": "Sous le seuil de similarité : exclus par l'outil une fois la file terminée",
         "no_abstract_not_yet": "Sans résumé, dans aucune file de tri",
         "not_scored": "Sans score de similarité pour l'instant",
-        "reason_other": "Autres motifs ({n})",
+        "reason_other": "Autres motifs ({n})", "no_reason": "(sans motif)",
         "not_assessed": "Éligibilité sur texte intégral pas encore évaluée",
         "retained": "Enregistrements retenus sur titre et résumé",
         "ret_reviewer": "Inclus par un relecteur",
@@ -1234,7 +1234,10 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
     for i, r in enumerate(ta.get("excluded_by_reason") or []):
         if not isinstance(r, dict) or _prisma_n(r.get("articles")) is None:
             continue
+        # « (sans motif) » is the payload's mark of an exclusion without a reason: the file
+        # says it in its own language (audit reporting_living-15).
         label = (T["reason_other"].format(n=_prisma_n(r.get("reasons")) or 0) if r.get("other")
+                 else T["no_reason"] if r.get("reason") == "(sans motif)"
                  else str(r.get("reason") or T["other"]))
         reasons.append({"text": label, "n": _prisma_n(r["articles"]),
                         "field": f"title_abstract.excluded_by_reason[{i}].articles", "level": 2, "bold": False})

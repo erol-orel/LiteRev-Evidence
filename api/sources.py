@@ -563,6 +563,66 @@ def stored_authors(names) -> str | None:
     return "; ".join(names) if names else None
 
 
+# ── An author's name: family name, then given names ──────────────────────────
+# The library kept "Smith John" (PubMed, Crossref), "John Smith" (OpenAlex) and "Smith J"
+# (Europe PMC) side by side, and a reference manager reading "AU  - Smith John" took Smith
+# for the given name. A source that gives the two parts apart is now stored "Family, Given"
+# (`author_name`); OpenAlex, which gives one display name, is split once at ingestion
+# (`split_author_name`). The exports (api/exports.py) split the rows stored before the same
+# way, reading their source for the order.
+
+#: The words that belong to the family name that follows them: "Maria de Souza", "Van der Berg".
+_NAME_PARTICLES = frozenset({"de", "da", "das", "do", "dos", "du", "des", "del", "della", "di",
+                             "van", "von", "der", "den", "ter", "ten", "la", "le", "al", "el"})
+#: Initials after a family name: "X", "JA", "J.", "J.-P.", "MC".
+_INITIALS = re.compile(r"^(?:[A-Z\u00C0-\u00DE][.\-]?){1,4}\.?$")
+
+
+def author_name(family: str | None, given: str | None = None) -> str:
+    """The stored form of an author given in two parts: "Family, Given", or "Family" alone.
+    "" without a family name. PURE."""
+    family, given = " ".join((family or "").split()), " ".join((given or "").split())
+    if not family:
+        return ""
+    return f"{family}, {given}" if given else family
+
+
+def split_author_name(name: str, given_first: bool = False) -> tuple[str, str]:
+    """(family, given) of one author's name. PURE.
+
+    "Family, Given" is read as written. Otherwise a last word made of initials ("Li X",
+    "de Souza A", "O'Brien P") makes the rest the family name. Otherwise the order is the
+    source's: `given_first` ("John Smith", "Maria de Souza": the last word, with the
+    particles before it) or family first ("Smith John", "de Souza Maria": the
+    first word, with the particles before it). A single word is a family name."""
+    name = " ".join((name or "").split()).strip(" ,;")
+    if not name:
+        return "", ""
+    if "," in name:
+        family, given = name.split(",", 1)
+        return family.strip(), given.strip()
+    words = name.split(" ")
+    if len(words) == 1:
+        return name, ""
+    if _INITIALS.match(words[-1]) and not _INITIALS.match(words[0]):
+        return " ".join(words[:-1]), words[-1]
+    if given_first:
+        i = len(words) - 1
+        while i > 1 and words[i - 1].lower() in _NAME_PARTICLES:
+            i -= 1
+        return " ".join(words[i:]), " ".join(words[:i])
+    i = 0
+    while i < len(words) - 2 and words[i].lower() in _NAME_PARTICLES:
+        i += 1
+    return " ".join(words[:i + 1]), " ".join(words[i + 1:])
+
+
+def display_name_author(name: str | None) -> str:
+    """OpenAlex's display name ("John Smith") in the stored form ("Smith, John"). PURE."""
+    family, given = split_author_name(name or "", given_first=True)
+    return author_name(family, given)
+
+
 def _pubmed_year(article_elem) -> int | None:
     """L'année d'une notice PubMed (efetch XML) : PubDate/Year, sinon les quatre premiers
     chiffres de PubDate/MedlineDate (« 1998 Spring », « 1998-1999 », « Winter 2017 »),
@@ -578,19 +638,19 @@ def _pubmed_year(article_elem) -> int | None:
 
 
 def pubmed_author_names(article_elem) -> list[str]:
-    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom », dans l'ordre ; un
-    auteur sans nom de famille (un collectif) n'y est pas. PUR."""
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom, Prénom » (`author_name`), dans
+    l'ordre ; un auteur sans nom de famille (un collectif) n'y est pas. PUR."""
     names = []
     for author in article_elem.findall(".//AuthorList/Author"):
         last = author.findtext("LastName") or ""
-        first = author.findtext("ForeName") or ""
+        first = author.findtext("ForeName") or author.findtext("Initials") or ""
         if last:
-            names.append(f"{last} {first}".strip())
+            names.append(author_name(last, first))
     return names
 
 
 def _pubmed_authors(article_elem) -> str | None:
-    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom » séparés par « ; ».
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom, Prénom » séparés par « ; ».
     La liste était coupée aux six premiers, sans « et al. », si bien que les exports (RIS,
     BibTeX) et les citations perdaient les autres. L'affichage abrégé (six puis « et al. »)
     est celui du rapport (report.format_reference), pas celui du stockage. PUR/testable."""
@@ -940,8 +1000,9 @@ def parse_openalex(payload: dict) -> list[dict]:
             "doi": doi,
             "external_id": ext_id,
             "source_type": "article",
-            "authors": [((a or {}).get("author") or {}).get("display_name", "")
-                        for a in (work.get("authorships") or [])[:5]],
+            # Every author (they were cut at five), "Family, Given" (`display_name_author`).
+            "authors": [n for n in (display_name_author(((a or {}).get("author") or {}).get("display_name"))
+                                    for a in (work.get("authorships") or [])) if n],
             "journal": (loc.get("source") or {}).get("display_name"),
             "language": work.get("language") or None,
         })
@@ -1051,7 +1112,9 @@ def parse_crossref(payload: dict) -> list[dict]:
             "doi": doi,
             "external_id": doi,
             "source_type": "article",
-            "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
+            # Every author (they were cut at five), "Family, Given"; an organisation by its name.
+            "authors": [n for n in (author_name(a.get("family") or a.get("name"), a.get("given"))
+                                    for a in (item.get("author") or []) if isinstance(a, dict)) if n],
             "journal": (item.get("container-title") or [None])[0],
             "language": item.get("language") or None,
         })
@@ -1102,6 +1165,25 @@ def europepmc_abstract(abstract):
     return abstract
 
 
+def europepmc_authors(res: dict) -> list[str]:
+    """Every author of a Europe PMC result, "Family, Given" (they were cut at five): from the
+    structured `authorList` of `resultType=core` (last name, then first name or initials, a
+    collective by its name), else from `authorString` ("Smith J, de Souza A"). PURE."""
+    listed = ((res.get("authorList") or {}).get("author") or []) if isinstance(res.get("authorList"), dict) else []
+    names = []
+    for a in listed:
+        if not isinstance(a, dict):
+            continue
+        n = (author_name(a.get("lastName"), a.get("firstName") or a.get("initials"))
+             or " ".join(str(a.get("collectiveName") or a.get("fullName") or "").split()))
+        if n:
+            names.append(n)
+    if names:
+        return names
+    return [author_name(*split_author_name(p)) for p in str(res.get("authorString") or "").rstrip(".").split(", ")
+            if p.strip()]
+
+
 def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
     """Europe PMC /search (resultType core) → records. `external_id` is the PMC identifier,
     else the PMID, else the DOI; for the preprint facet (`preprints`), Europe PMC's own
@@ -1131,7 +1213,7 @@ def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
             "doi": doi,
             "external_id": ext_id,
             "source_type": "preprint" if preprints else "article",
-            "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
+            "authors": europepmc_authors(res),
             "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
             "language": res.get("language") or None,
             # For a MEDLINE record, the same types as PubMed's (`publication_types_text`).
