@@ -9,11 +9,11 @@ import json
 import re
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key, say
+from .core import app, caller_of, engine, logger, require_api_key, say, visible_scenarios_sql
 from .pico_map import MAX_SAMPLE
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
@@ -850,10 +850,54 @@ def create_chunk(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# What a user key may read of one library document
+# ─────────────────────────────────────────────────────────────────────────────
+#: The one chunk of a document that is no more than its record: its title and abstract.
+RECORD_CHUNK_TYPES = ("title_abstract",)
+
+
+def document_reading_scope(request: Request | None, conn, document_id: int) -> str:
+    """How much of library document `document_id` this caller may read: "all", "record" or
+    "none". PURE but for one query.
+
+    The library is shared: a record that one review's search brought in is the same row for
+    every review, and its title and abstract are public bibliographic data. Its full text is
+    not always: a reviewer may upload a PDF or a manuscript into their own review, and the text
+    is stored as chunks of that same row. So the master key reads everything, and a user key
+    reads everything of a document linked to a review it may see (`visible_scenarios_sql`); of
+    any other document it reads the record only (`RECORD_CHUNK_TYPES`), and nothing at all of a
+    record that entered through an upload (`source = 'upload'`), which is someone's own."""
+    caller = caller_of(request)
+    if caller.kind != "user":
+        return "all"
+    cond, params = visible_scenarios_sql(caller, scenario_id="a.scenario_id", param="reader_uid")
+    linked = conn.execute(text(
+        f"SELECT EXISTS (SELECT 1 FROM article_scenarios a WHERE a.document_id = :document_id AND {cond})"),
+        {"document_id": document_id, **params}).scalar()
+    if linked:
+        return "all"
+    source = conn.execute(text("SELECT source FROM literature_document WHERE id = :document_id"),
+                          {"document_id": document_id}).scalar()
+    return "none" if source == "upload" else "record"
+
+
+def _chunks_sql(columns: str, scope: str) -> Any:
+    """The chunks of one document that `scope` lets the caller read, in their order."""
+    only_record = ("AND chunk_type IN (" + ", ".join(f"'{t}'" for t in RECORD_CHUNK_TYPES) + ")"
+                   if scope == "record" else "")
+    return text(f"""
+        SELECT {columns}
+        FROM document_chunk
+        WHERE document_id = :document_id {only_record}
+        ORDER BY chunk_index ASC
+    """)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Document detail
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/documents/{document_id}")
-def get_document_detail(document_id: int) -> dict[str, Any]:
+def get_document_detail(document_id: int, request: Request = None) -> dict[str, Any]:
     # Détail enrichi ET recentré « santé publique » : on ajoute les champs
     # bibliographiques utiles (auteurs / revue / DOI / pays) et on NORMALISE les deux
     # axes de type à un vocabulaire contrôlé - `study_design` via _STUDY_DESIGN_CASE,
@@ -882,22 +926,14 @@ def get_document_detail(document_id: int) -> dict[str, Any]:
                ({_PUB_TYPE_CASE}) AS article_type
         FROM _doc
     """)
-    sql_chunks = text("""
-        SELECT
-            id, document_id, chunk_index, content, chunk_type,
-            section_label, char_start, char_end, token_count,
-            chunk_weight, metadata_json
-        FROM document_chunk
-        WHERE document_id = :document_id
-        ORDER BY chunk_index ASC
-    """)
     with engine.connect() as conn:
-        doc = conn.execute(sql_doc, {"document_id": document_id}).mappings().first()
+        scope = document_reading_scope(request, conn, document_id)
+        doc = conn.execute(sql_doc, {"document_id": document_id}).mappings().first() if scope != "none" else None
         if not doc:
             raise HTTPException(status_code=404, detail=say("Document not found", "Document introuvable"))
-        chunks = conn.execute(
-            sql_chunks, {"document_id": document_id}
-        ).mappings().all()
+        chunks = conn.execute(_chunks_sql(
+            "id, document_id, chunk_index, content, chunk_type, section_label, char_start, char_end, "
+            "token_count, chunk_weight, metadata_json", scope), {"document_id": document_id}).mappings().all()
     return {
         "document": dict(doc),
         "chunks": [dict(c) for c in chunks],
@@ -1006,7 +1042,7 @@ def _extract_gesica_evidence(
     }
 
 @app.get("/evidence-summary/{document_id}")
-def get_evidence_summary(document_id: int) -> dict[str, Any]:
+def get_evidence_summary(document_id: int, request: Request = None) -> dict[str, Any]:
     sql_doc = text("""
         SELECT
             id, source, title, abstract, year, url, external_id,
@@ -1016,20 +1052,13 @@ def get_evidence_summary(document_id: int) -> dict[str, Any]:
         WHERE id = :document_id
         LIMIT 1
     """)
-    sql_chunks = text("""
-        SELECT id, document_id, chunk_index, content
-        FROM document_chunk
-        WHERE document_id = :document_id
-        ORDER BY chunk_index
-    """)
-
     with engine.connect() as conn:
-        doc_row = conn.execute(sql_doc, {"document_id": document_id}).mappings().first()
+        scope = document_reading_scope(request, conn, document_id)
+        doc_row = conn.execute(sql_doc, {"document_id": document_id}).mappings().first() if scope != "none" else None
         if not doc_row:
             raise HTTPException(status_code=404, detail=say("Document not found", "Document introuvable"))
-        chunk_rows = conn.execute(
-            sql_chunks, {"document_id": document_id}
-        ).mappings().all()
+        chunk_rows = conn.execute(_chunks_sql("id, document_id, chunk_index, content", scope),
+                                  {"document_id": document_id}).mappings().all()
 
     document = dict(doc_row)
     chunks = [dict(r) for r in chunk_rows]
