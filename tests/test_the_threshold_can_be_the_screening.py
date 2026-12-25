@@ -113,6 +113,52 @@ def test_prisma_reports_a_screening_by_the_threshold(seeded):
     from api.review import prisma_flow
     en = prisma_flow(after, "en")["notes"]
     fr = prisma_flow(after, "fr")["notes"]
-    assert len(en) == 1 and "relevance threshold" in en[0] and "1 judged by hand" in en[0]
-    assert len(fr) == 1 and "seuil de pertinence" in fr[0]
+    assert len(en) == 2 and "relevance threshold" in en[0] and "1 judged by hand" in en[0]
+    assert len(fr) == 2 and "seuil de pertinence" in fr[0]
+    # Who declared it, and when: the master key made this request.
+    assert en[1].startswith("Threshold declared the screening on ") and en[1].endswith("by the master key.")
     assert all("progress" not in n for n in en)
+    # The two records below the threshold are excluded by the automation tool, named with
+    # its threshold; the three kept above go on without a decision; the diagram closes.
+    ta = after["title_abstract"]
+    assert (ta["retained"], ta["kept_by_threshold"], ta["excluded_by_reviewer"],
+            ta["excluded_by_automation_tool"], ta["not_yet_screened"]) == (3, 3, 1, 2, 0)
+    assert ta["records_screened"] == ta["retained"] + ta["excluded"] + ta["not_yet_screened"] == 6
+    assert ta["automation"]["threshold_chosen"] is True and ta["automation"]["declared_by"] == "master"
+    assert after["included"]["total_included"] == 3
+    side = [ln["text"] for ln in prisma_flow(after, "en")["stages"][1]["side"]]
+    assert any(t.startswith("By an automation tool: similarity below 50%") for t in side), side
+    assert not any("Awaiting" in t for t in side)
+    # Before the declaration, the same two records were not yet screened, never excluded.
+    tb = before["title_abstract"]
+    assert (tb["excluded_by_automation_tool"], tb["below_threshold_not_yet_screened"],
+            tb["awaiting_in_queue"]) == (0, 2, 3)
+
+
+def test_finishing_the_queue_completes_the_screening_and_the_tool_excludes_the_rest(seeded):
+    """The owner's rule (25 December 2026): once no record above the threshold is left to
+    screen, the screening is complete in PRISMA, in /screening-progress and in the step, and
+    the records below the threshold, never screened, count as excluded by the automation
+    tool (with who set the threshold), not as awaiting a decision."""
+    _choose_threshold(seeded)
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET similarity_threshold_set_by = 'master' WHERE scenario_id = %s",
+                    (SID,))
+        cur.execute("UPDATE article_scenarios SET screening_status = 'included' "
+                    "WHERE scenario_id = %s AND document_id = ANY(%s)", (SID, IDS[1:4]))
+    c = _client()
+    p = c.get(f"/user-scenarios/{SID}/prisma").json()
+    ta = p["title_abstract"]
+    assert p["manual_curation"]["screening_complete"] is True and ta["basis"] == "queue_finished"
+    assert c.get(f"/user-scenarios/{SID}/screening-progress").json()["screening_complete"] is True
+    assert (ta["retained"], ta["excluded_by_reviewer"], ta["excluded_by_automation_tool"],
+            ta["not_yet_screened"]) == (3, 1, 2, 0)
+    assert ta["automation"]["threshold_set_by"] == "master" and ta["automation"]["threshold_set_at"]
+    from api.review import prisma_flow
+    flow = prisma_flow(p, "fr")
+    side = [ln["text"] for ln in flow["stages"][1]["side"]]
+    assert any(t.startswith("Par un outil automatique : similarité sous 50%") and "réglé par la clé maîtresse" in t
+               for t in side), side
+    # The method names the embedding model in force, read from the configuration.
+    import llm_usage
+    assert llm_usage.model_for("embedding") in p["semantic_screening"]["method"]

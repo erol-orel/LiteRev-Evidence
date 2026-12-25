@@ -3783,6 +3783,11 @@ def _ensure_scenario_settings_table():
         # screening (api/scenario_store.py, `screening_by_threshold_at`): NULL while the
         # records are to be screened by hand.
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS screening_by_threshold_at TIMESTAMP",
+        # Who chose the threshold and who declared it the screening (`actor_of`: a user id or
+        # "master"): PRISMA names the automation tool's exclusions with them. NULL for a
+        # choice made before these columns, which PRISMA then dates without a name.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS similarity_threshold_set_by VARCHAR(40)",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS screening_by_threshold_by VARCHAR(40)",
     ], "_ensure_scenario_settings_table")
     logger.info("Table scenario_settings vérifiée/créée.")
 

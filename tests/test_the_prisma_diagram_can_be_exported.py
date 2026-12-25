@@ -73,17 +73,16 @@ def _at(payload, path: str):
 
 
 def _assert_no_sub_line_exceeds_its_box(flow):
-    """Every sub-line (level 1 or 2) of a box is a part of it: never above the box's own
-    number, nor a level-2 line above the level-1 line it sits under."""
+    """Every sub-line (level 1 or 2) of a box is a part of the level-0 line above it: never
+    above that line's number, nor a level-2 line above the level-1 line it sits under."""
     for stage in flow["stages"]:
         for lines in (stage["main"], stage["side"]):
             if not lines:
                 continue
-            head = lines[0]["n"]
-            parent = head
+            head = parent = lines[0]["n"]
             for ln in lines[1:]:
                 if ln["level"] == 0:
-                    parent = ln["n"]
+                    head = parent = ln["n"]
                     continue
                 if head is not None and ln["n"] is not None:
                     assert ln["n"] <= head, (stage["label"], ln["field"], ln["n"], head)
@@ -119,14 +118,28 @@ def test_every_number_of_the_svg_is_the_field_of_the_prisma_answer_it_names(seed
     for field in ("identification.total_records", "identification.by_source.pubmed",
                   "identification.by_source.openalex", "identification.records_identified_library",
                   "identification.duplicates_removed", "identification.removed_not_matching",
-                  "identification.records_screened", "semantic_screening.above_threshold",
-                  "semantic_screening.below_threshold", "semantic_screening.no_abstract",
-                  "manual_curation.excluded", "manual_curation.excluded_by_reason[0].articles",
-                  "manual_curation.pending", "eligibility.fulltext_assessed", "included.total_included",
-                  "evidence.manually_rescued"):
+                  "title_abstract.records_screened", "title_abstract.above_threshold",
+                  "title_abstract.below_threshold", "title_abstract.no_abstract",
+                  "title_abstract.excluded_by_reviewer", "title_abstract.excluded_by_reason[0].articles",
+                  "title_abstract.not_yet_screened", "title_abstract.awaiting_in_queue",
+                  "title_abstract.below_threshold_not_yet_screened",
+                  "title_abstract.no_abstract_not_yet_screened", "title_abstract.retained",
+                  "title_abstract.included_by_reviewer"):
         assert field in numbers, field
     assert numbers["identification.total_records"] == 20
-    assert numbers["manual_curation.excluded"] == 2 and numbers["manual_curation.included"] == 1
+    assert numbers["title_abstract.excluded_by_reviewer"] == 2
+    assert numbers["title_abstract.included_by_reviewer"] == 1
+    # The screening is under way (four records left in the queue): the records below the
+    # threshold and those without an abstract are not yet screened, never "excluded", and
+    # no eligibility stage is drawn with a number.
+    ta = prisma["title_abstract"]
+    assert (ta["awaiting_in_queue"], ta["below_threshold_not_yet_screened"],
+            ta["no_abstract_not_yet_screened"]) == (4, 3, 2)
+    assert ta["records_screened"] == ta["retained"] + ta["excluded"] + ta["not_yet_screened"] == 12
+    assert not any(f.startswith("eligibility.") or f.startswith("included.") for f in numbers)
+    text = "".join(ET.fromstring(r.content).itertext())
+    assert "Full-text eligibility not yet assessed" in text
+    assert "Reports assessed for eligibility" not in text and "Studies included" not in text
     # The local library is not counted among the databases.
     assert "identification.by_source.db_cache" not in numbers
     root = ET.fromstring(r.content)
@@ -192,25 +205,43 @@ def test_without_matplotlib_the_png_says_so_and_the_word_file_keeps_its_table(se
     assert doc.tables and "matplotlib" in "\n".join(p.text for p in doc.paragraphs)
 
 
+def _ta(**over):
+    """A `title_abstract` block that closes: 9 screened, 0 retained, 0 excluded, 9 not yet."""
+    ta = {"complete": False, "records_screened": 9, "above_threshold": 5, "below_threshold": 4,
+          "no_abstract": 0, "retained": 0, "included_by_reviewer": 0, "kept_by_threshold": 0,
+          "excluded": 0, "excluded_by_reviewer": 0, "excluded_by_automation_tool": 0,
+          "excluded_below_rerank": 0, "no_abstract_not_screened": 0, "not_yet_screened": 9,
+          "awaiting_in_queue": 5, "below_threshold_not_yet_screened": 4,
+          "no_abstract_not_yet_screened": 0, "not_scored": 0, "excluded_by_reason": [],
+          "removed_by_automation_rules": 0, "removed_by_other_rules": 0, "removed_by_rule_reasons": [],
+          "automation": {"method": "cosine similarity of embeddings (m)", "threshold_chosen": False}}
+    ta.update(over)
+    return ta
+
+
 def test_the_flow_shows_only_fields_of_the_answer():
     """Pure: a field the answer does not carry is no line, and a full-text stage with a
-    vote gets its box with the reasons."""
+    decision gets its boxes, with the reasons."""
     p = {"scenario_id": "s", "scenario_title": "T",
          "identification": {"total_records": 10, "by_source": {"pubmed": 10}, "records_screened": 9,
                             "duplicates_removed": 1, "figures_from": "corpus"},
          "semantic_screening": {"threshold": 0.45, "above_threshold": 5, "below_threshold": 4},
          "manual_curation": {"included": 0, "excluded": 0, "pending": 9, "excluded_by_reason": [],
                              "screening_complete": False, "screened": 0, "to_screen": 9},
-         "eligibility": {"fulltext_stage": True, "fulltext_assessed": 5, "fulltext_excluded": 2,
+         "title_abstract": _ta(retained=5, included_by_reviewer=5, awaiting_in_queue=0,
+                               not_yet_screened=4),
+         "eligibility": {"fulltext_stage": True, "reports_sought": 5, "reports_not_retrieved": 0,
+                         "fulltext_assessed": 5, "fulltext_excluded": 2,
                          "fulltext_included": 3, "fulltext_awaiting": 0,
                          "fulltext_excluded_by_reason": [{"reason": "wrong_design", "articles": 2}]},
-         "evidence": {"ai_auto_selected": 5, "manually_rescued": 0},
          "included": {"total_included": 3}}
     flow = review.prisma_flow(p)
     fields = {ln["field"] for st in flow["stages"] for ln in st["main"] + st["side"] if ln["field"]}
     assert "identification.removed_not_matching" not in fields          # figures_from=corpus
     assert "eligibility.fulltext_excluded_by_reason[0].articles" in fields
-    labels = [ln["text"] for ln in flow["stages"][2]["side"]]
+    assert [st["label"] for st in flow["stages"]] == ["Identification", "Screening", "Retrieval",
+                                                      "Eligibility", "Included"]
+    labels = [ln["text"] for ln in flow["stages"][3]["side"]]
     assert "Wrong study design" in labels
     assert flow["notes"] == ["Screening in progress: 0 of 9 records judged."]
     # A review searched twice: the sums over every search, databases and library apart.
@@ -223,53 +254,59 @@ def test_the_flow_shows_only_fields_of_the_answer():
 
 
 def _voted_payload():
-    """The figures of a review whose full-text stage has a vote: 467 records in the evidence
-    set, 400 of them with a full text, but only the 30 retained at title and abstract enter
-    the full-text stage, which included 12. The evidence split (450 selected, 17 rescued)
-    and the full texts retrieved are counted over the 467."""
+    """The figures of a review whose full-text stage has decisions: 30 records retained at
+    title and abstract, all sought; 3 not retrieved (full text not available), 10 excluded,
+    12 included, 5 awaiting."""
     return {"scenario_id": "s", "scenario_title": "T",
             "identification": {"total_records": 900, "by_source": {"pubmed": 500, "openalex": 400},
                                "records_screened": 800, "duplicates_removed": 100,
                                "figures_from": "corpus"},
             "semantic_screening": {"threshold": 0.45, "above_threshold": 480, "below_threshold": 320},
             "manual_curation": {"included": 30, "excluded": 300, "pending": 470,
-                                "excluded_by_reason": [{"reason": "wrong population", "articles": 300}],
                                 "screening_complete": False, "screened": 330, "to_screen": 800},
-            "eligibility": {"fulltext_stage": True, "fulltext_assessed": 30, "fulltext_retrieved": 400,
-                            "fulltext_not_retrieved": 67, "fulltext_excluded": 10, "fulltext_included": 12,
-                            "fulltext_awaiting": 8,
+            "title_abstract": _ta(records_screened=800, above_threshold=480, below_threshold=320,
+                                  retained=30, included_by_reviewer=30, excluded=300,
+                                  excluded_by_reviewer=300, not_yet_screened=470,
+                                  awaiting_in_queue=150, below_threshold_not_yet_screened=320,
+                                  excluded_by_reason=[{"reason": "wrong population", "articles": 300}]),
+            "eligibility": {"fulltext_stage": True, "reports_sought": 30, "reports_not_retrieved": 3,
+                            "fulltext_assessed": 22, "fulltext_excluded": 10, "fulltext_included": 12,
+                            "fulltext_awaiting": 5,
                             "fulltext_excluded_by_reason": [{"reason": "wrong_design", "articles": 6},
                                                             {"reason": "wrong_outcome", "articles": 4}]},
             "evidence": {"total": 467, "ai_auto_selected": 450, "manually_rescued": 17, "with_fulltext": 400},
-            "included": {"total_included": 12, "fulltext_awaiting": 8}}
+            "included": {"total_included": 12, "fulltext_awaiting": 5}}
 
 
 def test_with_a_full_text_vote_no_sub_line_exceeds_its_box():
-    """Pure. Once the full-text stage has a vote, its boxes are its own figures, as the card
-    shows them (PrismaFullTextCard): the records it assessed, of which those awaiting a
-    vote, the excluded with their reasons, the studies it included. The full texts retrieved
-    and the evidence split, counted over the evidence set, are no sub-lines of them."""
+    """Pure. Once the full-text stage has decisions, its boxes are its own figures: reports
+    sought, not retrieved and awaiting beside them, assessed, excluded with their reasons,
+    the studies included. Before any decision, no eligibility figure at all."""
     flow = review.prisma_flow(_voted_payload())
     _assert_no_sub_line_exceeds_its_box(flow)
-    eligibility, included = flow["stages"][2], flow["stages"][3]
-    assert [ln["field"] for ln in eligibility["main"]] == ["eligibility.fulltext_assessed",
-                                                           "eligibility.fulltext_awaiting"]
+    retrieval, eligibility, included = flow["stages"][2], flow["stages"][3], flow["stages"][4]
+    assert [ln["field"] for ln in retrieval["main"]] == ["eligibility.reports_sought"]
+    assert [ln["field"] for ln in retrieval["side"]] == ["eligibility.reports_not_retrieved",
+                                                         "eligibility.fulltext_awaiting"]
+    assert [ln["field"] for ln in eligibility["main"]] == ["eligibility.fulltext_assessed"]
     assert [ln["field"] for ln in eligibility["side"]] == [
         "eligibility.fulltext_excluded", "eligibility.fulltext_excluded_by_reason[0].articles",
         "eligibility.fulltext_excluded_by_reason[1].articles"]
     assert [ln["field"] for ln in included["main"]] == ["included.total_included"]
     assert included["main"][0]["n"] == 12
-    # Before any vote, the same boxes keep their figures of before, each part of its box.
+    # Before any decision: "not yet assessed", no number, and the last box is the records
+    # retained at title and abstract.
     p = _voted_payload()
-    p["eligibility"] = {"fulltext_stage": False, "fulltext_assessed": 467, "fulltext_retrieved": 400,
-                        "fulltext_not_retrieved": 67, "fulltext_excluded": 0}
-    p["included"] = {"total_included": 467}
+    p["eligibility"] = {"fulltext_stage": False, "eligibility_assessed": False}
+    p["included"] = {"total_included": 30, "stage": "title_abstract"}
     flow = review.prisma_flow(p)
     _assert_no_sub_line_exceeds_its_box(flow)
-    assert [ln["field"] for ln in flow["stages"][2]["main"]] == [
-        "eligibility.fulltext_assessed", "eligibility.fulltext_retrieved", "eligibility.fulltext_not_retrieved"]
+    assert [st["label"] for st in flow["stages"]][2:] == ["Eligibility", "Retained"]
+    assert flow["stages"][2]["main"] == [{"text": "Full-text eligibility not yet assessed", "n": None,
+                                          "field": None, "level": 0, "bold": True}]
     assert [ln["field"] for ln in flow["stages"][3]["main"]] == [
-        "included.total_included", "evidence.ai_auto_selected", "evidence.manually_rescued"]
+        "title_abstract.retained", "title_abstract.included_by_reviewer"]
+    assert flow["stages"][3]["main"][0]["text"] == "Records retained at title and abstract"
 
 
 def test_the_totals_over_every_search_are_no_part_of_this_searchs_total():
@@ -296,9 +333,7 @@ def test_the_exported_diagram_of_a_review_with_a_full_text_vote_closes(seeded):
     prisma = c.get(f"/user-scenarios/{SID}/prisma").json()
     assert prisma["eligibility"]["fulltext_stage"] is True
     assert prisma["eligibility"]["fulltext_assessed"] == 1
-    # The evidence set is larger than what the full-text stage assessed: the very case where
-    # its split and its full texts, as sub-lines, exceeded their boxes.
-    assert prisma["evidence"]["total"] > prisma["eligibility"]["fulltext_assessed"]
+    assert prisma["eligibility"]["reports_sought"] == 1
     flow = review.prisma_flow(prisma)
     _assert_no_sub_line_exceeds_its_box(flow)
     numbers = _svg_numbers(c.get(f"/user-scenarios/{SID}/prisma/export?format=svg").content)

@@ -254,10 +254,16 @@ def test_excluding_every_record_without_an_abstract_keeps_every_decision(seeded)
         assert (status, reason, by, batch) == ("excluded", "No abstract", "master", done["batch_id"])
     assert _link(conn, 981009)[2] == "check the PDF", "a note is never touched"
     assert {d: _link(conn, d) for d in before} == before, "a reviewer's decision or vote is kept"
-    # PRISMA records the reason, and says these were excluded by a rule.
-    prisma = c.get(f"/user-scenarios/{SID}/prisma").json()["manual_curation"]
-    assert {"reason": "No abstract", "articles": 2} in prisma["excluded_by_reason"]
+    # PRISMA records the reason, and counts these as removed before screening by a rule (no
+    # abstract: another reason than an automation tool), out of the reviewer's exclusions.
+    p = c.get(f"/user-scenarios/{SID}/prisma").json()
+    prisma, ta = p["manual_curation"], p["title_abstract"]
+    assert {"reason": "No abstract", "articles": 2, "automation": False} in ta["removed_by_rule_reasons"]
+    assert (ta["removed_by_other_rules"], ta["removed_by_automation_rules"]) == (2, 0)
+    assert all(r["reason"] != "No abstract" for r in prisma["excluded_by_reason"])
     assert prisma["excluded"] == 3 and prisma["excluded_by_rule"] == 2
+    assert prisma["excluded_by_reviewer"] == ta["excluded_by_reviewer"] == 1
+    assert ta["records_screened"] == ta["records_entering"] - 2
     listed = c.get(f"/user-scenarios/{SID}/bulk-exclusions").json()["actions"]
     assert listed[0]["id"] == done["batch_id"] and listed[0]["still_excluded"] == 2
     assert listed[0]["created_by"] == "master" and listed[0]["criteria"] == ["no_abstract"]

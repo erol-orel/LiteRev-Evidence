@@ -139,18 +139,20 @@ describe("the Double-blind sub-tab", () => {
 
 describe("the PRISMA card of the full-text stage", () => {
   it("is absent until the stage has a vote", () => {
-    renderIn("en", <PrismaFullTextCard eligibility={{ fulltext_assessed: 5, fulltext_retrieved: 0,
-      fulltext_not_retrieved: 5, fulltext_excluded: 0, fulltext_stage: false }} />);
+    renderIn("en", <PrismaFullTextCard eligibility={{ fulltext_stage: false, eligibility_assessed: false }} />);
     expect(screen.queryByText(en.scenarioDetail.prisma.fullTextStage)).not.toBeInTheDocument();
   });
 
-  it("reports assessed, excluded with reasons, included and awaiting, in the page's language", () => {
-    renderIn("fr", <PrismaFullTextCard eligibility={{ fulltext_assessed: 4, fulltext_retrieved: 0,
-      fulltext_not_retrieved: 4, fulltext_excluded: 2, fulltext_stage: true, fulltext_included: 1,
+  it("reports sought, not retrieved, assessed, excluded with reasons, included and awaiting, in the page's language", () => {
+    renderIn("fr", <PrismaFullTextCard eligibility={{ fulltext_stage: true, reports_sought: 5,
+      reports_not_retrieved: 1, fulltext_assessed: 3, fulltext_excluded: 2, fulltext_included: 1,
       fulltext_awaiting: 1, fulltext_excluded_by_reason: [{ reason: "wrong_population", articles: 1 },
                                                          { reason: "other", articles: 1 }] }} />);
     const P = fr.scenarioDetail.prisma;
     expect(screen.getByText(P.fullTextStage)).toBeInTheDocument();
+    // "Full text not available" is a report not retrieved, on its own line, never an exclusion.
+    expect(screen.getByText(P.fullTextNotRetrieved)).toBeInTheDocument();
+    expect(screen.getByText(P.fullTextAssessed)).toBeInTheDocument();
     expect(screen.getByText(P.fullTextReasons)).toBeInTheDocument();
     expect(screen.getByText(fr.scenarioDetail.fullText.reasons.wrong_population)).toBeInTheDocument();
     expect(screen.getByText(fr.scenarioDetail.fullText.reasons.other)).toBeInTheDocument();
