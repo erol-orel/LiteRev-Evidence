@@ -1,0 +1,86 @@
+// The frozen versions of a living review in step 7 (audit reporting_living-6): the owner freezes
+// the review as it is, the list says when, by whom and what it held; a reviewer only reads it.
+// And the daily watch says it searches PubMed alone (audit reporting_living-4).
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../../i18n/LanguageProvider";
+import { en } from "../../i18n/locales/en";
+import { clearApiKey } from "../../lib/api";
+import { ScenarioRoleContext, forgetKeyAccess, primeKeyAccess } from "../../lib/access";
+import { DailyWatchPanel, VersionsPanel } from "./AlertsSection";
+
+const AL = en.scenarioDetail.alerts;
+const SID = "usr-versions";
+
+function answer(body: unknown, status = 200) {
+  return { ok: status < 400, status, json: async () => body } as unknown as Response;
+}
+
+const V1 = {
+  id: 3, scenario_id: SID, created_at: "2026-12-01T10:00:00", created_by: "u1",
+  created_by_name: "Uma", label: "Published v1", threshold: 0.42, n_included: 12, n_relevant: 140,
+  has_brief: true,
+};
+
+afterEach(() => {
+  clearApiKey();
+  forgetKeyAccess();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("the versions of a living review", () => {
+  it("lists what each frozen version held", async () => {
+    localStorage.setItem("literev-lang", "en");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({ scenario_id: SID, versions: [V1] })));
+    render(<LanguageProvider><VersionsPanel scenarioId={SID} /></LanguageProvider>);
+    const panel = await screen.findByTestId("review-versions");
+    await waitFor(() => expect(panel.textContent).toContain("Published v1"));
+    expect(panel.textContent).toContain("140 relevant · 12 included · threshold 0.42");
+    expect(panel.textContent).toContain(AL.versionBrief);
+    expect(panel.textContent).toContain("by Uma");
+  });
+
+  it("lets the owner freeze one, and puts it first", async () => {
+    localStorage.setItem("literev-lang", "en");
+    primeKeyAccess("user");
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(answer({ scenario_id: SID, versions: [] }))
+      .mockResolvedValueOnce(answer({ ...V1, id: 4, label: "Update 1" }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<LanguageProvider><VersionsPanel scenarioId={SID} /></LanguageProvider>);
+    expect(await screen.findByText(AL.versionNone)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(AL.versionLabel), { target: { value: "Update 1" } });
+    fireEvent.click(screen.getByRole("button", { name: AL.versionFreeze }));
+    await waitFor(() => expect(screen.getByTestId("review-versions").textContent).toContain("Update 1"));
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(url).toBe(`/api/user-scenarios/${SID}/versions`);
+    expect((init as RequestInit).method).toBe("POST");
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ label: "Update 1" });
+  });
+
+  it("offers a reviewer no freeze", async () => {
+    primeKeyAccess("user");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({ scenario_id: SID, versions: [] })));
+    render(<LanguageProvider><ScenarioRoleContext.Provider value="reviewer">
+      <VersionsPanel scenarioId={SID} />
+    </ScenarioRoleContext.Provider></LanguageProvider>);
+    expect(await screen.findByText(AL.versionNone)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: AL.versionFreeze })).toBeNull();
+  });
+});
+
+describe("the daily watch says what it searches", () => {
+  it("names PubMed as its only source", async () => {
+    localStorage.setItem("literev-lang", "en");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({
+      scenario_id: SID, covered: true, reason: null, reason_text: null,
+      schedule: { job: "living_review", at: "00:00", timezone: "Europe/Zurich", enabled: true, days: 7 },
+      next_run_at: null, last_run: null, runs: [],
+      alerts: { schedule: { job: "alert_digests", at: "07:10", timezone: "Europe/Zurich", enabled: true },
+                last_run: null, next_run_at: null },
+    })));
+    render(<LanguageProvider><DailyWatchPanel scenarioId={SID} /></LanguageProvider>);
+    expect((await screen.findByTestId("daily-watch-scope")).textContent).toBe(AL.watchScope);
+  });
+});

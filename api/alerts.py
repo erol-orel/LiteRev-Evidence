@@ -37,7 +37,8 @@ def _clean_email(v) -> str | None:
     return v if (v and _EMAIL_RE.match(v)) else None
 
 
-def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: str = "weekly") -> None:
+def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: str = "weekly",
+                               lang: str | None = None) -> None:
     """(Ré)active l'abonnement email↔scénario (idempotent). La table naît au démarrage
     (schema_boot._ensure_alert_subscriptions_table) : elle n'était créée qu'ici, au premier
     abonnement, et la liste des abonnements comme l'envoi des digests échouaient jusque-là
@@ -50,14 +51,18 @@ def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: st
     # COALESCE sur le conflit : on ne REMET PAS la pendule à zéro pour un abonnement déjà
     # actif (changer la fréquence sauterait tout ce qui est arrivé depuis son dernier
     # digest) ; on ne la pose que si elle manque.
+    # `lang` : la langue de l'abonné, quand le client la dit ; un nouvel abonnement sans
+    # langue garde celle qu'il avait.
     conn.execute(text("""
-        INSERT INTO alert_subscriptions (email, scenario_id, frequency, last_notified_at)
-        VALUES (:email, :scenario_id, :frequency, NOW())
+        INSERT INTO alert_subscriptions (email, scenario_id, frequency, last_notified_at, lang)
+        VALUES (:email, :scenario_id, :frequency, NOW(), :lang)
         ON CONFLICT (email, scenario_id) DO UPDATE SET
             frequency = :frequency,
             is_active = TRUE,
-            last_notified_at = COALESCE(alert_subscriptions.last_notified_at, NOW())
-    """), {"email": email, "scenario_id": scenario_id, "frequency": frequency})
+            last_notified_at = COALESCE(alert_subscriptions.last_notified_at, NOW()),
+            lang = COALESCE(:lang, alert_subscriptions.lang)
+    """), {"email": email, "scenario_id": scenario_id, "frequency": frequency,
+           "lang": digest_lang(lang) if lang else None})
 
 
 def _key_email(user_id: str | None) -> str | None:
@@ -100,6 +105,8 @@ class AlertSubscriptionIn(BaseModel):
     email: str = Field(..., max_length=255)
     scenario_id: str = Field(..., min_length=1, max_length=100)
     frequency: str = "weekly"  # "daily" | "weekly" | "immediate"
+    # The subscriber's language, the digest's ("fr" or "en"); anything else is English.
+    lang: str | None = Field(None, max_length=8)
 
     @field_validator("email")
     @classmethod
@@ -139,7 +146,7 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
     if refused:
         raise HTTPException(status_code=403, detail=refused)
     with engine.begin() as conn:
-        _ensure_alert_subscription(conn, email, scenario_id, payload.frequency)
+        _ensure_alert_subscription(conn, email, scenario_id, payload.frequency, payload.lang)
         # S'abonner à SON scénario = en devenir propriétaire (si aucun), pour que la living
         # review le crawle (run_user_scenarios filtre sur owner_email).
         res = conn.execute(text(
@@ -301,6 +308,25 @@ def _count_new_linked_articles(conn, scenario_id: str, since) -> int:
     """), {"sid": scenario_id, "since": since}).scalar() or 0)
 
 
+def _count_new_unscored_articles(conn, scenario_id: str, since) -> int:
+    """Combien de ces articles nouveaux et liés attendent encore leur score (`unscored_sql` :
+    sans score, avec un résumé), hors doublons et hors décisions d'un relecteur. Le digest
+    les comptait sous le seuil (audit reporting_living-5) ; il les dit à part."""
+    from .scenario_store import unscored_sql
+    return int(conn.execute(text(f"""
+        {_ARRIVALS_CTE}
+        SELECT COUNT(*)
+        FROM first_arrival f
+        JOIN literature_document d ON d.id = f.id
+        JOIN article_scenarios a ON a.document_id = d.id AND a.scenario_id = :sid
+        WHERE {_IS_NEW}
+          AND d.is_duplicate IS NOT TRUE
+          AND a.screening_status IS DISTINCT FROM 'included'
+          AND a.screening_status IS DISTINCT FROM 'excluded'
+          AND {unscored_sql('d', 'a')}
+    """), {"sid": scenario_id, "since": since}).scalar() or 0)
+
+
 def _count_new_articles_for_scenario(conn, scenario_id: str, since) -> int:
     """Combien d'articles nouveaux AU TOTAL, sans la borne d'affichage.
 
@@ -456,6 +482,12 @@ def _digest_is_due(frequency: str | None, last_notified, now) -> bool:
     return now - last_notified >= period - timedelta(hours=DIGEST_DUE_SLACK_HOURS)
 
 
+def digest_lang(value) -> str:
+    """The language of a digest: "fr" or "en", English for anything else. PURE."""
+    v = str(value or "").strip().lower()[:2]
+    return v if v in ("fr", "en") else "en"
+
+
 def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
                          base_url: str | None = None,
                          scenario_name: str | None = None,
@@ -464,7 +496,9 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
                          n_linked: int | None = None,
                          signals: list[dict] | None = None,
                          can_model: bool = True,
-                         unsubscribe_url: str | None = None) -> tuple[str, str, str]:
+                         unsubscribe_url: str | None = None,
+                         n_unscored: int | None = None,
+                         lang: str | None = None) -> tuple[str, str, str]:
     """(subject, html, text) d'un digest - liste les VRAIS nouveaux articles. Pur/testable.
     Utilise le NOM lisible du scénario (pas l'ID) et un lien PROFOND vers sa page
     (?scenario=<id>, ouvert directement par le front).
@@ -477,6 +511,11 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
     `n_relevant` : combien de ces articles passent le seuil de pertinence. Le total brut
     seul ne dit pas si trois d'entre eux comptent ou aucun.
 
+    `n_unscored` : combien de ces articles liés n'ont PAS ENCORE de score. Comptés dans le
+    dénominateur sans être dits, ils se lisaient « sous le seuil » : « 0 of 12 clear the
+    relevance threshold » pour douze articles que personne n'avait scorés (audit
+    reporting_living-5). Ils sont dits à part.
+
     `signals` : ce qui mérite une relecture (paramètres épidémiologiques rapportés,
     lacunes que les nouveaux articles comblent, devis qui relèvent le niveau de preuve). Formulés comme
     des INVITATIONS À VÉRIFIER : l'email ne peut pas savoir si le modèle a changé, seule
@@ -484,17 +523,30 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
 
     `unsubscribe_url` : le lien signé qui désabonne sans clé (`unsubscribe_url`, plus bas),
     quand le serveur a son secret. Sans lui, le pied de l'email dit comment se désabonner
-    depuis l'application : un abonné n'avait aucun moyen de le faire depuis l'email."""
+    depuis l'application : un abonné n'avait aucun moyen de le faire depuis l'email.
+
+    `lang` : "fr" ou "en" (`digest_lang`), la langue de l'abonné, sinon celle de la revue
+    (`_digest_lang_for`). Le digest partait en anglais seul (audit reporting_living-15)."""
     import html as _html
     from urllib.parse import quote as _q
+    fr = digest_lang(lang) == "fr"
+
+    def _t(en: str, fr_: str) -> str:
+        return fr_ if fr else en
+
     label = (scenario_name or scenario_id).strip() or scenario_id
     if first_digest:
-        noun = "1 recent article" if total_new == 1 else f"{total_new} recent articles"
-        subj = f"[LiteRev] Alerts enabled - {label}: {noun}"
-        intro = ("This is the first notification for this scenario, so it shows its most "
-                 "recent articles. Later ones will carry only what is new.")
+        noun = (_t("1 recent article", "1 article récent") if total_new == 1
+                else _t(f"{total_new} recent articles", f"{total_new} articles récents"))
+        subj = _t(f"[LiteRev] Alerts enabled - {label}: {noun}",
+                  f"[LiteRev] Alertes activées - {label} : {noun}")
+        intro = _t("This is the first notification for this scenario, so it shows its most "
+                   "recent articles. Later ones will carry only what is new.",
+                   "Ceci est la première notification de ce scénario : elle montre ses articles "
+                   "les plus récents. Les suivantes ne porteront que ce qui est nouveau.")
     else:
-        _n = "new article" if total_new == 1 else "new articles"
+        _n = (_t("new article", "nouvel article") if total_new == 1
+              else _t("new articles", "nouveaux articles"))
         noun = f"{total_new} {_n}"
         subj = f"[LiteRev] {noun} - {label}"
         intro = ""
@@ -510,41 +562,70 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
     # Le dénominateur est la population qui PEUT être scorée (les articles liés au
     # scénario), pas le total annoncé, qui compte aussi ceux qu'une veille a ingérés sans
     # créer de lien. Les deux se confondaient, et l'email écrivait « 0 of 12 » pour
-    # exactement les articles qu'une veille apporte.
+    # exactement les articles qu'une veille apporte. Ceux qui attendent encore leur score
+    # sortent aussi du dénominateur : ils ne sont pas sous le seuil, ils ne sont pas lus.
     _rel_txt = ""
-    _den = n_linked if n_linked is not None else total_new
+    _linked = n_linked if n_linked is not None else total_new
+    _unscored = max(0, min(int(n_unscored or 0), int(_linked or 0)))
+    _den = int(_linked or 0) - _unscored
     if n_relevant is not None and _den:
-        _rel_txt = (f"{n_relevant} of {_den} clear the relevance threshold."
+        _rel_txt = (_t(f"{n_relevant} of {_den} clear the relevance threshold.",
+                       f"{n_relevant} sur {_den} passent le seuil de pertinence.")
                     if n_relevant != _den else
-                    (f"All {_den} clear the relevance threshold."
-                     if _den > 1 else "It clears the relevance threshold."))
-    _unlinked = max(0, int(total_new or 0) - int(_den or 0))
+                    (_t(f"All {_den} clear the relevance threshold.",
+                        f"Les {_den} passent le seuil de pertinence.")
+                     if _den > 1 else _t("It clears the relevance threshold.",
+                                         "Il passe le seuil de pertinence.")))
+    if _unscored:
+        _rel_txt += (" " if _rel_txt else "") + (
+            _t("1 is not scored yet: it is neither above nor below the threshold until it is.",
+               "1 n'est pas encore scoré : il n'est ni au-dessus ni en dessous du seuil tant qu'il ne l'est pas.")
+            if _unscored == 1 else
+            _t(f"{_unscored} are not scored yet: they are neither above nor below the threshold until they are.",
+               f"{_unscored} ne sont pas encore scorés : ils ne sont ni au-dessus ni en dessous du seuil "
+               "tant qu'ils ne le sont pas."))
+    _unlinked = max(0, int(total_new or 0) - int(_linked or 0))
     if _unlinked:
-        _rel_txt += (f" {_unlinked} more are in the library but not yet in this "
-                     "scenario's corpus: they are scored by the next search.")
+        _rel_txt += _t(f" {_unlinked} more are in the library but not yet in this "
+                       "scenario's corpus: they are scored by the next search.",
+                       f" {_unlinked} de plus sont dans la bibliothèque mais pas encore dans le "
+                       "corpus de ce scénario : la prochaine recherche les score.")
+    _rel_txt = _rel_txt.strip()
     # Singular and plural written out, no "(s)": colleagues read these lines.
     # Ce qu'il faut relire dépend de ce que le scénario POSSÈDE. Une revue de
     # littérature n'a pas de spécification de modèle : l'envoyer la relire nommait la
     # seule chose que sa nature lui retire. Ses paramètres se relisent dans la
     # synthèse, où ils sont mis en commun.
-    _param_tail = (": the model specification is worth rereading" if can_model
-                   else ": the pooled parameters are worth rereading")
+    _param_tail = (_t(": the model specification is worth rereading",
+                      " : la spécification du modèle mérite une relecture") if can_model
+                   else _t(": the pooled parameters are worth rereading",
+                           " : les paramètres mis en commun méritent une relecture"))
     _SIGNAL_LABELS = {
         "epidemic_parameters": (
-            "article reporting an epidemiological parameter ({detail})"
+            _t("article reporting an epidemiological parameter ({detail})",
+               "article qui rapporte un paramètre épidémiologique ({detail})")
             + _param_tail,
-            "articles reporting an epidemiological parameter ({detail})"
+            _t("articles reporting an epidemiological parameter ({detail})",
+               "articles qui rapportent un paramètre épidémiologique ({detail})")
             + _param_tail),
         "gaps_filled": (
-            "article that studies a pair the corpus had left as a gap ({detail})"
-            ": the evidence gap map is worth rereading",
-            "articles that study a pair the corpus had left as a gap ({detail})"
-            ": the evidence gap map is worth rereading"),
+            _t("article that studies a pair the corpus had left as a gap ({detail})"
+               ": the evidence gap map is worth rereading",
+               "article qui étudie une paire que le corpus laissait comme lacune ({detail})"
+               " : la carte des lacunes mérite une relecture"),
+            _t("articles that study a pair the corpus had left as a gap ({detail})"
+               ": the evidence gap map is worth rereading",
+               "articles qui étudient une paire que le corpus laissait comme lacune ({detail})"
+               " : la carte des lacunes mérite une relecture")),
         "strong_designs": (
-            "study design that raises the level of evidence ({detail})"
-            ": the evidence brief is worth rereading",
-            "study designs that raise the level of evidence ({detail})"
-            ": the evidence brief is worth rereading"),
+            _t("study design that raises the level of evidence ({detail})"
+               ": the evidence brief is worth rereading",
+               "devis qui relève le niveau de preuve ({detail})"
+               " : la synthèse des preuves mérite une relecture"),
+            _t("study designs that raise the level of evidence ({detail})"
+               ": the evidence brief is worth rereading",
+               "devis qui relèvent le niveau de preuve ({detail})"
+               " : la synthèse des preuves mérite une relecture")),
     }
     _sig_lines = []
     for sg in (signals or []):
@@ -557,13 +638,22 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
     # La phrase qui empêche l'email de se lire comme un constat. Elle accompagne TOUJOURS
     # les signaux : ils sont calculés sans LLM, sur des faits déjà extraits, et ne peuvent
     # pas établir qu'une conclusion a changé.
-    _sig_caveat = ("These are leads to review, not findings: only regenerating the brief, "
-                   + ("the variables or the SEIR projection " if can_model else "")
-                   + "can tell you whether a conclusion actually changes.")
+    _sig_caveat = _t("These are leads to review, not findings: only regenerating the brief, "
+                     + ("the variables or the SEIR projection " if can_model else "")
+                     + "can tell you whether a conclusion actually changes.",
+                     "Ce sont des pistes à vérifier, pas des constats : seule une régénération de la synthèse"
+                     + (", des variables ou de la projection SEIR" if can_model else "")
+                     + " peut dire si une conclusion change vraiment.")
+    _open = _t("Open this scenario in LiteRev", "Ouvrir ce scénario dans LiteRev")
+    _in_app = _UNSUBSCRIBE_IN_APP_FR if fr else _UNSUBSCRIBE_IN_APP
+    _why = _t("You are receiving this because you subscribed to LiteRev alerts for this scenario.",
+              "Vous recevez ce message parce que vous êtes abonné aux alertes LiteRev de ce scénario.")
+    _unsub = _t("Unsubscribe from these alerts", "Se désabonner de ces alertes")
 
     shown = articles[:25]
+    _more = _t(f"and {total_new - len(shown)} more.", f"et {total_new - len(shown)} de plus.")
     # `noun` porte DÉJÀ le nombre : le répéter donnait « 30 30 nouveaux articles ».
-    more = (f'<p style="font-size:12px;color:#6b7280">and {total_new - len(shown)} more.</p>'
+    more = (f'<p style="font-size:12px;color:#6b7280">{_more}</p>'
             if total_new > len(shown) else "")
     _intro_html = (f'<p style="font-size:13px;color:#4b5563">{_html.escape(intro)}</p>'
                    if intro else "")
@@ -571,19 +661,19 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
         f'<p style="margin:14px 0"><a href="{_html.escape(scen_url)}" '
         'style="display:inline-block;background:#16a34a;color:#fff;text-decoration:none;'
         'font-weight:600;font-size:13px;padding:9px 16px;border-radius:8px">'
-        'Open this scenario in LiteRev</a></p>'
+        f'{_html.escape(_open)}</a></p>'
     )
     html_body = (
-        '<html><body style="font-family:system-ui,Arial,sans-serif;color:#111">'
+        f'<html lang="{"fr" if fr else "en"}"><body style="font-family:system-ui,Arial,sans-serif;color:#111">'
         f'<h2 style="color:#14532d">LiteRev - {noun}</h2>'
-        f'<p>Scenario <strong>{_html.escape(label)}</strong>:</p>'
+        f'<p>{_t("Scenario", "Scénario")} <strong>{_html.escape(label)}</strong>{_t(":", " :")}</p>'
         f'{_intro_html}'
         + (f'<p style="font-size:13px;color:#166534;font-weight:600">{_html.escape(_rel_txt)}</p>'
            if _rel_txt else "")
         + (('<div style="margin:10px 0;padding:10px 12px;border-left:3px solid #f59e0b;'
             'background:#fffbeb">'
             '<p style="margin:0 0 6px;font-size:12px;font-weight:700;color:#92400e">'
-            'Worth rereading</p><ul style="margin:0;padding-left:18px">'
+            f'{_t("Worth rereading", "À relire")}</p><ul style="margin:0;padding-left:18px">'
             + "".join(f'<li style="font-size:12px;color:#78350f">{_html.escape(x)}</li>'
                       for x in _sig_lines)
             + f'</ul><p style="margin:6px 0 0;font-size:11px;color:#a16207">'
@@ -594,26 +684,25 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
         + _button_html
         + f'<ul>{"".join(_row(a) for a in shown)}</ul>{more}'
         + _button_html
-        + '<hr><p style="font-size:11px;color:#6b7280">You are receiving this because you '
-          'subscribed to LiteRev alerts for this scenario. '
+        + f'<hr><p style="font-size:11px;color:#6b7280">{_html.escape(_why)} '
         + (f'<a href="{_html.escape(unsubscribe_url)}" style="color:#6b7280">'
-           'Unsubscribe from these alerts</a>.'
-           if unsubscribe_url else _html.escape(_UNSUBSCRIBE_IN_APP))
+           f'{_html.escape(_unsub)}</a>.'
+           if unsubscribe_url else _html.escape(_in_app))
         + '</p></body></html>'
     )
-    text_body = (f"LiteRev - {noun} for the scenario \"{label}\":\n\n"
+    text_body = (_t(f"LiteRev - {noun} for the scenario \"{label}\":\n\n",
+                    f"LiteRev - {noun} pour le scénario « {label} » :\n\n")
                  + (f"{intro}\n\n" if intro else "")
                  + (f"{_rel_txt}\n\n" if _rel_txt else "")
-                 + (("WORTH REREADING:\n" + "\n".join(f"- {x}" for x in _sig_lines)
+                 + ((_t("WORTH REREADING:", "À RELIRE :") + "\n" + "\n".join(f"- {x}" for x in _sig_lines)
                      + f"\n{_sig_caveat}\n\n") if _sig_lines else "")
-                 + f"Open this scenario in LiteRev: {scen_url}\n\n"
+                 + f"{_open}{_t(':', ' :')} {scen_url}\n\n"
                  + "\n".join(f"- {a.get('title', '')}" + (f" ({a['year']})" if a.get("year") else "") for a in shown)
-                 + (f"\nand {total_new - len(shown)} more." if total_new > len(shown) else "")
+                 + (f"\n{_more}" if total_new > len(shown) else "")
                  + f"\n\n{scen_url}\n"
-                 + "\n--\nYou are receiving this because you subscribed to LiteRev alerts for "
-                   "this scenario.\n"
-                 + (f"Unsubscribe from these alerts: {unsubscribe_url}\n" if unsubscribe_url
-                    else f"{_UNSUBSCRIBE_IN_APP}\n"))
+                 + f"\n--\n{_why}\n"
+                 + (f"{_unsub}{_t(':', ' :')} {unsubscribe_url}\n" if unsubscribe_url
+                    else f"{_in_app}\n"))
     return subj, html_body, text_body
 
 
@@ -624,6 +713,9 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
 _UNSUBSCRIBE_IN_APP = ("To stop these emails, open this scenario in LiteRev, tab Alerts, and "
                        "unsubscribe your address there, or ask the person who gave you access "
                        "to LiteRev.")
+_UNSUBSCRIBE_IN_APP_FR = ("Pour ne plus recevoir ces messages, ouvrez ce scénario dans LiteRev, onglet "
+                          "Alertes, et désabonnez-y votre adresse, ou demandez-le à la personne qui "
+                          "vous a donné accès à LiteRev.")
 
 
 def _smtp_mode_for(port, security: str | None) -> str:
@@ -687,15 +779,18 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
     now = datetime.utcnow()
     try:
         with engine.connect() as conn:
-            q = "SELECT id, email, scenario_id, frequency, last_notified_at FROM alert_subscriptions WHERE is_active = TRUE"
+            q = ("SELECT s.id, s.email, s.scenario_id, s.frequency, s.last_notified_at, "
+                 # The digest's language: the subscriber's, else the review's, else English.
+                 "COALESCE(s.lang, (SELECT us.pipeline_lang FROM user_scenarios us WHERE us.id = s.scenario_id)) "
+                 "AS lang FROM alert_subscriptions s WHERE s.is_active = TRUE")
             params: dict[str, Any] = {}
             if scenario_id:
-                q += " AND scenario_id = :sid"
+                q += " AND s.scenario_id = :sid"
                 params["sid"] = scenario_id
             # Dans l'ordre des lignes : sur deux abonnements d'une même adresse au même
             # scénario (l'adresse écrite avec d'autres majuscules), c'est toujours le même
             # qui part.
-            q += " ORDER BY id"
+            q += " ORDER BY s.id"
             subs = [dict(r) for r in conn.execute(text(q), params).mappings().all()]
     except Exception as e:
         return {"status": "error", "error": str(e), "processed": 0, "sent": 0}
@@ -721,6 +816,7 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
         _since = sub.get("last_notified_at")
         _first = _since is None
         _n_linked = None
+        _n_unscored = None
         try:
             with engine.connect() as conn:
                 arts = _new_articles_for_scenario(conn, sub["scenario_id"], _since)
@@ -730,6 +826,8 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
                 # Et la population qui peut être SCORÉE, qui est celle sur laquelle le
                 # compte des pertinents porte réellement.
                 _n_linked = _count_new_linked_articles(conn, sub["scenario_id"], _since)
+                # Ceux d'entre eux qui attendent encore leur score : dits à part.
+                _n_unscored = _count_new_unscored_articles(conn, sub["scenario_id"], _since)
         except Exception as e:
             logger.warning(f"digest new-articles {sub['scenario_id']}: {e}")
             arts, total_new = [], 0
@@ -756,6 +854,8 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
                             "reason": "dry_run", "would_send": bool(smtp_host),
                             "first_digest": _first,
                             "new_relevant": _sig.get("new_relevant"),
+                            "new_unscored": _n_unscored,
+                            "lang": digest_lang(sub.get("lang")),
                             "signals": _sig.get("signals") or []})
             continue
         if not smtp_host:
@@ -780,13 +880,14 @@ def _process_alert_digests(scenario_id: str | None, dry_run: bool, respect_frequ
             _can_model = True
         # Le lien qui désabonne sans clé, signé pour CETTE ligne et CETTE adresse ; None
         # sans secret, et le pied de l'email dit alors comment le faire depuis l'application.
+        _lang = digest_lang(sub.get("lang"))
         _unsub = unsubscribe_url(sub["id"], sub["email"])
         subj, html_body, text_body = _render_alert_digest(
             sub["scenario_id"], arts, total_new, scenario_name=_scen_name,
             first_digest=_first, n_relevant=_sig.get("new_relevant"),
             n_linked=_n_linked,
             signals=_sig.get("signals") or [], can_model=_can_model,
-            unsubscribe_url=_unsub)
+            unsubscribe_url=_unsub, n_unscored=_n_unscored, lang=_lang)
         try:
             _send_email_smtp(smtp_host, smtp_user, smtp_pass, sub["email"], subj, html_body, text_body,
                              headers=list_unsubscribe_headers(_unsub))

@@ -5,12 +5,16 @@ living_review_scheduler.py - Scheduler de Living Review automatique, scénario p
 Fonctionnement :
   - Tourne en boucle (daemon) ou en mode one-shot
   - Lit les scénarios qui ont une requête et l'adresse d'un propriétaire (owner_email, que
-    pose l'abonnement à leurs alertes), ou le seul scénario demandé, et exécute la requête de
-    chacun sur PubMed
+    pose l'abonnement à leurs alertes), ou le seul scénario demandé, et envoie à PubMed la
+    stratégie PubMed de chacun, celle de sa recherche : variante PubMed, facettes, bornes
+    d'années (`living_pubmed_query`). PubMed SEUL : les dix autres sources de la recherche
+    ne sont pas relancées chaque nuit (l'interface le dit)
   - Lit TOUTES les notices de sa fenêtre, page par page, jusqu'à un garde-fou qu'il dit
     avoir atteint, et note le total annoncé par chaque base
   - Ingère les articles par l'ingestion standard de la bibliothèque (contexte 'literev',
     même déduplication qu'une recherche) et les LIE au scénario
+  - Score aussitôt les liens créés (`_score_links`, le scoring cosinus du corpus), pour que
+    le digest du matin les compte pertinents ou non ; ceux qu'il n'a pas pu scorer sont dits
   - Les embeddings des nouveaux chunks sont calculés ensuite par le worker de l'API
   - Écrit son état (living_review_run.json) et son rapport (living_review_last_run.json),
     que lit /living-review/status ; les digests par email partent de /alerts/run-digests
@@ -539,6 +543,82 @@ def _link_documents(scenario_id: str, doc_ids) -> int:
     return len(created)
 
 
+def living_pubmed_query(row: dict) -> tuple[str, str]:
+    """(la requête PubMed de la veille, sa note) : la stratégie que la RECHERCHE du scénario
+    envoie à PubMed, et non la question tapée. La veille envoyait `query` brut, sans
+    facettes ni bornes d'années : un scénario écrit en langage naturel, avec une facette ET
+    et les années 2010 à 2023, était veillé sur sa seule phrase, sans borne, et recevait
+    des notices hors de sa période (audit reporting_living-4).
+
+    Les fonctions du plan et de l'aperçu (`_federated_queries`, `pubmed_source_query`), sans
+    appel au modèle, puis les bornes d'années du scénario (`pubmed_years_term`). L'exclusion
+    des préprints est ajoutée par `_review`. La note nomme une facette que la recherche
+    traduit avec le modèle et que la veille n'a donc pas pu plier. Une ligne illisible
+    retombe sur la requête brute, et la note le dit."""
+    from api.search import _federated_queries, pubmed_source_query
+    from api.sources import pubmed_year_bounds, pubmed_years_term
+    filters = row.get("filters")
+    if isinstance(filters, str):
+        try:
+            filters = json.loads(filters)
+        except ValueError:
+            filters = None
+    try:
+        fed = _federated_queries(row)
+        base = pubmed_source_query(fed["general"], fed["pubmed"], widen=fed["pubmed_widen"])
+        note = fed.get("note") or ""
+    except Exception as e:                                   # noqa: BLE001 - the raw query, said
+        logger.warning(f"[{row.get('id')}] stratégie illisible pour la veille : {e}")
+        base, note = str(row.get("query") or ""), "search strategy unreadable: the raw query was sent"
+    lo, hi = pubmed_year_bounds(filters if isinstance(filters, dict) else None)
+    return pubmed_years_term(base, lo, hi), note
+
+
+#: How long the watch waits for the scoring of the links it made (seconds). The digests go
+#: out hours later, but a run from the crontab or by hand ends its process at its last line,
+#: and the scoring thread with it. Settable without a deploy: LIVING_REVIEW_SCORE_WAIT_S.
+def _score_wait_s() -> int:
+    try:
+        return max(0, int(os.environ.get("LIVING_REVIEW_SCORE_WAIT_S", "900")))
+    except ValueError:
+        return 900
+
+
+def _score_links(scenario_id: str, doc_ids) -> dict:
+    """Score now the links the watch just made (`score_new_links`, the corpus's cosine
+    scoring), and wait for its end: they were linked with a NULL score and stayed out of the
+    relevant subset until someone opened the corpus page, so the morning digest read "0 of 12
+    clear the relevance threshold" for papers nobody had scored (audit reporting_living-5).
+
+    Returns {"started", "unscored"}: `unscored` counts the links of this run still waiting
+    for a score (no OpenAI key, a pause, a pass already running, the wait exceeded), which
+    the digest then says apart. Never raises: a scoring failure never fails the watch."""
+    ids = sorted({int(d) for d in doc_ids if d is not None})
+    out = {"started": False, "unscored": 0}
+    if not ids:
+        return out
+    try:
+        from api import relevance
+        if relevance._openai_configured():
+            out["started"] = bool(relevance.score_new_links(scenario_id))
+        if out["started"]:
+            deadline = time.monotonic() + _score_wait_s()
+            while relevance._rerank_job_active(scenario_id) and time.monotonic() < deadline:
+                time.sleep(2)
+        from api.scenario_store import unscored_sql
+        core, _ = _api()
+        with core.engine.connect() as c:
+            out["unscored"] = int(c.execute(text(f"""
+                SELECT COUNT(*) FROM article_scenarios ars
+                JOIN literature_document d ON d.id = ars.document_id
+                WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
+                  AND {unscored_sql('d', 'ars')}
+            """), {"sid": scenario_id, "ids": ids}).scalar() or 0)
+    except Exception as e:                                   # noqa: BLE001 - the watch goes on
+        logger.warning(f"[{scenario_id}] scoring des nouveaux liens : {e}")
+    return out
+
+
 def _corpus_changed(scenario_id: str) -> None:
     """Le corpus du scénario a gagné des liens : la copie de son compte d'articles est à
     refaire. Ses vues dérivées, elles, ne sont datées que si le sous-ensemble pertinent a
@@ -563,7 +643,8 @@ def _corpus_changed(scenario_id: str) -> None:
 # ─── Logique principale par scénario ─────────────────────────────────────────
 
 def _review(scenario_id: str, *, label: str, queries: list[str], window: int,
-            target: dict, dry_run: bool, max_results: int = MAX_RESULTS_PER_QUERY) -> dict:
+            target: dict, dry_run: bool, max_results: int = MAX_RESULTS_PER_QUERY,
+            query_note: str = "") -> dict:
     """Une veille : chaque requête sur PubMed, toutes les notices de la fenêtre, l'ingestion
     standard, puis le lien au scénario `target` (sa ligne de user_scenarios)."""
     from api.search import excludes_preprints
@@ -604,6 +685,7 @@ def _review(scenario_id: str, *, label: str, queries: list[str], window: int,
                             if s.get("year_slices") else {})})
 
     linked, link_error = 0, None
+    scoring: dict = {"started": False, "unscored": 0}
     if not dry_run and tally["doc_ids"]:
         try:
             linked = _link_documents(target["id"], tally["doc_ids"])
@@ -615,6 +697,7 @@ def _review(scenario_id: str, *, label: str, queries: list[str], window: int,
         # des concepts, les actions et la projection du scénario.
         if linked:
             _corpus_changed(target["id"])
+            scoring = _score_links(target["id"], tally["doc_ids"])
 
     result = {
         "scenario_id": scenario_id,
@@ -628,8 +711,13 @@ def _review(scenario_id: str, *, label: str, queries: list[str], window: int,
         "linked_scenario_id": target["id"],
         "linked_to_scenario": linked,
         "preprints_excluded": no_preprints,
+        # The links of this run still without a score after the watch's scoring pass.
+        "scoring_started": scoring["started"],
+        "unscored_links": scoring["unscored"],
         "searches": searches,
         "truncated": any(s["truncated"] for s in searches),
+        "sources": ["pubmed"],
+        **({"query_note": query_note} if query_note else {}),
         "dry_run": dry_run,
         "new_titles": tally["titles"][:5],
     }
@@ -707,7 +795,8 @@ def _user_scenario_rows(only: Optional[str] = None) -> list[dict]:
     """Les scénarios que la veille lit : ceux qui ont un propriétaire (owner_email) et une
     requête, ou le seul `only` (possédé ou non). Lève sur une erreur de base."""
     core, _ = _api()
-    sql = ("SELECT id, name, query, filters FROM user_scenarios "
+    # The strategy, its facets and their combinator: what `living_pubmed_query` folds.
+    sql = ("SELECT id, name, query, filters, search_strategy, sub_queries, combinator FROM user_scenarios "
            "WHERE query IS NOT NULL AND query <> ''")
     params: dict[str, Any] = {}
     if only:
@@ -723,8 +812,8 @@ def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
                        max_results: int = MAX_RESULTS_PER_QUERY,
                        only: Optional[str] = None, triggered_by: Optional[str] = None) -> list[dict]:
     """Living review pour les scénarios possédés (owner_email renseigné), ou pour le seul
-    scénario `only` (possédé ou non) : exécute leur `query` sur PubMed,
-    ingère les nouveautés dans la bibliothèque et les LIE au scénario.
+    scénario `only` (possédé ou non) : envoie leur stratégie PubMed (`living_pubmed_query`)
+    à PubMed, ingère les nouveautés dans la bibliothèque, les LIE au scénario et les score.
 
     Le lien est créé ici, avec un score NULL renseigné au prochain scoring, comme le fait
     le populate pour ce que PubMed renvoie : sans lui, ces articles n'entraient dans le
@@ -739,12 +828,15 @@ def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
         logger.error(f"Chargement des scénarios utilisateur impossible : {e}")
         return results
 
+    def _one(row: dict) -> dict:
+        query, note = living_pubmed_query(row)
+        return _review(row["id"], label=row.get("name") or row["id"], queries=[query],
+                       window=_window_days(days), target=row, dry_run=dry_run,
+                       max_results=max_results, query_note=note)
+
     for row in scenarios:
         sid = row["id"]
-        res = _recorded(sid, lambda row=row, sid=sid: _review(
-                            sid, label=row.get("name") or sid, queries=[row["query"]],
-                            window=_window_days(days), target=row, dry_run=dry_run,
-                            max_results=max_results),
+        res = _recorded(sid, lambda row=row: _one(row),
                         triggered_by=None if dry_run else triggered_by)
         results.append(res)
         if not res.get("skipped"):

@@ -3,12 +3,13 @@
 import React from "react";
 import { useI18n } from "../../i18n/LanguageProvider";
 import { ActionError } from "../ActionError";
-import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss, CalendarClock } from "lucide-react";
+import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss, CalendarClock, Snowflake } from "lucide-react";
 import {
-  errorText, getLivingReviewStatus, subscribeAlerts, triggerLivingReview, unsubscribeAlerts,
-  type LivingReviewStatus, type ScheduledRun,
+  errorText, freezeReviewVersion, getLivingReviewStatus, listReviewVersions, subscribeAlerts,
+  triggerLivingReview, unsubscribeAlerts,
+  type LivingReviewStatus, type ReviewVersion, type ScheduledRun,
 } from "../../lib/api";
-import { useCanWrite, useIsMaster, useIsReadOnly } from "../../lib/access";
+import { useCanWrite, useIsMaster, useIsReadOnly, useIsScenarioOwner } from "../../lib/access";
 import { DATE_TIME, formatDate } from "../../lib/formatDate";
 import { SectionHeader } from "./shared";
 
@@ -95,6 +96,10 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
                   .replace("{time}", status.schedule.at).replace("{days}", String(status.schedule.days))
               : t("scenarioDetail.alerts.watchOff")}
           </p>
+          {/* What the watch searches: PubMed alone, with the review's own strategy. */}
+          <p className="text-[11px] text-white/50" data-testid="daily-watch-scope">
+            {t("scenarioDetail.alerts.watchScope")}
+          </p>
           {!status.covered && (
             <p className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300"
               data-testid="daily-watch-not-covered">
@@ -150,6 +155,105 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
               : t("scenarioDetail.alerts.watchDigestsNever")}
           </p>
         </>
+      )}
+    </div>
+  );
+}
+
+// ─── The frozen versions of the review ──────────────────────────────────────
+// A living review changes every night; an update is reported against the version published
+// before it. The owner freezes the review as it is (api/review_versions.py); any member reads
+// the list. The diagram that compares two versions is to come.
+
+export function VersionsPanel({ scenarioId }: { scenarioId: string }) {
+  const { t, lang } = useI18n();
+  // Freezing is the owner's (the server refuses the others): a key that writes, in its own review.
+  const mayWrite = useCanWrite();
+  const owner = useIsScenarioOwner();
+  const mayFreeze = mayWrite && owner;
+  const [versions, setVersions] = React.useState<ReviewVersion[] | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [label, setLabel] = React.useState("");
+  const [freezing, setFreezing] = React.useState(false);
+  const [freezeError, setFreezeError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let alive = true;
+    listReviewVersions(scenarioId).then(
+      (v) => { if (alive) setVersions(v); },
+      (e) => { if (alive) setError(errorText(e)); });
+    return () => { alive = false; };
+  }, [scenarioId]);
+
+  const handleFreeze = async () => {
+    setFreezing(true);
+    setFreezeError(null);
+    try {
+      const v = await freezeReviewVersion(scenarioId, label);
+      setVersions((old) => [v, ...(old ?? [])]);
+      setLabel("");
+    } catch (e) {
+      setFreezeError(errorText(e));
+    } finally {
+      setFreezing(false);
+    }
+  };
+
+  return (
+    <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-3" data-testid="review-versions">
+      <div className="flex items-center gap-2">
+        <Snowflake size={13} className="text-brand-400"/>
+        <h4 className="text-sm font-semibold text-white">{t("scenarioDetail.alerts.versionsTitle")}</h4>
+      </div>
+      <p className="text-xs text-white/50">{t("scenarioDetail.alerts.versionsHint")}</p>
+      {mayFreeze && (
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={200}
+            placeholder={t("scenarioDetail.alerts.versionLabel")}
+            aria-label={t("scenarioDetail.alerts.versionLabel")}
+            className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500/50"
+          />
+          <button onClick={handleFreeze} disabled={freezing}
+            className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+          >
+            {freezing ? <Loader2 size={12} className="animate-spin"/> : <Snowflake size={12}/>}
+            {t("scenarioDetail.alerts.versionFreeze")}
+          </button>
+        </div>
+      )}
+      <ActionError error={freezeError} className="block" />
+      {error && (
+        <p className="text-[11px] text-rose-300" role="status">
+          {t("scenarioDetail.alerts.versionsUnreadable").replace("{error}", error)}
+        </p>
+      )}
+      {!versions && !error && <Loader2 size={12} className="animate-spin text-muted"/>}
+      {versions && versions.length === 0 && (
+        <p className="text-[11px] text-white/50">{t("scenarioDetail.alerts.versionNone")}</p>
+      )}
+      {versions && versions.length > 0 && (
+        <ul className="space-y-1 text-[11px]">
+          {versions.map((v) => (
+            <li key={v.id} className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
+              <div className="text-white/80">
+                {formatDate(v.created_at, lang, DATE_TIME, "-")}
+                {v.label && <span className="font-semibold"> · {v.label}</span>}
+                {v.created_by_name && (
+                  <span className="text-white/50"> · {t("scenarioDetail.alerts.versionBy").replace(
+                    "{name}", v.created_by_name === "master" ? t("header.masterKey") : v.created_by_name)}</span>
+                )}
+              </div>
+              <div className="font-mono text-white/60">
+                {t("scenarioDetail.alerts.versionLine")
+                  .replace("{n_relevant}", String(v.n_relevant))
+                  .replace("{n_included}", String(v.n_included))
+                  .replace("{threshold}", v.threshold != null ? v.threshold.toFixed(2) : "-")}
+                {v.has_brief && ` · ${t("scenarioDetail.alerts.versionBrief")}`}
+              </div>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );
@@ -304,6 +408,9 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
 
       {/* The daily watch: the last run, the next, what it found, any error. */}
       <DailyWatchPanel scenarioId={scenarioId} version={watchVersion} />
+
+      {/* The frozen versions: what an update is reported against. */}
+      <VersionsPanel scenarioId={scenarioId} />
 
       {/* Living Review: how the server's watch works, and its dry run. Both are the master
           key's (POST /living-review/trigger serves every scenario of the server): a user key

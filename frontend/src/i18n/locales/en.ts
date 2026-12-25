@@ -2706,15 +2706,15 @@ copyQuery: "Copy",
       unsubscribed: "This address no longer receives the alerts of this scenario.",
       livingReviewPipeline: "Living Review Pipeline",
       livingReviewDesc:
-        "The Living Review queries PubMed with this scenario's query over the last N days, reads every record of that window, adds to the library the articles it does not already hold and links them to this scenario. It does NOT query the other federated sources, and it does not generate embeddings, PICO or full texts: the background worker and the enrichment tab do that afterwards. The derived views (clustering, graph, concept map, recommended actions, SEIR projection) are invalidated for the scenarios that actually gained an article.",
+        "The Living Review queries PubMed with this scenario's PubMed strategy (its PubMed variant, its facets and its years, as the search sends it) over the last N days, reads every record of that window, adds to the library the articles it does not already hold and links them to this scenario. It does NOT query the other federated sources, and it does not generate embeddings, PICO or full texts: the background worker and the enrichment tab do that afterwards. The derived views (clustering, graph, concept map, recommended actions, SEIR projection) are invalidated for the scenarios that actually gained an article.",
       stepMultiSource:
-        "Query: PubMed, with this scenario's query (the preprints PubMed indexes are left out when the scenario leaves preprints out)",
+        "Query: PubMed, with this scenario's PubMed strategy, facets and years (the preprints PubMed indexes are left out when the scenario leaves preprints out)",
       stepInsert:
-        "Insertion into the library of the articles not already held (deduplicated as a search does: identifier, DOI or title), and a link to this scenario",
+        "Insertion into the library of the articles not already held (deduplicated as a search does: identifier, DOI or title), a link to this scenario, and their similarity score, so that the morning digest counts them",
       stepInvalidate:
         "Invalidation of the views derived from the corpus, for the scenarios that gained an article",
       stepAfterwards:
-        "Afterwards, and not by this task: embeddings (background worker), PICO, full texts, clustering and scores are computed by the enrichment tab or the next search",
+        "Afterwards, and not by this task: embeddings of the chunks (background worker), PICO, full texts and clustering are computed by the enrichment tab or the next search",
       simulateDryRun: "Simulate (dry run)",
       readOnlyNote: "This key only reads: subscribing to the alerts needs a key that can write.",
       watchTitle: "Daily watch",
@@ -2744,6 +2744,18 @@ copyQuery: "Copy",
       watchDigests: "Alert digests: last run {time}, {state}",
       watchDigestsNever: "Alert digests: no run recorded yet.",
       watchUnreadable: "The status of the watch cannot be read: {error}",
+      watchScope:
+        "PubMed only: the watch sends this review's PubMed strategy (its facets and its years included) and scores what it links. The other sources of the search are not queried every night: run the search again to update them.",
+      versionsTitle: "Versions",
+      versionsHint:
+        "Freeze the review as it is now to report an update later: the date, who froze it, the PRISMA figures, the included and relevant papers, the written brief and the threshold are kept as they are.",
+      versionLabel: "Label (optional)",
+      versionFreeze: "Freeze this version",
+      versionNone: "No version frozen yet.",
+      versionLine: "{n_relevant} relevant · {n_included} included · threshold {threshold}",
+      versionBrief: "with its brief",
+      versionBy: "by {name}",
+      versionsUnreadable: "The versions cannot be read: {error}",
     },
     epiParams: {
       title: "Epidemiological parameters",

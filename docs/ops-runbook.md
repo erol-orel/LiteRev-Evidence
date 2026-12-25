@@ -2501,7 +2501,7 @@ look a minute), together with a third job, the stored monitor of every trained m
 
 | Job | Hour in Geneva (variable) | What it does |
 |---|---|---|
-| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every scenario with a query and an owner's address, over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`), as the crontab line did |
+| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every scenario with a query and an e-mail address subscribed to its alerts (`owner_email`), over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`): PubMed only, with the scenario's PubMed strategy, its facets and its years (`living_pubmed_query`), then the cosine scoring of the links it made, waited for up to `LIVING_REVIEW_SCORE_WAIT_S` (900 s) so that the digest counts them |
 | `model_monitor` | 06:00 (`MODEL_MONITOR_SCHEDULE_AT`) | the monitor of every scenario with an active trained model, stored in `model_monitor_runs` |
 | `alert_digests` | 07:10 (`ALERT_DIGESTS_SCHEDULE_AT`) | every subscription due by its frequency |
 
@@ -2578,6 +2578,17 @@ Then `sudo crontab -l | grep -c literev` and `ls /etc/cron.d | grep literev` sho
 of the two. The logs `/var/log/literev-living-review.log` and `/var/log/literev-alerts.log` stop
 growing; the runs are in `scheduled_job_run`, and the living review's last report is still
 written where `/living-review/status` reads it.
+
+**What a run sends, and what the digest says (lot 8, 25 December 2026).** The watch sent PubMed
+the scenario's raw `query`, with no facet and no year bound; it now sends what the search sends
+PubMed, and the run's `detail.searches[].query` keeps the string (4,000 characters). It still
+queries PubMed alone: the other ten sources are refreshed by running the search again, and the
+Alerts tab says so. The links it makes are scored at once when OpenAI is configured; those left
+without a score (`detail.unscored_links`) are said apart in the digest ("3 are not scored yet"),
+no longer counted under the threshold. The digest is written in the subscriber's language
+(`alert_subscriptions.lang`, sent by the Alerts tab), else the review's (`pipeline_lang`), else
+English. The owner can freeze a version of the review in the same tab (`review_version`:
+the PRISMA answer, the included and relevant ids, the brief, the threshold).
 
 **Running one by hand.** `POST /living-review/run?scenario_id=<id>` (detached), or on the server
 `cd /opt/literev-api && .venv/bin/python living_review_scheduler.py --scenario <id>` (recorded as

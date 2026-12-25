@@ -1831,6 +1831,8 @@ SCENARIO_CHILD_TABLES = (
     "double_blind_suggested",
     # The full-text votes of the double blind (api/fulltext_stage.py).
     "fulltext_screening",
+    # The frozen versions of the living review (api/review_versions.py).
+    "review_version",
     "alert_subscriptions",
     "situation_report_scenarios",
     # The review's members and its invitations (api/members.py).
@@ -1959,6 +1961,8 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     # The original's extraction template and the papers read with it: the copy uploads its own
     # template (its file is the original's file, filled for the original's papers).
     "extraction_templates": "never",
+    # The versions the original froze and published: its history, not the copy's.
+    "review_version": "never",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,

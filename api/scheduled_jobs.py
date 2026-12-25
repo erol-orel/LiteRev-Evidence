@@ -79,6 +79,8 @@ KEEP_DAYS = 400
 #: runs, keep the catch-up: a job missed while the API was down runs at its first look.
 FIRST_LOOK_GRACE_H = 1
 ERROR_CHARS = 500
+#: The length of a search's query kept in a run's detail: a whole PubMed strategy.
+QUERY_CHARS = 4000
 #: The days a scheduled living review reads back, as the crontab line did (`--days 7`): run
 #: every day, a week of overlap absorbs a late indexing, and the ingest adds no duplicate.
 DEFAULT_LIVING_REVIEW_DAYS = 7
@@ -430,8 +432,14 @@ def review_outcome(result: dict) -> dict:
               "already_in_library": result.get("already_in_library"),
               "not_ingested": not_ingested,
               "truncated": bool(result.get("truncated")),
-              "searches": [{k: s.get(k) for k in ("source", "total", "fetched", "truncated", "error")}
+              # The query each search sent, cut at QUERY_CHARS: an update reports the
+              # strategy it re-ran, and the run is its record (audit reporting_living-6).
+              "searches": [{**{k: s.get(k) for k in ("source", "total", "fetched", "truncated", "error")},
+                            "query": str(s.get("query") or "")[:QUERY_CHARS] or None}
                            for s in searches],
+              "query_note": result.get("query_note") or None,
+              # The links of the run the watch's scoring pass left without a score.
+              "unscored_links": int(result.get("unscored_links") or 0),
               "new_titles": list(result.get("new_titles") or [])[:5]}
     return {"state": state, "new_papers": int(result.get("new_documents") or 0),
             "linked": int(result.get("linked_to_scenario") or 0), "error": error, "detail": detail}
@@ -806,10 +814,14 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
     digests = scenario_runs(JOB_ALERT_DIGESTS, SERVER_WIDE, limit=1)
     nxt = next_run_at(JOB_LIVING_REVIEW, ran_today=_ran_today(runs, day)) if covered else None
     reasons = {
-        "no_owner": _msg(lang, "La veille quotidienne ne lit que les scénarios qui ont un propriétaire : "
-                               "abonnez une adresse à ses alertes pour l'y ajouter.",
-                         "The daily watch reads only the scenarios that have an owner: subscribe an "
-                         "address to its alerts to add this one."),
+        # The review has an owner (its key): what it lacks is an e-mail address subscribed to
+        # its alerts, the `owner_email` the watch reads. "Has no owner" sent the owner looking
+        # for an ownership they already had (audit interface_journey-13).
+        "no_owner": _msg(lang, "Aucune adresse e-mail n'est abonnée aux alertes de cette revue, et la veille "
+                               "quotidienne ne lit que les revues qui en ont une : abonnez une adresse "
+                               "ci-dessus pour l'y ajouter.",
+                         "No e-mail address is subscribed to this review's alerts, and the daily watch "
+                         "reads only the reviews that have one: subscribe an address above to add this one."),
         "no_query": _msg(lang, "Ce scénario n'a pas de requête : la veille n'a rien à chercher.",
                          "This scenario has no query: the watch has nothing to search for."),
     }
