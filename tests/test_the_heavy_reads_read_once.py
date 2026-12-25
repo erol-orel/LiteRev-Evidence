@@ -676,15 +676,16 @@ def test_a_stale_clustering_is_labelled_in_the_prompt_and_the_export(corpus):
     from fastapi.testclient import TestClient
     client = TestClient(main.app)
     url = f"/user-scenarios/{SID}/clusters/0/export?format=json&include_abstract=false"
-    text_ = client.get(url).text
+    text_ = client.get(url, headers={"X-LiteRev-Lang": "fr"}).text      # the file speaks the interface's language
     assert "ATTENTION" in text_ and "corpus d'avant" in text_
+    assert "WARNING" in client.get(url).text                                 # a request naming none: English
     meta = json.loads(text_).get("meta") or {}
     assert meta.get("clustering_stale") is True
     with corpus.cursor() as cur:
         _store_clustering(cur, built_hours_ago=1, moved_hours_ago=5)
     assert "ATTENTION" not in clusters_to_prompt(SID)
     fresh = client.get(url).text
-    assert "ATTENTION" not in fresh and json.loads(fresh)["meta"]["clustering_stale"] is False
+    assert "ATTENTION" not in fresh and "WARNING" not in fresh and json.loads(fresh)["meta"]["clustering_stale"] is False
 
 
 # ── A5-19: the knowledge graph picks one passage per paper, then reads its vector ──
