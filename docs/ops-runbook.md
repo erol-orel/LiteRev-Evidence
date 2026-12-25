@@ -1790,6 +1790,11 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   before the keys, answers 404 to it, as if it did not exist; a route that acts on the whole
   server answers 403 (the list is `_USER_ROUTES` in `api/core.py`: what is not there and is not
   a scenario's own route stays the master key's).
+- Of a **library document**, a user key reads the record (title, abstract) of any paper, but its
+  full text only when the paper is in a review it owns or was invited to; a record that entered
+  through an upload, in none of its reviews, answers 404 (`document_reading_scope`,
+  `api/documents.py`, for `GET /documents/{id}` and `GET /evidence-summary/{id}`). An uploaded
+  PDF or manuscript is stored as chunks of the shared row, so this is what keeps it its review's.
 - Every scenario is a user scenario. The **built-in scenarios** of the GESICA catalogue
   (`is_system`), shared showcases that every key read and only the master key changed, were
   removed from the code on 7 November 2026, with their `/gesica` routes, the 403 "Built-in
