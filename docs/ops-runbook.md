@@ -1874,6 +1874,26 @@ was made by the relevance threshold. Nothing is rebuilt and no decision is writt
 stay undecided, and a reviewer can still decide them one by one. A duplicate takes the declaration
 only with the decisions (`copy_decisions`).
 
+**An honest PRISMA flow** (25 December 2026, lot 1 of the reviewer-journey audit). One rule says
+the title and abstract screening is complete, read by PRISMA, `/screening-progress` and step 3
+alike (`api/review.py`, `screening_complete_rule`): records above the threshold exist and none is
+left in the queue, or the threshold was declared the screening. Until then the records below the
+threshold, and those without an abstract (no queue shows them), are "not yet screened"; once
+complete, they are "excluded by an automation tool", the diagram naming the similarity threshold,
+the embedding model in force (`EMBEDDING_MODEL`, read, never written) and who set the threshold
+and when (`scenario_settings.similarity_threshold_set_by`, `screening_by_threshold_by`, recorded
+from this release on; a threshold chosen before says only its date). The flow closes:
+screened = retained + excluded + not yet screened (`title_abstract` of
+`GET /user-scenarios/{id}/prisma`). A bulk
+rule's exclusions are removed before screening, as automation tools when a machine decided
+(language, design, concepts). Before any full-text decision there is no eligibility stage: the
+diagram says "full-text eligibility not yet assessed", with no number, and ends on the records
+retained at title and abstract; the card's last box is that same number
+(`included.total_included`). Once the full-text stage has decisions, "full text not available" is
+a report not retrieved, never an exclusion. ClinicalTrials.gov is counted under registers. The
+evidence report's methods print the boolean the federation sends (`_federated_queries`), the
+stored identification figures, and the diagram's own lines.
+
 **A user key has one review process: the seven steps** (9 December 2026). A key that works in
 the app (every writing user key, an invited one included) sees the review page as the seven
 steps alone, with no "Classic view" and no switch in the admin panel: two ways of doing one

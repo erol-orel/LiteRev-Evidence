@@ -191,8 +191,8 @@ def test_without_dejavu_the_pdfs_fall_back_to_helvetica(monkeypatch):
 def test_the_prisma_file_says_no_reason_in_its_language():
     from api import review
     p = {"identification": {"records_screened": 3},
-         "manual_curation": {"included": 0, "excluded": 2, "pending": 1,
-                             "excluded_by_reason": [{"reason": "(sans motif)", "articles": 2}]}}
+         "title_abstract": {"records_screened": 3, "excluded": 2, "excluded_by_reviewer": 2,
+                            "excluded_by_reason": [{"reason": "(sans motif)", "articles": 2}]}}
     texts = lambda lang: [ln["text"] for st in review.prisma_flow(p, lang)["stages"]
                           for ln in st["main"] + st["side"]]
     assert "(no reason given)" in texts("en") and "(sans motif)" not in texts("en")

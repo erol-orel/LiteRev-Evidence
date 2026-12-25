@@ -685,7 +685,10 @@ const FILMS: Record<SceneId, Film> = {
     const counts = { x: s1.x, y: s1.y, w: s1.w, h: lastRow.y + lastRow.h + 14 - s1.y };
     const s2 = await cardOf(page.getByText(T.scenarioDetail.prisma.stage2).first());
     const s3 = await cardOf(page.getByText(T.scenarioDetail.prisma.stage3).first());
-    const s4 = await cardOf(page.getByText(T.scenarioDetail.prisma.stage4).first());
+    // The last stage: the records retained at title and abstract, or, once the full-text
+    // stage has decisions, the studies included.
+    const s4 = await cardOf(page.getByText(T.scenarioDetail.prisma.stage4Retained)
+      .or(page.getByText(T.scenarioDetail.prisma.stage4Included)).first());
     const r = await rec.region("prisma", [counts, s2, union(s3, s4)]);
     return [beat(r, pad(r.focus[0], 10), 3.2), beat(r, pad(r.focus[1], 10), 3.0), beat(r, pad(r.focus[2], 10), 3.0)];
   },

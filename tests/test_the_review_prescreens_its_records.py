@@ -201,8 +201,11 @@ def test_excluding_the_records_that_fail_a_criterion_keeps_every_decision(seeded
     assert _status(conn, 982003) == ("excluded", "Language not among the review's languages: en")
     assert _status(conn, 982007) == ("included", None), "a reviewer's decision is kept"
     assert _status(conn, 982006) == (None, None), "an unknown language is never a failure"
-    prisma = c.get(f"/user-scenarios/{SID}/prisma").json()["manual_curation"]
-    assert {"reason": "Language not among the review's languages: en", "articles": 1} in prisma["excluded_by_reason"]
+    # PRISMA: removed before screening, by an automation tool (the detected language).
+    ta = c.get(f"/user-scenarios/{SID}/prisma").json()["title_abstract"]
+    assert {"reason": "Language not among the review's languages: en", "articles": 1,
+            "automation": True} in ta["removed_by_rule_reasons"]
+    assert ta["removed_by_automation_rules"] == 1
     listed = c.get(f"/user-scenarios/{SID}/bulk-exclusions").json()["actions"]
     assert listed[0]["criteria"] == ["eligibility_language"]
     undo = c.post(f"/user-scenarios/{SID}/bulk-exclusions/{done['batch_id']}/undo", headers=KEY)

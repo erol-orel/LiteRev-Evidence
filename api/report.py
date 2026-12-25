@@ -36,7 +36,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, say
 from .exports import article_ref
-from .search import _combined_query_text
+from .search import _combined_query_text, _federated_queries
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevant_gate_sql,
                              screening_status_sql, threshold_provenance)
@@ -94,8 +94,28 @@ _REPORT_STRINGS = {
     "fr": {
         "generated": "*Généré le {date}*",
         "methods": "## 1. Méthodes",
-        "query": "Corpus interrogé par la requête booléenne suivante : `{query}`.",
+        "query": ("Stratégie booléenne envoyée aux bases (telle qu'elle est enregistrée pour "
+                  "cette revue) : `{query}`."),
+        "query_pubmed": "Variante envoyée à PubMed : `{query}`.",
+        "query_typed": ("Texte envoyé aux bases tel qu'il a été saisi (aucune stratégie distincte "
+                        "n'est enregistrée) : `{query}`."),
+        "query_rounds": ("La revue a été cherchée {n} fois ; le texte de chaque recherche passée "
+                         "n'est pas conservé, seule la stratégie actuelle l'est."),
         "query_missing": "non renseignée",
+        "ident_sources": "Sources interrogées ({n}) : {list}.",
+        "ident_dates": "Date de la recherche : {dates}.",
+        "ident_dates_many": "Dates des recherches : {dates}.",
+        "ident_period": "Période de publication demandée : {period}.",
+        "ident_preprints_out": "Préprints exclus par la recherche.",
+        "ident_preprints_in": "Préprints acceptés.",
+        "ident_registers": "Registres d'essais comptés à part des bases : {list}.",
+        "ident_corpus": ("Ces chiffres d'identification viennent du corpus, la recherche n'ayant "
+                         "pas enregistré les siens."),
+        "outcome": {"ok": "a répondu", "empty": "aucun résultat", "cached": "réponse rejouée",
+                    "skipped": "non interrogée", "error": "en échec",
+                    "cut_by_budget": "coupée par le budget"},
+        "flow_title": ("Flux PRISMA 2020 (les mêmes chiffres que le diagramme exporté depuis la "
+                       "carte PRISMA) :"),
         "relevant": ("Un article est *pertinent* lorsqu'il dépasse le seuil de similarité "
                      "({threshold}){rerank} **ou** qu'un relecteur l'a inclus à la main ; les "
                      "articles écartés au screening ne le sont jamais. La synthèse ci-dessous "
@@ -115,8 +135,6 @@ _REPORT_STRINGS = {
         "included": "Inclus par un relecteur : {n}",
         "with_pico": "Avec PICO extrait : {n}",
         "with_fulltext": "Avec texte intégral : {n}",
-        "funnel": {"total": "Notices du corpus", "duplicates": "Doublons",
-                   "excluded": "Écartés au screening", "pending": "En attente de screening"},
         "model": "modèle de rédaction `{m}`",
         "model_fallback": "modèle de rédaction `{m}` (à la place de `{r}`, qui a décliné la demande)",
         "effort": "effort de raisonnement `{e}`",
@@ -172,8 +190,27 @@ _REPORT_STRINGS = {
     "en": {
         "generated": "*Generated on {date}*",
         "methods": "## 1. Methods",
-        "query": "Corpus searched with the following Boolean query: `{query}`.",
+        "query": ("Boolean strategy sent to the databases (as stored for this review): "
+                  "`{query}`."),
+        "query_pubmed": "Variant sent to PubMed: `{query}`.",
+        "query_typed": ("Text sent to the databases as it was typed (no separate strategy is "
+                        "stored): `{query}`."),
+        "query_rounds": ("The review was searched {n} times; the text of each past search is not "
+                         "kept, only the current strategy is."),
         "query_missing": "not provided",
+        "ident_sources": "Sources searched ({n}): {list}.",
+        "ident_dates": "Date of the search: {dates}.",
+        "ident_dates_many": "Dates of the searches: {dates}.",
+        "ident_period": "Publication period asked for: {period}.",
+        "ident_preprints_out": "Preprints excluded by the search.",
+        "ident_preprints_in": "Preprints accepted.",
+        "ident_registers": "Trial registers counted apart from the databases: {list}.",
+        "ident_corpus": ("These identification figures come from the corpus: the search did not "
+                         "record its own."),
+        "outcome": {"ok": "answered", "empty": "no results", "cached": "replayed answer",
+                    "skipped": "not searched", "error": "failed", "cut_by_budget": "cut off by the budget"},
+        "flow_title": ("PRISMA 2020 flow (the same figures as the diagram exported from the PRISMA "
+                       "card):"),
         "relevant": ("An article is *relevant* when it passes the similarity threshold "
                      "({threshold}){rerank} **or** a reviewer included it by hand; articles "
                      "excluded at screening never are. The synthesis below covers **all {n} "
@@ -191,8 +228,6 @@ _REPORT_STRINGS = {
         "included": "Included by a reviewer: {n}",
         "with_pico": "With extracted PICO: {n}",
         "with_fulltext": "With full text: {n}",
-        "funnel": {"total": "Records in the corpus", "duplicates": "Duplicates",
-                   "excluded": "Excluded at screening", "pending": "Awaiting screening"},
         "model": "writing model `{m}`",
         "model_fallback": "writing model `{m}` (in place of `{r}`, which declined the request)",
         "effort": "reasoning effort `{e}`",
@@ -429,11 +464,75 @@ def _rerank_clause(rerank_threshold: float | None, lang: str | None = "fr") -> s
     return _REPORT_STRINGS[_lang_key(lang)]["rerank"].format(r=f"{r:.2f}")
 
 
-def build_report(brief: dict, digest: dict, matrix: dict | None, funnel: dict | None,
+def _identification_lines(prisma: dict, s: dict, lang: str) -> list[str]:
+    """The search as PRISMA-S asks it to be reported, from the figures the search STORED
+    (`prisma.identification`): the sources and what each did, its records, the date of each
+    search, the period and the preprints, the registers apart. A figure not recorded is not
+    written. Pure."""
+    from .review import _PRISMA_SOURCE_NAMES, PRISMA_REGISTERS     # lazy: review is large
+    ident = prisma.get("identification") or {}
+    out: list[str] = []
+    if ident.get("figures_from") == "corpus":
+        out.append(s["ident_corpus"])
+    by_source = {str(k): int(v or 0) for k, v in (ident.get("by_source") or {}).items() if k != "db_cache"}
+    outcomes = {str(k): str(v) for k, v in (ident.get("source_outcomes") or {}).items()}
+    names = sorted(set(by_source) | set(outcomes), key=lambda k: (-by_source.get(k, 0), k))
+    fmt = (lambda n: f"{n:,}".replace(",", " ")) if lang == "fr" else (lambda n: f"{n:,}")
+    items = []
+    for k in names:
+        label = _PRISMA_SOURCE_NAMES.get(k, k)
+        bit = f"{label} {fmt(by_source[k])}" if k in by_source else label
+        o = outcomes.get(k)
+        if o and o not in ("ok", "empty"):
+            bit += f" ({s['outcome'].get(o, o)})"
+        elif o == "empty" and not by_source.get(k):
+            bit += f" ({s['outcome']['empty']})"
+        items.append(bit)
+    if items:
+        out.append(s["ident_sources"].format(n=len(items), list=", ".join(items)))
+    regs = [_PRISMA_SOURCE_NAMES.get(k, k) for k in by_source if k in PRISMA_REGISTERS and by_source[k]]
+    if regs:
+        out.append(s["ident_registers"].format(list=", ".join(regs)))
+    dates = [str(r.get("computed_at"))[:10] for r in (ident.get("rounds") or [])
+             if isinstance(r, dict) and r.get("computed_at")]
+    if not dates and ident.get("computed_at"):
+        dates = [str(ident["computed_at"])[:10]]
+    if dates:
+        out.append(s["ident_dates_many" if len(dates) > 1 else "ident_dates"].format(dates=", ".join(dates)))
+        if len(dates) > 1:
+            out.append(s["query_rounds"].format(n=len(dates)))
+    period = ident.get("period") if isinstance(ident.get("period"), dict) else None
+    if period:
+        from .review import _period_text
+        out.append(s["ident_period"].format(period=_period_text(period)))
+    if ident.get("figures_from") == "search_run":
+        out.append(s["ident_preprints_out" if ident.get("preprints_excluded") else "ident_preprints_in"])
+    return [" ".join(out), ""] if out else []
+
+
+def _flow_lines(prisma: dict, s: dict, lang: str) -> list[str]:
+    """The PRISMA flow as nested lists: the diagram's own lines (`review.prisma_flow`), in
+    the order and with the figures the exported diagram shows, and its notes. Pure."""
+    from .review import _prisma_line_text, prisma_flow       # lazy: review is large
+    flow = prisma_flow(prisma, lang)
+    out = [s["flow_title"], ""]
+    for stage in flow["stages"]:
+        for box in (stage["main"], stage["side"]):
+            for i, ln in enumerate(box):
+                if i == 0 and box is stage["main"]:
+                    out.append(f"- **{stage['label']}**")
+                out.append(f"{'  ' * (ln['level'] + 1)}- {_prisma_line_text(ln, lang)}")
+    out.append("")
+    for note in flow["notes"]:
+        out += [f"> {note}", ""]
+    return out
+
+
+def build_report(brief: dict, digest: dict, matrix: dict | None, prisma: dict | None,
                  articles_by_id: dict, scenario_name: str, query: str | None,
                  threshold: float, rerank_threshold: float | None = None,
                  lang: str | None = "fr", threshold_chosen: bool | None = None,
-                 unscored: int | None = None) -> dict[str, Any]:
+                 unscored: int | None = None, strategy: dict | None = None) -> dict[str, Any]:
     """The whole document as markdown, plus what could not be resolved. Pure.
 
     Figures are numbered in the order they appear, as a paper numbers them, so the text
@@ -443,7 +542,15 @@ def build_report(brief: dict, digest: dict, matrix: dict | None, funnel: dict | 
     `threshold_chosen=False` prints the threshold as "default, not chosen": a starting
     value nobody set must not read as a methods decision. `unscored` is the number of
     articles left out of the relevant set for want of a score; both are omitted when
-    unknown (None)."""
+    unknown (None).
+
+    `prisma` is the PRISMA route's answer (`get_user_scenario_prisma`): the identification
+    paragraph (sources and their outcome, records per source, search dates, filters,
+    duplicates) and the flow, line for line the diagram's (`review.prisma_flow`), are written
+    from it, so the methods and the exported diagram cannot disagree. `query` is the boolean
+    the federation sends (`search._federated_queries`), and `strategy` that answer whole: its
+    PubMed variant, and `source` "query" when no strategy was stored and the typed text went
+    out as it is. Nothing is said that is not stored: the text of each past search is not."""
     from .evidence import brief_level                       # lazy: evidence imports widely
 
     key = _lang_key(lang)
@@ -478,9 +585,16 @@ def build_report(brief: dict, digest: dict, matrix: dict | None, funnel: dict | 
     lines += [s["methods"], ""]
     n_relevant = digest.get("n_articles") or 0
     _thr_shown = f"{threshold:.2f}" + (f", {s['threshold_default']}" if threshold_chosen is False else "")
+    strategy = strategy or {}
+    lines += [s["query_typed" if strategy.get("source") == "query" else "query"].format(
+        query=query or s["query_missing"])]
+    if strategy.get("pubmed") and " ".join(str(strategy["pubmed"]).split()) != " ".join(str(query or "").split()):
+        lines += [s["query_pubmed"].format(query=strategy["pubmed"])]
+    lines += [""]
+    if prisma:
+        lines += _identification_lines(prisma, s, key)
+        lines += _flow_lines(prisma, s, key)
     lines += [
-        s["query"].format(query=query or s["query_missing"]),
-        "",
         s["relevant"].format(threshold=_thr_shown,
                              rerank=_rerank_clause(rerank_threshold, key), n=n_relevant),
         "",
@@ -498,12 +612,6 @@ def build_report(brief: dict, digest: dict, matrix: dict | None, funnel: dict | 
         facts.append(s["with_fulltext"].format(n=digest["n_with_fulltext"]))
     if unscored is not None:
         facts.append(s["unscored"].format(n=unscored))
-    if funnel:
-        # Clés de `corpus_stats` (api/evidence.py), pas inventées ici.
-        for fkey in ("total", "duplicates", "excluded", "pending"):
-            if isinstance(funnel.get(fkey), int):
-                sep = " : " if key == "fr" else ": "
-                facts.append(f"{s['funnel'][fkey]}{sep}{funnel[fkey]}")
     if facts:
         lines += ["- " + "\n- ".join(facts), ""]
     # The model that served the brief; with Claude's server-side refusal fallback, another
@@ -657,20 +765,16 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"evidence_report matrix {scenario_id}: {e}")
 
-    # L'entonnoir de screening (notices, doublons, écartés) vient des agrégats SQL du
-    # brief structuré, LU DANS SON CACHE d'abord : le portrait est rangé, avec son
-    # empreinte, par l'onglet Preuves et le pipeline, et le rapport le recalculait à chaque
-    # appel (six agrégats sur tout le corpus, audit A7-36). Absent ou périmé, il est
-    # calculé ici, sans être rangé : un GET de rapport n'écrit rien. Pas de LLM.
-    funnel = None
+    # The screening funnel is the PRISMA route's answer, the one the diagram draws: the
+    # funnel read `corpus_stats`, whose "duplicates" is a flag no runtime sets (always 0)
+    # and whose "excluded" mixed the full-text exclusions in, beside a diagram of the same
+    # day that said otherwise. SQL only, no LLM.
+    prisma = None
     try:
-        from .evidence import _build_evidence_brief, cached_evidence_brief
-        portrait = cached_evidence_brief(scenario_id)
-        if portrait is None:
-            portrait = _build_evidence_brief(scenario_id) or {}
-        funnel = portrait.get("corpus_stats")
+        from .review import get_user_scenario_prisma
+        prisma = get_user_scenario_prisma(scenario_id, threshold=None)
     except Exception as e:                                   # noqa: BLE001
-        logger.info(f"evidence_report funnel {scenario_id}: {e}")
+        logger.info(f"evidence_report prisma {scenario_id}: {e}")
 
     # Les références contre le corpus ENTIER du scénario, pas contre le seul sous-ensemble
     # pertinent du jour : voir `_cited_articles`.
@@ -678,25 +782,29 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
 
     name = scenario_id
     query = None
+    strategy = None
     try:
-        with engine.connect() as conn:
-            row = conn.execute(text("SELECT name, query, sub_queries, combinator FROM user_scenarios "
-                                    "WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
-        if row:
-            # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
-            name = row["name"] or scenario_id
-            query = _combined_query_text(row["query"], row["sub_queries"], row["combinator"])
+        row = _get_user_scenario_or_404(scenario_id)
+        name = row["name"] or scenario_id
+        # The boolean the federation SENDS, every facet folded in (`_federated_queries`, no
+        # model call): the methods printed the typed question as "the Boolean query".
+        strategy = _federated_queries(row)
+        query = strategy["general"]
     except Exception as e:                                   # noqa: BLE001
-        logger.info(f"evidence_report name {scenario_id}: {e}")
+        logger.info(f"evidence_report strategy {scenario_id}: {e}")
+        try:
+            query = _combined_query_text(row["query"], row["sub_queries"], row["combinator"])
+        except Exception:                                    # noqa: BLE001
+            query = None
 
     # La langue du document : celle demandée, sinon celle du brief, sinon le français.
     _lang = _norm_lang(lang) or str((llm.get("_meta") or {}).get("lang") or "") or "fr"
     # Le seuil était-il choisi, et combien d'articles restent dehors faute de score.
     _prov = threshold_provenance(scenario_id)
-    out = build_report(llm, digest, matrix, funnel, by_id, name, query, threshold,
+    out = build_report(llm, digest, matrix, prisma, by_id, name, query, threshold,
                        rerank_threshold=_get_scenario_rerank_threshold(scenario_id),
                        lang=_lang, threshold_chosen=_prov["threshold_chosen"],
-                       unscored=_prov["unscored"])
+                       unscored=_prov["unscored"], strategy=strategy)
     if download:
         return PlainTextResponse(
             out["markdown"], media_type="text/markdown; charset=utf-8",

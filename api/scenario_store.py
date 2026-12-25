@@ -1994,6 +1994,7 @@ ARTICLE_LINK_COPY: dict[str, str] = {
 SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "scenario_id": "key",
     "similarity_threshold": "always", "similarity_threshold_set_at": "always",
+    "similarity_threshold_set_by": "always",
     "rerank_threshold": "always", "double_blind_below_sample": "always",
     "scores_question_sha": "always", "scores_stale_since": "always",
     "codebook_json": "always", "codebook_by": "always", "seir_observed_json": "always",
@@ -2021,7 +2022,7 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "study_card_request": "never",
     # "The threshold is the screening": a screening decision of the original reviewer, over
     # the whole subset. It follows the decisions, copied with them or not at all.
-    "screening_by_threshold_at": "decisions",
+    "screening_by_threshold_at": "decisions", "screening_by_threshold_by": "decisions",
 }
 
 

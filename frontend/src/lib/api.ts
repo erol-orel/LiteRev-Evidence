@@ -1244,9 +1244,17 @@ export interface ScenarioPrisma {
     // sont gardées), hors requête (source par mots-clés ne correspondant pas au booléen
     // en local), résiduel.
     removed_no_abstract?: number;
-    /** Records kept WITHOUT an abstract: they go to screening, judged on their title by a
-     *  reviewer, and are never relevant on a score. Counted in records_screened. */
+    /** Records kept WITHOUT an abstract: they enter screening but no queue shows them, and
+     *  they are never relevant on a score; only a reviewer who includes one by hand keeps it.
+     *  Counted in records_screened. */
     kept_no_abstract?: number;
+    /** Trial registers (ClinicalTrials.gov) apart from the databases, as PRISMA 2020 counts
+     *  them: the records of each, and which registers answered. */
+    records_from_databases?: number;
+    records_from_registers?: number;
+    register_sources?: string[];
+    /** The publication period the search asked for, when it has one. */
+    period?: { year_min: number | null; year_max: number | null } | null;
     /** OR facets of a multi-facet search too long to be federated: matched in the local
      *  library only, no database received them. */
     facets_skipped?: string[];
@@ -1435,9 +1443,11 @@ export interface ScenarioPrisma {
     manually_rescued: number;
     manually_vetoed: number;
     /** Of `excluded`, those a bulk rule excluded before screening (no abstract, a language:
-     *  api/bulk_screening.py); their reasons are among `excluded_by_reason`. Absent from
-     *  older answers. */
+     *  api/bulk_screening.py); PRISMA counts them as removed before screening, with their
+     *  reasons in `title_abstract.removed_by_rule_reasons`. Absent from older answers. */
     excluded_by_rule?: number;
+    /** Of `excluded`, those a reviewer excluded: `excluded_by_reason` sums to it. */
+    excluded_by_reviewer?: number;
     /** Why the excluded were excluded. One scope narrowing can account for most of the
      *  total, and a total alone cannot be written into a methods section. The twelve most
      *  frequent reasons, then, when more exist, one `other` row grouping `reasons` reasons,
@@ -1464,25 +1474,80 @@ export interface ScenarioPrisma {
     records_included_screening: number;
     records_awaiting_screening: number;
   };
+  /** The title and abstract stage as PRISMA 2020 reports it (api/review.py,
+   *  `_title_abstract_flow`). It closes: records_screened = retained + excluded +
+   *  not_yet_screened. Absent from older answers. */
+  title_abstract?: PrismaTitleAbstract;
+  /** The full-text stage. Before any full-text decision (`fulltext_stage` false) it carries no
+   *  number: no eligibility stage happened. Once it has one, sought = not retrieved + assessed
+   *  + awaiting, and assessed = excluded + included; "full text not available" is a report not
+   *  retrieved, never an exclusion. */
   eligibility?: {
-    fulltext_assessed: number;
-    fulltext_retrieved: number;
-    fulltext_not_retrieved: number;
-    fulltext_excluded: number;
-    /** The double blind's full-text stage has a vote: the figures below are its own
-     *  (assessed = excluded + included + awaiting), and `fulltext_assessed` and
-     *  `fulltext_excluded` above count it. False: the figures of before the stage. */
     fulltext_stage?: boolean;
+    eligibility_assessed?: boolean;
+    reports_sought?: number;
+    reports_not_retrieved?: number;
+    fulltext_assessed?: number;
+    fulltext_excluded?: number;
     fulltext_included?: number;
     fulltext_awaiting?: number;
+    /** The records the full-text stage holds (retained at title and abstract, or voted on). */
+    fulltext_in_stage?: number;
     fulltext_conflicts_open?: number;
     fulltext_excluded_by_reason?: { reason: string; articles: number }[];
   };
   included?: {
+    /** The studies included once the full-text stage has decisions; before, the records
+     *  retained at title and abstract (`stage` "title_abstract"). The card and the exported
+     *  diagram both read this number. */
     total_included: number;
+    stage?: "title_abstract" | "full_text";
+    retained_title_abstract?: number;
     awaiting_assessment: number;
     screening_complete: boolean;
     note: string;
+  };
+}
+
+/** `title_abstract` of the PRISMA answer (api/review.py, `_title_abstract_flow`). */
+export interface PrismaTitleAbstract {
+  complete: boolean;
+  /** Why it is complete: the queue above the threshold finished, or the threshold declared. */
+  basis: "queue_finished" | "threshold" | null;
+  records_entering: number;
+  removed_by_rule: number;
+  removed_by_automation_rules: number;
+  removed_by_other_rules: number;
+  removed_by_rule_reasons: { reason: string; articles: number; automation: boolean }[];
+  records_screened: number;
+  above_threshold: number;
+  below_threshold: number;
+  no_abstract: number;
+  retained: number;
+  included_by_reviewer: number;
+  kept_by_threshold: number;
+  excluded: number;
+  excluded_by_reviewer: number;
+  excluded_by_automation_tool: number;
+  excluded_below_rerank: number;
+  no_abstract_not_screened: number;
+  not_yet_screened: number;
+  awaiting_in_queue: number;
+  below_threshold_not_yet_screened: number;
+  no_abstract_not_yet_screened: number;
+  not_scored: number;
+  excluded_by_reason?: Array<{ reason: string; articles: number; other?: boolean; reasons?: number }>;
+  automation: {
+    method: string;
+    model: string | null;
+    threshold: number;
+    rerank_threshold: number;
+    threshold_chosen: boolean;
+    threshold_set_at: string | null;
+    /** The user's name, or "master" for the master key; null when not recorded. */
+    threshold_set_by: string | null;
+    declared_at: string | null;
+    declared_by: string | null;
   };
 }
 

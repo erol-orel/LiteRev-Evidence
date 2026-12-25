@@ -172,11 +172,12 @@ def test_the_records_retained_at_title_and_abstract_enter_with_their_links(scree
 
 def test_until_its_first_vote_prisma_keeps_its_figures(screened):
     p = _prisma(screened)
-    assert p["eligibility"]["fulltext_stage"] is False
-    assert p["eligibility"]["fulltext_excluded"] == 0
-    assert p["eligibility"]["fulltext_assessed"] == p["evidence"]["total"]
-    assert p["included"]["total_included"] == p["evidence"]["total"]
-    assert "fulltext_excluded_by_reason" not in p["eligibility"]
+    # No full-text decision: no eligibility figure at all (the relevance gate used to be
+    # reported as "reports assessed"), and the last box is the records retained at title and
+    # abstract.
+    assert p["eligibility"] == {"fulltext_stage": False, "eligibility_assessed": False}
+    assert p["included"]["stage"] == "title_abstract"
+    assert p["included"]["total_included"] == p["title_abstract"]["retained"]
     k = screened.get(f"{BASE}/fulltext/kappa", headers=HA).json()
     assert (k["started"], k["n_evaluated"], k["kappa"]) == (False, 0, None)
 
@@ -255,7 +256,9 @@ def test_prisma_reports_the_stage_once_it_has_votes(screened):
     p = _prisma(screened)
     e = p["eligibility"]
     assert e["fulltext_stage"] is True
-    assert (e["fulltext_assessed"], e["fulltext_excluded"], e["fulltext_included"], e["fulltext_awaiting"]) == (4, 2, 1, 1)
+    # Four records in the stage, all sought; three decided (assessed), one awaiting.
+    assert (e["fulltext_in_stage"], e["reports_sought"], e["reports_not_retrieved"]) == (4, 4, 0)
+    assert (e["fulltext_assessed"], e["fulltext_excluded"], e["fulltext_included"], e["fulltext_awaiting"]) == (3, 2, 1, 1)
     assert e["fulltext_excluded_by_reason"] == [{"reason": "wrong_population", "articles": 1},
                                                 {"reason": "other", "articles": 1}]
     assert p["included"]["total_included"] == 1 and p["included"]["fulltext_awaiting"] == 1

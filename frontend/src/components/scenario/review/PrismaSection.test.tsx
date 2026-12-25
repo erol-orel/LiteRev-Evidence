@@ -84,3 +84,60 @@ describe("the diagram can be exported", () => {
     expect(url).toMatch(/\/user-scenarios\/s\/prisma\/export\?format=docx&lang=fr$/);
   });
 });
+
+/** A review whose queue above the threshold is finished: the records below it are excluded by
+ *  the automation tool, the last box is the records retained at title and abstract (the number
+ *  the exported diagram shows), and no eligibility figure is drawn. */
+const DONE = {
+  identification: {
+    total_records: 30, by_source: { pubmed: 20, clinicaltrials: 10 }, source_outcomes: { pubmed: "ok", clinicaltrials: "ok" },
+    records_from_databases: 20, records_from_registers: 10, register_sources: ["clinicaltrials"],
+    figures_from: "search_run", records_screened: 30, duplicates_removed: 0, removed_not_matching: 0,
+    period: { year_min: 2015, year_max: 2024 },
+  },
+  semantic_screening: { threshold: 0.5, above_threshold: 8, below_threshold: 22, no_abstract: 0 },
+  manual_curation: { included: 5, excluded: 3, pending: 22, screening_complete: true, screened: 8, to_screen: 30,
+                     manually_rescued: 0, manually_vetoed: 3 },
+  title_abstract: {
+    complete: true, basis: "queue_finished", records_entering: 30, removed_by_rule: 0,
+    removed_by_automation_rules: 0, removed_by_other_rules: 0, removed_by_rule_reasons: [],
+    records_screened: 30, above_threshold: 8, below_threshold: 22, no_abstract: 0, retained: 5,
+    included_by_reviewer: 5, kept_by_threshold: 0, excluded: 25, excluded_by_reviewer: 3,
+    excluded_by_automation_tool: 22, excluded_below_rerank: 0, no_abstract_not_screened: 0,
+    not_yet_screened: 0, awaiting_in_queue: 0, below_threshold_not_yet_screened: 0,
+    no_abstract_not_yet_screened: 0, not_scored: 0,
+    automation: { method: "cosine similarity of embeddings (m)", model: "m", threshold: 0.5, rerank_threshold: 0,
+                  threshold_chosen: true, threshold_set_at: "2026-12-20T10:00:00", threshold_set_by: "master",
+                  declared_at: null, declared_by: null },
+  },
+  evidence: { total: 5, ai_auto_selected: 0, manually_rescued: 5, with_fulltext: 2, screening_complete: true },
+  eligibility: { fulltext_stage: false, eligibility_assessed: false },
+  included: { total_included: 5, stage: "title_abstract", awaiting_assessment: 0, screening_complete: true, note: "" },
+} as unknown as ScenarioPrisma;
+
+describe("the PRISMA card says what happened, as the exported diagram does", () => {
+  it("counts the records below the threshold as excluded by the tool, named with who set it", async () => {
+    localStorage.setItem("literev-lang", "en");
+    fetchScenarioPrisma.mockResolvedValue(DONE);
+    render(<LanguageProvider><PrismaSection scenarioId="s" /></LanguageProvider>);
+    const box = await screen.findByTestId("prisma-ta-excluded");
+    expect(box.textContent).toContain("Excluded by an automation tool: similarity below 50% (threshold set by the master key on");
+    expect(box.textContent).not.toContain("Pending");
+    // The last box: the records retained at title and abstract, the export's number, and no
+    // eligibility assessed.
+    expect(document.body.textContent).toContain("Stage 4: Records retained at title and abstract");
+    expect(screen.getByTestId("prisma-not-assessed").textContent).toContain("Full-text eligibility not yet assessed");
+    expect(document.body.textContent).not.toContain("Studies included");
+    // A register apart from the databases.
+    expect(screen.getByTestId("prisma-registers").textContent).toContain("Identified from registers (ClinicalTrials.gov)");
+  });
+
+  it("in French too, with no placeholder left", async () => {
+    localStorage.setItem("literev-lang", "fr");
+    fetchScenarioPrisma.mockResolvedValue(DONE);
+    render(<LanguageProvider><PrismaSection scenarioId="s" /></LanguageProvider>);
+    const box = await screen.findByTestId("prisma-ta-excluded");
+    expect(box.textContent).toContain("Exclus par un outil automatique : similarité sous 50% (seuil réglé par la clé maîtresse le");
+    expect(document.body.textContent).not.toMatch(/\{[a-z]+\}/);
+  });
+});

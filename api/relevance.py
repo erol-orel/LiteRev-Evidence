@@ -10,7 +10,7 @@ import os
 import threading
 from typing import Any, Callable
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
@@ -23,6 +23,7 @@ from .core import (
     _openai_pause_reason,
     may_spend,
     _pause_after_llm_error,
+    actor_of,
     app,
     engine,
     logger,
@@ -2644,7 +2645,8 @@ def _corpus_already_ingested(scenario_id: str) -> bool:
 @app.patch("/scenarios/{scenario_id}/settings")
 def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
                              lang: str | None = None,
-                             _: None = Depends(require_api_key)) -> dict[str, Any]:
+                             _: None = Depends(require_api_key),
+                             request: Request = None) -> dict[str, Any]:
     """Met à jour les paramètres du scénario (seuil, variables validées, etc.).
 
     Régler `similarity_threshold` est un CHOIX, daté (`similarity_threshold_set_at`) : le
@@ -2654,7 +2656,9 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     abstract screening, or takes the declaration back (scenario_store.screening_by_threshold_at).
     Declared on a threshold nobody chose, it is refused (409): the threshold would then decide
     the review on a starting value that no one set. It moves nothing: the relevant subset is the
-    same with or without it, so no cache is forgotten and no pipeline is launched."""
+    same with or without it, so no cache is forgotten and no pipeline is launched.
+    Both choices keep their author (`similarity_threshold_set_by`, `screening_by_threshold_by`,
+    as `actor_of` names it): PRISMA names who set the threshold its automation exclusions read."""
     from .double_blind import AUDIT_SAMPLE_MAX              # lazy: même ordre que les autres
     # Un identifiant inconnu est un 404, pas une ligne de réglages créée pour rien : la
     # route acceptait n'importe quel id, insérait sa ligne et répondait « updated ».
@@ -2726,16 +2730,20 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
                 conn.execute(text(f"""
                     UPDATE scenario_settings
                     SET screening_by_threshold_at = {"COALESCE(screening_by_threshold_at, NOW())" if val else "NULL"},
+                        screening_by_threshold_by = {"COALESCE(screening_by_threshold_by, :by)" if val else "NULL"},
                         updated_at = NOW()
                     WHERE scenario_id = :sid
-                """), {"sid": scenario_id})
+                """), {"sid": scenario_id, "by": actor_of(request)})
                 continue
-            # Le seuil de similarité réglé ici est choisi par une personne : on le date.
-            _set_at = ", similarity_threshold_set_at = NOW()" if key == "similarity_threshold" else ""
+            # Le seuil de similarité réglé ici est choisi par une personne : on le date, et
+            # on garde qui l'a choisi.
+            _set_at = (", similarity_threshold_set_at = NOW(), similarity_threshold_set_by = :by"
+                       if key == "similarity_threshold" else "")
             conn.execute(text(f"""
                 UPDATE scenario_settings SET {key} = :val{_set_at}, updated_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"val": val, "sid": scenario_id})
+            """), {"val": val, "sid": scenario_id,
+                   **({"by": actor_of(request)} if _set_at else {})})
 
         # Les artefacts mis en cache sont des FONCTIONS du seuil (clustering, graphe de
         # similarité, carte des concepts) ou du spec (projection SEIR par défaut). Ils

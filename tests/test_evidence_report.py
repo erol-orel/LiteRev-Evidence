@@ -307,10 +307,48 @@ def test_the_endpoint_assembles_the_cached_brief(db_conn):
         got = TestClient(main.app).get(f"/user-scenarios/{SID}/evidence-report").json()
         md = got["markdown"]
         assert "# Dengue report" in md
+        assert "Text sent to the databases as it was typed" in md or "tel qu'il a été saisi" in md
         assert "`dengue AND vaccine`" in md
         assert "A seeded finding [1]." in md, "the citation resolved against the database"
         assert "1. Smith J. Seeded trial. Lancet. 2022. doi:10.1/x [LR8400]" in md
         assert got["references"] == 1 and got["citations_unresolved"] == []
+    finally:
+        _cleanup(db_conn)
+
+
+def test_the_methods_print_the_strategy_run_and_the_diagrams_figures(db_conn):
+    """protocol_search-2, reporting_living-12: the methods print the boolean the federation
+    sends, not the question typed, and a funnel that is the PRISMA diagram's, line for line,
+    with the search's own stored figures (sources, records per source, date, period)."""
+    from fastapi.testclient import TestClient
+
+    _seed(db_conn)
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute("UPDATE user_scenarios SET query = 'does the dengue vaccine work?', "
+                        "search_strategy = CAST(%s AS jsonb), filters = CAST(%s AS jsonb) WHERE id = %s",
+                        (json.dumps({"general": '"dengue" AND vaccin*',
+                                     "pubmed": '"dengue"[MeSH] AND vaccin*[tiab]'}),
+                         json.dumps({"year_min": 2015, "year_max": 2024}), SID))
+        main._store_prisma_identification(SID, main._prisma_identification_figures(
+            {"pubmed": 3, "clinicaltrials": 1}, 4, 1, 1, removed_not_matching=2))
+        got = TestClient(main.app).get(f"/user-scenarios/{SID}/evidence-report?lang=en").json()
+        md = got["markdown"]
+        assert 'Boolean strategy sent to the databases (as stored for this review): `"dengue" AND vaccin*`' in md
+        assert 'Variant sent to PubMed: `"dengue"[MeSH] AND vaccin*[tiab]`' in md
+        assert "does the dengue vaccine work?" not in md
+        assert "Sources searched (2): PubMed 3, ClinicalTrials.gov 1." in md
+        assert "Trial registers counted apart from the databases: ClinicalTrials.gov." in md
+        assert "Publication period asked for: 2015-2024." in md
+        # The flow is the diagram's: every line of prisma_flow, with its figure.
+        from api import review
+        prisma = TestClient(main.app).get(f"/user-scenarios/{SID}/prisma").json()
+        for stage in review.prisma_flow(prisma, "en")["stages"]:
+            for ln in stage["main"] + stage["side"]:
+                assert review._prisma_line_text(ln, "en") in md, ln
+        assert "- Duplicate records removed (n = 1)" in md
+        assert "Outside the publication period (2015-2024) or not matching the search strategy" in md
+        assert "Full-text eligibility not yet assessed" in md and "Studies included" not in md
     finally:
         _cleanup(db_conn)
 

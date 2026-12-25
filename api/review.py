@@ -15,11 +15,13 @@ from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .core import actor_of, app, coded, engine, logger, require_api_key, say
+from .core import actor_name_sql, actor_of, app, coded, engine, logger, require_api_key, say
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
-                             relevant_gate_sql, relevant_gate_tail_sql, screening_by_threshold_at,
-                             screening_status_sql)
+                             above_threshold_sql, not_duplicate_sql, relevant_gate_sql,
+                             relevant_gate_tail_sql,
+                             screening_by_threshold_at, screening_status_sql, to_screen_sql,
+                             undecided_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .double_blind import _write_ars_screening
 from .fulltext_stage import fulltext_prisma
@@ -28,6 +30,177 @@ from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
 # Taille maximale d'UNE page de /pico-bulk (borne mémoire, pas une troncature cachée :
 # la réponse porte `total`, `returned`, `truncated` et `next_offset`).
 PICO_BULK_MAX_PAGE = int(os.getenv("PICO_BULK_MAX_PAGE", "5000") or 5000)
+
+#: The criteria of a bulk rule (api/bulk_screening.BULK_REASONS) that a machine decides: the
+#: detected language, the study design read from the reading card, concepts a model extracted.
+#: PRISMA 2020 reports what such a rule removes as "marked ineligible by automation tools";
+#: the other criteria (no abstract, the period, no full text held) are other reasons.
+AUTOMATION_RULE_CRITERIA = ("language_other", "language_unknown", "eligibility_language",
+                            "eligibility_design", "concept")
+
+#: The sources that are trial registers: PRISMA 2020 counts them apart from the databases.
+PRISMA_REGISTERS = frozenset({"clinicaltrials"})
+
+
+def screening_complete_rule(unique: int, above: int, to_screen: int, by_threshold: bool) -> bool:
+    """THE rule for "the title and abstract screening is complete", read by PRISMA, by
+    `/screening-progress`, and by the review's step (frontend/src/lib/stepStates.ts,
+    `screeningState`, on the same counts of `/counts`): records above the threshold exist, and
+    either none of them is left in the queue (`to_screen_sql`), or a reviewer declared that
+    the threshold IS the screening. PURE.
+
+    PRISMA used to test `pending == 0`, which the records below the threshold, in no queue,
+    kept false for ever: the step said done while PRISMA said "awaiting a decision" for
+    thousands of records no one would ever be shown; `/screening-progress` tested every record
+    judged, a third rule."""
+    return unique > 0 and above > 0 and (to_screen == 0 or bool(by_threshold))
+
+
+def _title_abstract_flow(*, unique: int, above: int, below: int, no_abstract: int, included: int,
+                         excluded: int, by_rule: int, rule_above: int, rule_below: int,
+                         by_rule_reasons: list[dict[str, Any]], to_screen: int, kept_above: int,
+                         below_undecided: int, unscored_undecided: int, no_abs_undecided: int,
+                         complete: bool, by_threshold: bool) -> dict[str, Any]:
+    """The title and abstract stage of PRISMA 2020, from the counts of the PRISMA route. PURE.
+
+    Every record that passed the search is in exactly one place, so the diagram closes:
+
+      records entering screening (`unique`)
+        = removed before screening by a bulk rule (automation tools, other reasons)
+        + records screened, and
+      records screened = retained + excluded + not yet screened, where
+
+      - retained: included by a reviewer, plus, when the threshold was declared the
+        screening, the records above it that the relevance gate keeps without a decision;
+      - excluded: by a reviewer (with reasons), and, once the screening is complete (the
+        owner's decision of 25 December 2026), by the automation tool: the records below the
+        similarity threshold no one screened, those the rerank threshold leaves out of a
+        screening by the threshold, and the records without an abstract, which no queue ever
+        shows (they are reported as such, not as judged on their title);
+      - not yet screened, while the screening is under way: the queue above the threshold,
+        the records below it, those without an abstract; and at any time the records without
+        a similarity score yet, which no tool has judged.
+    """
+    rule_auto = min(by_rule, sum(int(r.get("articles") or 0) for r in by_rule_reasons if r.get("automation")))
+    rule_other = by_rule - rule_auto
+    rule_no_abs = max(0, by_rule - rule_above - rule_below)
+    by_reviewer = max(0, excluded - by_rule)
+    kept = kept_above if by_threshold else 0
+    below_rerank = max(0, to_screen - kept_above) if by_threshold else 0
+    awaiting = 0 if (complete or by_threshold) else to_screen
+    tool_similarity = below_undecided if complete else 0
+    no_abs_left_out = no_abs_undecided if complete else 0
+    below_not_yet = 0 if complete else below_undecided
+    no_abs_not_yet = 0 if complete else no_abs_undecided
+    excluded_total = by_reviewer + tool_similarity + below_rerank + no_abs_left_out
+    not_yet = awaiting + below_not_yet + no_abs_not_yet + unscored_undecided
+    return {
+        "complete": complete,
+        "basis": "threshold" if by_threshold else "queue_finished" if complete else None,
+        "records_entering": unique,
+        "removed_by_rule": by_rule,
+        "removed_by_automation_rules": rule_auto,
+        "removed_by_other_rules": rule_other,
+        "removed_by_rule_reasons": by_rule_reasons,
+        "records_screened": max(0, unique - by_rule),
+        "above_threshold": max(0, above - rule_above),
+        "below_threshold": max(0, below - rule_below),
+        "no_abstract": max(0, no_abstract - rule_no_abs),
+        "retained": included + kept,
+        "included_by_reviewer": included,
+        "kept_by_threshold": kept,
+        "excluded": excluded_total,
+        "excluded_by_reviewer": by_reviewer,
+        "excluded_by_automation_tool": tool_similarity,
+        "excluded_below_rerank": below_rerank,
+        "no_abstract_not_screened": no_abs_left_out,
+        "not_yet_screened": not_yet,
+        "awaiting_in_queue": awaiting,
+        "below_threshold_not_yet_screened": below_not_yet,
+        "no_abstract_not_yet_screened": no_abs_not_yet,
+        "not_scored": unscored_undecided,
+    }
+
+
+def _embedding_model() -> str | None:
+    """The embedding model in force (llm_usage, EMBEDDING_MODEL), or None when unreadable."""
+    try:
+        import llm_usage
+        return str(llm_usage.model_for(llm_usage.EMBEDDING_ROLE)) or None
+    except Exception as _e:                                  # noqa: BLE001 - a label, never fatal
+        logger.warning(f"prisma embedding model: {_e}")
+        return None
+
+
+def _automation_provenance(scenario_id: str, threshold: float, rerank_threshold: float,
+                           declared_at: str | None, complete: bool) -> dict[str, Any]:
+    """What PRISMA says of the automation tool behind the exclusions below the threshold: the
+    similarity method and its model, the threshold, whether a person chose it, when and who
+    (`similarity_threshold_set_by`), and when and by whom it was declared the screening.
+    A name or a date not recorded is None, never guessed. Never raises."""
+    from .scenario_store import threshold_chosen_sql         # with its neighbours' rule
+    model = _embedding_model()
+    out: dict[str, Any] = {
+        "tool": "similarity",
+        "method": f"cosine similarity of embeddings ({model})" if model else "cosine similarity of embeddings",
+        "model": model, "threshold": threshold, "rerank_threshold": rerank_threshold,
+        "threshold_chosen": False, "threshold_set_at": None, "threshold_set_by": None,
+        "declared_at": declared_at, "declared_by": None,
+        # Since when the tool's verdict counts as an exclusion: the declaration, or the queue
+        # finished (no date is recorded for that, the figures are read now).
+        "applies": complete,
+    }
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(f"""
+                SELECT {threshold_chosen_sql('ss')} AS chosen, ss.similarity_threshold_set_at AS set_at,
+                       {actor_name_sql('ss.similarity_threshold_set_by')} AS set_by,
+                       {actor_name_sql('ss.screening_by_threshold_by')} AS declared_by
+                FROM scenario_settings ss WHERE ss.scenario_id = :sid
+            """), {"sid": scenario_id}).mappings().first()
+        if row:
+            out.update(threshold_chosen=bool(row["chosen"]),
+                       threshold_set_at=row["set_at"].isoformat() if row["set_at"] else None,
+                       threshold_set_by=row["set_by"], declared_by=row["declared_by"])
+    except Exception as _e:                                  # noqa: BLE001 - a detail of the diagram
+        logger.warning(f"prisma threshold provenance {scenario_id}: {_e}")
+    return out
+
+
+def _eligibility_flow(ft: dict[str, Any] | None, retained: int) -> dict[str, Any]:
+    """The full-text part of PRISMA 2020. PURE.
+
+    Before any full-text decision (`ft` None, api/fulltext_stage.fulltext_prisma) there is no
+    eligibility stage to report, and none is drawn: the payload says so and carries no number
+    (it used to report the relevance gate as "reports assessed for eligibility").
+
+    Once the stage has a decision, the reports sought are the records retained at title and
+    abstract; "full text not available" (`no_full_text`) is a report not retrieved, never an
+    exclusion; the reports assessed are those decided otherwise; the rest awaits, including
+    the records retained without entering the stage yet. sought = not retrieved + assessed +
+    awaiting, and assessed = excluded + included. A one-reviewer stage (lot 3) only has to
+    feed its decisions to `fulltext_prisma`."""
+    if not ft:
+        return {"fulltext_stage": False, "eligibility_assessed": False}
+    reasons = [r for r in (ft.get("excluded_by_reason") or []) if isinstance(r, dict)]
+    not_retrieved = sum(int(r.get("articles") or 0) for r in reasons if r.get("reason") == "no_full_text")
+    excluded = max(0, int(ft.get("excluded") or 0) - not_retrieved)
+    included = int(ft.get("included") or 0)
+    sought = max(int(retained or 0), not_retrieved + excluded + included)
+    return {
+        "fulltext_stage": True,
+        "eligibility_assessed": True,
+        "reports_sought": sought,
+        "reports_not_retrieved": not_retrieved,
+        "fulltext_assessed": excluded + included,
+        "fulltext_excluded": excluded,
+        "fulltext_included": included,
+        "fulltext_awaiting": max(0, sought - not_retrieved - excluded - included),
+        "fulltext_in_stage": int(ft.get("assessed") or 0),
+        "fulltext_conflicts_open": int(ft.get("conflicts_open") or 0),
+        "fulltext_excluded_by_reason": [r for r in reasons if r.get("reason") != "no_full_text"],
+    }
+
 
 # ── Le screening, le PICO et le PRISMA d'un scénario ──────────────────────────
 
@@ -44,13 +217,16 @@ def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
                 -- (même base que `unique = total - duplicates`), sinon un doublon
                 -- marqué inclus/exclu faisait dépasser 100 % / rendait `pending` négatif.
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'included' THEN 1 ELSE 0 END) AS included,
-                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded' THEN 1 ELSE 0 END) AS excluded
+                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded' THEN 1 ELSE 0 END) AS excluded,
                 -- `pending` est `unique - screened`, plus bas : une colonne qui le recomptait
                 -- ici n'était pas lue (audit A4-30).
+                -- What the one "complete" rule reads (`screening_complete_rule`).
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {above_threshold_sql('d', 'ars', ':thr')}) AS above,
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {to_screen_sql('d', 'ars', ':thr')}) AS to_screen
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
-        """), {"sid": scenario_id}).mappings().first()
+        """), {"sid": scenario_id, "thr": _get_scenario_threshold(scenario_id)}).mappings().first()
     total = int(stats["total"] or 0)
     duplicates = int(stats["duplicates"] or 0)
     unique = total - duplicates
@@ -59,6 +235,8 @@ def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
     screened = included + excluded
     pct = round(screened / unique * 100, 1) if unique > 0 else 0
     by_threshold = unique > 0 and screening_by_threshold_at(scenario_id) is not None
+    complete = screening_complete_rule(unique, int(stats["above"] or 0), int(stats["to_screen"] or 0),
+                                       by_threshold)
     return {
         "scenario_id": scenario_id,
         "total_in_db": total,
@@ -71,9 +249,9 @@ def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
         "awaiting": unique - screened,
         "pending": unique - screened,
         "progress_pct": pct,
-        # Complete once every record is judged, or once the threshold was declared the
-        # screening (scenario_store.screening_by_threshold_at), as PRISMA reads it.
-        "screening_complete": pct >= 100 or by_threshold,
+        # Complete by the one rule PRISMA and the step read (`screening_complete_rule`): the
+        # queue above the threshold finished, or the threshold declared the screening.
+        "screening_complete": complete,
         "screening_by_threshold": by_threshold,
     }
 
@@ -209,6 +387,28 @@ def get_user_scenario_prisma(
                            AND ars.screening_batch_id IS NOT NULL THEN 1 ELSE 0 END) AS excluded_by_rule,
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND ({screening_status_sql('d', 'ars')} IS NULL OR {screening_status_sql('d', 'ars')} = 'pending')
                          THEN 1 ELSE 0 END) AS pending,
+                -- The undecided records, by where they are: in the screening queue (above the
+                -- threshold, with an abstract: `to_screen_sql`), and of those the ones the
+                -- relevance gate keeps (the rerank threshold too); below the threshold, in no
+                -- queue; without an abstract, in no queue either. PRISMA reports each apart.
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {to_screen_sql('d', 'ars', ':thr')}) AS to_screen,
+                COUNT(*) FILTER (WHERE {to_screen_sql('d', 'ars', ':thr')}
+                                   AND {relevant_gate_sql('d', 'ars', ':thr')}) AS kept_above,
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {undecided_sql('d', 'ars')}
+                                   AND ars.similarity_score < :thr AND {has_abstract_sql('d')}) AS below_undecided,
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {undecided_sql('d', 'ars')}
+                                   AND ars.similarity_score IS NULL AND {has_abstract_sql('d')}) AS unscored_undecided,
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {undecided_sql('d', 'ars')}
+                                   AND NOT {has_abstract_sql('d')}) AS no_abstract_undecided,
+                -- The records a bulk rule excluded, by where the threshold put them: PRISMA
+                -- counts them as removed before screening, out of the records screened.
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {screening_status_sql('d', 'ars')} = 'excluded'
+                                   AND ars.screening_batch_id IS NOT NULL
+                                   AND {above_threshold_sql('d', 'ars', ':thr')}) AS rule_above,
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {screening_status_sql('d', 'ars')} = 'excluded'
+                                   AND ars.screening_batch_id IS NOT NULL
+                                   AND NOT {above_threshold_sql('d', 'ars', ':thr')} IS TRUE
+                                   AND {has_abstract_sql('d')}) AS rule_below,
                 -- manually included but not pre-selected (below threshold, or no abstract)
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'included'
                            AND (COALESCE(ars.similarity_score, 0) < :thr OR NOT {has_abstract_sql('d')}) THEN 1 ELSE 0 END) AS manually_rescued,
@@ -307,6 +507,7 @@ def get_user_scenario_prisma(
                     WHERE ars.scenario_id = :sid
                       AND d.is_duplicate IS NOT TRUE
                       AND {screening_status_sql('d', 'ars')} = 'excluded'{_not_fulltext}
+                      AND ars.screening_batch_id IS NULL
                     GROUP BY 1
                 ) r
                 ORDER BY n DESC, reason LIMIT 12
@@ -323,6 +524,35 @@ def get_user_scenario_prisma(
                     "other": True, "reasons": _rest_reasons})
     except Exception as _e_reasons:
         logger.warning(f"prisma exclusion reasons {scenario_id}: {_e_reasons}")
+
+    # ── The records a bulk rule excluded: removed before screening ────────────
+    # No reviewer judged them (api/bulk_screening.py): PRISMA 2020 counts them among the
+    # records removed before screening, those a machine classified (a language detector, a
+    # design read from the reading card, concepts a model extracted) as "marked ineligible by
+    # automation tools", the others (no abstract, the period, no full text held) for other
+    # reasons. By reason, with the rule's own words. A detail too: if it fails, every rule
+    # exclusion is reported under other reasons, never lost.
+    by_rule_reasons: list[dict[str, Any]] = []
+    try:
+        with engine.connect() as conn:
+            _rule_rows = conn.execute(text(f"""
+                SELECT COALESCE(NULLIF(TRIM(ars.screening_reason), ''), b.reason, '') AS reason,
+                       COALESCE(jsonb_exists_any(b.criteria -> 'criteria',
+                                                 CAST(:auto AS text[])), FALSE) AS automation,
+                       COUNT(*) AS n
+                FROM article_scenarios ars
+                JOIN literature_document d ON d.id = ars.document_id
+                LEFT JOIN screening_bulk_action b ON b.id = ars.screening_batch_id
+                WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
+                  AND {screening_status_sql('d', 'ars')} = 'excluded'
+                  AND ars.screening_batch_id IS NOT NULL
+                GROUP BY 1, 2
+                ORDER BY 3 DESC, 1
+            """), {"sid": scenario_id, "auto": list(AUTOMATION_RULE_CRITERIA)}).mappings().all()
+        by_rule_reasons = [{"reason": r["reason"], "articles": int(r["n"]), "automation": bool(r["automation"])}
+                           for r in _rule_rows]
+    except Exception as _e_rules:
+        logger.warning(f"prisma rule exclusions {scenario_id}: {_e_rules}")
 
     # L'ensemble de preuves = le sous-ensemble pertinent, tel que la porte le définit,
     # et non une arithmétique sur un compteur qui ignore la moitié de la porte.
@@ -344,8 +574,26 @@ def get_user_scenario_prisma(
     # `screening_by_threshold_at`): the records it keeps are the evidence set without a manual
     # decision, and the screening is then complete, by the threshold, not under way.
     by_threshold_at = screening_by_threshold_at(scenario_id)
-    screening_done  = unique > 0 and (pending == 0 or by_threshold_at is not None)
+    to_screen          = int(stats["to_screen"] or 0)
+    kept_above         = int(stats["kept_above"] or 0)
+    below_undecided    = int(stats["below_undecided"] or 0)
+    unscored_undecided = int(stats["unscored_undecided"] or 0)
+    no_abs_undecided   = int(stats["no_abstract_undecided"] or 0)
+    # ONE rule for "the title and abstract screening is complete" (`screening_complete_rule`).
+    screening_done  = screening_complete_rule(unique, above, to_screen, by_threshold_at is not None)
     screening_started = screened > 0
+    title_abstract = _title_abstract_flow(
+        unique=unique, above=above, below=below, no_abstract=no_abstract,
+        included=man_included, excluded=man_excluded, by_rule=by_rule,
+        rule_above=int(stats["rule_above"] or 0), rule_below=int(stats["rule_below"] or 0),
+        by_rule_reasons=by_rule_reasons, to_screen=to_screen, kept_above=kept_above,
+        below_undecided=below_undecided, unscored_undecided=unscored_undecided,
+        no_abs_undecided=no_abs_undecided, complete=screening_done,
+        by_threshold=by_threshold_at is not None)
+    title_abstract["automation"] = _automation_provenance(
+        scenario_id, eff_threshold, rerank_threshold, by_threshold_at, screening_done)
+    title_abstract["excluded_by_reason"] = excluded_by_reason
+    retained = title_abstract["retained"]
 
     # ── Identification : chiffres de la RECHERCHE quand ils existent ─────────
     # Un populate/rebuild récent a stocké ce que chaque source a ramené, les doublons
@@ -557,6 +805,20 @@ def get_user_scenario_prisma(
             "figures_from": "corpus",
         }
 
+    # Registers apart from the databases (PRISMA 2020: "Databases (n =) Registers (n =)"):
+    # ClinicalTrials.gov is a trial register, not a bibliographic database.
+    _bs = {str(k): int(v or 0) for k, v in (_identification.get("by_source") or {}).items()}
+    _identification["register_sources"] = sorted(k for k, v in _bs.items() if k in PRISMA_REGISTERS and v)
+    _identification["records_from_registers"] = sum(v for k, v in _bs.items() if k in PRISMA_REGISTERS)
+    _identification["records_from_databases"] = sum(v for k, v in _bs.items()
+                                                     if k not in PRISMA_REGISTERS and k != "db_cache")
+    # The publication period the search asked for: the records the search set aside
+    # (`removed_not_matching`) may be outside it, and the diagram must not call them all
+    # "not matching the query".
+    from .sources import pubmed_year_bounds                  # lazy: a large module
+    _lo, _hi = pubmed_year_bounds(row.get("filters"))
+    _identification["period"] = {"year_min": _lo, "year_max": _hi} if (_lo or _hi) else None
+
     return {
         "scenario_id": scenario_id,
         "scenario_title": row["name"],
@@ -568,7 +830,9 @@ def get_user_scenario_prisma(
             # Ni au-dessus ni en dessous : sans résumé, à juger sur le titre à la main.
             # above + below + no_abstract = passés au screening.
             "no_abstract": no_abstract,
-            "method": "cosine similarity (text-embedding-3-small)",
+            # The model in force, read from the configuration (llm_usage, EMBEDDING_MODEL),
+            # never a name written here that a change of model would leave behind.
+            "method": title_abstract["automation"]["method"],
             # 0 = pas de second seuil. Quand il est posé, `below_rerank_threshold` dit
             # combien d'articles au-dessus du seuil de similarité il retire.
             "rerank_threshold": rerank_threshold,
@@ -590,6 +854,9 @@ def get_user_scenario_prisma(
             # Of `excluded`, those a bulk rule excluded before screening (their reasons are
             # among `excluded_by_reason`): the rest were judged by a reviewer.
             "excluded_by_rule": by_rule,
+            # The records a reviewer excluded (the bulk rules apart): `excluded_by_reason`
+            # sums to it.
+            "excluded_by_reviewer": title_abstract["excluded_by_reviewer"],
             "pending": pending,
             "screening_complete": screening_done,
             # Ce que « terminé » veut dire, en chiffres, pour que l'interface puisse
@@ -628,38 +895,23 @@ def get_user_scenario_prisma(
             "records_included_screening": man_included,
             "records_awaiting_screening": pending,
         },
-        "eligibility": {
-            # Éligibilité = ensemble de preuves évalué en texte intégral. `above` seul
-            # (≥ seuil) excluait les rescapés manuels sous le seuil et pouvait rendre
-            # `not_retrieved` négatif (with_fulltext > above). On borne sur evidence_total.
-            "fulltext_assessed": evidence_total,
-            "fulltext_retrieved": with_fulltext,
-            "fulltext_not_retrieved": max(0, evidence_total - with_fulltext),
-            "fulltext_excluded": 0,
-            # The full-text stage has no vote yet: these are the figures of before it.
-            "fulltext_stage": False,
-            # Once it has one: the records that entered it (retained at title and abstract),
-            # those it excluded, with their reasons, and those it included.
-            **({"fulltext_stage": True,
-                "fulltext_assessed": int(_ft["assessed"]),
-                "fulltext_excluded": int(_ft["excluded"]),
-                "fulltext_included": int(_ft["included"]),
-                "fulltext_awaiting": int(_ft["awaiting"]),
-                "fulltext_conflicts_open": int(_ft.get("conflicts_open") or 0),
-                "fulltext_excluded_by_reason": _ft["excluded_by_reason"]} if _ft else {}),
-        },
+        # The title and abstract stage as PRISMA 2020 reports it, and closes:
+        # records_screened = retained + excluded + not_yet_screened (`_title_abstract_flow`).
+        "title_abstract": title_abstract,
+        "eligibility": _eligibility_flow(_ft, retained),
         "included": {
-            # UNE définition, toujours la même : le sous-ensemble pertinent. Le
-            # dénominateur basculait sur `man_included` dès la première décision d'un
-            # relecteur, si bien que la case passait de 467 à 1 dans la même réponse que
-            # `fulltext_assessed: 467`, et un partenaire lisant l'API obtenait un
-            # diagramme de flux qui ne se referme pas. Once the full-text stage has a vote,
-            # the studies included are those it included, and the flow closes on its own
-            # figures: assessed = excluded + included + awaiting (`eligibility`).
-            "total_included": int(_ft["included"]) if _ft else evidence_total,
-            **({"fulltext_awaiting": int(_ft["awaiting"])} if _ft else {}),
+            # The studies included, read where the card and the export both read them. Before
+            # any full-text decision, no eligibility stage happened: the box is the records
+            # retained at title and abstract (`stage` "title_abstract"), never "studies
+            # included". It was the relevance gate (`evidence.total`), which also counts the
+            # records still in the queue, and the export and the card then disagreed once the
+            # full-text stage had a vote. Once it has one, the studies it included.
+            "total_included": int(_ft["included"]) if _ft else retained,
+            "stage": "full_text" if _ft else "title_abstract",
+            "retained_title_abstract": retained,
+            **({"fulltext_awaiting": _eligibility_flow(_ft, retained)["fulltext_awaiting"]} if _ft else {}),
             "manually_included": man_included,
-            "awaiting_assessment": pending,
+            "awaiting_assessment": title_abstract["not_yet_screened"],
             "screening_complete": screening_done,
             "screening_started": screening_started,
             "screened": screened,
@@ -701,20 +953,25 @@ _PRISMA_SOURCE_NAMES = {
     "preprints": "Preprints (Europe PMC)", "biorxiv_medrxiv": "bioRxiv / medRxiv",
 }
 
-#: The full-text exclusion reasons (api/fulltext_stage.FULLTEXT_REASONS), as the card says them.
+#: The words of the diagram, and the full-text exclusion reasons
+#: (api/fulltext_stage.FULLTEXT_REASONS) as the card says them.
 _PRISMA_TEXT: dict[str, dict[str, str]] = {
     "en": {
         "title": "PRISMA 2020 flow diagram",
         "identification": "Identification", "screening": "Screening",
-        "eligibility": "Eligibility", "included_stage": "Included",
+        "retrieval": "Retrieval", "eligibility": "Eligibility", "included_stage": "Included",
+        "retained_stage": "Retained",
         "identified": "Records identified", "databases": "From the databases searched",
+        "databases_only": "Databases", "registers": "Registers",
         "library": "From the local library (other methods)",
         "all_searches": "From the databases, over all {n} searches of the review",
         "all_searches_library": "From the local library, over all {n} searches of the review",
         "floor": "At least, over the searches before they were recorded",
         "removed": "Records removed before screening",
         "duplicates": "Duplicate records removed",
-        "not_matching": "Not matching the query (automation tool)",
+        "not_matching": "Not matching the search strategy (automation tool)",
+        "not_matching_period": "Outside the publication period ({period}) or not matching the search "
+                               "strategy (automation tool)",
         "preprints": "Preprints removed",
         "no_abstract_removed": "Without an abstract",
         "other_reasons": "Removed for other reasons",
@@ -723,24 +980,45 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "kept_added": "Kept: papers added by hand",
         "added_after": "Added to the corpus since the search",
         "removed_after": "Removed from the corpus since the search",
+        "rule_automation": "Marked ineligible by automation tools (bulk rules)",
+        "rule_other": "Removed by a bulk rule for other reasons",
         "screened": "Records screened",
         "above": "Above the similarity threshold ({thr})",
         "below": "Below the similarity threshold",
-        "no_abstract": "Without an abstract, judged on the title",
-        "below_rerank": "Under the rerank threshold ({thr})",
-        "decisions": "Title and abstract decisions",
-        "dec_included": "Included by a reviewer", "dec_excluded": "Excluded",
-        "dec_by_rule": "of which by a rule, before screening", "dec_pending": "Awaiting a decision",
+        "no_abstract": "Without an abstract (in no screening queue)",
+        "excluded": "Records excluded",
+        "excluded_reviewer": "By a reviewer",
+        "excluded_tool": "By an automation tool: similarity below {thr}, {method}; {who}",
+        "excluded_rerank": "By an automation tool: rerank score below {thr}",
+        "no_abstract_out": "Without an abstract: never shown to a reviewer, not screened",
+        "not_yet": "Not yet screened",
+        "awaiting_queue": "In the screening queue (above the threshold)",
+        "below_not_yet": "Below the similarity threshold: excluded by the tool once the queue is finished",
+        "no_abstract_not_yet": "Without an abstract, in no screening queue",
+        "not_scored": "Without a similarity score yet",
         "reason_other": "Other reasons ({n})", "no_reason": "(no reason given)",
+        "not_assessed": "Full-text eligibility not yet assessed",
+        "retained": "Records retained at title and abstract",
+        "ret_reviewer": "Included by a reviewer",
+        "ret_threshold": "Above the threshold, kept without a manual decision",
+        "sought": "Reports sought for retrieval",
+        "not_retrieved": "Reports not retrieved",
         "assessed": "Reports assessed for eligibility",
-        "retrieved": "Full text retrieved", "not_retrieved": "Full text not retrieved",
-        "ft_excluded": "Reports excluded at full text",
+        "ft_excluded": "Reports excluded",
         "ft_awaiting": "Awaiting a full-text decision",
         "included": "Studies included in the review",
-        "auto_selected": "Selected by the relevance gate",
-        "rescued": "Rescued by a reviewer",
+        "who_set": "threshold set by {name} on {date}",
+        "who_set_date": "threshold set on {date}",
+        "who_chosen": "threshold chosen by a reviewer",
+        "who_default": "default threshold, not chosen",
+        "master": "the master key",
         "in_progress": "Screening in progress: {screened} of {total} records judged.",
+        "complete_queue": "Title and abstract screening complete: every record above the similarity "
+                          "threshold was screened by a reviewer; the records below it, never screened, "
+                          "are reported as excluded by an automation tool.",
         "by_threshold": "Title and abstract screening by the relevance threshold: the records above it were kept without a manual decision ({screened} judged by hand).",
+        "declared": "Threshold declared the screening on {date}{by}.",
+        "declared_by": " by {name}",
         "footer": "{scenario} · {date} · LiteRev, from the figures of the PRISMA card",
         "table_title": "The figures of the diagram",
         "col_stage": "Stage", "col_item": "Box and line", "col_n": "n",
@@ -753,15 +1031,19 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
     "fr": {
         "title": "Diagramme de flux PRISMA 2020",
         "identification": "Identification", "screening": "Sélection",
-        "eligibility": "Éligibilité", "included_stage": "Inclusion",
+        "retrieval": "Texte intégral", "eligibility": "Éligibilité", "included_stage": "Inclusion",
+        "retained_stage": "Retenus",
         "identified": "Enregistrements identifiés", "databases": "Dans les bases interrogées",
+        "databases_only": "Bases de données", "registers": "Registres",
         "library": "Dans la bibliothèque locale (autres méthodes)",
         "all_searches": "Dans les bases, sur les {n} recherches de la revue",
         "all_searches_library": "Dans la bibliothèque locale, sur les {n} recherches de la revue",
         "floor": "Au moins, sur les recherches d'avant leur enregistrement",
         "removed": "Enregistrements retirés avant la sélection",
         "duplicates": "Doublons retirés",
-        "not_matching": "Hors de la requête (outil automatique)",
+        "not_matching": "Hors de la stratégie de recherche (outil automatique)",
+        "not_matching_period": "Hors de la période de publication ({period}) ou de la stratégie de "
+                               "recherche (outil automatique)",
         "preprints": "Préprints retirés",
         "no_abstract_removed": "Sans résumé",
         "other_reasons": "Retirés pour d'autres raisons",
@@ -770,24 +1052,45 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "kept_added": "Gardés : articles ajoutés à la main",
         "added_after": "Ajoutés au corpus depuis la recherche",
         "removed_after": "Retirés du corpus depuis la recherche",
+        "rule_automation": "Marqués inéligibles par des outils automatiques (règles en bloc)",
+        "rule_other": "Retirés par une règle en bloc pour d'autres raisons",
         "screened": "Enregistrements passés à la sélection",
         "above": "Au-dessus du seuil de similarité ({thr})",
         "below": "Sous le seuil de similarité",
-        "no_abstract": "Sans résumé, jugés sur le titre",
-        "below_rerank": "Sous le seuil de rerank ({thr})",
-        "decisions": "Décisions sur titre et résumé",
-        "dec_included": "Inclus par un relecteur", "dec_excluded": "Exclus",
-        "dec_by_rule": "dont par une règle, avant la sélection", "dec_pending": "En attente de décision",
+        "no_abstract": "Sans résumé (dans aucune file de tri)",
+        "excluded": "Enregistrements exclus",
+        "excluded_reviewer": "Par un relecteur",
+        "excluded_tool": "Par un outil automatique : similarité sous {thr}, {method} ; {who}",
+        "excluded_rerank": "Par un outil automatique : score de rerank sous {thr}",
+        "no_abstract_out": "Sans résumé : jamais présentés à un relecteur, non triés",
+        "not_yet": "Pas encore triés",
+        "awaiting_queue": "Dans la file de tri (au-dessus du seuil)",
+        "below_not_yet": "Sous le seuil de similarité : exclus par l'outil une fois la file terminée",
+        "no_abstract_not_yet": "Sans résumé, dans aucune file de tri",
+        "not_scored": "Sans score de similarité pour l'instant",
         "reason_other": "Autres motifs ({n})", "no_reason": "(sans motif)",
+        "not_assessed": "Éligibilité sur texte intégral pas encore évaluée",
+        "retained": "Enregistrements retenus sur titre et résumé",
+        "ret_reviewer": "Inclus par un relecteur",
+        "ret_threshold": "Au-dessus du seuil, gardés sans décision manuelle",
+        "sought": "Rapports recherchés",
+        "not_retrieved": "Rapports non obtenus",
         "assessed": "Rapports évalués pour l'éligibilité",
-        "retrieved": "Texte intégral obtenu", "not_retrieved": "Texte intégral non obtenu",
-        "ft_excluded": "Rapports exclus sur texte intégral",
+        "ft_excluded": "Rapports exclus",
         "ft_awaiting": "En attente d'une décision sur texte intégral",
         "included": "Études incluses dans la revue",
-        "auto_selected": "Retenues par la porte de pertinence",
-        "rescued": "Repêchées par un relecteur",
+        "who_set": "seuil réglé par {name} le {date}",
+        "who_set_date": "seuil réglé le {date}",
+        "who_chosen": "seuil choisi par un relecteur",
+        "who_default": "seuil par défaut, non choisi",
+        "master": "la clé maîtresse",
         "in_progress": "Sélection en cours : {screened} enregistrements jugés sur {total}.",
+        "complete_queue": "Sélection sur titre et résumé terminée : chaque enregistrement au-dessus du "
+                          "seuil de similarité a été trié par un relecteur ; ceux du dessous, jamais "
+                          "triés, sont comptés comme exclus par un outil automatique.",
         "by_threshold": "Sélection sur titre et résumé par le seuil de pertinence : les enregistrements au-dessus ont été gardés sans décision manuelle ({screened} jugés à la main).",
+        "declared": "Seuil déclaré comme sélection le {date}{by}.",
+        "declared_by": " par {name}",
         "footer": "{scenario} · {date} · LiteRev, d'après les chiffres de la carte PRISMA",
         "table_title": "Les chiffres du diagramme",
         "col_stage": "Étape", "col_item": "Cadre et ligne", "col_n": "n",
@@ -816,19 +1119,21 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
     Nothing is counted here: a line shows a field of `p`, and a line whose field is absent
     is left out, as the card leaves it out.
 
-    A sub-line (level 1 or 2) is always a part of its box, counted over the same records:
-    a figure over another population (the searches before this one, the evidence set once
-    the full-text stage has a vote) is no sub-line of a box it could exceed. With a vote,
-    the eligibility and inclusion boxes are the full-text stage's, as the card shows them
-    (PrismaFullTextCard): assessed, of which awaiting, then excluded with its reasons, and
-    the studies it included."""
+    A sub-line (level 1 or 2) is always a part of the level-0 line above it, counted over the
+    same records: a figure over another population (the searches before this one) is no
+    sub-line of a box it could exceed. The title and abstract boxes read `title_abstract`,
+    which closes: screened = retained + excluded + not yet screened. Before any full-text
+    decision, the diagram says that eligibility was not assessed, with no number, and ends
+    on the records retained at title and abstract; once the full-text stage has decisions,
+    the reports sought, not retrieved, assessed, excluded with their reasons, and the
+    studies included (`eligibility`, `_eligibility_flow`)."""
     T = _PRISMA_TEXT["fr" if lang == "fr" else "en"]
     ident = p.get("identification") or {}
     sem = p.get("semantic_screening") or {}
     mc = p.get("manual_curation") or {}
     el = p.get("eligibility") or {}
-    ev = p.get("evidence") or {}
     inc = p.get("included") or {}
+    ta = p.get("title_abstract") or {}
 
     def line(text: str, section: dict, key: str, path: str, level: int = 0, bold: bool = False,
              keep_zero: bool = True) -> dict | None:
@@ -841,15 +1146,31 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
         return [ln for ln in lines if ln is not None]
 
     # ── Identification ──
+    # Registers (ClinicalTrials.gov) apart from the databases, as PRISMA 2020 draws them.
     sources = sorted(((k, _prisma_n(v)) for k, v in (ident.get("by_source") or {}).items()
                       if k != "db_cache" and (_prisma_n(v) or 0) > 0), key=lambda kv: -(kv[1] or 0))
+    databases = [(k, n) for k, n in sources if k not in PRISMA_REGISTERS]
+    registers = [(k, n) for k, n in sources if k in PRISMA_REGISTERS]
     has_library = (_prisma_n(ident.get("records_identified_library")) or 0) > 0
+    split = bool(registers) and _prisma_n(ident.get("records_from_registers")) is not None
     rounds = _prisma_n(ident.get("rounds_count")) or 0
+
+    def source_lines(items: list[tuple[str, int | None]], level: int) -> list[dict]:
+        return [{"text": _PRISMA_SOURCE_NAMES.get(k, k), "n": n, "field": f"identification.by_source.{k}",
+                 "level": level, "bold": False} for k, n in items]
+
+    if split:
+        found = [line(T["databases_only"], ident, "records_from_databases", "identification", 1),
+                 *source_lines(databases, 2),
+                 line(T["registers"], ident, "records_from_registers", "identification", 1),
+                 *source_lines(registers, 2)]
+    else:
+        found = [line(T["databases"], ident, "records_identified_databases", "identification", 1)
+                 if has_library else None,
+                 *source_lines(sources, 2 if has_library else 1)]
     identified = box(
         line(T["identified"], ident, "total_records", "identification", bold=True),
-        line(T["databases"], ident, "records_identified_databases", "identification", 1) if has_library else None,
-        *[{"text": _PRISMA_SOURCE_NAMES.get(k, k), "n": n, "field": f"identification.by_source.{k}",
-           "level": 2 if has_library else 1, "bold": False} for k, n in sources],
+        *found,
         line(T["library"], ident, "records_identified_library", "identification", 1) if has_library else None,
         # Over every search of a review searched more than once: the databases and the library
         # apart, as the card's sum is their sum. Another population than this search's total
@@ -863,10 +1184,16 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
         if rounds <= 1 else None,
     )
     run = ident.get("figures_from") == "search_run"
+    # What the search set aside: out of the publication period, when the review has one,
+    # or not matching the strategy. Never "not matching the query" for a record of 1987 in
+    # a 2015-2024 review.
+    period = ident.get("period") if isinstance(ident.get("period"), dict) else None
+    not_matching = (T["not_matching_period"].format(period=_period_text(period)) if period
+                    else T["not_matching"])
     removed = box(
         {"text": T["removed"], "n": None, "field": None, "level": 0, "bold": True},
         line(T["duplicates"], ident, "duplicates_removed", "identification", 1),
-        *([line(T["not_matching"], ident, "removed_not_matching", "identification", 1),
+        *([line(not_matching, ident, "removed_not_matching", "identification", 1),
            line(T["preprints"], ident, "removed_preprints", "identification", 1)
            if ident.get("preprints_excluded") else None,
            line(T["no_abstract_removed"], ident, "removed_no_abstract", "identification", 1, keep_zero=False),
@@ -877,23 +1204,34 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
            line(T["added_after"], ident, "added_after_search", "identification", 1, keep_zero=False),
            line(T["removed_after"], ident, "removed_after_search", "identification", 1, keep_zero=False)]
           if run else []),
+        # Excluded by a bulk rule before anyone screened them (api/bulk_screening.py): PRISMA
+        # counts them here, the machine-derived ones as automation tools, each with its rule.
+        line(T["rule_automation"], ta, "removed_by_automation_rules", "title_abstract", 1, keep_zero=False),
+        *[{"text": str(r.get("reason") or T["other"]), "n": _prisma_n(r.get("articles")),
+           "field": f"title_abstract.removed_by_rule_reasons[{i}].articles", "level": 2, "bold": False}
+          for i, r in enumerate(ta.get("removed_by_rule_reasons") or [])
+          if isinstance(r, dict) and r.get("automation") and _prisma_n(r.get("articles")) is not None],
+        line(T["rule_other"], ta, "removed_by_other_rules", "title_abstract", 1, keep_zero=False),
+        *[{"text": str(r.get("reason") or T["other"]), "n": _prisma_n(r.get("articles")),
+           "field": f"title_abstract.removed_by_rule_reasons[{i}].articles", "level": 2, "bold": False}
+          for i, r in enumerate(ta.get("removed_by_rule_reasons") or [])
+          if isinstance(r, dict) and not r.get("automation") and _prisma_n(r.get("articles")) is not None],
     )
     # ── Screening ──
     thr = sem.get("threshold")
     thr_txt = f"{float(thr) * 100:.0f}%" if isinstance(thr, (int, float)) else "-"
     rerank = sem.get("rerank_threshold")
+    rerank_txt = f"{float(rerank):.2f}" if isinstance(rerank, (int, float)) else "-"
+    # The rerank threshold's exclusions, when the threshold is the screening, are in the
+    # excluded box; in a manual screening its records are in the queue like the others.
     screened = box(
-        line(T["screened"], ident, "records_screened", "identification", bold=True)
-        or line(T["screened"], ident, "unique_records", "identification", bold=True),
-        line(T["above"].format(thr=thr_txt), sem, "above_threshold", "semantic_screening", 1),
-        line(T["below"], sem, "below_threshold", "semantic_screening", 1),
-        line(T["no_abstract"], sem, "no_abstract", "semantic_screening", 1, keep_zero=False),
-        line(T["below_rerank"].format(thr=f"{float(rerank):.2f}" if isinstance(rerank, (int, float)) else "-"),
-             sem, "below_rerank_threshold", "semantic_screening", 1)
-        if isinstance(rerank, (int, float)) and rerank > 0 else None,
+        line(T["screened"], ta, "records_screened", "title_abstract", bold=True),
+        line(T["above"].format(thr=thr_txt), ta, "above_threshold", "title_abstract", 1),
+        line(T["below"], ta, "below_threshold", "title_abstract", 1),
+        line(T["no_abstract"], ta, "no_abstract", "title_abstract", 1, keep_zero=False),
     )
     reasons = []
-    for i, r in enumerate(mc.get("excluded_by_reason") or []):
+    for i, r in enumerate(ta.get("excluded_by_reason") or []):
         if not isinstance(r, dict) or _prisma_n(r.get("articles")) is None:
             continue
         # « (sans motif) » is the payload's mark of an exclusion without a reason: the file
@@ -902,48 +1240,70 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
                  else T["no_reason"] if r.get("reason") == "(sans motif)"
                  else str(r.get("reason") or T["other"]))
         reasons.append({"text": label, "n": _prisma_n(r["articles"]),
-                        "field": f"manual_curation.excluded_by_reason[{i}].articles", "level": 2, "bold": False})
-    decisions = box(
-        {"text": T["decisions"], "n": None, "field": None, "level": 0, "bold": True},
-        line(T["dec_included"], mc, "included", "manual_curation", 1),
-        line(T["dec_excluded"], mc, "excluded", "manual_curation", 1),
+                        "field": f"title_abstract.excluded_by_reason[{i}].articles", "level": 2, "bold": False})
+    auto = ta.get("automation") if isinstance(ta.get("automation"), dict) else {}
+    tool_text = T["excluded_tool"].format(thr=thr_txt, method=str(auto.get("method") or "-"),
+                                          who=_threshold_who(auto, T, lang))
+    excluded = box(
+        line(T["excluded"], ta, "excluded", "title_abstract", bold=True),
+        line(T["excluded_reviewer"], ta, "excluded_by_reviewer", "title_abstract", 1),
         *reasons,
-        line(T["dec_by_rule"], mc, "excluded_by_rule", "manual_curation", 2, keep_zero=False),
-        line(T["dec_pending"], mc, "pending", "manual_curation", 1),
+        line(tool_text, ta, "excluded_by_automation_tool", "title_abstract", 1, keep_zero=False),
+        line(T["excluded_rerank"].format(thr=rerank_txt), ta, "excluded_below_rerank", "title_abstract", 1,
+             keep_zero=False),
+        line(T["no_abstract_out"], ta, "no_abstract_not_screened", "title_abstract", 1, keep_zero=False),
+        # What no one has judged yet, as a box line of its own: no part of the excluded.
+        line(T["not_yet"], ta, "not_yet_screened", "title_abstract", 0, bold=True, keep_zero=False),
+        line(T["awaiting_queue"], ta, "awaiting_in_queue", "title_abstract", 1, keep_zero=False),
+        line(T["below_not_yet"], ta, "below_threshold_not_yet_screened", "title_abstract", 1, keep_zero=False),
+        line(T["no_abstract_not_yet"], ta, "no_abstract_not_yet_screened", "title_abstract", 1, keep_zero=False),
+        line(T["not_scored"], ta, "not_scored", "title_abstract", 1, keep_zero=False),
     )
-    # ── Eligibility ──
-    ft_reasons = [{"text": T.get(str(r.get("reason")), str(r.get("reason"))), "n": _prisma_n(r.get("articles")),
-                   "field": f"eligibility.fulltext_excluded_by_reason[{i}].articles", "level": 1, "bold": False}
-                  for i, r in enumerate(el.get("fulltext_excluded_by_reason") or [])
-                  if isinstance(r, dict) and _prisma_n(r.get("articles")) is not None]
-    # Once the full-text stage has a vote, `fulltext_assessed` and `total_included` are its
-    # own figures (the records retained at title and abstract, those it included), while
-    # `fulltext_retrieved` and the evidence split stay counted over the evidence set: as
-    # sub-lines they exceeded their box. The card shows neither at that stage.
-    ft_vote = bool(el.get("fulltext_stage"))
-    assessed = box(
-        line(T["assessed"], el, "fulltext_assessed", "eligibility", bold=True),
-        *([line(T["ft_awaiting"], el, "fulltext_awaiting", "eligibility", 1)] if ft_vote else
-          [line(T["retrieved"], el, "fulltext_retrieved", "eligibility", 1),
-           line(T["not_retrieved"], el, "fulltext_not_retrieved", "eligibility", 1)]),
+    # ── Eligibility and inclusion ──
+    retained = box(
+        line(T["retained"], ta, "retained", "title_abstract", bold=True),
+        line(T["ret_reviewer"], ta, "included_by_reviewer", "title_abstract", 1),
+        line(T["ret_threshold"], ta, "kept_by_threshold", "title_abstract", 1, keep_zero=False),
     )
-    # What leaves the stage: the excluded and their reasons (the awaiting are no part of
-    # them, and sit under the records assessed).
-    ft_excluded = box(
-        line(T["ft_excluded"], el, "fulltext_excluded", "eligibility", bold=True),
-        *ft_reasons,
-    ) if ft_vote else []
-    # ── Included ──
-    included = box(
-        line(T["included"], inc, "total_included", "included", bold=True),
-        *([] if ft_vote else
-          [line(T["auto_selected"], ev, "ai_auto_selected", "evidence", 1),
-           line(T["rescued"], ev, "manually_rescued", "evidence", 1)]),
-    )
+    if el.get("fulltext_stage"):
+        # The full-text stage has decisions: reports sought, not retrieved ("full text not
+        # available" is no exclusion), assessed, excluded with their reasons, and included.
+        ft_reasons = [{"text": T.get(str(r.get("reason")), str(r.get("reason"))),
+                       "n": _prisma_n(r.get("articles")),
+                       "field": f"eligibility.fulltext_excluded_by_reason[{i}].articles", "level": 1,
+                       "bold": False}
+                      for i, r in enumerate(el.get("fulltext_excluded_by_reason") or [])
+                      if isinstance(r, dict) and _prisma_n(r.get("articles")) is not None]
+        stages = [
+            {"label": T["retrieval"], "main": box(line(T["sought"], el, "reports_sought", "eligibility", bold=True)),
+             "side": box(line(T["not_retrieved"], el, "reports_not_retrieved", "eligibility", bold=True),
+                         line(T["ft_awaiting"], el, "fulltext_awaiting", "eligibility", 0, bold=True))},
+            {"label": T["eligibility"],
+             "main": box(line(T["assessed"], el, "fulltext_assessed", "eligibility", bold=True)),
+             "side": box(line(T["ft_excluded"], el, "fulltext_excluded", "eligibility", bold=True), *ft_reasons)},
+            {"label": T["included_stage"],
+             "main": box(line(T["included"], inc, "total_included", "included", bold=True)), "side": []},
+        ]
+    else:
+        # No full-text decision: no eligibility stage happened, and the diagram says so, with
+        # no number, and ends on the records retained at title and abstract.
+        stages = [
+            {"label": T["eligibility"],
+             "main": [{"text": T["not_assessed"], "n": None, "field": None, "level": 0, "bold": True}],
+             "side": []},
+            {"label": T["retained_stage"], "main": retained, "side": []},
+        ]
     notes = []
     if mc.get("screening_by_threshold"):
         notes.append(T["by_threshold"].format(screened=_prisma_fmt(_prisma_n(mc.get("screened")) or 0, lang)))
-    elif not mc.get("screening_complete") and _prisma_n(mc.get("to_screen")):
+        if auto.get("declared_at"):
+            notes.append(T["declared"].format(
+                date=str(auto["declared_at"])[:10],
+                by=T["declared_by"].format(name=_actor_text(auto["declared_by"], T)) if auto.get("declared_by") else ""))
+    elif ta.get("complete") or (not ta and mc.get("screening_complete")):
+        if ta.get("excluded_by_automation_tool"):
+            notes.append(T["complete_queue"])
+    elif _prisma_n(mc.get("to_screen")):
         notes.append(T["in_progress"].format(screened=_prisma_fmt(_prisma_n(mc.get("screened")) or 0, lang),
                                              total=_prisma_fmt(_prisma_n(mc.get("to_screen")) or 0, lang)))
     return {
@@ -953,13 +1313,37 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
         "scenario_id": str(p.get("scenario_id") or ""),
         "stages": [
             {"label": T["identification"], "main": identified, "side": removed},
-            {"label": T["screening"], "main": screened, "side": decisions},
-            {"label": T["eligibility"], "main": assessed, "side": ft_excluded},
-            {"label": T["included_stage"], "main": included, "side": []},
+            {"label": T["screening"], "main": screened, "side": excluded},
+            *stages,
         ],
         "notes": notes,
         "text": T,
     }
+
+
+def _period_text(period: dict | None) -> str:
+    """The publication period as a diagram writes it: 2015-2024, ≥ 2015, ≤ 2024."""
+    lo, hi = (period or {}).get("year_min"), (period or {}).get("year_max")
+    if lo and hi:
+        return f"{lo}-{hi}"
+    return f"≥ {lo}" if lo else f"≤ {hi}" if hi else "-"
+
+
+def _actor_text(name: Any, T: dict[str, str]) -> str:
+    """An author as `actor_name_sql` names it: the user's name, or the master key."""
+    return T["master"] if name == "master" else str(name)
+
+
+def _threshold_who(auto: dict, T: dict[str, str], lang: str) -> str:
+    """Who set the threshold and when, as far as it is recorded; never a name it does not hold."""
+    if not auto.get("threshold_chosen"):
+        return T["who_default"]
+    date = str(auto.get("threshold_set_at") or "")[:10]
+    if auto.get("threshold_set_by") and date:
+        return T["who_set"].format(name=_actor_text(auto["threshold_set_by"], T), date=date)
+    if date:
+        return T["who_set_date"].format(date=date)
+    return T["who_chosen"]
 
 
 def _prisma_fmt(n: int, lang: str) -> str:
@@ -997,7 +1381,12 @@ def prisma_layout(flow: dict[str, Any]) -> dict[str, Any]:
         for ln in lines:
             indent = 12 * ln["level"]
             width = _WRAP[column] - 2 * ln["level"] - (4 if ln["bold"] else 0)
-            parts = textwrap.wrap(_prisma_line_text(ln, lang), max(20, width)) or [""]
+            # The count is never cut from its "(n = ...)": a long label wraps before it, and
+            # the number stays whole on the line that names its field.
+            nb = "\u00a0"
+            glued = (ln["text"] if ln["n"] is None else
+                     f"{ln['text']} (n{nb}={nb}{_prisma_fmt(ln['n'], lang).replace(' ', nb)})")
+            parts = [part.replace("\u00a0", " ") for part in textwrap.wrap(glued, max(20, width))] or [""]
             for j, part in enumerate(parts):
                 rows.append((part, indent + (12 if j else 0), ln["bold"], ln if j == len(parts) - 1 else None))
         h = 2 * _PX_PAD + _PX_LINE * len(rows)

@@ -5,7 +5,8 @@ import { formatDate } from "../../../lib/formatDate";
 import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { Database, RefreshCw, Shield, Loader2, BookOpen, Sparkles, ClipboardList, FileText } from "lucide-react";
 import {
-  errorText, fetchScenarioPrisma, prismaExportUrl, retryFailedSources, type ScenarioPrisma,
+  errorText, fetchScenarioPrisma, prismaExportUrl, retryFailedSources, type PrismaTitleAbstract,
+  type ScenarioPrisma,
 } from "../../../lib/api";
 import { useCanWrite } from "../../../lib/access";
 import { ExportButton } from "../../ExportButton";
@@ -82,9 +83,10 @@ function PrismaRow({ label, value, accent }: { label: string; value: number | st
 }
 
 
-/** The double blind's full-text stage, once it has a vote (api/fulltext_stage.py): the records
- *  read in full, those it excluded with their reasons, those it included, those still awaited.
- *  Nothing before its first vote: the diagram keeps the figures it had. */
+/** The full-text stage, once it has a decision (api/fulltext_stage.py, api/review.py
+ *  `_eligibility_flow`): the reports sought, those not retrieved ("full text not available" is
+ *  no exclusion), those assessed, excluded with their reasons, included, and those awaiting.
+ *  Nothing before its first decision: no eligibility stage happened. */
 export function PrismaFullTextCard({ eligibility }: { eligibility: ScenarioPrisma["eligibility"] }) {
   const { t } = useI18n();
   if (!eligibility?.fulltext_stage) return null;
@@ -96,11 +98,13 @@ export function PrismaFullTextCard({ eligibility }: { eligibility: ScenarioPrism
       icon={<FileText size={13} className="text-teal-400" />}
     >
       <div className="grid grid-cols-3 gap-3">
-        <PrismaBigNum value={n(eligibility.fulltext_assessed)} sub={t("scenarioDetail.prisma.fullTextAssessed")} />
+        <PrismaBigNum value={n(eligibility.reports_sought)} sub={t("scenarioDetail.prisma.fullTextSought")} />
         <PrismaBigNum value={n(eligibility.fulltext_excluded)} sub={t("scenarioDetail.prisma.fullTextExcludedLabel")} />
         <PrismaBigNum value={n(eligibility.fulltext_included)} sub={t("scenarioDetail.prisma.fullTextIncludedLabel")} />
       </div>
       <div className="space-y-1 border-t border-white/5 pt-2">
+        <PrismaRow label={t("scenarioDetail.prisma.fullTextNotRetrieved")} value={n(eligibility.reports_not_retrieved)} />
+        <PrismaRow label={t("scenarioDetail.prisma.fullTextAssessed")} value={n(eligibility.fulltext_assessed)} />
         <PrismaRow label={t("scenarioDetail.prisma.fullTextAwaiting")} value={n(eligibility.fulltext_awaiting)}
           accent={n(eligibility.fulltext_awaiting) > 0 ? "text-amber-300" : undefined} />
       </div>
@@ -117,6 +121,24 @@ export function PrismaFullTextCard({ eligibility }: { eligibility: ScenarioPrism
       )}
     </PrismaStageCard>
   );
+}
+
+/** The publication period as the diagram writes it: 2015-2024, ≥ 2015, ≤ 2024. */
+function periodText(p: { year_min: number | null; year_max: number | null }): string {
+  if (p.year_min && p.year_max) return `${p.year_min}-${p.year_max}`;
+  return p.year_min ? `≥ ${p.year_min}` : p.year_max ? `≤ ${p.year_max}` : "-";
+}
+
+/** Who set the similarity threshold and when, as far as the server recorded it: never a name
+ *  it does not hold (api/review.py, `_automation_provenance`). */
+function thresholdWho(auto: PrismaTitleAbstract["automation"] | undefined,
+                      t: (k: string) => string, lang: string): string {
+  if (!auto?.threshold_chosen) return t("scenarioDetail.prisma.whoDefault");
+  const date = auto.threshold_set_at ? formatDate(auto.threshold_set_at, lang) : "";
+  const name = auto.threshold_set_by === "master" ? t("scenarioDetail.prisma.masterKey") : auto.threshold_set_by;
+  if (name && date) return t("scenarioDetail.prisma.whoSet").replace("{name}", name).replace("{date}", date);
+  if (date) return t("scenarioDetail.prisma.whoSetDate").replace("{date}", date);
+  return t("scenarioDetail.prisma.whoChosen");
 }
 
 function PrismaConnector() {
@@ -172,6 +194,11 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
   const ft = data.full_text ?? ({} as ScenarioPrisma["full_text"]);
   const mc = data.manual_curation ?? ({} as ScenarioPrisma["manual_curation"]);
   const ev = data.evidence ?? ({} as ScenarioPrisma["evidence"]);
+  // The title and abstract stage as the exported diagram draws it, closing on itself:
+  // screened = retained + excluded + not yet screened (api/review.py, `_title_abstract_flow`).
+  const ta = data.title_abstract ?? ({} as PrismaTitleAbstract);
+  const ftStage = Boolean(data.eligibility?.fulltext_stage);
+  const thrPct = `${(num(sem.threshold) * 100).toFixed(0)}%`;
 
   // Toutes les sources LANCÉES, pas seulement celles qui ont rapporté quelque chose :
   // filtrer sur « > 0 » faisait disparaître du tableau les sources en échec, coupées par
@@ -267,6 +294,10 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
   // second seuil faisait tomber /counts et l'onglet Corpus pendant que l'étape 4
   // continuait d'afficher le chiffre d'avant comme « ensemble de preuves final ».
   const evidenceTotal = num(ev.total ?? (num(ev.ai_auto_selected) + num(ev.manually_rescued)));
+  // The last box, the number the exported diagram shows too (`included.total_included`): the
+  // studies the full-text stage included, or, before its first decision, the records retained
+  // at title and abstract. The card showed the relevance gate there, and the two disagreed.
+  const includedTotal = num(data.included?.total_included ?? ta.retained);
 
   return (
     <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-4">
@@ -348,7 +379,10 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 {ident.preprints_excluded && (
                   <PrismaRow label={t("scenarioDetail.prisma.removedPreprints")} value={num(ident.removed_preprints)} />
                 )}
-                <PrismaRow label={t("scenarioDetail.prisma.removedNotMatching")} value={num(ident.removed_not_matching)} />
+                {/* Out of the period OR off the strategy: never all "not matching the query". */}
+                <PrismaRow label={ident.period
+                  ? t("scenarioDetail.prisma.removedOutOfPeriod").replace("{period}", periodText(ident.period))
+                  : t("scenarioDetail.prisma.removedNotMatching")} value={num(ident.removed_not_matching)} />
                 {num(ident.removed_other_reasons) > 0 && (
                   <PrismaRow label={t("scenarioDetail.prisma.removedOtherReasons")} value={num(ident.removed_other_reasons)} />
                 )}
@@ -375,7 +409,15 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 {num(ident.removed_after_search) > 0 && (
                   <PrismaRow label={t("scenarioDetail.prisma.removedAfterSearch")} value={`−${num(ident.removed_after_search).toLocaleString()}`} accent="text-amber-300" />
                 )}
-                <PrismaRow label={t("scenarioDetail.prisma.recordsScreened")} value={num(ident.records_screened)} accent="text-emerald-300" />
+                {/* A bulk rule's exclusions: removed before screening, never among the
+                    records screened, the machine-derived ones as automation tools. */}
+                {num(ta.removed_by_automation_rules) > 0 && (
+                  <PrismaRow label={t("scenarioDetail.prisma.removedByAutomationRules")} value={`−${num(ta.removed_by_automation_rules).toLocaleString()}`} />
+                )}
+                {num(ta.removed_by_other_rules) > 0 && (
+                  <PrismaRow label={t("scenarioDetail.prisma.removedByOtherRules")} value={`−${num(ta.removed_by_other_rules).toLocaleString()}`} />
+                )}
+                <PrismaRow label={t("scenarioDetail.prisma.recordsScreened")} value={num(ta.records_screened ?? ident.records_screened)} accent="text-emerald-300" />
                 {/* Gardées SANS résumé : elles passent au screening (comptées ci-dessus),
                     jugées sur leur titre par un relecteur, jamais pertinentes sur un score. */}
                 {num(ident.kept_no_abstract) > 0 && (
@@ -391,6 +433,15 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
             <div className="space-y-1">
               <PrismaRow label={t("scenarioDetail.prisma.identifiedDatabases")} value={num(ident.records_identified_databases)} />
               <PrismaRow label={t("scenarioDetail.prisma.identifiedLibrary")} value={num(ident.records_identified_library)} />
+            </div>
+          )}
+          {/* A trial register is no database: PRISMA 2020 counts it apart. */}
+          {num(ident.records_from_registers) > 0 && (
+            <div className="space-y-1" data-testid="prisma-registers">
+              <PrismaRow label={t("scenarioDetail.prisma.identifiedDatabasesOnly")} value={num(ident.records_from_databases)} />
+              <PrismaRow label={t("scenarioDetail.prisma.identifiedRegisters")
+                .replace("{sources}", (ident.register_sources ?? []).map((r) => SOURCE_LABELS_MAP[r] ?? r).join(", "))}
+                value={num(ident.records_from_registers)} />
             </div>
           )}
           {/* Les RECHERCHES. PRISMA demande les enregistrements identifiés sur toute la
@@ -477,6 +528,8 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                     ? ` · ${t("scenarioDetail.prisma.reducedChip")}` : ""}
                   {ident.query_fallbacks?.[src]
                     ? ` · ${t("scenarioDetail.prisma.generalStrategyChip")}` : ""}
+                  {(ident.register_sources ?? []).includes(src)
+                    ? ` · ${t("scenarioDetail.prisma.registerChip")}` : ""}
                 </span>
               ))}
             </div>
@@ -775,7 +828,7 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
 
         <PrismaConnector />
 
-        {/* ── Stage 3: Manual Curation ── */}
+        {/* ── Stage 3: title and abstract screening, as the exported diagram draws it ── */}
         <PrismaStageCard
           color="border-amber-800/50 bg-amber-950/30 text-amber-200"
           label={t("scenarioDetail.prisma.stage3")}
@@ -783,23 +836,45 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
         >
           <div className="grid grid-cols-3 gap-3">
             <div>
-              <PrismaBigNum value={num(mc.included)} sub={t("scenarioDetail.prisma.included")} />
+              <PrismaBigNum value={num(ta.included_by_reviewer ?? mc.included)} sub={t("scenarioDetail.prisma.includedByReviewer")} />
             </div>
             <div>
-              <PrismaBigNum value={num(mc.excluded)} sub={t("scenarioDetail.prisma.excluded")} />
+              <PrismaBigNum value={num(ta.excluded ?? mc.excluded)} sub={t("scenarioDetail.prisma.excluded")} />
             </div>
             <div>
-              <PrismaBigNum value={num(mc.pending)} sub={t("scenarioDetail.prisma.pending")} />
+              <PrismaBigNum value={num(ta.not_yet_screened ?? mc.pending)} sub={t("scenarioDetail.prisma.notYetScreened")} />
             </div>
           </div>
-          <div className="space-y-1 border-t border-white/5 pt-2">
+          <div className="space-y-1 border-t border-white/5 pt-2" data-testid="prisma-ta-excluded">
+            <PrismaRow label={t("scenarioDetail.prisma.excludedByReviewer")} value={num(ta.excluded_by_reviewer ?? mc.excluded)} />
+            {/* Once the queue is finished, or the threshold declared, the records below it,
+                never screened, are excluded by the automation tool: named, with its threshold
+                and who set it (the owner's decision of 25 December 2026). */}
+            {num(ta.excluded_by_automation_tool) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.excludedByTool").replace("{thr}", thrPct)
+                .replace("{who}", thresholdWho(ta.automation, t, lang))} value={num(ta.excluded_by_automation_tool)} />
+            )}
+            {num(ta.excluded_below_rerank) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.excludedByRerank").replace("{thr}", num(sem.rerank_threshold).toFixed(2))}
+                value={num(ta.excluded_below_rerank)} />
+            )}
+            {num(ta.no_abstract_not_screened) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.noAbstractNotScreened")} value={num(ta.no_abstract_not_screened)} />
+            )}
+            {num(ta.awaiting_in_queue) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.awaitingInQueue")} value={num(ta.awaiting_in_queue)} accent="text-amber-300" />
+            )}
+            {num(ta.below_threshold_not_yet_screened) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.belowNotYet")} value={num(ta.below_threshold_not_yet_screened)} />
+            )}
+            {num(ta.no_abstract_not_yet_screened) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.noAbstractNotYet")} value={num(ta.no_abstract_not_yet_screened)} />
+            )}
+            {num(ta.not_scored) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.notScored")} value={num(ta.not_scored)} />
+            )}
             <PrismaRow label={t("scenarioDetail.prisma.rescued")} value={num(mc.manually_rescued)} accent="text-green-400" />
             <PrismaRow label={t("scenarioDetail.prisma.vetoed")} value={num(mc.manually_vetoed)} accent="text-red-400" />
-            {/* Of the excluded, those a bulk rule excluded before screening (no abstract, a
-                language): no reviewer judged them, and PRISMA reports them apart. */}
-            {num(mc.excluded_by_rule) > 0 && (
-              <PrismaRow label={t("scenarioDetail.prisma.excludedByRule")} value={num(mc.excluded_by_rule)} />
-            )}
             {/* « Screening terminé » disait oui dès la PREMIÈRE décision : un article
                 hors sujet écarté sur 6 564 et la carte annonçait une revue achevée.
                 On affiche la couverture, qui est la seule chose qu'un lecteur peut
@@ -851,28 +926,48 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
           </>
         )}
 
-        {/* ── Stage 4: Evidence Synthesis ── */}
+        {/* ── Stage 4: the last box, the exported diagram's: the studies included once the
+            full-text stage has decisions, else the records retained at title and abstract,
+            with no eligibility figure (none was assessed). ── */}
         <PrismaStageCard
           color="border-cyan-800/50 bg-cyan-950/30 text-cyan-200"
-          label={t("scenarioDetail.prisma.stage4")}
+          label={t(ftStage ? "scenarioDetail.prisma.stage4Included" : "scenarioDetail.prisma.stage4Retained")}
           icon={<BookOpen size={13} className="text-cyan-400" />}
         >
           <PrismaBigNum
-            value={evidenceTotal}
-            sub={mc.screening_complete ? t("scenarioDetail.prisma.finalEvidenceSet") : t("scenarioDetail.prisma.evidenceSetInProgress")}
+            value={includedTotal}
+            sub={ftStage ? t("scenarioDetail.prisma.studiesIncluded")
+              : mc.screening_complete ? t("scenarioDetail.prisma.retainedFinal") : t("scenarioDetail.prisma.retainedSoFar")}
           />
           <div className="space-y-1">
-            <PrismaRow label={t("scenarioDetail.prisma.aiPreselected")} value={num(ev.ai_auto_selected)} />
-            <PrismaRow label={t("scenarioDetail.prisma.manuallyRescued")} value={num(ev.manually_rescued)} accent="text-green-400" />
+            {!ftStage && (
+              <>
+                <PrismaRow label={t("scenarioDetail.prisma.includedByReviewer")} value={num(ta.included_by_reviewer)} />
+                {num(ta.kept_by_threshold) > 0 && (
+                  <PrismaRow label={t("scenarioDetail.prisma.keptByThreshold")} value={num(ta.kept_by_threshold)} />
+                )}
+              </>
+            )}
+            {/* The relevant set the analyses read is the relevance gate: while the queue is
+                screened, it also holds the records still in it. Said apart, never as the
+                included. */}
+            {evidenceTotal !== includedTotal && (
+              <PrismaRow label={t("scenarioDetail.prisma.relevantSet")} value={evidenceTotal} />
+            )}
             <PrismaRow label={t("scenarioDetail.prisma.withFullTextLabel")} value={`${num(ev.with_fulltext).toLocaleString()} ${t("scenarioDetail.prisma.withFullTextOf")} ${evidenceTotal.toLocaleString()}`} />
           </div>
+          {!ftStage && (
+            <p data-testid="prisma-not-assessed" className="text-[10px] text-cyan-200/70 leading-relaxed">
+              {t("scenarioDetail.prisma.eligibilityNotAssessed")}
+            </p>
+          )}
         </PrismaStageCard>
       </div>
 
       {!mc.screening_complete && (
         <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 mt-2">
           <p className="text-[10px] text-amber-400">
-            <span className="font-semibold">{t("scenarioDetail.prisma.manualScreeningInProgress")}</span> · {num(mc.pending).toLocaleString()} {t("scenarioDetail.prisma.articlesStillPending")}
+            <span className="font-semibold">{t("scenarioDetail.prisma.manualScreeningInProgress")}</span> · {num(ta.not_yet_screened ?? mc.pending).toLocaleString()} {t("scenarioDetail.prisma.articlesStillPending")}
           </p>
         </div>
       )}

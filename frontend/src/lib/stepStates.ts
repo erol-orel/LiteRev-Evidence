@@ -53,7 +53,9 @@ function stateOf(o: ScenarioOutput): StepState | null {
 /** Screening: the records above the threshold are the ones a reviewer decides on; those
  *  decided among them (excluded, or included) over all of them. Done, in words of its own,
  *  once a reviewer declared that the threshold IS the screening (`screening_by_threshold`):
- *  the records it keeps go on to the reading without a manual decision. */
+ *  the records it keeps go on to the reading without a manual decision. The same rule as the
+ *  server's `screening_complete_rule` (api/review.py), which PRISMA reads: once done, the
+ *  records below the threshold count there as excluded by the automation tool. */
 export function screeningState(c: CorpusCounts, byThreshold = false): PlaceState | null {
   const candidates = c.above_threshold ?? 0;
   if (candidates <= 0) return null;
