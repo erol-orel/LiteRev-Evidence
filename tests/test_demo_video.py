@@ -625,9 +625,10 @@ def test_a_pull_request_films_the_local_demo_outside_the_production_environment(
         in render_job
 
 
-def test_once_a_night_after_a_deploy_the_site_is_filmed_again_and_plays_it():
-    """The video follows the interface once a day, at night, never at every deploy: the night's
-    run films the live site at the commit "CI / Deploy" last deployed from a push to main, and
+def test_the_site_is_filmed_by_hand_and_a_scheduled_run_only_after_a_deploy():
+    """No schedule since 25 December 2026 (the Actions minutes): the film is started by hand,
+    never at every deploy. The code of the night's run is kept for the day the schedule comes
+    back: it films the live site at the commit "CI / Deploy" last deployed from a push to main, and
     only when that deploy came after the last night's run that went through. The publish job
     puts the files on the site. A missing key stops the run with a notice, never a failure."""
     with open(WORKFLOW, encoding="utf-8") as f:
@@ -635,8 +636,7 @@ def test_once_a_night_after_a_deploy_the_site_is_filmed_again_and_plays_it():
     assert os.path.exists(os.path.join(ROOT, ".github", "workflows", "deploy.yml"))
     trigger = workflow[workflow.index("\non:"):workflow.index("concurrency:")]
     assert "workflow_run" not in trigger, "a recording at every deploy is what the owner did not want"
-    cron = re.search(r'- cron: "(\d+) (\d+) \* \* \*"', trigger)
-    assert cron and int(cron.group(2)) in (*range(19, 24), *range(0, 4)), "once a day, in the evening or night (UTC)"
+    assert "workflow_dispatch" in trigger and "cron" not in trigger, "filmed by hand"
     assert "cancel-in-progress: false" in workflow
     render_job, publish_job = _job(workflow, "render"), _job(workflow, "publish")
     since = render_job[render_job.index("id: since"):render_job.index("id: what")]

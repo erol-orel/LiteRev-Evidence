@@ -1494,6 +1494,8 @@ SCENARIO_ROW_COPY: dict[str, str] = {
     "pipeline_status": ("CASE WHEN src.pipeline_status IS NULL OR src.pipeline_status = 'idle' "
                         "THEN src.pipeline_status ELSE 'done' END"),
     "created_at": "default", "updated_at": "default",
+    # Not watched: a copy enters the living review only when its own owner says so.
+    "living_watch": "default",
     # The original's runs, none of them the copy's. `pipeline_done_at` and `pipeline_done_sha`
     # empty: the copy has none of its original's outputs, so pinning it again later runs its own
     # pipeline instead of answering "up to date", and the relaunch of an unranked search, which
