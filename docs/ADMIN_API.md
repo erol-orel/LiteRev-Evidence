@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-323 routes (one per method and path), in the modules of the `api` package
+324 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:

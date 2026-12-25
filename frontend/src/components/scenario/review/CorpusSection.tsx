@@ -16,7 +16,8 @@ import {
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
   type CorpusCounts, fetchCorpusFacets, listBulkExclusions, NO_CORPUS_FILTER,
   type BulkExclusionAction, type CorpusFacets, type CorpusFilterState, screeningDecisionsExportUrl,
-  type CorpusConceptFilter, exportArticleIds, fetchCorpusIds,
+  type CorpusConceptFilter, exportArticleIds, fetchCorpusIds, includedStudiesExportUrl,
+  RELEVANT_EXPORT_FORMATS,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
 import { relevantFormula } from "../../../lib/extractionProgress";
@@ -60,8 +61,10 @@ const CORPUS_SEARCH_DEBOUNCE_MS = 300;
 // While the languages of the corpus are being determined, the filters' counts are read this often.
 const FACETS_CLASSIFYING_POLL_MS = 10000;
 
-/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md, and each
- *  reviewer's decisions (CSV or XLSX, reviewers coded), in a group that says what that file is. */
+/** "Export…" select: the relevant articles (the evidence set the analyses read, screened or
+ *  not) as csv, xlsx, ris, bibtex, json or md; the studies included at the last screening stage
+ *  reached, the review's table of included studies, in the same formats; and each reviewer's
+ *  decisions (CSV or XLSX, reviewers coded). Each group's label says what its files are. */
 export function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
   const { t } = useI18n();
   return (
@@ -70,13 +73,20 @@ export function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: stri
       // Le seuil EN COURS (curseur), pas celui enregistré : sinon le fichier décrivait un
       // autre corpus que le compteur affiché juste à côté.
       run={format => exportRelevantArticles(scenarioId, format, { threshold })}
-      extras={{
+      formatsLabel={t("scenarioDetail.corpus.exportRelevantGroup")}
+      extras={[{
+        label: t("scenarioDetail.corpus.exportIncludedGroup"),
+        items: RELEVANT_EXPORT_FORMATS.map(f => ({
+          key: `included-studies-${f}`, label: t(`scenarioDetail.corpus.exportFormats.${f}`),
+          href: includedStudiesExportUrl(scenarioId, f),
+        })),
+      }, {
         label: t("scenarioDetail.decisionsExport.note"),
         items: (["csv", "xlsx"] as const).map(f => ({
           key: `screening-decisions-${f}`, label: t(`scenarioDetail.decisionsExport.${f}`),
           href: screeningDecisionsExportUrl(scenarioId, f),
         })),
-      }}
+      }]}
     />
   );
 }

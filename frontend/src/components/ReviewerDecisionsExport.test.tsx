@@ -62,6 +62,30 @@ describe("the corpus Export menu", () => {
   });
 });
 
+// The relevant set is the evidence the analyses read, screened or not; the included studies
+// (the last screening stage reached) have their own group in the same menu (audit
+// reporting_living-13), each under a label that says what its files are.
+describe("the corpus Export menu, relevant set and included studies", () => {
+  it("labels the relevant set honestly and offers the included studies in every format", () => {
+    renderIn("en", <RelevantExportMenu scenarioId={SID} />);
+    const C = en.scenarioDetail.corpus;
+    const relevant = screen.getByRole("group", { name: C.exportRelevantGroup });
+    expect(within(relevant).getAllByRole("option")).toHaveLength(6);
+    const included = screen.getByRole("group", { name: C.exportIncludedGroup });
+    expect(within(included).getAllByRole("option")).toHaveLength(6);
+    expect(within(included).getByRole("option", { name: C.exportFormats.ris })).toBeInTheDocument();
+  });
+
+  it("downloads the included studies from their own route", async () => {
+    const fetchMock = renderIn("en", <RelevantExportMenu scenarioId={SID} />);
+    fireEvent.change(screen.getByRole("combobox", { name: en.scenarioDetail.corpus.exportRelevant }),
+      { target: { value: "extra:included-studies-ris" } });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const url = String((fetchMock.mock.calls[0] as unknown[])[0]);
+    expect(url).toContain(`/user-scenarios/${SID}/included/export?format=ris`);
+  });
+});
+
 describe("the Double-blind sub-tab", () => {
   it("links both formats to the decisions route and says the reviewers are coded", () => {
     renderIn("en", <ReviewerDecisionsExport scenarioId={SID} />);

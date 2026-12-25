@@ -464,6 +464,9 @@ def _forest(kind: str, data: dict[str, Any], S: dict[str, Any]):
     from reportlab.graphics.shapes import Drawing, Line, Polygon, Rect, String
     from reportlab.lib import colors
 
+    from .pdf_fonts import pdf_bold_font, pdf_font
+    reg, bold = pdf_font(), pdf_bold_font()
+
     studies = data["studies"]
     log = kind == "odds"
     est = (lambda s: s["or"]) if log else (lambda s: s["p"])
@@ -487,44 +490,47 @@ def _forest(kind: str, data: dict[str, Any], S: dict[str, Any]):
     top = h - 8
     for t in ticks:
         d.add(Line(scale(t), 14, scale(t), top, strokeColor=colors.Color(0.85, 0.85, 0.85), strokeWidth=0.4))
-        d.add(String(scale(t), 4, f(t), fontSize=6, fillColor=grey, textAnchor="middle"))
+        d.add(String(scale(t), 4, f(t), fontName=reg, fontSize=6, fillColor=grey, textAnchor="middle"))
     if log:
         d.add(Line(scale(1), 14, scale(1), top, strokeColor=colors.black, strokeWidth=0.6, strokeDashArray=[2, 2]))
     wmax = max((s.get("weight_pct") or 1) for s in studies)
     for i, s in enumerate(studies):
         y = top - (i + 0.5) * row_h
-        d.add(String(left - 5, y - 2, _author(s)[:24], fontSize=6.5, textAnchor="end"))
+        d.add(String(left - 5, y - 2, _author(s)[:24], fontName=reg, fontSize=6.5, textAnchor="end"))
         d.add(Line(scale(s["ci_low"]), y, scale(s["ci_high"]), y, strokeColor=grey, strokeWidth=0.8))
         side = 1.6 + 2.2 * (s.get("weight_pct") or 1) / wmax
         d.add(Rect(scale(est(s)) - side, y - side, 2 * side, 2 * side, fillColor=colors.Color(0.18, 0.55, 0.42), strokeColor=None))
-        d.add(String(left + plot_w + 6, y - 2, f"{f(est(s))} ({f(s['ci_low'])} to {f(s['ci_high'])})", fontSize=6, fillColor=grey))
+        d.add(String(left + plot_w + 6, y - 2, f"{f(est(s))} ({f(s['ci_low'])} to {f(s['ci_high'])})", fontName=reg, fontSize=6, fillColor=grey))
     y = top - (len(studies) + 0.6) * row_h
     p = data["pooled"]
     mid = p["or"] if log else p["p"]
-    d.add(String(left - 5, y - 2, S["col_pooled"].split(" (")[0], fontSize=7, fontName="Helvetica-Bold", textAnchor="end"))
+    d.add(String(left - 5, y - 2, S["col_pooled"].split(" (")[0], fontSize=7, fontName=bold, textAnchor="end"))
     d.add(Polygon([scale(p["ci_low"]), y, scale(mid), y + 4.5, scale(p["ci_high"]), y, scale(mid), y - 4.5],
                   fillColor=colors.Color(0.85, 0.62, 0.1), strokeColor=None))
-    d.add(String(left + plot_w + 6, y - 2, f"{f(mid)} ({f(p['ci_low'])} to {f(p['ci_high'])})", fontSize=6.5, fontName="Helvetica-Bold"))
+    d.add(String(left + plot_w + 6, y - 2, f"{f(mid)} ({f(p['ci_low'])} to {f(p['ci_high'])})", fontSize=6.5, fontName=bold))
     if p.get("pi_low") is not None:
         y2 = y - row_h
         d.add(Line(scale(p["pi_low"]), y2, scale(p["pi_high"]), y2, strokeColor=colors.Color(0.85, 0.62, 0.1), strokeWidth=1.6))
-        d.add(String(left - 5, y2 - 2, S["col_pred"].split(" ")[0], fontSize=6.5, fillColor=grey, textAnchor="end"))
-        d.add(String(left + plot_w + 6, y2 - 2, f"{f(p['pi_low'])} to {f(p['pi_high'])}", fontSize=6, fillColor=grey))
+        d.add(String(left - 5, y2 - 2, S["col_pred"].split(" ")[0], fontName=reg, fontSize=6.5, fillColor=grey, textAnchor="end"))
+        d.add(String(left + plot_w + 6, y2 - 2, f"{f(p['pi_low'])} to {f(p['pi_high'])}", fontName=reg, fontSize=6, fillColor=grey))
     return d
 
 
 def report_to_pdf(doc: dict[str, Any], lang: str = "en") -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
+
+    from .pdf_fonts import pdf_bold_font, unicode_styles
     from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     S = _S["fr" if str(lang).lower().startswith("fr") else "en"]
-    styles = getSampleStyleSheet()
+    # A Unicode face, not Helvetica (Latin-1 only): "β", "≥" and "Łódź" print as written.
+    styles = unicode_styles()
     body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=9.5, leading=13, spaceAfter=4)
     cellp = ParagraphStyle("cell", parent=body, fontSize=7.8, leading=9.6, spaceAfter=0)
-    head = ParagraphStyle("head", parent=cellp, fontName="Helvetica-Bold")
+    head = ParagraphStyle("head", parent=cellp, fontName=pdf_bold_font())
     h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=19, leading=23, spaceAfter=4)
     h1b = ParagraphStyle("h1b", parent=styles["Heading2"], fontSize=12, leading=15, textColor="#444444", spaceAfter=2)
     h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=12.5, leading=16, spaceBefore=10, spaceAfter=5, keepWithNext=1)
