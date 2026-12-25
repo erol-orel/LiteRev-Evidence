@@ -3943,7 +3943,12 @@ def _ensure_alert_subscriptions_table() -> None:
             is_active BOOLEAN DEFAULT TRUE,
             UNIQUE(email, scenario_id)
         )
-    """], "_ensure_alert_subscriptions_table")
+    """,
+        # The subscriber's language ("fr", "en"), sent by the Alerts tab: the digest is written
+        # in it, else in the review's (`user_scenarios.pipeline_lang`), else in English. NULL
+        # for the subscriptions made before (audit reporting_living-15).
+        "ALTER TABLE alert_subscriptions ADD COLUMN IF NOT EXISTS lang VARCHAR(8)",
+    ], "_ensure_alert_subscriptions_table")
 
 
 #: L'historique des questions posées à l'assistant d'un scénario (api/questions.py). Ses

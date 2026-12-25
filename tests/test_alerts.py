@@ -156,8 +156,11 @@ def _drive(monkeypatch, *, listed, total, smtp, dry_run, last_notified="set"):
 
     def _fake_render(sid, articles, total_new, scenario_name=None, first_digest=False,
                      n_relevant=None, n_linked=None, signals=None, can_model=True,
-                     unsubscribe_url=None):
+                     unsubscribe_url=None, n_unscored=None, lang=None):
         captured["listed"], captured["total"] = len(articles), total_new
+        # The links still unscored, said apart, and the subscriber's language (English when
+        # neither the subscription nor the review names one).
+        captured["n_unscored"], captured["lang"] = n_unscored, lang
         captured["first_digest"] = first_digest
         captured["n_relevant"], captured["signals"] = n_relevant, signals
         # La population sur laquelle le compte des pertinents porte réellement : les

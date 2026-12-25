@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  81,000 lines of Python in the `api` package, 67 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 323 routes (one per method and path of `main.app.routes`),
+  81,000 lines of Python in the `api` package, 68 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 326 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -411,7 +411,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 66 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 67 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -461,6 +461,7 @@ erDiagram
 > | `llm_usage` | `schema.sql`, `llm_usage.py` |
 > | `model_monitor_runs` | `api/schema_boot.py` |
 > | `reliefweb_quota` | `api/schema_boot.py` |
+> | `review_version` | `api/review_versions.py` |
 > | `runtime_setting` | `runtime_settings.py` |
 > | `runtime_setting_change` | `runtime_settings.py` |
 > | `scenario_additions` | `api/additions.py` |
@@ -648,6 +649,7 @@ for the scripts, tools and tests.
 | `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
 | `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once; the abstracts a title-only record lacks |
 | `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |
+| `review_versions` | the frozen versions of a living review: the owner freezes the review as it is (date, who, the PRISMA card's answer, the included and the relevant ids, the written brief, the threshold), once and never rewritten (`review_version`); listed and read by any member. The PRISMA-for-updates diagram that compares two versions is to come |
 | `bulk_screening` | the corpus filters on a record's own properties (abstract, language, full text), counted in one statement, and the bulk exclusion by a rule: set-based, one transaction, the PRISMA reason and the author recorded, never over a reviewer's decision or a double-blind vote (a pre-screening step in double-blind), refused when the count confirmed has changed, and undoable batch by batch (`screening_bulk_action`, `screening_bulk_prior`) |
 | `subsets` | narrowing a corpus by cluster or by concept, written as exclusions on the scenario's own links (so PRISMA and every extraction see it), previewed, exported and undoable |
 | `evidence` | evidence brief (structured, LLM, PDF), evidence gaps |

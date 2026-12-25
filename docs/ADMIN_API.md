@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-323 routes (one per method and path), in the modules of the `api` package
+326 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -188,6 +188,9 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/living-review/trigger?scenario_id=&dry_run=true` | ✅ | the scenario page's living review (its Alerts tab): lists what a run would fetch (`dry_run=true`) or launches it, for one scenario or, without `scenario_id`, for every scenario the watch reads |
 | POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests, once a day: a call that is not a dry run takes the day's lock that the API's worker also takes (07:10 in Geneva), and answers `already_ran_today` after it; `force=true` sends the due ones again |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
+| POST | `/user-scenarios/{id}/versions` | ✅ | the owner freezes the review as it is now: date, who, the PRISMA card's answer, the included and relevant ids, the written brief, the threshold; body `{label?}`; never rewritten (`api/review_versions.py`) |
+| GET | `/user-scenarios/{id}/versions` | ✅ | the frozen versions, newest first: date, who, label, threshold, how many included and relevant, whether a brief was kept |
+| GET | `/user-scenarios/{id}/versions/{version_id}` | ✅ | one frozen version whole: `prisma`, `included_ids`, `relevant_ids`, `brief` |
 | GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
 | DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab); the review's owner only, 403 for a reviewer or a viewer |
 | GET | `/alerts/unsubscribe?token=` | open (signed token) | the digest's unsubscribe link: a page (or JSON) that asks; 400 for a token that does not verify, 404 without `ALERT_UNSUBSCRIBE_SECRET` |

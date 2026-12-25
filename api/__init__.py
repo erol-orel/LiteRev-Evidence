@@ -62,6 +62,9 @@ MODULES = (
     "learning",
     "additions",
     "review_import",
+    # The frozen versions of a living review (date, who, PRISMA answer, ids, brief, threshold):
+    # reads review and evidence lazily.
+    "review_versions",
     # The corpus filters on a record's properties and the bulk exclusion by a rule, undoable.
     "bulk_screening",
     "subsets",

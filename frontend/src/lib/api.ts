@@ -4605,7 +4605,8 @@ export async function subscribeAlerts(
   const r = await safeFetch(`${API_BASE_URL}/alerts/subscribe`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ email, scenario_id: scenarioId, frequency }),
+    // The language of the interface is the subscriber's: the digests are written in it.
+    body: JSON.stringify({ email, scenario_id: scenarioId, frequency, lang: currentLang() }),
   });
   if (!r.ok) throw await fail(r);
   return r.json();
@@ -4687,6 +4688,40 @@ export interface LivingReviewStatus {
 export async function getLivingReviewStatus(scenarioId: string): Promise<LivingReviewStatus> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/living-review/status?lang=${currentLang()}`,
     { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A frozen version of a living review (`review_version`): what it was when its owner froze it. */
+export interface ReviewVersion {
+  id: number;
+  scenario_id: string;
+  created_at: string | null;
+  created_by: string | null;
+  /** The user's name, "master" for the master key, null when no one is recorded. */
+  created_by_name: string | null;
+  label: string | null;
+  threshold: number | null;
+  n_included: number;
+  n_relevant: number;
+  has_brief: boolean;
+}
+
+export async function listReviewVersions(scenarioId: string): Promise<ReviewVersion[]> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/versions`,
+    { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  return Array.isArray(body?.versions) ? body.versions : [];
+}
+
+/** The owner freezes the review as it is now (its PRISMA answer, its ids, its brief, its threshold). */
+export async function freezeReviewVersion(scenarioId: string, label?: string): Promise<ReviewVersion> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/versions`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ label: label?.trim() || null }),
+  });
   if (!r.ok) throw await fail(r);
   return r.json();
 }
