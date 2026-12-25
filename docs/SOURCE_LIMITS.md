@@ -166,9 +166,14 @@ the corpus count itself stays pure lexical.
 ### 4. Europe PMC - `ebi.ac.uk/europepmc/webservices/rest/search` (`main.py:7844`)
 - `pageSize = 1000`, cursorMark pagination, `resultType=core`, default order (relevance).
 - Keyless, cap 2000. Uses the **boolean** query. Covers PubMed + PMC + Agricola + preprints.
+- Reads **titles and abstracts**: the query is sent as `TITLE_ABS:(<boolean>)` (`epmc_wrap`).
+  Without a field Europe PMC also reads the full texts: 34,009 records against 2,951 for
+  "COVID-19 and postpartum" on 25 December 2026, all kept, since its records enter without a
+  local re-match. The option "Also search the full texts" (`europepmc_full_text: true` in the
+  filters) leaves the field out, for this source and its preprints.
 
 ### 5. Preprints (Europe PMC, `SRC:PPR`) (`main.py:7911`)
-- Same EBI endpoint, query = `(<boolean>) AND (SRC:PPR)`, `pageSize = 100`, cap 2000, default
+- Same EBI endpoint, query = `(TITLE_ABS:(<boolean>)) AND (SRC:PPR)`, `pageSize = 100`, cap 2000, default
   order (relevance; it sorted by date until the cap was found to keep the most recent).
 - Real keyword search over preprints **as indexed by Europe PMC** (Research Square,
   bioRxiv, medRxiv, Preprints.org…). Labelled `source="preprint"`, `source_type="preprint"`.
@@ -220,12 +225,17 @@ the corpus count itself stays pure lexical.
   the federation; source #5 searches both servers. Older library rows keep their
   `source="biorxiv"` / `source="medrxiv"` labels.
 
+### The LiteRev library (search option)
+- A literature review keeps only what the databases return. "Also include the LiteRev library"
+  stores `databases_only: false` in the filters (`populate?include_library=true`): the articles
+  already held that match the strategy join it, counted apart from the databases in the PRISMA.
+
 ### Excluding preprints (search option)
 - The search form's "Exclude preprints" box stores `exclude_preprints: true` in the
   scenario's filters (`POST /user-scenarios/{id}/populate?exclude_preprints=true` does the
   same from the API).
 - The preprint servers (#5 and arXiv) are not searched; PubMed receives
-  `(<query>) NOT preprint[pt]` and Europe PMC `(<query>) NOT SRC:PPR`; the local library
+  `(<query>) NOT preprint[pt]` and Europe PMC `(TITLE_ABS:(<query>)) NOT SRC:PPR`; the local library
   matches no preprint; and the preprints the other databases return (OpenAlex, Semantic
   Scholar, Crossref, CORE…) leave the corpus before screening.
 - What a preprint is lives in one SQL predicate (`api/search.py:preprint_sql`): a

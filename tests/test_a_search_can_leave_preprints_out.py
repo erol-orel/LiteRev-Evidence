@@ -141,8 +141,10 @@ def test_the_search_form_has_the_toggle_and_sends_it():
     assert "checked={excludePreprints}" in app
     # Plus aucun plafond ni mode : la recherche est exhaustive, et le serveur applique son
     # plafond.
-    assert "populateUserScenario(sid, { includeLive, excludePreprints })" in app
-    assert "exclude_preprints: true" in app
+    assert "populateUserScenario(sid, { includeLive, excludePreprints, includeLibrary, epmcFullText })" in app
+    assert "searchOptionFilters({ excludePreprints," in app
+    options = (ROOT / "frontend" / "src" / "lib" / "searchOptions.ts").read_text(encoding="utf-8")
+    assert "exclude_preprints: true" in options
     assert '"bioRxiv", "medRxiv"' not in app
     api_ts = (ROOT / "frontend" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
     assert "params.set('exclude_preprints'" in api_ts

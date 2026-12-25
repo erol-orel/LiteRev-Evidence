@@ -298,7 +298,7 @@
      "cursorMark": "*",
      "format": "json",
      "pageSize": 1000,
-     "query": "(\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer)",
+     "query": "TITLE_ABS:((\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer))",
      "resultType": "core"
     }
    ]
@@ -344,7 +344,7 @@
      "cursorMark": "*",
      "format": "json",
      "pageSize": 100,
-     "query": "((\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer)) AND (SRC:PPR)",
+     "query": "(TITLE_ABS:((\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer))) AND (SRC:PPR)",
      "resultType": "core"
     }
    ]

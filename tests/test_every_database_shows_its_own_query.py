@@ -76,13 +76,12 @@ def test_pubmed_alone_keeps_its_field_tags():
 
 def test_pubmed_takes_the_strategy_s_own_pubmed_variant():
     """A strategy carries a MeSH-tagged variant for PubMed and a portable one for the rest.
-    The plan must show PubMed the former, OR-ed with the portable boolean as the search
+    The plan must show PubMed the former, OR-ed with the same boolean on titles and abstracts as the search
     sends it (its recall fix, `pubmed_source_query`): showing the variant alone was a query
     PubMed never receives, and the point of this panel is that it cannot lie."""
     pubmed_only = '"Influenza in Birds"[Majr] AND "Occupational Exposure"[Majr]'
     plan = _plan(SHORT, pubmed=pubmed_only)
-    portable = " ".join(S._strip_field_tags(SHORT).split())
-    assert plan["pubmed"]["sent"] == [f"({pubmed_only}) OR ({portable})"]
+    assert plan["pubmed"]["sent"] == [f"({pubmed_only}) OR ({S.pubmed_title_abstract(SHORT)})"]
     assert plan["pubmed"]["sent"] == [S.pubmed_source_query(SHORT, pubmed_only)]
     assert plan["openalex"]["sent"] != [pubmed_only], "the portable boolean, not PubMed's"
 
@@ -138,7 +137,7 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     assert plan["pubmed"]["sent"] == [LONG]
     # Europe PMC: the boolean without the field tags, split under EPMC_MAX_QUERY_CHARS with
     # its own renderer, as the search sends it (`europepmc_source_parts`).
-    assert plan["europepmc"]["sent"] == S.europepmc_source_parts(LONG)
+    assert plan["europepmc"]["sent"] == [S.epmc_wrap(p) for p in S.europepmc_source_parts(LONG)]
     assert len(plan["europepmc"]["sent"]) > 1
     # CORE: the positive boolean in a POST body, whatever its length, as flat groups with
     # its phrases in quotes (`core_source_query`): CORE reads a group nested in another as

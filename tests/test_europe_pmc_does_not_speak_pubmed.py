@@ -102,7 +102,8 @@ def test_the_live_fetchers_both_go_through_the_helper(monkeypatch):
     S._live_fetch_europepmc(q["EuropePMC"]["query"], 5)
     S._live_fetch_preprints(q["Preprints"]["query"], 5)
     assert [p["query"] for p in sent] == [q["EuropePMC"]["query"], q["Preprints"]["query"]]
-    assert sent[0]["query"] == epmc_query(HPAI) and sent[1]["query"] == f"({epmc_query(HPAI)}) AND (SRC:PPR)"
+    assert sent[0]["query"] == f"TITLE_ABS:({epmc_query(HPAI)})"
+    assert sent[1]["query"] == f"(TITLE_ABS:({epmc_query(HPAI)})) AND (SRC:PPR)"
     assert all("[" not in p["query"] for p in sent), "un tag de PubMed part encore vers Europe PMC"
 
 
@@ -124,7 +125,8 @@ def test_the_populate_fetchers_both_go_through_the_helper():
     assert 'list(q.epmc_parts or [q.epmc_base])' in inspect.getsource(P._fetch_preprints)
     assert "preprints=True" in inspect.getsource(P._fetch_preprints), "les préprints sans SRC:PPR"
     reader = inspect.getsource(P._read_europepmc)
-    assert "fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints)" in reader
+    assert "fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints," in reader
+    assert "full_text=run.epmc_full_text)" in reader
     assert '"query": _boolean' not in src and "epmc_base=_epmc_base" in src, (
         "un appel Europe PMC envoie encore la requête taguée")
 

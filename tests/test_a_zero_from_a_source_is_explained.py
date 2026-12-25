@@ -119,12 +119,12 @@ def test_a_long_strategy_reaches_europe_pmc_in_parts_it_can_finish():
 
 def test_the_plan_shows_the_parts_and_the_panel_previews_one_query_it_can_finish():
     row = {r["source"]: r for r in S.source_query_plan(ISS, pubmed=ISS)}["europepmc"]
-    assert row["how"] == "parts" and row["sent"] == S.europepmc_source_parts(ISS)
+    assert row["how"] == "parts" and row["sent"] == [S.epmc_wrap(p) for p in S.europepmc_source_parts(ISS)]
     assert row["limit_value"] == S.EPMC_MAX_QUERY_CHARS
     live = S.live_source_queries(ISS, ISS, {"exclude_preprints": True})["EuropePMC"]
     assert live["how"] == "parts" and "parts" in live["note"]
     assert live["query"].endswith("NOT SRC:PPR")
-    assert len(live["query"]) <= S.EPMC_MAX_QUERY_CHARS + len("() NOT SRC:PPR")
+    assert len(live["query"]) <= S.EPMC_MAX_QUERY_CHARS + len("(TITLE_ABS:()) NOT SRC:PPR")
 
 
 def test_a_short_strategy_is_sent_whole_as_before():
@@ -212,7 +212,7 @@ def test_a_part_europe_pmc_cannot_finish_is_halved_and_read(europepmc):
     # The refused part, then its two halves, each read: three records per answered query.
     assert run.ident_records == {"europepmc": 9}
     halves = run.split_queries["europepmc"]
-    assert len(halves) == 3 and parts[0] in halves and parts[1] not in halves
+    assert len(halves) == 3 and S.epmc_wrap(parts[0]) in halves and S.epmc_wrap(parts[1]) not in halves
     assert any("heavy1" in h and "heavy2" not in h for h in halves)
     assert any("heavy2" in h and "heavy1" not in h for h in halves)
 
@@ -374,7 +374,8 @@ def test_what_makes_a_pubmed_query_unreadable_is_named():
 
 def test_the_fallback_is_the_general_strategy_rendered_well_formed():
     fb = S.pubmed_fallback_query('("respiratory infection*" OR influenza OR "RSV) AND (Geneva OR Swiss)')
-    assert fb and S.pubmed_variant_problem(fb) == "" and "[" not in fb
+    assert fb and S.pubmed_variant_problem(fb) == ""
+    assert fb.count("[tiab]") == 5 == fb.count("["), "every term on titles and abstracts, no other tag"
     assert S.pubmed_fallback_query("burden of influenza in geneva") == "", "not a boolean"
     assert "transmiss*" in S.pubmed_fallback_query("(transmiss*[tiab] OR spread) AND mpox[tiab]")
 
@@ -416,7 +417,7 @@ def test_the_resume_position_of_a_split_europe_pmc_names_its_part(europepmc):
         "fetched": 600, "rounds": 1}
     run.run_fetcher(P._fetch_europepmc)
     # Part one was read in an earlier round: only part two is asked, from its cursor.
-    assert [q for q in _sent] == [parts[1]]
+    assert [q for q in _sent] == [S.epmc_wrap(parts[1])]
 
 
 def test_brackets_inside_a_phrase_are_part_of_the_name_not_a_field_tag():

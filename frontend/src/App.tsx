@@ -45,6 +45,7 @@ import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
 import { type SavedSearch, type ScenarioListError, ScenariosView } from "./components/ScenariosView";
+import { searchOptionFilters } from "./lib/searchOptions";
 import { NewReviewWizard, type NewReviewDraft } from "./components/NewReviewWizard";
 import { eligibilityPayload } from "./lib/eligibility";
 import { readUrlParam, writeUrlParam } from "./lib/urlParams";
@@ -188,6 +189,8 @@ export default function App() {
   const [includeLive, setIncludeLive] = useState(true);
   // Recherche sans préprints : enregistrée dans les filtres du scénario par le serveur.
   const [excludePreprints, setExcludePreprints] = useState(false);
+  const [includeLibrary, setIncludeLibrary] = useState(false);
+  const [epmcFullText, setEpmcFullText] = useState(false);
   // Une seule recherche, exhaustive : toutes les notices que chaque base apparie. Son
   // plafond par base et son budget de temps viennent de l'environnement du serveur (la
   // production met le plafond à 100 000) : l'écran les lit au lieu de les écrire. Les
@@ -805,7 +808,7 @@ export default function App() {
         name: compactQueryText({ query: usedQuery, sub_queries: _sub, combinator }),
         query: usedQuery,
         mode: "boolean",
-        filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
+        filters: { ...SEARCH_FILTERS, ...searchOptionFilters({ excludePreprints, includeLibrary, epmcFullText }), ...yearBoundsFilter(yearRange, filterOptions?.year) },
         result_count: 0,
         pinned: false,
         search_strategy: strategy ?? undefined,
@@ -819,7 +822,7 @@ export default function App() {
       // Le choix part AUSSI avec la recherche : un scénario épinglé de même requête est
       // renvoyé tel quel à la création, filtres compris, et serait sinon relancé sans lui.
       // Pas de plafond envoyé : le serveur applique le sien.
-      await populateUserScenario(sid, { includeLive, excludePreprints });
+      await populateUserScenario(sid, { includeLive, excludePreprints, includeLibrary, epmcFullText });
       // The scenario exists and its build has started: a new search may now supersede it.
       if (startingSearchRef.current === mySearch) startingSearchRef.current = null;
       // ── CONSTRUCTION COMPLÈTE PUIS AFFICHAGE ─────────────────────────────────
@@ -1127,7 +1130,7 @@ export default function App() {
         name,
         query: query.trim(),
         mode: "boolean",
-        filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
+        filters: { ...SEARCH_FILTERS, ...searchOptionFilters({ excludePreprints, includeLibrary, epmcFullText }), ...yearBoundsFilter(yearRange, filterOptions?.year) },
         result_count: searchTotalMatching ?? results.length,
         pinned: true,
         search_strategy: booleanStrategy ?? undefined,
@@ -1166,7 +1169,7 @@ export default function App() {
       mode: "boolean",
       filters: {
         ...SEARCH_FILTERS,
-        ...(d.excludePreprints ? { exclude_preprints: true } : {}),
+        ...searchOptionFilters(d),
         ...(d.eligibility.year_min !== null ? { year_min: d.eligibility.year_min } : {}),
         ...(d.eligibility.year_max !== null ? { year_max: d.eligibility.year_max } : {}),
       },
@@ -1211,6 +1214,9 @@ export default function App() {
     setYearRange(yearRangeOf(userScenarios.find((u) => u.id === s.id)?.filters, filterOptions?.year));
     // La même recherche : avec ou sans préprints, comme elle a été faite.
     setExcludePreprints(!!s.excludePreprints);
+    const replayed = userScenarios.find((u) => u.id === s.id)?.filters;
+    setIncludeLibrary(replayed?.databases_only === false);
+    setEpmcFullText(replayed?.europepmc_full_text === true);
     setActiveTab("search");
     // The search runs once the state above is the screen's: through the state, on the next
     // render, instead of a click on the button found in the page 100 ms later (missed when
@@ -1787,6 +1793,19 @@ export default function App() {
                     <span className="block text-forest-500 mt-0.5">{t("search.excludePreprintsHint")}</span>
                   </span>
                 </label>
+                {includeLive && ([
+                  ["includeLibrary", includeLibrary, setIncludeLibrary],
+                  ["epmcFullText", epmcFullText, setEpmcFullText],
+                ] as const).map(([key, checked, set]) => (
+                  <label key={key} className="mt-2 flex items-start gap-2 text-xs text-forest-300 cursor-pointer select-none">
+                    <input type="checkbox" checked={checked} onChange={(e) => set(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-brand-400 shrink-0" />
+                    <span>
+                      {t(`newReview.${key}`)}
+                      <span className="block text-forest-500 mt-0.5">{t(`newReview.${key}Hint`)}</span>
+                    </span>
+                  </label>
+                ))}
 
                 {/* Recherche multi-sous-requêtes (avancé) : combine la requête
                     principale ci-dessus avec des sous-requêtes additionnelles, par

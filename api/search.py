@@ -92,6 +92,13 @@ def excludes_preprints(filters: dict[str, Any] | None) -> bool:
     return _v is True or str(_v).strip().lower() in ("1", "true", "yes", "on")
 
 
+def searches_epmc_full_text(filters: dict[str, Any] | None) -> bool:
+    """Did the reviewer ask Europe PMC to read the full texts too (`europepmc_full_text`)?
+    By default it is searched on titles and abstracts (`epmc_wrap`)."""
+    _v = (filters or {}).get("europepmc_full_text")
+    return _v is True or str(_v).strip().lower() in ("1", "true", "yes", "on")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Search helpers
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1052,6 +1059,46 @@ def _boolean_to_epmc(ast, top: bool = True) -> str | None:
     return None
 
 
+def _boolean_to_pubmed_tiab(ast, top: bool = True) -> str | None:
+    """The boolean as PubMed reads it on titles and abstracts: every term carries `[tiab]`, a
+    truncation kept (PubMed reads it in a word and in a tagged phrase). Without a tag PubMed
+    searches all fields and maps each term to its headings and their variants. None when a
+    term cannot be written. PURE."""
+    if ast is None:
+        return None
+    typ = ast[0]
+    if typ == "term":
+        _t = _api_phrase(ast[1])
+        if not _t:
+            return None
+        star = "*" if (getattr(ast[1], "raw", "") or str(ast[1])).endswith("*") else ""
+        return f'"{_t}{star}"[tiab]' if _api_needs_quotes(_t) else f"{_t}{star}[tiab]"
+    if typ == "not":
+        inner = _boolean_to_pubmed_tiab(ast[1], top=False)
+        return f"NOT {inner}" if inner else None
+    if typ in ("and", "or"):
+        parts = [_boolean_to_pubmed_tiab(c, top=False) for c in ast[1]]
+        if any(p is None for p in parts):
+            return None
+        # PubMed reads « a AND NOT b » as « a NOT b ».
+        body = (" AND " if typ == "and" else " OR ").join(parts).replace(" AND NOT ", " NOT ")
+        return body if top else "(" + body + ")"
+    return None
+
+
+def pubmed_title_abstract(boolean: str) -> str:
+    """The general strategy for PubMed, on titles and abstracts (`_boolean_to_pubmed_tiab`).
+    "" when it is not a boolean or cannot be rendered. PURE."""
+    portable = " ".join(_strip_field_tags(boolean or "").split())
+    if not (portable and _looks_boolean(portable)):
+        return ""
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+    except Exception:                                        # noqa: BLE001 - no such form then
+        return ""
+    return (_boolean_to_pubmed_tiab(ast) or "") if ast is not None else ""
+
+
 def _clean_boolean(portable: str) -> str:
     """Le booléen ENTIER, exclusions comprises, dans la syntaxe propre que les API
     acceptent dans une URL : AND/OR/NOT en capitales, phrases entre guillemets, un seul
@@ -1647,12 +1694,13 @@ def _fold_facets_for_federation(boolean: str, pubmed_q: str, sub_queries: Any, c
         word = op.upper()
         new_bool = f"({main}) {word} ({portable})"
         # PubMed's part of the facet. A facet the reviewer typed as a boolean goes as typed.
-        # A natural facet goes as the model translated it for PubMed, OR its untagged form:
+        # A natural facet goes as the model translated it for PubMed, OR its title-abstract form:
         # the recall fix of `pubmed_source_query`, applied to the part the MODEL wrote only,
         # since a reviewer's main strategy is no longer widened as a whole.
         fpub = fp or portable
-        if facet["kind"] != "boolean" and fp and portable not in fp:
-            fpub = f"({fp}) OR ({portable})"
+        _tiab = pubmed_title_abstract(portable)
+        if facet["kind"] != "boolean" and fp and portable not in fp and _tiab and _tiab not in fp:
+            fpub = f"({fp}) OR ({_tiab})"
         new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fpub})" if pubmed_q else fpub)
         if op == "or" and (len(new_bool) > max_len
                            or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len)):
@@ -2836,12 +2884,12 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
 
 
 def _source_plan_payload(query: str, pubmed: str | None = None,
-                         widen: bool | None = None) -> dict[str, Any]:
+                         widen: bool | None = None, epmc_full_text: bool = False) -> dict[str, Any]:
     """The plan of a query, with the shortcuts a screen reads at a glance.
 
     One shape for both callers: the search page, which has a query and no scenario yet,
     and the scenario's strategy tab, which has a scenario."""
-    plan = source_query_plan(query, pubmed=pubmed, widen=widen)
+    plan = source_query_plan(query, pubmed=pubmed, widen=widen, epmc_full_text=epmc_full_text)
     return {
         "query_chars": len(query),
         "query": query,
@@ -2975,7 +3023,8 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     row = _get_user_scenario_or_404(scenario_id)
     general, pubmed, source = _federated_boolean(row)
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"],
+                               epmc_full_text=searches_epmc_full_text(row.get("filters")))
     _note_or_facets(out, fed)
     out["scenario_id"] = scenario_id
     # Which text was planned, so a screen never implies the typed question was federated.
@@ -3333,7 +3382,13 @@ _STRATEGY_SYSTEM_PROMPT = (
     "English under \"en\" and in French under \"fr\". Otherwise leave both empty.\n"
     "If it is NATURAL language: translate it into a Boolean query. \"general\" uses AND/OR/NOT "
     "and quotes for phrases; \"pubmed\" is the PubMed version with MeSH terms [MeSH Terms] and "
-    "field tags [Title/Abstract]. Keep a translation practical: 2 to 4 concept groups. Leave "
+    "field tags [Title/Abstract]. Keep a translation practical: 2 to 4 concept groups, joined "
+    "by AND. A group holds ONE concept the question names: its exact term, its true synonyms, "
+    "acronyms, spelling variants and subtypes, all of them, since a missing synonym loses "
+    "articles. Never widen a group to a broader or a neighbouring concept the question does "
+    "not name (a question on the postpartum period is not one on pregnancy, birth or maternal "
+    "health; a question on COVID-19 is not one on pandemics), and never put in a group, on its "
+    "own, a word most articles carry (health, risk, impact, women, patients). Leave "
     "\"proposed_query\" and \"proposal_reason\" empty.\n"
     "Return ONLY valid JSON with these fields:\n"
     '{"input_kind": "boolean or natural",\n'
@@ -3370,7 +3425,9 @@ def _strategy_key(query: str) -> str:
 #: produire une autre stratégie.
 #:   v1 : la première version portant un numéro (les clés d'avant, sans numéro, sont
 #:        laissées en place et ne sont plus lues).
-_STRATEGY_PROMPT_VERSION = 1
+#:   v2 : un groupe garde le concept de la question et ses vrais synonymes, jamais un concept
+#:        plus large ou voisin (« postpartum » n'est pas « pregnancy »).
+_STRATEGY_PROMPT_VERSION = 2
 
 
 def _strategy_cache_key(query: str, strict: bool) -> str:
@@ -3830,7 +3887,8 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     # The plan the next search will follow, facets included: the one the strategy tab
     # reads afterwards (`get_source_query_plan`).
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"],
+                               epmc_full_text=searches_epmc_full_text(row.get("filters")))
     _note_or_facets(out, fed)
     # A question written from the PREVIOUS strategy still answers that one. The screen says
     # so and offers to write another: regenerating here would overwrite a sentence the
@@ -4175,12 +4233,15 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
 def pubmed_source_query(boolean: str, pubmed: str | None = None,
                         widen: bool | None = None) -> str:
     """The query PubMed receives, before its year bounds and its preprint exclusion
-    (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the
-    portable boolean (field tags stripped) when that is a real boolean the variant does not
-    already contain. Whatever the length: eutils takes a long query in a POST body.
+    (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the general
+    boolean on titles and abstracts (`pubmed_title_abstract`) when that is a real boolean the
+    variant does not already contain. Whatever the length: eutils takes a long query in a
+    POST body.
 
     The OR is the recall fix for a PubMed variant the MODEL wrote: a MeSH translation of a
     question found 35 records where the same boolean pasted on PubMed's site found 306.
+    That second half went untagged until 25 December 2026: PubMed read it in all fields,
+    affiliations and journal names included, and mapped « mothers » to every variant.
     It is never applied to a strategy a REVIEWER wrote (`widen` False): PubMed searches the
     untagged copy in all fields, which turned a validated strategy into another one.
     Measured on 5 November 2026 on a pasted systematic-review strategy, from 2015, without
@@ -4201,28 +4262,22 @@ def pubmed_source_query(boolean: str, pubmed: str | None = None,
     if not widen:
         return pm
     portable = _portable_boolean(boolean or "")
-    if portable and _looks_boolean(portable) and pm and portable not in pm:
-        return f"({pm}) OR ({portable})"
+    tiab = pubmed_title_abstract(portable)
+    if tiab and pm and portable not in pm and tiab not in pm:
+        return f"({pm}) OR ({tiab})"
     return pm
 
 
 def pubmed_fallback_query(boolean: str) -> str:
     """The query PubMed reads instead when the strategy the MODEL wrote for it finds less
     than this one alone (`_fetch_pubmed`): the general strategy, rendered from its tree, so its
-    quotes and parentheses are balanced whatever the model wrote, without PubMed's field
-    tags (every term goes through PubMed's automatic term mapping, in all fields), single
-    words keeping their truncation. A model's variant with one unbalanced quote turns the
+    quotes and parentheses are balanced whatever the model wrote, on titles and abstracts
+    (`pubmed_title_abstract`): in all fields it nearly always found more than the model's
+    variant, and replaced it with a wider search. Truncations are kept. A model's variant with one unbalanced quote turns the
     rest of the string into one phrase PubMed does not know, and the OR with the portable
     boolean (`pubmed_source_query`) sits inside that same string. "" when the strategy is not
     a boolean. PURE."""
-    portable = " ".join(_strip_field_tags(boolean or "").split())
-    if not (portable and _looks_boolean(portable)):
-        return ""
-    try:
-        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
-    except Exception:                                        # noqa: BLE001 - no fallback then
-        return ""
-    return (_boolean_to_epmc(ast) or "") if ast is not None else ""
+    return pubmed_title_abstract(boolean)
 
 
 def pubmed_variant_problem(query: str) -> str:
@@ -4255,9 +4310,9 @@ def pubmed_source_term(base: str, lo: int | None = None, hi: int | None = None,
 
 
 def europepmc_source_query(boolean: str, no_preprints: bool = False) -> str:
-    """The query Europe PMC receives: the boolean without PubMed's field tags, which it
-    matches as text (`epmc_query`), and without its preprint collection when the filters
-    exclude preprints. PURE."""
+    """The boolean for Europe PMC: without PubMed's field tags, which it matches as text
+    (`epmc_query`), and without its preprint collection when the filters exclude preprints.
+    Its scope, titles and abstracts, is added when it is sent (`epmc_wrap`). PURE."""
     from .sources import epmc_query  # lazy: sources is loaded after this module
     q = epmc_query(boolean)
     return f"({q}) NOT SRC:PPR" if no_preprints else q
@@ -4283,9 +4338,19 @@ def europepmc_source_parts(boolean: str) -> list[str]:
                           max_parts=EPMC_SPLIT_MAX_PARTS)
 
 
-def epmc_wrap(query: str, preprints: bool = False, no_preprints: bool = False) -> str:
-    """One Europe PMC query as a facet sends it: restricted to the preprint servers for the
-    preprint facet, without them when the filters exclude preprints. PURE."""
+def epmc_wrap(query: str, preprints: bool = False, no_preprints: bool = False,
+              full_text: bool = False) -> str:
+    """One Europe PMC query as a facet sends it: on titles and abstracts, restricted to the
+    preprint servers for the preprint facet, without them when the filters exclude preprints.
+
+    Without a field Europe PMC also reads the full texts, and a paper that names a term once
+    in its discussion answers: measured on 25 December 2026, 34,009 records for « COVID-19
+    and postpartum » against 2,951 on titles and abstracts, all kept, since its records enter
+    without a local re-match. `TITLE_ABS:( ... )` applies to the whole group, exclusions
+    included (same totals as the field on every term, same day). `full_text` (the filter
+    `europepmc_full_text`) leaves the scope out. PURE."""
+    if query and not full_text:
+        query = f"TITLE_ABS:({query})"
     if preprints:
         return f"({query}) AND (SRC:PPR)"
     return f"({query}) NOT SRC:PPR" if no_preprints else query
@@ -4361,6 +4426,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     portable = _portable_boolean(boolean)
     plain = _plain_keywords(boolean) or boolean
     no_preprints = excludes_preprints(filters)
+    full_text = searches_epmc_full_text(filters)
     lo, hi = pubmed_year_bounds(filters)
     out: dict[str, dict] = {}
     # PubMed: the populate's union, its year bounds and its preprint exclusion.
@@ -4395,18 +4461,20 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
         epmc, epmc_how = short or plain, "parts"
         epmc_note = (f"the search sends the whole boolean in {len(epmc_parts)} parts; a preview runs "
                      f"one query, so it sends " + ("this reduced form" if short else "the keywords"))
-    out["EuropePMC"] = {"query": epmc_wrap(epmc, no_preprints=no_preprints) if boolean else plain, "how": epmc_how,
+    out["EuropePMC"] = {"query": (epmc_wrap(epmc, no_preprints=no_preprints, full_text=full_text)
+                                  if boolean else plain), "how": epmc_how,
                         "preprints_excluded": no_preprints, **({"note": epmc_note} if epmc_note else {})}
     if no_preprints:
         out["Preprints"] = {"query": "", "how": "skipped", "note": "the filters exclude preprints"}
     else:
         # The facet of the search: Europe PMC's query, restricted to its preprint collection.
-        out["Preprints"] = {"query": epmc_wrap(epmc, preprints=True), "how": epmc_how,
+        out["Preprints"] = {"query": epmc_wrap(epmc, preprints=True, full_text=full_text), "how": epmc_how,
                             **({"note": epmc_note} if epmc_note else {})}
     return out
 
 
-def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | None = None) -> list[dict]:
+def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | None = None,
+                      epmc_full_text: bool = False) -> list[dict]:
     """For each source, what it will receive of `boolean`, and why.
 
     `how` is one of: `whole` (the query as written), `body` (whole, in the request body, so
@@ -4481,9 +4549,9 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
             if len(parts) > 1:
                 # Measured in characters against its limit, like DOAJ's.
                 row.update(how="parts", encoded=len(whole), limit_value=EPMC_MAX_QUERY_CHARS,
-                           parts=len(parts), sent=parts)
+                           parts=len(parts), sent=[epmc_wrap(p, full_text=epmc_full_text) for p in parts])
             else:
-                sent = parts[0] if parts else whole
+                sent = epmc_wrap(parts[0] if parts else whole, full_text=epmc_full_text)
                 enc = _url_encoded_len(sent)
                 row.update(how="body" if enc > EPMC_POST_ABOVE_ENCODED else "whole",
                            encoded=enc, limit_value=EPMC_POST_ABOVE_ENCODED, sent=[sent])

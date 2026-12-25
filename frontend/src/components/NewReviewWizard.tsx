@@ -5,7 +5,10 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, Loader2, Plus, Rocket, Sparkles, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { errorText, estimateSearch, fetchSearchStrategy, type SearchEstimate, type SearchStrategy } from "../lib/api";
+import {
+  errorText, estimateSearch, fetchSearchStrategy, fetchWidestTerms,
+  type SearchEstimate, type SearchStrategy, type WidestTerms,
+} from "../lib/api";
 import { useIsMaster } from "../lib/access";
 import { formatUsdEstimate, useCallPrices } from "../lib/costs";
 import {
@@ -13,7 +16,7 @@ import {
   type EligibilityDesign, type EligibilityLanguage,
 } from "../lib/eligibility";
 import {
-  articlesToRead, LARGE_VOLUME, parseYear, questionIsUsable, reviewCostUsd, YEAR_FLOOR,
+  articlesToRead, LARGE_VOLUME, largestCount, parseYear, questionIsUsable, reviewCostUsd, WIDE_FROM, YEAR_FLOOR,
 } from "../lib/newReview";
 import { acceptProposal, keepEnteredQuery } from "../lib/queryProposal";
 import { useAction } from "../lib/useAction";
@@ -28,6 +31,10 @@ export interface NewReviewDraft {
   strategy: SearchStrategy | null;
   eligibility: Eligibility;
   excludePreprints: boolean;
+  /** The articles LiteRev already holds that match the strategy join the review too. */
+  includeLibrary: boolean;
+  /** Europe PMC reads the full texts, not titles and abstracts alone. */
+  epmcFullText: boolean;
 }
 
 function toggled<T>(list: readonly T[], value: T): T[] {
@@ -42,6 +49,8 @@ export function NewReviewWizard({ onClose, onLaunch }: {
   const titleId = useId();
   const questionId = useId();
   const strategyId = useId();
+  const libraryHintId = useId();
+  const fullTextHintId = useId();
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Screen 1: the question and its strategy.
@@ -61,10 +70,13 @@ export function NewReviewWizard({ onClose, onLaunch }: {
   const [languages, setLanguages] = useState<EligibilityLanguage[]>([]);
   const [designs, setDesigns] = useState<EligibilityDesign[]>([]);
   const [excludePreprints, setExcludePreprints] = useState(false);
+  const [includeLibrary, setIncludeLibrary] = useState(false);
+  const [epmcFullText, setEpmcFullText] = useState(false);
 
   // Screen 3: the estimate.
   const [estimate, setEstimate] = useState<SearchEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
+  const [widest, setWidest] = useState<WidestTerms | null>(null);
   // The cost is the owner's: a user key, for whom LiteRev is free, is never shown one.
   const seesCost = useIsMaster();
   const prices = useCallPrices(seesCost && step === 3);
@@ -165,11 +177,25 @@ export function NewReviewWizard({ onClose, onLaunch }: {
       year_min: eligibility.year_min,
       year_max: eligibility.year_max,
       exclude_preprints: excludePreprints,
+      europepmc_full_text: epmcFullText,
     }, ctrl.signal)
       .then((e) => { if (!ctrl.signal.aborted) setEstimate(e); })
       .catch((e) => { if (!ctrl.signal.aborted) setEstimateError(errorText(e)); });
     return () => ctrl.abort();
-  }, [step, general, strategy?.pubmed, strategy?.input_kind, eligibility.year_min, eligibility.year_max, excludePreprints]);
+  }, [step, general, strategy?.pubmed, strategy?.input_kind, eligibility.year_min, eligibility.year_max, excludePreprints, epmcFullText]);
+
+  // What widens the strategy, asked only when a database announces a lot. Never blocking: the
+  // counts above stand without it.
+  const wide = largestCount(estimate) > WIDE_FROM;
+  useEffect(() => {
+    setWidest(null);
+    if (step !== 3 || !wide) return;
+    const ctrl = new AbortController();
+    fetchWidestTerms({ general, year_min: eligibility.year_min, year_max: eligibility.year_max }, ctrl.signal)
+      .then((w) => { if (!ctrl.signal.aborted) setWidest(w); })
+      .catch(() => { /* a hint, not a step: the summary stays as it is */ });
+    return () => ctrl.abort();
+  }, [step, wide, general, eligibility.year_min, eligibility.year_max]);
 
   const n = articlesToRead(estimate);
   const usd = n !== null ? reviewCostUsd(prices, n) : null;
@@ -335,6 +361,18 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                       onChange={(e) => setExcludePreprints(e.target.checked)} />
                     {t("newReview.excludePreprints")}
                   </label>
+                  <label className="flex items-start gap-1.5 text-xs text-white/80">
+                    <input type="checkbox" checked={includeLibrary} className="mt-0.5 accent-brand-500"
+                      aria-describedby={libraryHintId} onChange={(e) => setIncludeLibrary(e.target.checked)} />
+                    {t("newReview.includeLibrary")}
+                  </label>
+                  <p id={libraryHintId} className="pl-5 text-[11px] text-white/60">{t("newReview.includeLibraryHint")}</p>
+                  <label className="flex items-start gap-1.5 text-xs text-white/80">
+                    <input type="checkbox" checked={epmcFullText} className="mt-0.5 accent-brand-500"
+                      aria-describedby={fullTextHintId} onChange={(e) => setEpmcFullText(e.target.checked)} />
+                    {t("newReview.epmcFullText")}
+                  </label>
+                  <p id={fullTextHintId} className="pl-5 text-[11px] text-white/60">{t("newReview.epmcFullTextHint")}</p>
                 </div>
               </details>
             </>
@@ -375,8 +413,19 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                       {estimate.pubmed === 0
                         ? <p className="text-amber-300">{t("newReview.volumeNone")}</p>
                         : <p className="text-[11px] text-white/60">{t("newReview.volumeOthers")}</p>}
-                      {estimate.pubmed > LARGE_VOLUME && <p className="text-amber-300">{t("newReview.volumeLarge")}</p>}
+                      {largestCount(estimate) > LARGE_VOLUME && <p className="text-amber-300">{t("newReview.volumeLarge")}</p>}
                     </div>
+                  )}
+                  {(estimate?.others?.length ?? 0) > 0 && (
+                    <ul className="mt-2 space-y-0.5 text-[11px] text-white/70" aria-label={t("newReview.volumeBySource")}>
+                      {estimate!.others!.map((o) => (
+                        <li key={o.source}>
+                          {t(`newReview.sourceNames.${o.source}`)}{" · "}
+                          {o.count !== null ? fmt(o.count)
+                            : t(o.reason === "failed" ? "newReview.volumeNoAnswer" : "newReview.volumeInParts")}
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
                 <div className="rounded-lg border border-white/10 bg-white/5 p-3">
@@ -402,6 +451,20 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                   </div>
                 )}
               </section>
+              {widest && widest.terms.length > 0 && (
+                <section className="rounded-lg border border-amber-400/30 bg-amber-400/5 p-3 text-xs text-white/80">
+                  <h3 className="font-medium text-white">{t("newReview.widestTitle")}</h3>
+                  <ul className="mt-1 space-y-0.5">
+                    {widest.terms.map((w) => (
+                      <li key={w.term}>
+                        <span className="font-mono text-[11px]">{w.term}</span>{" · "}
+                        {t("newReview.widestLine").replace("{n}", fmt(w.only)).replace("{total}", fmt(widest.total ?? 0))}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-1 text-[11px] text-white/60">{t("newReview.widestHint")}</p>
+                </section>
+              )}
               {launch.error && (
                 <ActionError error={t("newReview.launchFailed").replace("{reason}", launch.error)} className="block" />
               )}
@@ -429,7 +492,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
           )}
           {step === 3 && (
             <button type="button" disabled={launch.busy}
-              onClick={() => void launch.run({ question: question.trim(), strategy, eligibility, excludePreprints })}
+              onClick={() => void launch.run({ question: question.trim(), strategy, eligibility, excludePreprints, includeLibrary, epmcFullText })}
               className={primary}>
               {launch.busy ? <Loader2 size={13} className="animate-spin" /> : <Rocket size={13} />}
               {launch.busy ? t("newReview.launching") : t("newReview.launch")}

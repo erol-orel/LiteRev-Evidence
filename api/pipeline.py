@@ -90,6 +90,7 @@ from .search import (
     epmc_wrap,
     europepmc_source_parts,
     europepmc_source_query,
+    searches_epmc_full_text,
     openalex_source_query,
     pubmed_fallback_query,
     pubmed_source_query,
@@ -2174,6 +2175,10 @@ def _source_query_hash(query: str, filters: dict | None, max_results: int,
     # answer to a query built from the old reading, nor keeps its records as returned
     # (`search_returned_docs`).
     _p["rd"] = 2
+    # What PubMed and Europe PMC READ: since 25 December 2026, titles and abstracts
+    # (`epmc_wrap`, `pubmed_title_abstract`). A new search never replays, nor keeps as
+    # returned, the answers to the full-text query.
+    _p["sc"] = 1
     payload = json.dumps(_p, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:40]
 
@@ -2338,13 +2343,15 @@ class FederationRun:
     (`SourceQueries`)."""
 
     def __init__(self, scenario_id: str, *, max_results: int, cap_strategy: int, cap_ranked: int,
-                 no_preprints: bool = False, pipeline_callback=None,
+                 no_preprints: bool = False, epmc_full_text: bool = False, pipeline_callback=None,
                  queries: SourceQueries | None = None) -> None:
         self.scenario_id = scenario_id
         self.max_results = max_results
         self.cap_strategy = cap_strategy
         self.cap_ranked = cap_ranked
         self.no_preprints = no_preprints
+        #: Europe PMC reads the full texts too (`europepmc_full_text`), not its default scope.
+        self.epmc_full_text = epmc_full_text
         # Sous un pipeline complet, la recherche n'a pas de job à elle : le pipeline reçoit ses
         # signes de vie par ce rappel.
         self.pipeline_callback = pipeline_callback
@@ -3164,7 +3171,8 @@ def _read_europepmc(run: FederationRun, source: str, queries: list[str], page_si
                 todo.clear()                  # coupée : ce qui a échoué reste dit
                 break
             try:
-                got = fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints),
+                got = fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints,
+                                                full_text=run.epmc_full_text),
                                       cursor, page_size, preprints=preprints, send=send)
             except _requests.RequestException as _e:
                 _code = int(getattr(getattr(_e, "response", None), "status_code", 0) or 0)
@@ -3176,12 +3184,16 @@ def _read_europepmc(run: FederationRun, source: str, queries: list[str], page_si
                 if len(halves) == 2:
                     todo[:0] = [(h, depth + 1) for h in halves]
                     bisected = True
+                    # The card shows what is sent: each query with its scope (`epmc_wrap`).
+                    _shown, *_shown_halves = [epmc_wrap(x, full_text=run.epmc_full_text)
+                                              for x in (qq, *halves)]
                     with run.lock:
-                        _sq = run.split_queries.setdefault(source, list(queries) if split else [])
-                        if qq in _sq:
-                            _sq[_sq.index(qq):_sq.index(qq) + 1] = halves
+                        _sq = run.split_queries.setdefault(source, [
+                            epmc_wrap(x, full_text=run.epmc_full_text) for x in queries] if split else [])
+                        if _shown in _sq:
+                            _sq[_sq.index(_shown):_sq.index(_shown) + 1] = _shown_halves
                         else:
-                            _sq.extend(h for h in halves if h not in _sq)
+                            _sq.extend(h for h in _shown_halves if h not in _sq)
                     logger.warning(f"{source} populate {run.scenario_id}: requête de {len(qq)} caractères "
                                    f"non finie ({redact_keys(_e)[:80]}) ; coupée en deux et relancée")
                 else:
@@ -3745,6 +3757,7 @@ def _run_user_scenario_populate(
     # avaient quand ils étaient des cellules de cette fonction.
     fed = FederationRun(scenario_id, max_results=max_results, cap_strategy=_cap_strategy,
                         cap_ranked=_cap_ranked, no_preprints=_no_preprints,
+                        epmc_full_text=searches_epmc_full_text(filters),
                         pipeline_callback=_pipeline_callback)
     # Ce que la carte PRISMA doit dire de ce run, source par source : interrogée sur titre
     # et résumé seulement, gardée dans un ordre qui n'est pas la pertinence, ou interrogée
@@ -4030,9 +4043,10 @@ def _run_user_scenario_populate(
         _epmc_base = europepmc_source_query(_boolean)
         _epmc_parts[:] = europepmc_source_parts(_boolean)
         if len(_epmc_parts) > 1:
-            _split_queries["europepmc"] = list(_epmc_parts)
+            _epmc_sent = [epmc_wrap(_p, full_text=fed.epmc_full_text) for _p in _epmc_parts]
+            _split_queries["europepmc"] = list(_epmc_sent)
             if not _no_preprints:
-                _split_queries["preprints"] = list(_epmc_parts)
+                _split_queries["preprints"] = list(_epmc_sent)
         # Lu comme la recherche le lit (apostrophes, parenthèses orphelines), sans les tags.
         _portable_bool = _portable_boolean(_boolean)
         _bool_is_real = bool(_portable_bool) and _looks_boolean(_portable_bool)

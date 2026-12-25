@@ -67,7 +67,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   81,000 lines of Python in the `api` package, 69 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 328 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 329 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -616,7 +616,7 @@ for the scripts, tools and tests.
 | `pdf_fonts` | the Unicode font of every PDF (DejaVu Sans, from the system fonts or the copy matplotlib ships), registered once for reportlab; Helvetica, Latin-1 only, when neither is found |
 | `languages` | a record's language as ISO 639-1: the source's own word (`eng`, `fr`, `English`) normalised, else a deterministic stop-word detector on its title and abstract (seven languages, no model, no dependency), else unknown; pure, read by the ingestion and the corpus filters |
 | `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
-| `eligibility` | a review's eligibility criteria from the creation wizard (period, languages, study designs, closed lists of `languages` and `study_design`), normalised for storage on the scenario, and `POST /search/estimate`: PubMed's count for a strategy not yet run, the search budget and the measured reading pace |
+| `eligibility` | a review's eligibility criteria from the creation wizard (period, languages, study designs, closed lists of `languages` and `study_design`), normalised for storage on the scenario, and `POST /search/estimate`: what PubMed, Europe PMC, its preprints and OpenAlex announce for a strategy not yet run, the search budget and the measured reading pace; `POST /search/widest-terms`: the terms that bring the most PubMed records on their own |
 | `pico_map` | the per-article map of the house rule: what each article is asked for its PICO, main finding and study card, what is kept, which text the model reads |
 | `param_terms` | the terms that measure an epidemiological parameter, and the per-article flag (`document_param_terms`) the threshold curve and the candidate scan join |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |

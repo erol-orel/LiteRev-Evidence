@@ -57,6 +57,7 @@ from .scenario_store import (
     screening_status_sql,
     to_screen_sql,
     set_scenario_exclude_preprints,
+    set_scenario_search_option,
     unmark_scenario_deleted,
 )
 from .schema_boot import (INTERRUPTED_STEP, STARTUP_DDL_LOCK_TIMEOUT, _exec_ddl_isolated, budget_resume_decision_sql,
@@ -2381,6 +2382,8 @@ def populate_user_scenario(
     force_live: bool = False,
     auto_pipeline: bool = True,
     exclude_preprints: bool | None = None,
+    include_library: bool | None = None,
+    europepmc_full_text: bool | None = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
@@ -2395,11 +2398,21 @@ def populate_user_scenario(
     interrogés, préprints rendus par les autres bases retirés avant le screening, et dits
     sur la carte PRISMA) ; false : avec. Enregistré dans les filtres du scénario ; absent,
     c'est le choix déjà enregistré qui s'applique.
+    include_library=true: the articles LiteRev already holds that match the strategy join the
+    review too; false: the kind's default, for a review only what the databases return
+    (`databases_only`). europepmc_full_text=
+    true: Europe PMC reads the full texts too; false: titles and abstracts, the default. Both
+    are recorded in the scenario's filters; absent, the recorded choice applies.
     """
     row = _get_user_scenario_or_404(scenario_id)
     query = row["query"]
     if exclude_preprints is not None:
         set_scenario_exclude_preprints(scenario_id, bool(exclude_preprints))
+    if include_library is not None:
+        set_scenario_search_option(scenario_id, "databases_only", False if include_library else None)
+    if europepmc_full_text is not None:
+        set_scenario_search_option(scenario_id, "europepmc_full_text", True if europepmc_full_text else None)
+    if (exclude_preprints, include_library, europepmc_full_text) != (None, None, None):
         row = _get_user_scenario_or_404(scenario_id)
 
     # `lang` : la langue de l'interface qui lance la recherche : les résumés de clusters
