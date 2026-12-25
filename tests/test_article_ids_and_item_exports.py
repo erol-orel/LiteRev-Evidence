@@ -64,7 +64,7 @@ def test_the_cluster_workbook_has_the_id_the_screen_shows(monkeypatch):
     ws = openpyxl.load_workbook(io.BytesIO(r.content)).worksheets[0]
     assert [ws.cell(row=i, column=1).value for i in (1, 2, 3)] == ["ID", "LR7", "LR8"]
     body = client.get("/user-scenarios/usr-x/clusters/0/export?format=csv").text
-    assert "\nID,rank,title," in body and "\nLR7,1," in body
+    assert body.lstrip("\ufeff").startswith("ID,rank,title,") and "\nLR7,1," in body
 
 
 def test_the_extraction_files_name_the_column_the_same_way():

@@ -253,7 +253,7 @@ def test_the_workbook_has_the_templates_sheets_columns_and_the_review_columns_on
     ref = [c.value for c in wb["REF"][1]]
     # The template's columns to the letter, then what was read of each paper on the right.
     assert ref[:len(extraction.REF_COLUMNS)] == [t for t, _ in extraction.REF_COLUMNS]
-    assert ref[len(extraction.REF_COLUMNS):] == ["Extracted from", "Characters read", "Text cut at the size limit (Y/N)",
+    assert ref[len(extraction.REF_COLUMNS):] == ["Screening status", "Extracted from", "Characters read", "Text cut at the size limit (Y/N)",
                                                  "Condensed answer (Y/N)", "Answer cut, complete rows kept (Y/N)"]
     row = {h: c.value for h, c in zip(ref, wb["REF"][2], strict=True)}
     assert row["ID"] == "AB77" and row["first author name"] == "Dressler"
@@ -282,8 +282,45 @@ def test_the_long_csv_has_one_row_per_observation_with_its_sheet():
     assert rows[0]["ID"] == "AB77" and rows[0]["quote"]
     # The disease as the paper wrote it, and the disease the pooled estimates file the row under:
     # a column added at the end, so a script that reads the columns by position keeps working.
-    assert list(rows[0])[-1] == "disease_key"
+    # Columns are added at the end, so a script that reads the columns by position keeps working.
+    assert list(rows[0])[-2:] == ["disease_key", "screening_status"]
     assert [(r["disease"], r["disease_key"]) for r in rows] == [("HPAI A(H5N1)", "A(H5N1)")] * 2
+    # Where the review stands on the paper, on each of its rows (audit extraction_rob-11).
+    assert {r["screening_status"] for r in rows} == {"not screened (above the similarity threshold)"}
+
+
+# ── Which studies the extraction holds (audit extraction_rob-11) ─────────────
+def test_the_screening_label_says_where_the_review_stands():
+    lab = extraction.screening_label
+    assert lab({"screening_status": None}) == "not screened (above the similarity threshold)"
+    assert lab({"screening_status": "included"}) == "included at title and abstract"
+    assert lab({"screening_status": "included", "fulltext_status": "included"}) == "included at full text"
+    assert lab({"screening_status": "excluded", "fulltext_status": "excluded"}) == "excluded at full text"
+    assert lab({"screening_status": "excluded"}) == "excluded"
+    # The included studies: the review's inclusion, and the full text's once that stage has voted.
+    inc = extraction._included_final
+    assert inc({"screening_status": "included"}, fulltext_started=False)
+    assert not inc({"screening_status": "included"}, fulltext_started=True)        # awaiting full text
+    assert inc({"screening_status": "included", "fulltext_status": "included"}, fulltext_started=True)
+    assert not inc({"screening_status": None}, fulltext_started=False)            # never screened
+
+
+def test_the_workbook_gives_each_paper_its_screening_status_and_an_exclusion_its_reason():
+    openpyxl = pytest.importorskip("openpyxl")
+    arts = _articles()
+    arts[0]["screening_status"] = "included"
+    gone = {**arts[0], "id": 79, "screening_status": "excluded", "fulltext_status": "excluded",
+            "screening_reason": "full text: wrong_population"}
+    data = extraction.build_workbook(arts, "note", "AB", excluded=[gone])
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    ref = [c.value for c in wb["REF"][1]]
+    rows = [{h: c.value for h, c in zip(ref, r, strict=True)} for r in wb["REF"].iter_rows(min_row=2)]
+    assert [(r["ID"], r["Screening status"], r["Exclusion"]) for r in rows] == [
+        ("AB77", "included at title and abstract", None),
+        ("AB79", "excluded at full text", "full text: wrong_population")]
+    # The excluded paper is in REF only: none of its data rows reach the sheets.
+    ids = {c.value for ws in wb.worksheets[2:] for c in ws["A"][1:]}
+    assert "AB79" not in ids and "AB77" in ids
 
 
 def test_the_first_author_is_the_family_name_when_the_stored_form_says_so():

@@ -197,7 +197,7 @@ def test_a_pubmed_batch_failing_once_is_retried_not_skipped(federation, engine):
     assert len(rows) == 3, "le lot réessayé doit entrer en entier"
     # MedlineDate (« 1998 Spring ») lu, et TOUS les auteurs gardés, pas les six premiers.
     assert all(r["year"] == 1998 for r in rows)
-    assert all(r["authors"].count(";") == len(_AUTHORS) - 1 and "Li Mei" in r["authors"] for r in rows)
+    assert all(r["authors"].count(";") == len(_AUTHORS) - 1 and "Li, Mei" in r["authors"] for r in rows)
 
 
 def test_a_pubmed_quota_that_outlasts_the_ncbi_helper_is_retried_by_the_populate(federation, monkeypatch):

@@ -313,13 +313,16 @@ def test_the_csv_keeps_its_byte_order_mark_at_the_very_first_byte():
                           "similarity_threshold": 0.4226})
     assert body[:3] == b"\xef\xbb\xbf", "le BOM n'est plus le premier octet"
     text = body.decode("utf-8-sig")
-    assert text.startswith("# Scenario: S")
+    # The header on line 1: no reader of CSV skips "# " lines (audit reporting_living-9).
+    assert text.startswith("ID,rank,title,")
     assert "Rossi Müller" in text
     # Et une seule fois : le BOM ne doit pas réapparaître au milieu du fichier.
     assert text.count("\ufeff") == 0
 
 
-def test_every_format_carries_the_provenance_in_its_own_comment_syntax():
+def test_every_format_with_room_for_it_carries_the_provenance_in_its_own_syntax():
+    """CSV and RIS do not: a line before a CSV header broke every reader of CSV, and a RIS
+    provenance record was imported as one more reference (audit reporting_living-9)."""
     from api.exports import render_export
     meta = {"scenario": "S", "scenario_id": "usr-1", "query": "q",
             "subset_label": "relevant", "n_articles": 1,
@@ -330,11 +333,13 @@ def test_every_format_carries_the_provenance_in_its_own_comment_syntax():
     rows = [{**{c: "" for c in EXPORT_COLUMNS},
              "rank": 1, "id": 9, "title": "A paper", "authors": "Rossi M",
              "url": "https://doi.org/10.1/a", "doi": "10.1/a", "year": 2025}]
-    for fmt, marker in (("csv", "# Scenario: S"), ("md", "> Scenario: S"),
-                        ("bibtex", "% Scenario: S"), ("ris", "N1  - Scenario: S")):
+    for fmt, marker in (("md", "> Scenario: S"), ("bibtex", "% Scenario: S")):
         out = render_export(fmt, rows, "T", meta).decode("utf-8-sig")
         assert marker in out, f"{fmt} ne porte pas sa provenance"
         assert "0.4226" in out, f"{fmt} ne porte pas le seuil qui a défini son lot"
+    for fmt in ("csv", "ris"):
+        out = render_export(fmt, rows, "T", meta).decode("utf-8-sig")
+        assert "Scenario: S" not in out, f"{fmt}: data only"
     # Le JSON la porte dans son bloc `meta`, et le XLSX sur une feuille à part.
     import json as _json
     assert _json.loads(render_export("json", rows, "T", meta))["meta"]["similarity_threshold"] == 0.4226

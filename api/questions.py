@@ -618,12 +618,15 @@ def _pdf_bytes(markdown: str, title: str) -> bytes:
     import io
     from reportlab.lib.enums import TA_LEFT
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
     from xml.sax.saxutils import escape
 
-    styles = getSampleStyleSheet()
+    from .pdf_fonts import unicode_styles
+
+    # A Unicode face, not Helvetica (Latin-1 only): "β", "≥" and "Łódź" print as written.
+    styles = unicode_styles()
     body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=10.5,
                           leading=15, alignment=TA_LEFT, spaceAfter=6)
     h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=17, leading=21,

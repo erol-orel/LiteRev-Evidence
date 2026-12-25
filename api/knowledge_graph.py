@@ -1210,7 +1210,8 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
             ids = set.union(*sets) if mode == "any" else set.intersection(*sets)
         return {"ids": ids, "labels": labels, "missing": missing, "n_concepts": len(sets),
                 "n_with_concepts": n_with,
-                "description": (" OU " if mode == "any" else " ET ").join(labels)}
+                "description": (" OU " if mode == "any" else " ET ").join(labels),
+                "description_en": (" OR " if mode == "any" else " AND ").join(labels)}
 
     hidden = {str(t).strip().lower() for t in (exclude_types or set()) if str(t).strip()}
     removed = {_key(t, lab) for t, lab in (exclude or [])}
@@ -1221,15 +1222,21 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
     for e in kept:
         ids.update(e["articles"])
     bits = []
+    bits_en = []
     if hidden:
         bits.append("sans les types " + ", ".join(sorted(hidden)))
+        bits_en.append("without the types " + ", ".join(sorted(hidden)))
     if floor > 1:
         bits.append(f"cités par au moins {floor} articles")
+        bits_en.append(f"cited by at least {floor} articles")
     if removed:
         bits.append("sauf " + ", ".join(lab for _t, lab in (exclude or [])))
+        bits_en.append("except " + ", ".join(lab for _t, lab in (exclude or [])))
     description = ("tous les concepts de l'index" + (" (" + " ; ".join(bits) + ")" if bits else ""))
+    # In English too: the export writes the description in the interface's language.
+    description_en = ("every concept of the index" + (" (" + "; ".join(bits_en) + ")" if bits_en else ""))
     return {"ids": ids, "labels": [], "missing": [], "n_concepts": len(kept),
-            "n_with_concepts": n_with, "description": description}
+            "n_with_concepts": n_with, "description": description, "description_en": description_en}
 
 
 # Construit à l'appel : la porte lit l'interrupteur du cross-encoder, et une constante

@@ -39,12 +39,12 @@ def test_ris_and_bibtex_records():
     rows = main.export_rows(_articles())
     ris = main.to_ris(rows)
     assert ris.count("TY  - JOUR") == 2 and ris.count("ER  - ") == 2
-    assert "AU  - Rossi Maria\r\nAU  - Bianchi Luca" in ris
+    assert "AU  - Rossi, Maria\r\nAU  - Bianchi, Luca" in ris   # Family, Given
     assert "DO  - 10.2807/x" in ris and "AB  - Line one. Line two." in ris and "KW  - Aedes" in ris
     bib = main.to_bibtex(rows)
     assert bib.startswith("@article{rossi2024_7,")
     assert "title = {Autochthonous chikungunya in Italy \\{2024\\}}" in bib   # braces escaped
-    assert "author = {Rossi Maria and Bianchi Luca}" in bib
+    assert "author = {Rossi, Maria and Bianchi, Luca}" in bib
     assert "@article{anonnd_8," in bib
 
 
@@ -128,7 +128,7 @@ def test_bibtex_records():
     bib = main.to_bibtex(rows)
     assert bib.startswith("@article{rossi2024_7,")
     assert "title = {Autochthonous chikungunya in Italy \\{2024\\}}" in bib   # braces escaped
-    assert "author = {Rossi Maria and Bianchi Luca}" in bib
+    assert "author = {Rossi, Maria and Bianchi, Luca}" in bib
     assert "@article{anonnd_8," in bib
 
 
@@ -211,7 +211,7 @@ def test_a_cluster_exports_its_articles_and_declares_its_bounds(monkeypatch):
     assert meta["n_docs_clustered"] == 3000 and meta["n_docs_eligible"] == 8200
     # The bound is stated in the file itself, not only in the interface.
     assert "3000" in meta["coverage"] and "8200" in meta["coverage"]
-    assert "pas le corpus entier" in meta["coverage"]
+    assert "not the whole corpus" in meta["coverage"]      # in the language asked (English: none named)
 
 
 def test_an_unknown_cluster_and_a_missing_cache_are_both_explained(monkeypatch):
@@ -253,7 +253,7 @@ def test_a_concept_export_reads_the_full_index_not_the_drawn_map(monkeypatch):
     meta = json.loads(r.text)["meta"]
     assert meta["subset"] == "concepts" and meta["concepts"] == ["chikungunya virus"]
     assert meta["n_with_concepts"] == 2 and meta["n_total"] == 150
-    assert "index COMPLET" in meta["coverage"]
+    assert "FULL concept index" in meta["coverage"]
     assert r.headers["x-article-count"] == "2"
     # Any spelling of the concept that the index folds onto it finds it too.
     r = client.get("/user-scenarios/usr-x/concepts/export?concepts=vector:aedes Albopictus")
@@ -269,8 +269,8 @@ def test_a_concept_selection_unions_or_intersects(monkeypatch):
     r_all = client.get(f"/user-scenarios/usr-x/concepts/export?{q}&mode=all&format=json")
     assert r_any.headers["x-article-count"] == "2"      # union: 7 and 8
     assert r_all.headers["x-article-count"] == "1"      # intersection: only 7
-    assert " OU " in json.loads(r_any.text)["meta"]["coverage"]
-    assert " ET " in json.loads(r_all.text)["meta"]["coverage"]
+    assert " OR " in json.loads(r_any.text)["meta"]["coverage"]
+    assert " AND " in json.loads(r_all.text)["meta"]["coverage"]
 
 
 def test_an_unknown_concept_is_named_rather_than_silently_dropped(monkeypatch):
@@ -342,7 +342,7 @@ def test_the_composed_map_export_follows_the_filters_not_the_display_cut(monkeyp
     meta = json.loads(r.text)["meta"]
     assert meta["concept_filter"] == {"exclude_types": ["outcome"], "min_count": 2,
                                       "exclude": ["vector:Aedes aegypti"]}
-    assert "sans les types outcome" in meta["coverage"] and "au moins 2" in meta["coverage"]
+    assert "without the types outcome" in meta["coverage"] and "at least 2" in meta["coverage"]
 
 
 def test_the_generic_id_export_is_scoped_to_the_scenario(monkeypatch):
@@ -356,7 +356,7 @@ def test_the_generic_id_export_is_scoped_to_the_scenario(monkeypatch):
     assert r.headers["x-missing-ids"] == "1"
     meta = json.loads(r.text)["meta"]
     assert meta["requested"] == 3 and meta["returned"] == 2 and meta["missing_ids"] == [99999]
-    assert "écartés" in meta["coverage"]
+    assert "left out" in meta["coverage"]
     assert "rag-answer" in r.headers["content-disposition"]
 
     assert client.get("/user-scenarios/usr-x/articles/export?ids=").status_code == 400
@@ -474,7 +474,7 @@ def test_the_whole_corpus_export_has_every_article_and_says_which_are_relevant(d
     out = json.loads(r.text)
     assert sorted(a["id"] for a in out["articles"]) == [9210, 9211, 9212, 9213]
     assert out["meta"]["n_relevant"] == 2                     # 9210 above, 9213 included
-    assert "4 articles" in out["meta"]["coverage"] and "2 sont pertinents" in out["meta"]["coverage"]
+    assert "4 articles" in out["meta"]["coverage"] and "2 are relevant" in out["meta"]["coverage"]
     # The relevant export of the same scenario holds those two only.
     rel = client.get(f"/user-scenarios/{SID_CORPUS}/relevant/export?format=json")
     assert sorted(a["id"] for a in json.loads(rel.text)["articles"]) == [9210, 9213]
