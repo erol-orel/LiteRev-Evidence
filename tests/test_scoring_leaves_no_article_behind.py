@@ -465,16 +465,21 @@ def test_the_unscored_count_is_the_articles_waiting_to_enter(corpus):
 
 # ── WP-17 (audit A3-08): a fallback batch runs its own statements, and no DDL ──
 def _statements_of_a_pass(make, monkeypatch, n: int) -> list[str]:
-    """Every statement `main.engine` sends during one pass over `n` articles, five per batch."""
+    """Every statement `main.engine` sends during one pass over `n` articles, five per batch.
+    The panel's settings are left out: they are read again whenever their cache
+    (`runtime_settings.CACHE_TTL_S`) expires, in whichever pass that falls."""
     from sqlalchemy import event
     import llm_usage
+    import runtime_settings
     make(n)
     monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai([]))
     monkeypatch.setattr(R, "_FALLBACK_BATCH", 5)
     seen: list[str] = []
 
     def _on(conn, cursor, statement, parameters, context, executemany):
-        seen.append(statement)
+        if "FROM runtime_setting" not in statement:
+            seen.append(statement)
+    runtime_settings.reset_cache()                           # every pass reads them: the worst case
     event.listen(main.engine, "before_cursor_execute", _on)
     try:
         R._run_semantic_rerank_inline(SID, "avian influenza", report={})
