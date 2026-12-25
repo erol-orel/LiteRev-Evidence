@@ -2,15 +2,18 @@ name: Demo video
 
 # Records the demo video of the main pipeline (docs/demo-video.md), three ways:
 #
-# - once a night (schedule set for 20:17 UTC: GitHub starts it hours late, so the film lands
-#   in the small hours in Geneva), when "CI / Deploy"
+# - once a night, until December 2026 (schedule set for 20:17 UTC), when "CI / Deploy"
 #   has deployed at least one push to main since the last night's film: the live site is
 #   filmed again, read-only, at the commit last deployed, and the site plays the new video
 #   (the "publish" job). A night with no new deploy films nothing. The video follows the
 #   interface without anyone running anything, once a day and never during the day. It needs
 #   two secrets of the "production" environment: DEMO_READ_ONLY_KEY, a read-only user key
 #   that sees the filmed scenario, and DEMO_TTS_API_KEY, the narration. Without either, the
-#   run says so and stops there: the video the site plays stays as it is;
+#   run says so and stops there: the video the site plays stays as it is. The schedule is
+#   off since 25 December 2026: the private repository pays for its Actions minutes, and a
+#   film a night cost more than the video was worth. To film the site after a deploy, start
+#   the workflow by hand with base_url, scenario and publish; the code of the night's run is
+#   kept, for the day the schedule comes back (two lines under `on:`);
 # - from the Actions tab, with these inputs:
 #     base_url  the deployment to film, read-only: https://literev-scenario.com and no other,
 #               since the tour sends it the production read-only key; empty for the local
@@ -63,8 +66,6 @@ on:
       - "scripts/demo_render.py"
       - "scripts/demo_corpus.py"
       - ".github/workflows/demo-video.yml"
-  schedule:
-    - cron: "17 20 * * *"
 
 # One recording at a time per branch: two runs would push over each other.
 concurrency:

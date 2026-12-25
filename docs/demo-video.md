@@ -18,8 +18,8 @@ the files are not committed twice.
 
 The video is code. A script drives the real interface in a browser, takes the
 screenshots, frames and captions them, and encodes the result, with a voice reading each
-scene when a text-to-speech key is given. It runs again every night that follows a deploy,
-so the video follows the interface (below).
+scene when a text-to-speech key is given. It is started by hand
+after a change worth filming (below).
 
 ## What it shows
 
@@ -104,7 +104,12 @@ The tour never changes the site it films:
 Every screen the tour opens is shown as it is, so choose a scenario whose content may be
 published.
 
-## Every night after a deploy, by itself
+## Every night after a deploy, by itself (off since 25 December 2026)
+
+The schedule is off: the repository's Actions minutes were paid for, and a film a night cost
+more than the video was worth. Start the workflow by hand with `base_url`, `scenario` and
+`publish`. What follows describes the night's run, whose code is kept for the day the
+`schedule` lines come back.
 
 Once a night (cron `17 20 * * *`, 21:17 in Geneva in winter: GitHub starts scheduled runs
 hours late, five to six in practice, so the film lands around 02:00 to 03:30), the **Demo
