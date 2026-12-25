@@ -763,7 +763,8 @@ def full_search_wanted(row: dict, *, triggered_by: Optional[str], dry_run: bool)
     if dry_run or triggered_by not in SCHEDULED_TRIGGERS:
         return False
     sj = _scheduled_jobs()
-    return sj.full_search_due(row.get("last_search_at"), sj.run_day(), sj.full_search_weekday())
+    return sj.full_search_due(row.get("last_search_at"), sj.run_day(), sj.full_search_weekday(),
+                              since=sj.FULL_SEARCH_FROM)
 
 
 def full_search_blocker(scenario_id: str) -> Optional[str]:

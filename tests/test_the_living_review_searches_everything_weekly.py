@@ -16,7 +16,7 @@ watch a review without an e-mail address (lot 8b, the owner's decisions of Decem
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
@@ -54,6 +54,17 @@ def test_a_review_owes_its_full_search_once_the_weekly_day_has_come(last, day, d
     assert SJ.full_search_due(last, day, SUN) is due
 
 
+def test_the_first_weekly_search_waits_for_the_sunday_after_its_deploy():
+    """The owner's choice: a review never searched, or last searched long before, does not run
+    on the first night after the deploy but on the first Sunday of the weekly search."""
+    first = SJ.FULL_SEARCH_FROM
+    assert first.weekday() == SUN
+    for last in (None, "2026-11-01T00:00:00+00:00"):
+        assert SJ.full_search_due(last, first - timedelta(days=1), SUN, since=first) is False
+        assert SJ.full_search_due(last, first, SUN, since=first) is True
+        assert SJ.full_search_due(last, first + timedelta(days=2), SUN, since=first) is True
+
+
 def test_the_weekly_search_off_is_never_due():
     assert SJ.full_search_due(None, WED, None) is False
 
@@ -77,6 +88,7 @@ def test_only_a_run_of_the_schedule_sends_the_full_search(monkeypatch):
     monkeypatch.setattr(SJ, "full_search_weekday", lambda: SUN)
     real = SJ.run_day
     monkeypatch.setattr(SJ, "run_day", lambda now=None: WED if now is None else real(now))
+    monkeypatch.setattr(SJ, "FULL_SEARCH_FROM", date(2026, 12, 20))
     row = {"id": "usr-x", "last_search_at": "2026-12-01T00:00:00+00:00"}
     assert L.full_search_wanted(row, triggered_by="worker", dry_run=False)
     assert L.full_search_wanted(row, triggered_by="cron", dry_run=False)
@@ -279,6 +291,7 @@ def test_the_tests_leave_the_weekly_search_off():
 
 def test_the_switch_puts_the_review_in_the_watch_and_takes_it_out(engine, monkeypatch):
     monkeypatch.setenv("LIVING_REVIEW_FULL_SEARCH_DAY", "sun")
+    monkeypatch.setattr(SJ, "FULL_SEARCH_FROM", None)
     sid = f"usr-wksw{uuid.uuid4().hex[:8]}"
     _seed(sid)
     try:

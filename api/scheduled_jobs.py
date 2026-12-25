@@ -229,6 +229,12 @@ BACKUP_WINDOW_UTC = ((2, 30), (2, 50))
 BACKUP_LEAD_MIN = 45
 
 
+#: The first Sunday the weekly search runs: the owner chose (25 December 2026) that it waits for
+#: the Sunday after its deploy. Every watched review was "due" from a Sunday before the search
+#: existed, and all of them would have run on the first night.
+FULL_SEARCH_FROM = date(2026, 12, 27)
+
+
 def full_search_weekday() -> int | None:
     """LIVING_REVIEW_FULL_SEARCH_DAY: the weekday (0 = Monday) of the weekly full search, or None
     when it says "off" (the nightly PubMed pass alone, as before). A value that is not a day
@@ -251,15 +257,17 @@ def last_full_search_day(day: date, weekday: int | None) -> date | None:
     return day - timedelta(days=(day.weekday() - weekday) % 7)
 
 
-def full_search_due(last_search_at: Any, day: date, weekday: int | None) -> bool:
+def full_search_due(last_search_at: Any, day: date, weekday: int | None,
+                    since: date | None = None) -> bool:
     """Does a review whose last full search (a relaunch by hand or a weekly watch: the PRISMA
     card's `computed_at`) ran at `last_search_at` owe one on `day`? Yes when the weekly day has
     come, on or before `day`, since that search: so a Sunday the API was down, or one deferred
     (a pipeline running, the brake on), is caught up on the next night, and a review searched by
     hand since the last weekly day is not searched again. Never when the weekly search is off.
-    Pure: `last_search_at` is an ISO string, a datetime or None (never searched: due)."""
+    A weekly day before `since` owes nothing (FULL_SEARCH_FROM). Pure: `last_search_at` is an
+    ISO string, a datetime or None (never searched: due)."""
     slot = last_full_search_day(day, weekday)
-    if slot is None:
+    if slot is None or (since is not None and slot < since):
         return False
     if last_search_at in (None, ""):
         return True
@@ -951,7 +959,7 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
         # (else the PubMed pass).
         "last_full_search_at": _iso((row or {}).get("last_search_at")),
         "full_search_due": bool(covered and full_search_due((row or {}).get("last_search_at"), day,
-                                                            full_search_weekday())),
+                                                            full_search_weekday(), since=FULL_SEARCH_FROM)),
         "next_run_at": _iso(nxt),
         "last_run": runs[0] if runs else None,
         "runs": runs,
