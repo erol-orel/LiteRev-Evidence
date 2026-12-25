@@ -2362,6 +2362,15 @@ A download nobody reads any more is ended by the database after 10 minutes idle
 (`EXPORT_IDLE_IN_TRANSACTION_S` in `api/exports.py`), so it never holds a lock a deploy waits
 behind.
 
+Two sets, not one: `/relevant/export` is the evidence set the analyses read (above the threshold
+or included by hand, screened or not), `/included/export` the studies included at the last
+screening stage reached (full text once it has a vote, else title and abstract). A CSV starts
+with its header and a RIS file holds references only; the provenance lines travel in the JSON,
+XLSX (sheet Provenance), Markdown and BibTeX files. The PDFs (brief, extraction report, answers)
+are written in DejaVu Sans, read from `/usr/share/fonts/truetype/dejavu` or from the copy
+matplotlib ships; a log line `PDF: no DejaVu Sans found` means they fell back to Helvetica and
+print Greek letters and signs such as "≥" wrong (`apt-get install fonts-dejavu-core` fixes it).
+
 **The memory.** Every search and every pipeline step writes one `rss_mb=` line with the
 process's size, and `/admin/memory/tracemalloc` names the lines that hold what grew: section 7a′
 ("Where the memory goes"). `/health` with the key carries `process.rss_mb` and

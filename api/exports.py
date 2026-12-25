@@ -28,6 +28,7 @@ from starlette.background import BackgroundTask
 
 from .core import app, engine, logger, say
 from .search import _combined_query_text
+from .sources import split_author_name
 from .scenario_store import (CORPUS_IDS_MAX, _get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevance_order_sql,
                              relevant_gate_sql, screening_status_sql, threshold_provenance)
@@ -237,8 +238,52 @@ def iter_json(rows: Iterable[dict], meta: dict | None = None) -> Iterator[str]:
     yield "]\n}" if first else "\n  ]\n}"
 
 
+def _author_names(authors: str) -> list[str]:
+    """Each author of a stored list, as stored. Pure.
+
+    The library joins its names by « ; » (`stored_authors`), the new ones written "Family,
+    Given". A list with no « ; » (one author, or a comma-joined list from an older upload)
+    is cut at its commas, a part made of one word being the family name of the part after
+    it ("Smith, John"): "Li X, Müller T, Wang Y" is three authors. The old split cut only
+    before "Capitalised Capital" and merged "Li X, Müller T" or "Smith J, de Souza M"."""
+    text_ = (authors or "").strip()
+    if not text_:
+        return []
+    if re.search(r"[;\n]", text_):
+        return [p.strip() for p in re.split(r"[;\n]", text_) if p.strip()]
+    out: list[str] = []
+    for part in (p.strip() for p in text_.split(",")):
+        if not part:
+            continue
+        if out and len(out[-1].split()) == 1 and "," not in out[-1]:
+            out[-1] = f"{out[-1]}, {part}"
+        else:
+            out.append(part)
+    return out
+
+
 def _authors_list(authors: str) -> list[str]:
-    return [p.strip() for p in re.split(r"[;\n]|,\s(?=[A-Z][a-z]+\s[A-Z])", authors or "") if p.strip()]
+    """Each author of a stored list, family name first, without the comma ("Smith John"):
+    the form a numbered reference prints (report.format_reference). Pure."""
+    return [" ".join(p for p in split_author_name(n) if p) for n in _author_names(authors)]
+
+
+#: Sources whose names were stored given name first, before the ingestion wrote "Family,
+#: Given" ("John Smith"): OpenAlex, Semantic Scholar, CORE.
+_GIVEN_FIRST_SOURCES = ("openalex", "semantic", "core")
+
+
+def ris_authors(r: dict) -> list[str]:
+    """The row's authors as "Family, Given", the form RIS (`AU`) and BibTeX (`author`) read
+    without guessing: a name stored before that form is split in its source's order
+    (`split_author_name`). Pure."""
+    src = (r.get("source") or "").strip().lower()
+    given_first = any(k in src for k in _GIVEN_FIRST_SOURCES)
+    out = []
+    for n in _author_names(r.get("authors") or ""):
+        family, given = split_author_name(n, given_first=given_first)
+        out.append(f"{family}, {given}" if given else family)
+    return out
 
 
 # Le type RIS d'un enregistrement. Zotero crée un objet par type et n'affiche pas les
@@ -310,7 +355,7 @@ def _ris_record(r: dict) -> str:
     title = _ris_value(r.get("title"))
     if title:
         lines.append(f"TI  - {title}")
-    for au in _authors_list(r.get("authors") or ""):
+    for au in ris_authors(r):
         lines.append(f"AU  - {_ris_value(au)}")
     if r.get("year"):
         lines.append(f"PY  - {r['year']}")
@@ -357,7 +402,7 @@ def _bib_escape(s: str) -> str:
 
 
 def _bib_key(r: dict) -> str:
-    first = (_authors_list(r.get("authors") or "") or ["anon"])[0].split()[0]
+    first = (ris_authors(r) or ["anon"])[0].split(",")[0]
     first = re.sub(r"[^A-Za-z]", "", first) or "anon"
     return f"{first.lower()}{r.get('year') or 'nd'}_{r.get('id')}"
 
@@ -388,7 +433,7 @@ def iter_bibtex(rows: Iterable[dict]) -> Iterator[str]:
     """One `@article` per row, a blank line between two, a line break after the last. Pure."""
     first = True
     for r in rows:
-        fields = [("title", r["title"]), ("author", " and ".join(_authors_list(r["authors"]))),
+        fields = [("title", r["title"]), ("author", " and ".join(ris_authors(r))),
                   ("year", str(r.get("year") or "")), ("journal", r.get("journal") or ""),
                   ("doi", r.get("doi") or ""), ("url", r.get("url") or ""),
                   ("keywords", r.get("keywords") or ""), ("abstract", r.get("abstract") or ""),
@@ -564,28 +609,28 @@ def stream_export(fmt: str, rows: Iterable[dict], title: str, meta: dict | None,
     characters, as `rows` arrive. `n` is the number of rows, counted before them (the
     Markdown heading states it; the JSON reads it in `meta`). Pure.
 
-    Every format carries the provenance block, each in its own comment syntax: a file
-    that travels on its own has to say what it is."""
+    The provenance block goes where the format has room for it without a reader taking it
+    for data: the JSON `meta`, a BibTeX comment, a Markdown quote (the workbook's own sheet,
+    `write_xlsx`). A CSV keeps its header on line 1 and a RIS file holds references only:
+    "# Scenario: ..." lines before the header broke pandas, R and the screening tools
+    (Rayyan, Covidence), and a `TY  - GEN` provenance record was imported as one more
+    reference (audit reporting_living-9). Their name says the scenario, the subset and the
+    count; the same export as JSON, XLSX or Markdown carries the rest."""
     return _chunked(_text_parts(fmt, rows, title, meta, n))
 
 
 def _text_parts(fmt: str, rows: Iterable[dict], title: str, meta: dict | None, n: int) -> Iterator[str]:
     prov = provenance_lines(meta)
     if fmt == "csv":
-        # Le BOM reste au PREMIER octet : Excel ne détecte l'UTF-8 que là. Préfixer les
-        # lignes de provenance devant lui faisait ouvrir « Rossi MÃ¼ller » au lieu de
-        # « Rossi Müller ».
-        yield "\ufeff" + "".join(f"# {ln}\n" for ln in prov)
+        # Le BOM reste au PREMIER octet : Excel ne détecte l'UTF-8 que là. L'en-tête suit
+        # aussitôt, en ligne 1 : aucun lecteur de CSV ne saute des lignes de commentaire.
+        yield "\ufeff"
         yield from iter_csv(rows)
     elif fmt == "json":
         yield from iter_json(rows, meta)
     elif fmt == "ris":
-        # RIS n'a pas de commentaire : on utilise une notice GEN (« generic ») en tête,
-        # que Zotero importe comme une note et qu'aucun gestionnaire ne confond avec un
-        # article.
-        if prov:
-            yield ("TY  - GEN\nTI  - LiteRev export provenance\n"
-                   + "".join(f"N1  - {ln}\n" for ln in prov) + "ER  - \n\n")
+        # Des références, et rien d'autre : RIS n'a pas de commentaire, et une notice de
+        # provenance s'importait comme une référence de plus.
         yield from iter_ris(rows)
     elif fmt == "bibtex":
         yield "".join(f"% {ln}\n" for ln in prov) + ("\n" if prov else "")
@@ -804,6 +849,33 @@ def open_relevant_rows(scenario_id: str, threshold: float, include_abstract: boo
                         design=f"NULLIF({raw_design_sql('d')}, '')", include_abstract=include_abstract)
 
 
+def included_final_sql(doc: str = "d", link: str = "ars") -> str:
+    """The studies included at the LAST screening stage the scenario reached, a WHERE
+    predicate over `doc` and `link` (article_scenarios). Pure.
+
+    Before any full-text vote: the records whose review decision is `included` (a reviewer's,
+    the two reviewers' agreement, an arbitration). Once the full-text stage has a vote
+    (`fulltext_stage.fulltext_started`): only those the full text included, never a record
+    still awaiting its full-text decision (it keeps `included` on its link until then). The
+    relevant set is something else: everything above the similarity threshold not excluded,
+    judged or not, which the analyses read."""
+    started = ("EXISTS (SELECT 1 FROM fulltext_screening fts WHERE fts.scenario_id = :sid"
+               " AND (fts.reviewer_1_status IS NOT NULL OR fts.reviewer_2_status IS NOT NULL))")
+    included_ft = (f"EXISTS (SELECT 1 FROM fulltext_screening fti WHERE fti.scenario_id = {link}.scenario_id"
+                   f" AND fti.document_id = {link}.document_id AND fti.final_status = 'included')")
+    return (f"{doc}.is_duplicate IS NOT TRUE AND {screening_status_sql(doc, link)} = 'included'"
+            f" AND (NOT {started} OR {included_ft})")
+
+
+def open_included_rows(scenario_id: str, threshold: float, include_abstract: bool = True) -> SnapshotRows:
+    """The studies included at the last screening stage reached (`included_final_sql`), in
+    the order of the relevant set, and how many records of the relevant set are not among
+    them (`counts["n_relevant"]`)."""
+    return SnapshotRows(included_final_sql("d", "ars"), {"sid": scenario_id, "thr": threshold},
+                        order=relevance_order_sql("d", "ars", ":thr"),
+                        design=f"NULLIF({raw_design_sql('d')}, '')", include_abstract=include_abstract)
+
+
 def open_corpus_rows(scenario_id: str, threshold: float, include_abstract: bool = True) -> SnapshotRows:
     """Every article of a scenario's corpus but the duplicates, relevant or not, and how many
     are relevant at `threshold` (`counts["n_relevant"]`)."""
@@ -948,13 +1020,25 @@ def relevant_articles_export(scenario_id: str, fmt: str, threshold: float | None
     _rthr = float(_get_scenario_rerank_threshold(scenario_id) or 0.0)
     _rerank = (f" et, quand il a été calculé, au-dessus du seuil de reclassement "
                f"(cross-encoder) {_rthr:.2f}" if _rthr > 0 else "")
+    _rerank_en = (f" and, where computed, above the rerank (cross-encoder) threshold "
+                  f"{_rthr:.2f}" if _rthr > 0 else "")
     snap = open_relevant_rows(scenario_id, thr, include_abstract)
+    # Ce que l'ensemble EST, et ce qu'il n'est pas : les articles que lisent les analyses,
+    # jugés ou non, pas les études finalement incluses (audit reporting_living-13), qui ont
+    # leur propre export (`/included/export`). Dans la langue de l'interface.
     return _snapshot_response(snap, lambda: articles_export_response(
         scenario_id, fmt, snap, include_abstract, threshold=threshold,
         n_articles=snap.count, on_close=snap.close,
         subset="relevant", subset_label="relevant-articles",
-        coverage=(f"Tous les articles pertinents du scénario : au-dessus du seuil de "
-                  f"similarité{_rerank}, ou inclus par un relecteur, jamais les exclus.")))
+        coverage=say(
+            f"Evidence set of the scenario (the articles the analyses read): above the "
+            f"similarity threshold{_rerank_en}, or included by a reviewer, never the excluded. "
+            f"Records not yet screened are in it: these are NOT the final included studies "
+            f"(see the export of the included studies).",
+            f"Ensemble de preuves du scénario (les articles que lisent les analyses) : "
+            f"au-dessus du seuil de similarité{_rerank}, ou inclus par un relecteur, jamais "
+            f"les exclus. Les notices pas encore triées y sont : ce ne sont PAS les études "
+            f"finalement incluses (voir l'export des études incluses).")))
 
 
 @app.get("/user-scenarios/{scenario_id}/relevant/export")
@@ -967,6 +1051,57 @@ def export_user_scenario_relevant(
     """The relevant articles of a scenario as a file: csv, xlsx, ris (Zotero, EndNote,
     Mendeley), bibtex, json or md. Same set and same order as the Corpus tab."""
     return relevant_articles_export(scenario_id, format, threshold, include_abstract)
+
+
+def included_articles_export(scenario_id: str, fmt: str, include_abstract: bool) -> Response:
+    """The studies included at the last screening stage reached (`included_final_sql`): the
+    table of included studies a review reports, beside the relevant set the analyses read.
+    The coverage says which stage decided, and how many records still wait for it."""
+    fmt = _normalize_format(fmt)
+    _get_user_scenario_or_404(scenario_id)
+    thr = float(_get_scenario_threshold(scenario_id) or 0.0)
+    from .fulltext_stage import fulltext_prisma
+    ft = fulltext_prisma(scenario_id, thr)
+    snap = open_included_rows(scenario_id, thr, include_abstract)
+    if ft:
+        stage = "full_text"
+        awaiting = int(ft.get("awaiting") or 0)
+        coverage = say(
+            f"Studies included in the review: those the full-text stage included "
+            f"({snap.count}). {int(ft.get('assessed') or 0)} records were assessed at full text, "
+            f"{int(ft.get('excluded') or 0)} excluded"
+            + (f", and {awaiting} still await their full-text decision: they are not in this "
+               f"file until it is taken." if awaiting else "."),
+            f"Études incluses dans la revue : celles que l'étape du texte intégral a incluses "
+            f"({snap.count}). {int(ft.get('assessed') or 0)} notices ont été évaluées en texte "
+            f"intégral, {int(ft.get('excluded') or 0)} exclues"
+            + (f", et {awaiting} attendent encore leur décision en texte intégral : elles ne "
+               f"sont pas dans ce fichier tant qu'elle n'est pas prise." if awaiting else "."))
+    else:
+        stage = "title_abstract"
+        coverage = say(
+            f"Studies included in the review: those a reviewer included at title and abstract "
+            f"({snap.count}); the full-text stage has no decision yet. Records above the "
+            f"similarity threshold that nobody screened are not in this file (they are in the "
+            f"export of the relevant articles).",
+            f"Études incluses dans la revue : celles qu'un relecteur a incluses sur titre et "
+            f"résumé ({snap.count}) ; l'étape du texte intégral n'a encore aucune décision. "
+            f"Les notices au-dessus du seuil de similarité que personne n'a triées ne sont pas "
+            f"dans ce fichier (elles sont dans l'export des articles pertinents).")
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
+        subset="included", subset_label="included-studies", coverage=coverage,
+        extra_meta={"screening_stage": stage,
+                    "fulltext_awaiting": int(ft.get("awaiting") or 0) if ft else None}))
+
+
+@app.get("/user-scenarios/{scenario_id}/included/export")
+def export_user_scenario_included(scenario_id: str, format: str = Query("csv"),
+                                  include_abstract: bool = True) -> Response:
+    """The studies included in the review, at the last screening stage reached (full text once
+    it has a vote, else title and abstract), as a file in the six formats: the table of
+    included studies, which the relevant set (`/relevant/export`) is not."""
+    return included_articles_export(scenario_id, format, include_abstract)
 
 
 # ── Le corpus ENTIER d'une recherche ─────────────────────────────────────────
@@ -985,11 +1120,15 @@ def corpus_articles_export(scenario_id: str, fmt: str, include_abstract: bool) -
     return _snapshot_response(snap, lambda: articles_export_response(
         scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="corpus", subset_label="whole-corpus",
-        coverage=(f"Le corpus ENTIER de la recherche ({snap.count} articles, doublons "
-                  f"retirés) : au-dessus du seuil ou non, exclus au screening compris "
-                  f"(colonne screening_status). {n_relevant} sont pertinents (seuil de "
-                  f"similarité {thr:.2f}, ou inclus à la main) : ce sont eux que lisent "
-                  f"les analyses."),
+        coverage=say(f"The WHOLE corpus of the search ({snap.count} articles, duplicates "
+                     f"removed): above the threshold or not, screening exclusions included "
+                     f"(column screening_status). {n_relevant} are relevant (similarity "
+                     f"threshold {thr:.2f}, or included by hand): those are what the analyses read.",
+                     f"Le corpus ENTIER de la recherche ({snap.count} articles, doublons "
+                     f"retirés) : au-dessus du seuil ou non, exclus au screening compris "
+                     f"(colonne screening_status). {n_relevant} sont pertinents (seuil de "
+                     f"similarité {thr:.2f}, ou inclus à la main) : ce sont eux que lisent "
+                     f"les analyses."),
         extra_meta={"n_relevant": n_relevant}))
 
 
@@ -1055,7 +1194,12 @@ def export_scenario_cluster(
     # Le total du cache est le sous-ensemble pertinent ENTIER, articles sans résumé
     # compris : ceux-là ne peuvent pas être placés sur la carte, et le fichier le dit.
     _no_abs = int(cache.get("n_docs_no_abstract") or 0)
-    coverage = (
+    coverage = say(
+        f"Articles of the cluster \"{_name}\" ({snap.count}). The clustering covers "
+        f"{_n_clustered} of {_n_eligible} relevant articles: a projection capped at "
+        f"CLUSTER_MAX_DOCS={CLUSTER_MAX_DOCS} (the most relevant), not the whole corpus"
+        + (f", and {_no_abs} article(s) without an abstract are not in it" if _no_abs else "")
+        + ". For the full list of relevant articles, use the corpus export.",
         f"Articles du cluster « {_name} » ({snap.count}). Le clustering porte sur "
         f"{_n_clustered} articles sur {_n_eligible} pertinents : c'est une projection "
         f"plafonnée à CLUSTER_MAX_DOCS={CLUSTER_MAX_DOCS} (les plus pertinents), pas le "
@@ -1068,10 +1212,14 @@ def export_scenario_cluster(
     # sans un mot (audit A7-17). Le fichier le dit, avec les deux dates.
     _stale = bool(cache.get("stale"))
     if _stale:
-        coverage += (f" ATTENTION : ce clustering a été calculé le {str(cache.get('built_at'))[:10]}, "
-                     f"avant le dernier mouvement du corpus ({str(cache.get('corpus_moved_at'))[:10]}) : "
-                     "ce groupe décrit le corpus d'avant, pas le sous-ensemble pertinent actuel. "
-                     "Recalculez le clustering pour un groupe à jour.")
+        _built, _moved = str(cache.get('built_at'))[:10], str(cache.get('corpus_moved_at'))[:10]
+        coverage += say(f" WARNING: this clustering was computed on {_built}, before the corpus "
+                        f"last moved ({_moved}): this group describes the corpus of before, not the "
+                        "current relevant subset. Recompute the clustering for an up-to-date group.",
+                        f" ATTENTION : ce clustering a été calculé le {_built}, "
+                        f"avant le dernier mouvement du corpus ({_moved}) : "
+                        "ce groupe décrit le corpus d'avant, pas le sous-ensemble pertinent actuel. "
+                        "Recalculez le clustering pour un groupe à jour.")
     return _snapshot_response(snap, lambda: articles_export_response(
         scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="cluster", subset_label=_slug(_name) or f"cluster-{cluster_id}",
@@ -1143,17 +1291,24 @@ def export_scenario_concept_subset(
                        f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
                        "Les libellés sont ceux de la carte (anglais canonique)."))
     snap = open_rows_by_ids(scenario_id, sorted(sel["ids"]), include_abstract)
-    _basis = (f"Calculé sur l'index COMPLET des concepts des {sel['n_with_concepts']} articles "
-              f"pertinents porteurs de concepts (sur {n_total}), sans les coupes d'affichage "
-              f"de la carte (noeuds dessinés, concepts par type, articles par noeud).")
+    _basis = say(f"Computed on the FULL concept index of the {sel['n_with_concepts']} relevant "
+                 f"articles that carry concepts (of {n_total}), without the map's display cuts "
+                 f"(nodes drawn, concepts per type, articles per node).",
+                 f"Calculé sur l'index COMPLET des concepts des {sel['n_with_concepts']} articles "
+                 f"pertinents porteurs de concepts (sur {n_total}), sans les coupes d'affichage "
+                 f"de la carte (noeuds dessinés, concepts par type, articles par noeud).")
+    _desc = say(sel.get("description_en") or sel["description"], sel["description"])
     if wanted:
         labels = sel["labels"]
-        coverage = f"Articles citant {sel['description']} ({snap.count}). {_basis}"
+        coverage = say(f"Articles citing {_desc} ({snap.count}). {_basis}",
+                       f"Articles citant {_desc} ({snap.count}). {_basis}")
         subset_label = _slug("-".join(labels)) or "concepts"
     else:
         labels = []
-        coverage = (f"Articles de la carte des concepts telle que composée ({snap.count}) : "
-                    f"{sel['description']}, soit {sel['n_concepts']} concepts. {_basis}")
+        coverage = say(f"Articles of the concept map as composed ({snap.count}): "
+                       f"{_desc}, that is {sel['n_concepts']} concepts. {_basis}",
+                       f"Articles de la carte des concepts telle que composée ({snap.count}) : "
+                       f"{_desc}, soit {sel['n_concepts']} concepts. {_basis}")
         subset_label = "concept-map"
     return _snapshot_response(snap, lambda: articles_export_response(
         scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
@@ -1232,7 +1387,10 @@ def _article_ids_export(scenario_id: str, wanted: list[int], format: str, label:
     snap = open_rows_by_ids(scenario_id, wanted, include_abstract, want_ids=True)
     _found = set(snap.ids)
     _missing = [i for i in wanted if i not in _found]
-    coverage = (
+    coverage = say(
+        f"Explicit selection of {snap.count} article(s) of {len(wanted)} asked for."
+        + (f" {len(_missing)} identifier(s) do not belong to this scenario and were left out."
+           if _missing else ""),
         f"Sélection explicite de {snap.count} article(s) sur {len(wanted)} demandé(s)."
         + (f" {len(_missing)} identifiant(s) n'appartiennent pas à ce scénario et ont été "
            f"écartés." if _missing else "")

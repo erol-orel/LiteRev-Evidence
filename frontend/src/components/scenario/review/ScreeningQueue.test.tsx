@@ -22,6 +22,7 @@ function answer(body: unknown, status = 200) {
            text: async () => JSON.stringify(body), headers: new Headers() } as unknown as Response;
 }
 
+let storedAuthors: string | null = null;
 let decisions: Array<{ id: number; status: string; reason: string | null }>;
 
 function stubServer() {
@@ -37,6 +38,7 @@ function stubServer() {
     }
     if (url.pathname.endsWith("/corpus") && url.searchParams.get("to_screen") === "true") {
       const decided = new Set(decisions.filter((d) => d.status !== "pending").map((d) => d.id));
+      if (storedAuthors) queue[0].authors = storedAuthors;
       const rows = queue.filter((a) => !decided.has(a.id));
       return answer({ scenario_id: SID, total: 10, filtered_total: rows.length, articles: rows,
                       year_distribution: [], source_distribution: [] });
@@ -53,12 +55,25 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  storedAuthors = null;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   localStorage.clear();
 });
 
 describe("the screening queue", () => {
+  it.each([
+    ["Kandeel, Amr; Gomaa, Mokhtar R", "Kandeel, Amr; Gomaa, Mokhtar R"],
+    ["Li, X; Müller, T; Wang, Y; de Souza, A", "Li, X; Müller, T; Wang, Y et al."],
+    ["Smith, John", "Smith, John"],
+    ["Doe J, Roe K, Poe L, Low M", "Doe J; Roe K; Poe L et al."],
+  ])("counts the authors of %s as people, not as name parts", async (stored, shownAs) => {
+    storedAuthors = stored;
+    render(<LanguageProvider><ScreeningQueue scenarioId={SID} onDecided={vi.fn()} /></LanguageProvider>);
+    await waitFor(() => expect(shown()).toBe("First paper"));
+    expect(screen.getByTestId("queue-article")).toHaveTextContent(`Journal · ${shownAs}`);
+  });
+
   it("shows one record at a time and includes it with I", async () => {
     const onDecided = vi.fn();
     render(<LanguageProvider><ScreeningQueue scenarioId={SID} onDecided={onDecided} /></LanguageProvider>);

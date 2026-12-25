@@ -175,8 +175,13 @@ export function ScreeningQueue({ scenarioId, onDecided }: {
 
   const last = done[done.length - 1];
   const source = current ? (current.doi ? `https://doi.org/${current.doi}` : current.url) : null;
-  const authors = current?.authors ? current.authors.split(/[,;]/).slice(0, 3).join(",").trim()
-    + (current.authors.split(/[,;]/).length > 3 ? " et al." : "") : null;
+  // « ; » joins "Family, Given" names. Without one: a single such name, or an older list
+  // joined by commas ("Doe J, Roe K").
+  const stored = current?.authors ?? "";
+  const oneName = !stored.includes(";") && stored.split(",").length === 2 && !/\s/.test(stored.split(",")[0].trim());
+  const names = (stored.includes(";") ? stored.split(";") : oneName ? [stored] : stored.split(","))
+    .map((a) => a.trim()).filter(Boolean);
+  const authors = names.length ? names.slice(0, 3).join("; ") + (names.length > 3 ? " et al." : "") : null;
 
   return (
     <section aria-label={q("title")} data-testid="screening-queue" className="space-y-3">

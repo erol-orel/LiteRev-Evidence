@@ -268,8 +268,12 @@ SHEET_COLUMNS = {
 REVIEW_COLUMNS = (("Page/section", "page_section"), ("Codebook label", "label_path"),
                   ("Review status", "review_status"), ("Reviewed by", "reviewed_by"), ("Quote", "quote"),
                   ("Quote found in text", "quote_verified"), ("Extracted from", "source"))
-#: On the right of REF: what was read of each paper, and whether the answer was condensed.
-REF_READ_COLUMNS = (("Extracted from", "source"), ("Characters read", "chars_read"),
+#: On the right of REF: where the review stands on the paper (`screening_label`), what was read
+#: of it, and whether the answer was condensed. The relevant set holds papers nobody screened
+#: yet beside the included ones: this column is how a reviewer keeps to the studies PRISMA
+#: counts as included (audit extraction_rob-11).
+REF_READ_COLUMNS = (("Screening status", "screening_status"),
+                    ("Extracted from", "source"), ("Characters read", "chars_read"),
                     ("Text cut at the size limit (Y/N)", "text_cut"), ("Condensed answer (Y/N)", "condensed"),
                     ("Answer cut, complete rows kept (Y/N)", "salvaged"))
 
@@ -1173,12 +1177,52 @@ _ARTICLE_ROWS_SQL = f"""
            {has_fulltext_chunk_sql('d')} AS has_fulltext_chunk,
            -- L'issue du texte intégral est-elle DÉFINITIVE ? La porte du « lire une fois ».
            {fulltext_settled_sql('d')} AS fulltext_settled,
-           {screening_status_sql('d', 'ars')} AS screening_status
+           {screening_status_sql('d', 'ars')} AS screening_status, ars.screening_reason,
+           -- The full-text decision, when the full-text stage took one (`screening_label`).
+           (SELECT ft.final_status FROM fulltext_screening ft
+            WHERE ft.scenario_id = ars.scenario_id AND ft.document_id = ars.document_id) AS fulltext_status
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id
     WHERE ars.scenario_id = :sid AND {{gate}}
     ORDER BY d.id
 """
+
+
+def _excluded_extracted_rows(scenario_id: str) -> list[dict]:
+    """The papers of the scenario read by the extraction and excluded by the review since:
+    the workbook lists them in REF with their reason (the template's Exclusion column), and
+    nothing else of them. Never read by a run, a pooling or a generator."""
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(
+            text(_ARTICLE_ROWS_SQL.format(gate=(f"d.is_duplicate IS NOT TRUE AND d.extraction_json IS NOT NULL"
+                                                f" AND {screening_status_sql('d', 'ars')} = 'excluded'"))),
+            {"sid": scenario_id}).mappings().all()]
+
+
+def _fulltext_started(scenario_id: str) -> bool:
+    from .fulltext_stage import fulltext_started
+    with engine.connect() as conn:
+        return fulltext_started(conn, scenario_id)
+
+
+def _included_final(a: dict, fulltext_started: bool) -> bool:
+    """Paper `a` is a study included at the last screening stage reached: included by the
+    review, and, once the full-text stage has a vote, included by it. The rule of the
+    included-studies export (`exports.included_final_sql`). Pure."""
+    return a.get("screening_status") == "included" and (not fulltext_started or a.get("fulltext_status") == "included")
+
+
+def screening_label(a: dict) -> str:
+    """Where the review stands on paper `a`, in the words of the REF column. Pure.
+    `screening_status` is the review decision on the link, `fulltext_status` the full-text
+    stage's (none until it decides)."""
+    status, ft = a.get("screening_status"), a.get("fulltext_status")
+    if status == "excluded":
+        return "excluded at full text" if ft == "excluded" else "excluded"
+    if status == "included":
+        return ("included at full text" if ft == "included"
+                else "included at title and abstract")
+    return "not screened (above the similarity threshold)"
 
 
 def _relevant_rows(scenario_id: str) -> list[dict]:
@@ -2980,11 +3024,16 @@ def template_rows(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, inde
             "risk_pop": ref.get("risk_pop"), "positive": ref.get("positive"),
             "percent_positive": ref.get("percent_positive"),
             "math_model": ref.get("math_model"), "model_type": ref.get("model_type"),
-            "exclusion": (a.get("screening_reason") if a.get("screening_status") == "excluded" else None),
+            # The review's reason, for a paper excluded after it was read (`_excluded_extracted_rows`).
+            "exclusion": ((a.get("screening_reason") or "excluded") if a.get("screening_status") == "excluded"
+                          else None),
+            "screening_status": screening_label(a),
             "source": ex.get("source"), "chars_read": ex.get("chars_read", ex.get("n_chars")),
             "text_cut": ex.get("truncated") is True, "condensed": ex.get("condensed") is True,
             "salvaged": ex.get("salvaged") is True,
         })
+        if a.get("screening_status") == "excluded":
+            continue                            # REF says why; its data are no evidence of the review
         observations = [o for o in (ex.get("observations") or []) if isinstance(o, dict)]
         if reviews is not None:
             reviewed, _stale = overlay(int(a["id"]), observations, reviews)
@@ -3003,6 +3052,7 @@ def template_rows(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, inde
                                    "text_truncated": ex.get("truncated") is True,
                                    "condensed": ex.get("condensed") is True,
                                    "review_status": o["review_status"],
+                                   "screening_status": screening_label(a),
                                    "reviewed_by": ", ".join(r["reviewer"] for r in o["reviews"]) or None})
     return out
 
@@ -3031,9 +3081,14 @@ COUNTRY_SHEET_HEADER = ["Country", "ISO 3166-1 alpha-2", "NUTS 0", "Papers", "Ro
 
 def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = ARTICLE_ID_PREFIX, index=None,
                    reviews: dict | None = None, include_rejected: bool = False, nuts_index=None,
-                   geo: dict | None = None, pooled: dict | None = None) -> bytes:
+                   geo: dict | None = None, pooled: dict | None = None,
+                   excluded: list[dict] | None = None) -> bytes:
     """An .xlsx with the template's sheets and column titles, plus review columns on the
     right and a README sheet that says what the numbers cover.
+
+    `excluded`: papers read and excluded by the review since (`_excluded_extracted_rows`),
+    listed in REF after the others with their reason in the template's Exclusion column, and
+    nowhere else.
 
     With `geo` (the scenario's geography) and `pooled` (a `full` pooled result), three more
     sheets hold the lists that the report and the panel cut: every country with its regions
@@ -3068,6 +3123,11 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = AR
         "NUTS columns are filled from the place name where it matches the NUTS list in use: the "
         "country always, a region only when the list knows it (load Eurostat's NUTS file for the "
         "whole of Europe). A blank means the place could not be resolved, not that it is nowhere.",
+        "'Screening status' (REF, and the CSV's screening_status) says where the review stands on each "
+        "paper: included at full text, included at title and abstract, or not screened (above the "
+        "similarity threshold only). The relevant articles hold all three: keep the included ones for "
+        "the studies a PRISMA diagram counts as included, or export with included_only. Papers read "
+        "and excluded since are listed at the end of REF with their reason (Exclusion), and nowhere else.",
         "'Review status' says what the reviewers decided (accepted, edited, rejected, conflict or "
         "unreviewed). Edited values are the reviewers' corrections; rejected rows are left out "
         "unless the file was exported with them.",
@@ -3095,7 +3155,8 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = AR
 
     ws = wb.create_sheet("REF")
     ws.append([c[0] for c in REF_COLUMNS] + [c[0] for c in REF_READ_COLUMNS])
-    for r in rows["ref"]:
+    ref_excluded = template_rows(excluded, id_prefix, None, None, False, nuts_index)["ref"] if excluded else []
+    for r in rows["ref"] + ref_excluded:
         ws.append([_cell(r.get(f)) for _, f in REF_COLUMNS] + [_cell(r.get(f)) for _, f in REF_READ_COLUMNS])
     for key in SHEETS:
         title, cols = SHEET_COLUMNS[key]
@@ -3139,7 +3200,7 @@ def build_long_csv(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, ind
     fields = ["id", "sheet", "transmission_mode", "disease", "group", "covariate", "l1", "l2", "value", "descr",
               "notes", "n_cases", "pop_risk", "original_name", "page_section", "source_kind",
               "quote", "quote_verified", "review_status", "reviewed_by", "source", "text_truncated", "condensed",
-              "disease_key"]
+              "disease_key", "screening_status"]
     buf = io.StringIO()
     w = csv.writer(buf)
     # The ID column is named as in every other export; the rows read it from `id`.
@@ -3517,21 +3578,33 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
 @app.get("/user-scenarios/{scenario_id}/extraction/export")
 def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
                                id_prefix: str = Query(ARTICLE_ID_PREFIX, max_length=12),
-                               include_rejected: bool = Query(False)) -> Response:
+                               include_rejected: bool = Query(False),
+                               included_only: bool = Query(False)) -> Response:
     """The extractions of ALL the relevant articles, as the template workbook (`xlsx`) or
     one flat table (`csv`). Articles not extracted yet are not in it; the README sheet and
-    the `X-Coverage` header say how many that is."""
+    the `X-Coverage` header say how many that is. Each paper says where the review stands on
+    it (`screening_label`); `included_only` keeps the studies included at the last screening
+    stage reached (full text once it has decided on one, else title and abstract), leaving
+    out the papers above the threshold that nobody screened. The workbook's REF also lists
+    the papers read and excluded since, with their reason."""
     _get_user_scenario_or_404(scenario_id)
     fmt = (format or "xlsx").lower()
     if fmt not in ("xlsx", "csv"):
         raise HTTPException(status_code=400, detail="format must be xlsx or csv")
     rows = _relevant_rows(scenario_id)
+    if included_only:
+        _started = _fulltext_started(scenario_id)
+        rows = [r for r in rows if _included_final(r, _started)]
     done = [r for r in rows if isinstance(r.get("extraction_json"), dict)]
     from_abs = sum(1 for r in done if r["extraction_json"].get("source") == "abstract")
     n_cut, n_condensed, _dropped = _read_counts(done)
-    note = (f"{len(done)} of the {len(rows)} relevant articles are extracted "
+    _set = "included studies" if included_only else "relevant articles"
+    n_unscreened = sum(1 for r in done if r.get("screening_status") is None)
+    note = (f"{len(done)} of the {len(rows)} {_set} are extracted "
             f"({len(rows) - len(done)} not yet); {from_abs} of them from the abstract only; "
-            f"{n_cut} read from a text cut at the size limit; {n_condensed} condensed.")
+            f"{n_cut} read from a text cut at the size limit; {n_condensed} condensed"
+            + (f"; {n_unscreened} of them not screened yet (above the similarity threshold only)."
+               if n_unscreened else "."))
     prefix = re.sub(r"[^A-Za-z0-9_-]", "", id_prefix) or ARTICLE_ID_PREFIX
     reviews = load_reviews([int(r["id"]) for r in done], scenario_id)
     if fmt == "csv":
@@ -3543,7 +3616,8 @@ def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
         from .pooling import pooled_estimates
         body, media, ext = (build_workbook(done, note, prefix, get_index(scenario_id), reviews, include_rejected,
                                            get_nuts_index(), geo=geography(scenario_id),
-                                           pooled=pooled_estimates(scenario_id, full=True)),
+                                           pooled=pooled_estimates(scenario_id, full=True),
+                                           excluded=_excluded_extracted_rows(scenario_id)),
                             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx")
     return Response(content=body, media_type=media, headers={
         "Content-Disposition": f'attachment; filename="extraction_{re.sub(r"[^A-Za-z0-9_-]", "_", scenario_id)}.{ext}"',

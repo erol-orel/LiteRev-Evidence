@@ -230,7 +230,9 @@ def parse_ris(text_: str) -> list[dict]:
                     if v:
                         return v
             return None
-        authors = ", ".join(v for v in (r.get("AU") or r.get("A1") or []) if v)
+        # « ; », the library's separator: a RIS name is "Family, Given", and joined by commas
+        # "de Souza, Maria" and "Li, X" could not be told apart again.
+        authors = "; ".join(v for v in (r.get("AU") or r.get("A1") or []) if v)
         rec = make_record(first("TI", "T1", "CT"), first("AB", "N2"), first("DO"), first("PM"),
                           first("PY", "Y1", "DA"), authors, first("JO", "JF", "T2", "J2", "JA"), first("UR"))
         if rec:
@@ -289,7 +291,7 @@ def parse_bibtex(text_: str) -> list[dict]:
         body = text_[m.end():i - 1]
         body = body.split(",", 1)[1] if "," in body else ""
         f = _bib_fields(body)
-        authors = ", ".join(a.strip() for a in re.split(r"\s+and\s+", f.get("author", "")) if a.strip())
+        authors = "; ".join(a.strip() for a in re.split(r"\s+and\s+", f.get("author", "")) if a.strip())
         rec = make_record(f.get("title"), f.get("abstract"), f.get("doi"), f.get("pmid") or f.get("pubmed"),
                           f.get("year") or f.get("date"), authors,
                           f.get("journal") or f.get("journaltitle") or f.get("booktitle"), f.get("url"))
