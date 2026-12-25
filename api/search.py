@@ -309,7 +309,8 @@ def _clean_boolean_term(raw: str) -> str:
     qu'il sait faire (préfixe en plein texte, sous-chaîne en LIKE, retirée pour arXiv
     et S2). Toute autre '*' est du bruit. La graphie d'origine voyage avec le terme
     (`_BooleanTerm.raw`), pour les API (cf. `_api_phrase`)."""
-    low = _unicode_punctuation_to_space((raw or "").lower())
+    # A word processor's apostrophe inside a word is an apostrophe (« parkinson’s »).
+    low = _unicode_punctuation_to_space(re.sub(r"(?<=\w)\u2019(?=\w)", "'", (raw or "").lower()))
     t = _lex.separate(low)
     trunc = t.endswith("*")
     t = " ".join(t.replace("*", "").split())
@@ -319,13 +320,17 @@ def _clean_boolean_term(raw: str) -> str:
     return out
 
 
-def _api_phrase(term, keep: str = ".") -> str:
+def _api_phrase(term, keep: str = ".'") -> str:
     """La forme d'un terme pour une API qui reçoit le booléen dans une URL : la graphie
     d'origine où la ponctuation de `keep` reste quand elle est DANS un mot (le point de
     « 2.3.4.4b » ou de « pm2.5 », que les moteurs d'OpenAlex, DOAJ, CORE ou arXiv lisent
     comme un seul mot), et où toute autre ponctuation devient une espace (une parenthèse
     ou une barre oblique y sépare déjà deux mots, et dans leur syntaxe elles sont des
-    opérateurs). Sans étoile. PUR/testable."""
+    opérateurs). Sans étoile. PUR/testable.
+
+    The apostrophe stays too, straightened: written as a space, « parkinson s disease »
+    answered 3,424 records on OpenAlex against 261,884, 751 against 140,718 on Europe PMC,
+    558 against 34,001 on DOAJ, 7 against 831 on arXiv (25 December 2026)."""
     raw = getattr(term, "raw", "") or str(term or "")
     raw = raw.replace("*", "")
     kept = set(keep)
@@ -334,7 +339,7 @@ def _api_phrase(term, keep: str = ".") -> str:
     return " ".join(out.split())
 
 
-def _api_needs_quotes(phrase: str, keep: str = ".") -> bool:
+def _api_needs_quotes(phrase: str, keep: str = ".'") -> bool:
     """Une phrase, ou un mot qui garde une ponctuation, part entre guillemets."""
     return " " in phrase or any(c in phrase for c in keep)
 
@@ -3382,14 +3387,22 @@ _STRATEGY_SYSTEM_PROMPT = (
     "English under \"en\" and in French under \"fr\". Otherwise leave both empty.\n"
     "If it is NATURAL language: translate it into a Boolean query. \"general\" uses AND/OR/NOT "
     "and quotes for phrases; \"pubmed\" is the PubMed version with MeSH terms [MeSH Terms] and "
-    "field tags [Title/Abstract]. Keep a translation practical: 2 to 4 concept groups, joined "
-    "by AND. A group holds ONE concept the question names: its exact term, its true synonyms, "
-    "acronyms, spelling variants and subtypes, all of them, since a missing synonym loses "
-    "articles. Never widen a group to a broader or a neighbouring concept the question does "
-    "not name (a question on the postpartum period is not one on pregnancy, birth or maternal "
-    "health; a question on COVID-19 is not one on pandemics), and never put in a group, on its "
-    "own, a word most articles carry (health, risk, impact, women, patients). Leave "
-    "\"proposed_query\" and \"proposal_reason\" empty.\n"
+    "field tags [Title/Abstract]. The search must not miss a relevant article: screening comes "
+    "after it. Keep ONLY the concepts without which an article cannot be relevant, joined by "
+    "AND: usually two (the condition or population, and the intervention, exposure or "
+    "phenomenon studied), a third only when the question is meaningless without it. NEVER "
+    "require a group for an outcome, efficacy or safety, a comparator, a study design, an "
+    "analysis method, a duration or a setting: many relevant abstracts do not state them; when "
+    "one of them is the only thing that names the phenomenon, add its terms with OR inside the "
+    "phenomenon's group. When the question joins several interventions or conditions, they go "
+    "in ONE group with OR. A group holds one concept: its exact term, its true synonyms, "
+    "acronyms, older names, spelling variants, singular and plural, and its subtypes, all of "
+    "them, since a missing synonym loses articles. Never widen a group to a broader or a "
+    "neighbouring concept the question does not name (a question on the postpartum period is "
+    "not one on pregnancy, birth or maternal health; a question on COVID-19 is not one on "
+    "pandemics), and never put in a group, on its own, a word most articles carry (health, "
+    "risk, impact, women, patients). Put EVERY term of several words between double quotes. "
+    "Leave \"proposed_query\" and \"proposal_reason\" empty.\n"
     "Return ONLY valid JSON with these fields:\n"
     '{"input_kind": "boolean or natural",\n'
     '"general": "the Boolean query, empty for a Boolean input",\n'
@@ -4309,12 +4322,33 @@ def pubmed_source_term(base: str, lo: int | None = None, hi: int | None = None,
     return f"({term}) NOT preprint[pt]" if no_preprints else term
 
 
+def _epmc_bare_phrases(query: str) -> str:
+    """A strategy with a term of several words left without quotes (« efficacy OR adverse
+    effects »), written so that Europe PMC reads it as every other database does: its words
+    joined by AND, in parentheses. Europe PMC does not read them so: measured on 25 December
+    2026, on titles and abstracts, « "Wilson disease" OR hepatolenticular degeneration »
+    answered 201,148 records against 8,238 with the quotes, and « efficacy OR adverse effects
+    OR controlled trial » fewer than « efficacy » alone. Any other query is returned as it is,
+    and so is one that names a field of Europe PMC itself (« AUTH:... »). PURE."""
+    if not _looks_boolean(query) or re.search(r"\b[A-Z_]{2,}:", query):
+        return query
+    outside = re.sub(r'"[^"]*"', " \x00 ", query)
+    words = re.findall(r"[()]|[^\s()]+", outside)
+    operand = [w not in ("(", ")", "AND", "OR", "NOT") for w in words]
+    if not any(a and b for a, b in zip(operand, operand[1:], strict=False)):
+        return query
+    try:
+        return _boolean_to_epmc(_parse_boolean_ast(_tokenize_boolean(query))) or query
+    except Exception:                                        # noqa: BLE001 - sent as written then
+        return query
+
+
 def europepmc_source_query(boolean: str, no_preprints: bool = False) -> str:
     """The boolean for Europe PMC: without PubMed's field tags, which it matches as text
     (`epmc_query`), and without its preprint collection when the filters exclude preprints.
     Its scope, titles and abstracts, is added when it is sent (`epmc_wrap`). PURE."""
     from .sources import epmc_query  # lazy: sources is loaded after this module
-    q = epmc_query(boolean)
+    q = _epmc_bare_phrases(epmc_query(boolean))
     return f"({q}) NOT SRC:PPR" if no_preprints else q
 
 

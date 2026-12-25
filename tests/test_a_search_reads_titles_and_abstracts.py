@@ -191,3 +191,32 @@ def test_the_model_is_told_to_stay_on_the_question():
     p = S._STRATEGY_SYSTEM_PROMPT
     assert "Never widen a group" in p and "true synonyms" in p
     assert S._STRATEGY_PROMPT_VERSION >= 2, "a strategy written by the old prompt is not served again"
+
+
+def test_the_model_never_requires_an_outcome_or_a_design():
+    p = S._STRATEGY_SYSTEM_PROMPT
+    assert "NEVER require a group for an outcome" in p and "a study design" in p
+    assert "EVERY term of several words between double quotes" in p
+
+
+# ── What Europe PMC and the others misread (25 December 2026) ────────────────────────────
+
+def test_a_term_left_without_quotes_is_written_as_every_database_reads_it():
+    q = S.europepmc_source_query('("Wilson disease" OR hepatolenticular degeneration) AND zinc')
+    assert q == '("wilson disease" OR (hepatolenticular AND degeneration)) AND zinc'
+    assert S.europepmc_source_query("efficacy OR adverse effects") == "efficacy OR (adverse AND effects)"
+
+
+@pytest.mark.parametrize("q", ['("a b" OR c) AND d*', '("a b") NOT c', "AUTH:smith AND x y", "x"])
+def test_a_strategy_it_reads_well_is_sent_as_written(q):
+    assert S.europepmc_source_query(q) == q
+
+
+@pytest.mark.parametrize("mark", ["'", "\u2019"])
+def test_an_apostrophe_inside_a_word_is_kept_for_every_database(mark):
+    q = f'("Parkinson{mark}s disease" OR PD) AND ataxia'
+    kept = "\"parkinson's disease\""
+    ast = S._parse_boolean_ast(S._tokenize_boolean(q))
+    assert kept in S._boolean_to_epmc(ast) and kept in S._boolean_to_generic(ast)
+    assert kept in S._boolean_to_s2(ast) and kept in S._boolean_to_arxiv(ast)
+    assert kept + "[tiab]" in S.pubmed_title_abstract(q)
