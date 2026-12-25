@@ -1970,7 +1970,7 @@ reads the master key from `/etc/literev-api.env`, without printing it. The local
 its key in the browser; the tour of the live site takes a read-only key only
 (`DEMO_READ_ONLY_KEY`, a secret of the environment "production"), which `scripts/demo_video.py`
 checks is one before filming (`tests/test_demo_video.py`). Issue it for the tour and hand it the
-scenario it shows: the Demo video workflow films the site every night after a deploy with it
+scenario it shows: the Demo video workflow films the site with it, when it is started by hand
 (docs/demo-video.md).
 
 **Known limits.**
