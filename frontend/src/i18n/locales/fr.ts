@@ -2705,9 +2705,9 @@ copyQuery: "Copier",
       unsubscribed: "Cette adresse ne reçoit plus les alertes de ce scénario.",
       livingReviewPipeline: "Pipeline Living Review",
       livingReviewDesc:
-        "La Living Review interroge PubMed avec la stratégie PubMed de ce scénario (sa variante PubMed, ses facettes et ses années, comme la recherche l'envoie) sur les N derniers jours, lit toutes les notices de cette fenêtre, ajoute à la bibliothèque les articles qu'elle ne détient pas déjà et les lie à ce scénario. Elle n'interroge PAS les autres sources fédérées, et ne produit ni embeddings, ni PICO, ni textes intégraux : le worker d'arrière-plan et l'onglet Enrichissement s'en chargent ensuite. Les vues dérivées (clustering, graphe, carte des concepts, actions recommandées, projection SEIR) sont invalidées pour les scénarios qui ont réellement gagné un article.",
+        "Chaque nuit, la Living Review interroge PubMed avec la stratégie PubMed de ce scénario (sa variante PubMed, ses facettes et ses années, comme la recherche l'envoie) sur les N derniers jours, lit toutes les notices de cette fenêtre, ajoute à la bibliothèque les articles qu'elle ne détient pas déjà et les lie à ce scénario. Une fois par semaine (LIVING_REVIEW_FULL_SEARCH_DAY, le dimanche par défaut), l'exécution du planning envoie à la place à chaque revue surveillée sa recherche COMPLÈTE : toutes les sources de son plan, comme une relance de sa recherche, dédupliquées contre la bibliothèque, ses nouveaux liens scorés. Une exécution lancée à la main, comme l'essai à blanc ci-dessous, est le passage PubMed. Aucune des deux ne produit de PICO ni de textes intégraux : le worker d'arrière-plan et l'onglet Enrichissement s'en chargent ensuite. Les vues dérivées (clustering, graphe, carte des concepts, actions recommandées, projection SEIR) sont invalidées pour les scénarios qui ont réellement gagné un article.",
       stepMultiSource:
-        "Requête : PubMed, avec la stratégie PubMed de ce scénario, ses facettes et ses années (les préprints que PubMed indexe sont écartés quand le scénario écarte les préprints)",
+        "Requête : PubMed chaque nuit, avec la stratégie PubMed de ce scénario, ses facettes et ses années (les préprints que PubMed indexe sont écartés quand le scénario écarte les préprints) ; toutes les sources de la recherche une fois par semaine",
       stepInsert:
         "Insertion dans la bibliothèque des articles non déjà détenus (dédupliqués comme par une recherche : identifiant, DOI ou titre), lien à ce scénario, et leur score de similarité, pour que le digest du matin les compte",
       stepInvalidate:
@@ -2744,7 +2744,21 @@ copyQuery: "Copier",
       watchDigestsNever: "Digests d'alerte : aucune exécution enregistrée pour l'instant.",
       watchUnreadable: "L'état de la veille est illisible : {error}",
       watchScope:
-        "PubMed seulement : la veille envoie la stratégie PubMed de cette revue (ses facettes et ses années comprises) et score ce qu'elle lie. Les autres sources de la recherche ne sont pas interrogées chaque nuit : relancez la recherche pour les mettre à jour.",
+        "Chaque nuit PubMed seul : la veille envoie la stratégie PubMed de cette revue (ses facettes et ses années comprises) et score ce qu'elle lie. Chaque {day}, elle lance à la place la recherche complète de la revue, toutes ses sources, comme une relance de la recherche. Une revue relancée à la main depuis n'est pas recherchée de nouveau cette semaine-là.",
+      watchScopePubmedOnly:
+        "PubMed seulement : la veille envoie la stratégie PubMed de cette revue (ses facettes et ses années comprises) et score ce qu'elle lie. La recherche complète hebdomadaire est désactivée sur ce serveur : relancez la recherche pour mettre à jour les autres sources.",
+      watchFullDue: "Sa prochaine exécution est la recherche complète hebdomadaire.",
+      watchSwitch: "Surveiller cette revue chaque jour",
+      watchByEmail: "Une adresse abonnée aux alertes garde cette revue dans la veille.",
+      weekdays: {
+        mon: "lundi",
+        tue: "mardi",
+        wed: "mercredi",
+        thu: "jeudi",
+        fri: "vendredi",
+        sat: "samedi",
+        sun: "dimanche",
+      },
       versionsTitle: "Versions",
       versionsHint:
         "Figez la revue telle qu'elle est pour rapporter plus tard une mise à jour : la date, qui l'a figée, les chiffres PRISMA, les articles inclus et pertinents, la synthèse écrite et le seuil sont gardés tels quels.",

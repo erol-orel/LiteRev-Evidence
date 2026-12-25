@@ -12,7 +12,8 @@ interface_journey-13).
 - The digest was English only: it is written in the subscriber's language, else the review's.
 - A frozen version of the review keeps the PRISMA answer, the ids, the brief and the
   threshold, the owner's to freeze.
-- The watch's refusal named a missing "owner" when the review lacks an e-mail address.
+- The watch's refusal named a missing "owner" when the review lacks an e-mail address; since
+  lot 8b it names the owner's switch and the address, the two ways in.
 """
 from __future__ import annotations
 
@@ -241,11 +242,14 @@ def test_freezing_is_the_owner_s():
 
 # ── 5. the watch names what is missing ───────────────────────────────────────
 
-def test_a_review_out_of_the_watch_is_told_it_lacks_an_email(monkeypatch):
-    monkeypatch.setattr(scheduled_jobs, "living_review_coverage", lambda sid: (False, "no_owner"))
+def test_a_review_out_of_the_watch_is_told_how_to_enter_it(monkeypatch):
+    """Not "has no owner": the owner's switch, or an e-mail address (lot 8b)."""
+    monkeypatch.setattr(scheduled_jobs, "_coverage_row", lambda sid: {
+        "query": "q", "has_email": False, "living_watch": False, "last_search_at": None})
     monkeypatch.setattr(scheduled_jobs, "scenario_runs", lambda *a, **k: [])
     out = scheduled_jobs.scenario_living_review_status("usr-x", lang="en")
-    assert "No e-mail address is subscribed" in out["reason_text"]
-    assert "owner" not in out["reason_text"]
+    assert out["reason"] == "no_owner"
+    assert '"Watch this review every day"' in out["reason_text"] and "e-mail address" in out["reason_text"]
+    assert "has no owner" not in out["reason_text"]
     fr = scheduled_jobs.scenario_living_review_status("usr-x", lang="fr")["reason_text"]
-    assert "Aucune adresse e-mail" in fr
+    assert "« Surveiller cette revue chaque jour »" in fr and "adresse e-mail" in fr

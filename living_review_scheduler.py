@@ -4,11 +4,13 @@ living_review_scheduler.py - Scheduler de Living Review automatique, scénario p
 
 Fonctionnement :
   - Tourne en boucle (daemon) ou en mode one-shot
-  - Lit les scénarios qui ont une requête et l'adresse d'un propriétaire (owner_email, que
-    pose l'abonnement à leurs alertes), ou le seul scénario demandé, et envoie à PubMed la
-    stratégie PubMed de chacun, celle de sa recherche : variante PubMed, facettes, bornes
-    d'années (`living_pubmed_query`). PubMed SEUL : les dix autres sources de la recherche
-    ne sont pas relancées chaque nuit (l'interface le dit)
+  - Lit les scénarios qui ont une requête et, soit l'adresse d'un abonné (owner_email, que
+    pose l'abonnement à leurs alertes), soit l'interrupteur de leur propriétaire
+    (`living_watch`, « Surveiller cette revue chaque jour »), ou le seul scénario demandé, et
+    envoie à PubMed la stratégie PubMed de chacun, celle de sa recherche : variante PubMed,
+    facettes, bornes d'années (`living_pubmed_query`). Chaque nuit PubMed SEUL ; une fois par
+    semaine (LIVING_REVIEW_FULL_SEARCH_DAY, le dimanche par défaut), la recherche COMPLÈTE de
+    la revue, toutes ses sources, par le job d'une relance de sa recherche (`_full_review`)
   - Lit TOUTES les notices de sa fenêtre, page par page, jusqu'à un garde-fou qu'il dit
     avoir atteint, et note le total annoncé par chaque base
   - Ingère les articles par l'ingestion standard de la bibliothèque (contexte 'literev',
@@ -717,6 +719,8 @@ def _review(scenario_id: str, *, label: str, queries: list[str], window: int,
         "searches": searches,
         "truncated": any(s["truncated"] for s in searches),
         "sources": ["pubmed"],
+        # The nightly pass; "full" is the weekly full search (`_full_review`).
+        "mode": "pubmed",
         **({"query_note": query_note} if query_note else {}),
         "dry_run": dry_run,
         "new_titles": tally["titles"][:5],
@@ -726,6 +730,181 @@ def _review(scenario_id: str, *, label: str, queries: list[str], window: int,
     logger.info(
         f"[{scenario_id}] Terminé - {tally['new']} nouveaux, {tally['known']} déjà en base, "
         f"{linked} liés au scénario, {tally['errors']} erreurs")
+    return result
+
+
+# ─── La recherche complète hebdomadaire ───────────────────────────────────────
+# Une fois par semaine (api/scheduled_jobs.py, `full_search_due`, LIVING_REVIEW_FULL_SEARCH_DAY),
+# la veille envoie à chaque revue sa recherche COMPLÈTE au lieu de PubMed seul : le job même
+# qu'une relance de la recherche de cette revue lance (`_launch_populate_job`), toutes les
+# sources de son plan, la déduplication de la bibliothèque, les liens et leurs scores. Pas de
+# seconde recherche écrite ici : elle garde ainsi chaque garde-fou de la recherche (disjoncteur
+# de CORE, clé et quota d'OpenAlex, budget de fédération, créneau de recherche du scénario).
+# Les sources n'acceptent qu'une borne d'années, pas une date : la fenêtre est celle de la
+# revue, et la déduplication absorbe ce que la bibliothèque tient déjà (seul un article
+# nouveau devient un chunk à vectoriser).
+
+def _full_search_wait_s() -> int:
+    """LIVING_REVIEW_FULL_SEARCH_WAIT_S : combien de temps (secondes) la veille attend la fin de
+    la recherche complète d'une revue avant de passer à la suivante (3 h par défaut : 45 min de
+    fédération au plus, la correspondance locale, le score). Au-delà, la recherche continue
+    seule, et l'exécution le dit (`still_running`)."""
+    try:
+        return max(60, int(os.environ.get("LIVING_REVIEW_FULL_SEARCH_WAIT_S", "10800")))
+    except ValueError:
+        return 10800
+
+
+def full_search_wanted(row: dict, *, triggered_by: Optional[str], dry_run: bool) -> bool:
+    """La revue `row` doit-elle sa recherche complète à cette exécution ? Seulement une
+    exécution du planning (worker, cron), jamais un essai à blanc ni une veille lancée à la
+    main (PubMed seul, comme avant), et seulement quand le jour hebdomadaire est venu depuis sa
+    dernière recherche complète (`last_search_at`, une relance à la main compte)."""
+    if dry_run or triggered_by not in SCHEDULED_TRIGGERS:
+        return False
+    sj = _scheduled_jobs()
+    return sj.full_search_due(row.get("last_search_at"), sj.run_day(), sj.full_search_weekday())
+
+
+def full_search_blocker(scenario_id: str) -> Optional[str]:
+    """Pourquoi la recherche complète ne peut pas partir maintenant, ou None :
+    `llm_calls_paused` (le frein du panneau d'administration ou OPENAI_ENABLED=0 : ses liens ne
+    pourraient pas être scorés), `search_or_pipeline_running` (une recherche ou un pipeline de
+    cette revue tourne, dans ce processus ou un autre : jamais deux recherches d'une revue, ni
+    un corpus déplacé sous un pipeline). La veille fait alors le passage PubMed, et la recherche
+    complète, toujours due, part la nuit suivante. Le plafond quotidien de dépense ne la retient
+    pas : il ne refuse jamais les embeddings, et refuse lui-même les appels au modèle."""
+    try:
+        import llm_usage
+        if not llm_usage.calls_allowed(embedding=True):
+            return "llm_calls_paused"
+    except Exception as e:                                   # noqa: BLE001 - the search decides
+        logger.warning(f"[{scenario_id}] état des appels au modèle illisible : {e}")
+    from api.scenarios import _scenario_job_active
+    if _scenario_job_active(scenario_id):
+        return "search_or_pipeline_running"
+    core, _ = _api()
+    with core.engine.connect() as c:
+        st = c.execute(text("SELECT populate_status, pipeline_status FROM user_scenarios WHERE id = :id"),
+                       {"id": scenario_id}).first()
+    if st and (st[0] == "running" or st[1] in ("running", "starting")):
+        return "search_or_pipeline_running"
+    return None
+
+
+def _wait_out_backup_window() -> float:
+    """Attend la fin de la sauvegarde nocturne (02:30 à 02:50 UTC) avant de lancer une recherche
+    complète qui la chevaucherait (`backup_window_wait_s`). Renvoie les secondes attendues."""
+    wait = _scheduled_jobs().backup_window_wait_s()
+    if wait > 0:
+        logger.info(f"Sauvegarde nocturne : la recherche complète attend {wait / 60:.0f} min")
+        time.sleep(wait)
+    return wait
+
+
+def _searches_of(figures: dict) -> list[dict]:
+    """Les sources d'une recherche complète, lues sur sa carte PRISMA, sous la forme des
+    recherches d'une veille (`review_outcome`) : une source en échec est une erreur, une source
+    coupée par le budget est tronquée. Pure."""
+    outcomes = figures.get("source_outcomes") or {}
+    records = figures.get("records_by_source") or {}
+    reasons = figures.get("source_error_reasons") or {}
+    out = []
+    for name in sorted(outcomes):
+        outcome = str(outcomes[name])
+        n = records.get(name)
+        out.append({"source": name, "outcome": outcome, "total": n, "fetched": n,
+                    "truncated": outcome == "cut_by_budget",
+                    "error": (str(reasons.get(name) or "") or "error") if outcome == "error" else None})
+    return out
+
+
+def _full_review(row: dict) -> dict:
+    """La recherche complète de la revue `row` : lancée comme une relance de sa recherche,
+    attendue, puis lue. Renvoie le résultat d'une veille (`mode` "full"), ou {"deferred": why}
+    quand elle n'a pas pu partir (`full_search_blocker`)."""
+    sid = row["id"]
+    _wait_out_backup_window()
+    why = full_search_blocker(sid)
+    if why:
+        return {"deferred": why}
+    from api.scenarios import _launch_populate_job, _user_scenario_populate_jobs
+    from api.search import LIVE_MAX_PER_SOURCE, excludes_preprints
+    filters = row.get("filters")
+    if isinstance(filters, str):
+        try:
+            filters = json.loads(filters)
+        except ValueError:
+            filters = None
+    filters = filters if isinstance(filters, dict) else {}
+    core, _ = _api()
+    with core.engine.connect() as c:
+        started = c.execute(text("SELECT NOW()")).scalar()
+    # La langue de la revue, pas celle d'une interface : le lancement l'écrit sur sa ligne.
+    status = _launch_populate_job(sid, row["query"], filters, LIVE_MAX_PER_SOURCE, include_live=True,
+                                  lang=row.get("pipeline_lang"), force_live=False, auto_pipeline=False,
+                                  watch=True)
+    if status == "already_running":
+        return {"deferred": "search_or_pipeline_running"}
+    deadline = time.monotonic() + _full_search_wait_s()
+    while (_user_scenario_populate_jobs.get(sid) or {}).get("status") == "running" \
+            and time.monotonic() < deadline:
+        time.sleep(10)
+    job = dict(_user_scenario_populate_jobs.get(sid) or {})
+    still_running = job.get("status") == "running"
+    figures = job.get("prisma_identification") or {}
+    if not figures:
+        from api.search import _load_prisma_identification
+        figures = _load_prisma_identification(sid) or {}
+    from api.scenario_store import unscored_sql
+    with core.engine.connect() as c:
+        linked = c.execute(text("""
+            SELECT ars.document_id, d.created_at >= CAST(:t AS timestamptz) AS new_doc, d.title
+              FROM article_scenarios ars JOIN literature_document d ON d.id = ars.document_id
+             WHERE ars.scenario_id = :sid AND ars.assigned_at >= CAST(:t AS timestamptz)
+             ORDER BY ars.document_id
+        """), {"sid": sid, "t": started}).all()
+        ids = [int(r[0]) for r in linked]
+        unscored = int(c.execute(text(f"""
+            SELECT COUNT(*) FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id
+            WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
+              AND {unscored_sql('d', 'ars')}
+        """), {"sid": sid, "ids": ids}).scalar() or 0) if ids else 0
+    new_docs = [r for r in linked if r[1]]
+    searches = _searches_of(figures)
+    result = {
+        "scenario_id": sid,
+        "label": row.get("name") or sid,
+        "run_at": _now_iso(),
+        "mode": "full",
+        # Pas de fenêtre en jours : la recherche de la revue, ses années comprises.
+        "window_days": None,
+        "new_documents": len(new_docs),
+        "already_in_library": len(linked) - len(new_docs),
+        "skipped_existing": len(linked) - len(new_docs),
+        "errors": 0,
+        "linked_scenario_id": sid,
+        "linked_to_scenario": len(linked),
+        "preprints_excluded": excludes_preprints(filters),
+        # La recherche score son corpus elle-même (cosinus), avant de rendre la main.
+        "scoring_started": True,
+        "unscored_links": unscored,
+        "searches": searches,
+        "truncated": any(s["truncated"] for s in searches),
+        "sources": [s["source"] for s in searches],
+        "search_status": job.get("status"),
+        "dry_run": False,
+        "new_titles": [str(r[2] or "") for r in new_docs][:5],
+    }
+    if still_running:
+        # Not a failure: the search goes on by itself, and what it links later is counted by
+        # the digests (the date of the link). The run is read `partial` and says so.
+        result["still_running"] = True
+    elif job.get("status") == "error":
+        result["error"] = str(job.get("error") or "search error")[:300]
+    logger.info(f"[{sid}] Recherche complète - {len(new_docs)} nouveaux, {len(linked)} liés, "
+                f"{unscored} sans score")
     return result
 
 
@@ -792,18 +971,23 @@ def _work_left_today(*, scenario: Optional[str], user_scenarios: bool) -> bool:
 
 
 def _user_scenario_rows(only: Optional[str] = None) -> list[dict]:
-    """Les scénarios que la veille lit : ceux qui ont un propriétaire (owner_email) et une
-    requête, ou le seul `only` (possédé ou non). Lève sur une erreur de base."""
+    """Les scénarios que la veille lit : ceux qui ont une requête et une adresse abonnée
+    (owner_email) ou l'interrupteur de leur propriétaire (living_watch), ou le seul `only`
+    (possédé ou non). Lève sur une erreur de base."""
     core, _ = _api()
-    # The strategy, its facets and their combinator: what `living_pubmed_query` folds.
-    sql = ("SELECT id, name, query, filters, search_strategy, sub_queries, combinator FROM user_scenarios "
+    sj = _scheduled_jobs()
+    # The strategy, its facets and their combinator: what `living_pubmed_query` folds; the
+    # review's language and its last full search, what the weekly full search reads.
+    sql = ("SELECT id, name, query, filters, search_strategy, sub_queries, combinator, pipeline_lang, "
+           f"{sj.LAST_SEARCH_AT_SQL} AS last_search_at FROM user_scenarios "
            "WHERE query IS NOT NULL AND query <> ''")
     params: dict[str, Any] = {}
     if only:
         sql += " AND id = :id"
         params["id"] = only
     else:
-        sql += " AND owner_email IS NOT NULL"
+        # An address subscribed to its alerts, or its owner's switch (`living_watch`).
+        sql += " AND (owner_email IS NOT NULL OR living_watch)"
     with core.engine.connect() as c:
         return [dict(r) for r in c.execute(text(sql + " ORDER BY id"), params).mappings().all()]
 
@@ -811,9 +995,11 @@ def _user_scenario_rows(only: Optional[str] = None) -> list[dict]:
 def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
                        max_results: int = MAX_RESULTS_PER_QUERY,
                        only: Optional[str] = None, triggered_by: Optional[str] = None) -> list[dict]:
-    """Living review pour les scénarios possédés (owner_email renseigné), ou pour le seul
-    scénario `only` (possédé ou non) : envoie leur stratégie PubMed (`living_pubmed_query`)
-    à PubMed, ingère les nouveautés dans la bibliothèque, les LIE au scénario et les score.
+    """Living review pour les scénarios surveillés (owner_email renseigné ou living_watch), ou
+    pour le seul scénario `only` (possédé ou non) : envoie leur stratégie PubMed
+    (`living_pubmed_query`) à PubMed, ingère les nouveautés dans la bibliothèque, les LIE au
+    scénario et les score. Une fois par semaine, une exécution du planning envoie à la place
+    la recherche complète de chaque revue (`full_search_wanted`, `_full_review`).
 
     Le lien est créé ici, avec un score NULL renseigné au prochain scoring, comme le fait
     le populate pour ce que PubMed renvoie : sans lui, ces articles n'entraient dans le
@@ -829,10 +1015,22 @@ def run_user_scenarios(dry_run: bool = False, days: Optional[int] = None,
         return results
 
     def _one(row: dict) -> dict:
+        # Once a week, the review's full search (`full_search_wanted`); the PubMed pass
+        # otherwise, and when the full search cannot start (it stays due for the next night).
+        deferred = None
+        if full_search_wanted(row, triggered_by=triggered_by, dry_run=dry_run):
+            full = _full_review(row)
+            if "deferred" not in full:
+                return full
+            deferred = full["deferred"]
+            logger.info(f"[{row['id']}] recherche complète reportée ({deferred}) : passage PubMed")
         query, note = living_pubmed_query(row)
-        return _review(row["id"], label=row.get("name") or row["id"], queries=[query],
-                       window=_window_days(days), target=row, dry_run=dry_run,
-                       max_results=max_results, query_note=note)
+        res = _review(row["id"], label=row.get("name") or row["id"], queries=[query],
+                      window=_window_days(days), target=row, dry_run=dry_run,
+                      max_results=max_results, query_note=note)
+        if deferred:
+            res["full_search_deferred"] = deferred
+        return res
 
     for row in scenarios:
         sid = row["id"]
@@ -979,8 +1177,8 @@ def main():
     parser.add_argument("--scenario", default=None,
                         help="ID du scénario à traiter (usr-…), possédé ou non")
     parser.add_argument("--user-scenarios", action="store_true",
-                        help="Traiter tous les scénarios que la veille lit : une requête et l'adresse "
-                             "d'un propriétaire (owner_email)")
+                        help="Traiter tous les scénarios que la veille lit : une requête, et une adresse "
+                             "abonnée (owner_email) ou l'interrupteur du propriétaire (living_watch)")
     parser.add_argument("--all-scenarios", action="store_true",
                         help="Ancien nom de --user-scenarios (les préréglages qu'il lisait ont été "
                              "retirés le 7 novembre 2026)")

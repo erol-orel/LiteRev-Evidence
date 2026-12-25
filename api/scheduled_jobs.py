@@ -17,6 +17,9 @@ of the schedule is also the lock of its day: a unique partial index admits one s
 process, a restart, the old crontab) finds it and skips. A run whose process died is read
 `interrupted` and taken again the same day, up to SCHEDULED_MAX_ATTEMPTS times.
 
+The living review is PubMed alone every night, and once a week (LIVING_REVIEW_FULL_SEARCH_DAY,
+Sunday by default, at its hour) each review's full federated search (`full_search_due`).
+
 The hours: LIVING_REVIEW_SCHEDULE_AT, FORECASTS_SCHEDULE_AT, ALERT_DIGESTS_SCHEDULE_AT and
 MODEL_MONITOR_SCHEDULE_AT ("HH:MM" in Geneva, or "off"); SCHEDULED_JOBS_ENABLED=0 stops all
 four (the tests do). A job
@@ -41,10 +44,11 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
 from typing import Any, Callable
 
-from fastapi import HTTPException, Query
+from fastapi import Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import _msg, app, engine, logger, redact_keys, redact_keys_in
+from .core import _msg, app, engine, logger, redact_keys, redact_keys_in, require_api_key
 
 JOB_LIVING_REVIEW = "living_review"
 JOB_ALERT_DIGESTS = "alert_digests"
@@ -205,6 +209,82 @@ def living_review_days() -> int:
         return max(1, int(os.getenv("LIVING_REVIEW_SCHEDULE_DAYS") or DEFAULT_LIVING_REVIEW_DAYS))
     except (TypeError, ValueError):
         return DEFAULT_LIVING_REVIEW_DAYS
+
+
+# ── The weekly full search of the living review ──────────────────────────────
+# The nightly pass sends PubMed alone (living_review_scheduler.living_pubmed_query): cheap, no
+# quota. Once a week the same run sends each watched review its FULL federated search instead,
+# the job a "relaunch the search" of that review runs (`_launch_populate_job`): every source of
+# its plan, the library's dedupe, the links, their scores (owner's decision, December 2026).
+
+#: The weekday names LIVING_REVIEW_FULL_SEARCH_DAY reads, Monday first (datetime.weekday()).
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+#: The default day of the weekly full search: Sunday, the quietest night, at the watch's hour
+#: (LIVING_REVIEW_SCHEDULE_AT), so that Monday's digests carry what it found.
+DEFAULT_FULL_SEARCH_DAY = "sun"
+#: The nightly backup (scripts/systemd/literev-backup.timer, 02:30 UTC, about twelve minutes
+#: of pg_dump): no weekly search runs then. A search started less than BACKUP_LEAD_MIN minutes
+#: before it would still be federating when it starts, so it waits for its end too.
+BACKUP_WINDOW_UTC = ((2, 30), (2, 50))
+BACKUP_LEAD_MIN = 45
+
+
+def full_search_weekday() -> int | None:
+    """LIVING_REVIEW_FULL_SEARCH_DAY: the weekday (0 = Monday) of the weekly full search, or None
+    when it says "off" (the nightly PubMed pass alone, as before). A value that is not a day
+    falls back to the default, with a warning."""
+    raw = (os.getenv("LIVING_REVIEW_FULL_SEARCH_DAY") or "").strip().lower() or DEFAULT_FULL_SEARCH_DAY
+    if raw in ("off", "none", "never", "disabled", "0"):
+        return None
+    if raw[:3] in WEEKDAYS:
+        return WEEKDAYS.index(raw[:3])
+    logger.warning(f"scheduled jobs: LIVING_REVIEW_FULL_SEARCH_DAY {raw!r} is not a day; "
+                   f"using {DEFAULT_FULL_SEARCH_DAY}")
+    return WEEKDAYS.index(DEFAULT_FULL_SEARCH_DAY)
+
+
+def last_full_search_day(day: date, weekday: int | None) -> date | None:
+    """The latest day, on or before `day`, that is the weekly full search's: None when it is off.
+    Pure."""
+    if weekday is None:
+        return None
+    return day - timedelta(days=(day.weekday() - weekday) % 7)
+
+
+def full_search_due(last_search_at: Any, day: date, weekday: int | None) -> bool:
+    """Does a review whose last full search (a relaunch by hand or a weekly watch: the PRISMA
+    card's `computed_at`) ran at `last_search_at` owe one on `day`? Yes when the weekly day has
+    come, on or before `day`, since that search: so a Sunday the API was down, or one deferred
+    (a pipeline running, the brake on), is caught up on the next night, and a review searched by
+    hand since the last weekly day is not searched again. Never when the weekly search is off.
+    Pure: `last_search_at` is an ISO string, a datetime or None (never searched: due)."""
+    slot = last_full_search_day(day, weekday)
+    if slot is None:
+        return False
+    if last_search_at in (None, ""):
+        return True
+    try:
+        at = last_search_at if isinstance(last_search_at, datetime) else datetime.fromisoformat(str(last_search_at))
+    except (TypeError, ValueError):
+        return True
+    return run_day(at) < slot
+
+
+def backup_window_wait_s(now: datetime | None = None) -> float:
+    """Seconds a weekly search must wait before it starts, so that it never federates during
+    the nightly backup: from BACKUP_LEAD_MIN minutes before the window to its end, the time
+    left to that end; 0 otherwise. Pure."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    (h0, m0), (h1, m1) = BACKUP_WINDOW_UTC
+    for base in (now.date() - timedelta(days=1), now.date()):
+        start = datetime.combine(base, dtime(h0, m0), tzinfo=timezone.utc)
+        end = datetime.combine(base, dtime(h1, m1), tzinfo=timezone.utc)
+        if start - timedelta(minutes=BACKUP_LEAD_MIN) <= now < end:
+            return (end - now).total_seconds()
+    return 0.0
 
 
 def job_schedule(job: str) -> dict[str, Any]:
@@ -426,6 +506,8 @@ def review_outcome(result: dict) -> dict:
     elif failed or not_ingested:
         state = "partial"
         error = failed[0] if failed else f"{not_ingested} records could not be ingested"
+    elif result.get("still_running"):
+        state, error = "partial", "the full search had not ended when the watch stopped waiting for it"
     else:
         state, error = "done", None
     detail = {"window_days": result.get("window_days"),
@@ -440,7 +522,12 @@ def review_outcome(result: dict) -> dict:
               "query_note": result.get("query_note") or None,
               # The links of the run the watch's scoring pass left without a score.
               "unscored_links": int(result.get("unscored_links") or 0),
-              "new_titles": list(result.get("new_titles") or [])[:5]}
+              "new_titles": list(result.get("new_titles") or [])[:5],
+              # "pubmed" (the nightly pass) or "full" (the weekly full search), and why a full
+              # search that was due could not start (it runs the next night).
+              "mode": result.get("mode") or "pubmed",
+              "full_search_deferred": result.get("full_search_deferred") or None,
+              "still_running": bool(result.get("still_running"))}
     return {"state": state, "new_papers": int(result.get("new_documents") or 0),
             "linked": int(result.get("linked_to_scenario") or 0), "error": error, "detail": detail}
 
@@ -641,8 +728,9 @@ def seed_living_review_from_report(day: date) -> int | None:
 
 
 def living_review_day(day: date) -> bool:
-    """The day's living review: every scenario the scheduler reads (a query and an owner's
-    address), each under its own lock, through the scheduler's `run_once` (its state and report are
+    """The day's living review: every scenario the scheduler reads (a query, and an address
+    subscribed or its owner's switch), each under its own lock: the PubMed pass, or once a week
+    the review's full search (`full_search_due`), through the scheduler's `run_once` (its state and report are
     written as for a run launched by hand). False when a run launched by hand, or by the
     crontab, is in progress, or when the run could not start (the database did not answer):
     the next look tries again, and takes only the scenarios the day has not done.
@@ -783,18 +871,37 @@ def _ran_today(runs: list[dict[str, Any]], day: date) -> bool:
                for r in runs)
 
 
-def living_review_coverage(scenario_id: str) -> tuple[bool, str | None]:
-    """Does the daily living review cover this scenario, and if not, why: `not_found`,
-    `no_query`, or `no_owner` (the scheduler reads the scenarios with an owner's address, which
-    subscribing to its alerts sets)."""
+def _coverage_row(scenario_id: str) -> dict[str, Any] | None:
+    """What the coverage of a scenario reads: its query, whether an address is subscribed
+    (`owner_email`, never the address itself), the owner's switch (`living_watch`) and when its
+    last full search ran (`last_search_at`). None when the scenario does not exist."""
     with engine.connect() as c:
-        row = c.execute(text("SELECT query, owner_email FROM user_scenarios WHERE id = :id"),
-                        {"id": scenario_id}).first()
+        row = c.execute(text(f"""
+            SELECT query, owner_email IS NOT NULL AS has_email, COALESCE(living_watch, FALSE) AS living_watch,
+                   {LAST_SEARCH_AT_SQL} AS last_search_at
+              FROM user_scenarios WHERE id = :id
+        """), {"id": scenario_id}).mappings().first()
+    return dict(row) if row else None
+
+
+#: When a review's last full search ran: the PRISMA card's `computed_at` when its last writer
+#: was a search (a relaunch by hand or the weekly watch), else the search a rebuild kept
+#: (`last_search`). NULL for a review never searched. Read by the scheduler and the status.
+LAST_SEARCH_AT_SQL = ("COALESCE(CASE WHEN prisma_identification->>'method' = 'populate' "
+                      "THEN prisma_identification->>'computed_at' END, "
+                      "prisma_identification->'last_search'->>'computed_at')")
+
+
+def living_review_coverage(scenario_id: str, row: dict[str, Any] | None = None) -> tuple[bool, str | None]:
+    """Does the living review cover this scenario, and if not, why: `not_found`, `no_query`,
+    or `no_owner` (the scheduler reads the scenarios with an address subscribed to their alerts,
+    `owner_email`, or that their owner put in the watch with its switch, `living_watch`)."""
+    row = row if row is not None else _coverage_row(scenario_id)
     if row is None:
         return False, "not_found"
-    if not (row[0] or "").strip():
+    if not (row.get("query") or "").strip():
         return False, "no_query"
-    if row[1] is None:
+    if not row.get("has_email") and not row.get("living_watch"):
         return False, "no_owner"
     return True, None
 
@@ -806,7 +913,8 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
     next one and the runs before; and the last run of the alert digests, which carry what it
     found to the subscribers."""
     sid = scenario_id
-    covered, why = living_review_coverage(sid)
+    row = _coverage_row(sid)
+    covered, why = living_review_coverage(sid, row or None)
     if why == "not_found":
         raise HTTPException(status_code=404, detail="Scenario not found")
     day = run_day()
@@ -817,11 +925,13 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
         # The review has an owner (its key): what it lacks is an e-mail address subscribed to
         # its alerts, the `owner_email` the watch reads. "Has no owner" sent the owner looking
         # for an ownership they already had (audit interface_journey-13).
-        "no_owner": _msg(lang, "Aucune adresse e-mail n'est abonnée aux alertes de cette revue, et la veille "
-                               "quotidienne ne lit que les revues qui en ont une : abonnez une adresse "
-                               "ci-dessus pour l'y ajouter.",
-                         "No e-mail address is subscribed to this review's alerts, and the daily watch "
-                         "reads only the reviews that have one: subscribe an address above to add this one."),
+        # Since the owner's switch (`living_watch`), an address is one of two ways in, and
+        # the switch, which needs none, is the one the sentence names first.
+        "no_owner": _msg(lang, "Cette revue n'est pas surveillée : son propriétaire peut activer « Surveiller "
+                               "cette revue chaque jour » dans ce panneau, ou abonner une adresse e-mail à "
+                               "ses alertes.",
+                         "This review is not watched: its owner can turn on \"Watch this review every "
+                         "day\" in this panel, or subscribe an e-mail address to its alerts."),
         "no_query": _msg(lang, "Ce scénario n'a pas de requête : la veille n'a rien à chercher.",
                          "This scenario has no query: the watch has nothing to search for."),
     }
@@ -830,7 +940,18 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
         "covered": covered,
         "reason": why,
         "reason_text": reasons.get(why or ""),
-        "schedule": {**job_schedule(JOB_LIVING_REVIEW), "days": living_review_days()},
+        "schedule": {**job_schedule(JOB_LIVING_REVIEW), "days": living_review_days(),
+                     # The weekly full search: its day ("sun"), or None when it is off.
+                     "full_search_day": WEEKDAYS[wd] if (wd := full_search_weekday()) is not None else None},
+        # The owner's switch, and whether an address subscribed to the alerts brings the review
+        # in by itself (the address is not served: a member reads this status too).
+        "living_watch": bool((row or {}).get("living_watch")),
+        "email_subscribed": bool((row or {}).get("has_email")),
+        # The last full search of the review, and whether tonight's run sends the full search
+        # (else the PubMed pass).
+        "last_full_search_at": _iso((row or {}).get("last_search_at")),
+        "full_search_due": bool(covered and full_search_due((row or {}).get("last_search_at"), day,
+                                                            full_search_weekday())),
         "next_run_at": _iso(nxt),
         "last_run": runs[0] if runs else None,
         "runs": runs,
@@ -838,6 +959,27 @@ def scenario_living_review_status(scenario_id: str, lang: str | None = Query(Non
                    "last_run": digests[0] if digests else None,
                    "next_run_at": _iso(next_run_at(JOB_ALERT_DIGESTS, ran_today=_ran_today(digests, day)))},
     }
+
+
+class LivingWatchIn(BaseModel):
+    enabled: bool
+
+
+@app.put("/user-scenarios/{scenario_id}/living-watch")
+def set_living_watch(scenario_id: str, payload: LivingWatchIn, lang: str | None = Query(None),
+                     _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """The owner's switch "Watch this review every day": it puts the review in the living review
+    (`living_watch`) without an e-mail address, which was the only way in, so a review whose
+    owner wanted no e-mail was never watched (audit interface_journey-13). The owner's alone:
+    the access gate lets a reviewer or a viewer write only what `_REVIEWER_WRITES` names, and
+    this is not there. Turned off, a review stays watched while an address is subscribed to its
+    alerts (`email_subscribed`), which the answer says. Answers the review's watch status."""
+    with engine.begin() as c:
+        n = c.execute(text("UPDATE user_scenarios SET living_watch = :on, updated_at = NOW() WHERE id = :id"),
+                      {"on": bool(payload.enabled), "id": scenario_id}).rowcount
+    if not n:
+        raise HTTPException(status_code=404, detail="Scenario not found")
+    return scenario_living_review_status(scenario_id, lang)
 
 
 def overview(now: datetime | None = None) -> dict[str, Any]:

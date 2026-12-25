@@ -5,8 +5,8 @@ import { useI18n } from "../../i18n/LanguageProvider";
 import { ActionError } from "../ActionError";
 import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss, CalendarClock, Snowflake } from "lucide-react";
 import {
-  errorText, freezeReviewVersion, getLivingReviewStatus, listReviewVersions, subscribeAlerts,
-  triggerLivingReview, unsubscribeAlerts,
+  errorText, freezeReviewVersion, getLivingReviewStatus, listReviewVersions, setLivingWatch,
+  subscribeAlerts, triggerLivingReview, unsubscribeAlerts,
   type LivingReviewStatus, type ReviewVersion, type ScheduledRun,
 } from "../../lib/api";
 import { useCanWrite, useIsMaster, useIsReadOnly, useIsScenarioOwner } from "../../lib/access";
@@ -49,6 +49,13 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
   const [error, setError] = React.useState<string | null>(null);
   // When the status was read: "due now" compares the next run with it, not with the render.
   const [readAt, setReadAt] = React.useState(0);
+  // The owner's switch "Watch this review every day" (PUT /living-watch): the owner's alone,
+  // as the server's gate decides; the others read the status.
+  const mayWrite = useCanWrite();
+  const owner = useIsScenarioOwner();
+  const maySwitch = mayWrite && owner;
+  const [switching, setSwitching] = React.useState(false);
+  const [switchError, setSwitchError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let alive = true;
@@ -75,6 +82,23 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
     const v = t(k);
     return v === k ? fallback : v;
   };
+  const watchOn = !!status?.living_watch;
+  const fullDay = status?.schedule?.full_search_day ?? null;
+
+  const handleSwitch = async () => {
+    setSwitching(true);
+    setSwitchError(null);
+    try {
+      const s = await setLivingWatch(scenarioId, !watchOn);
+      setStatus({ ...s, schedule: s?.schedule ?? { enabled: false, at: null, days: 0 },
+                  runs: Array.isArray(s?.runs) ? s.runs : [] } as LivingReviewStatus);
+      setReadAt(Date.now());
+    } catch (e) {
+      setSwitchError(errorText(e));
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   return (
     <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-3" data-testid="daily-watch">
@@ -96,10 +120,40 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
                   .replace("{time}", status.schedule.at).replace("{days}", String(status.schedule.days))
               : t("scenarioDetail.alerts.watchOff")}
           </p>
-          {/* What the watch searches: PubMed alone, with the review's own strategy. */}
+          {/* What the watch searches: PubMed every night, the full search once a week. */}
           <p className="text-[11px] text-white/50" data-testid="daily-watch-scope">
-            {t("scenarioDetail.alerts.watchScope")}
+            {fullDay
+              ? t("scenarioDetail.alerts.watchScope")
+                  .replace("{day}", said(`scenarioDetail.alerts.weekdays.${fullDay}`, fullDay))
+              : t("scenarioDetail.alerts.watchScopePubmedOnly")}
           </p>
+          {status.covered && status.full_search_due && fullDay && (
+            <p className="text-[11px] text-white/50" data-testid="daily-watch-full-due">
+              {t("scenarioDetail.alerts.watchFullDue")}
+            </p>
+          )}
+          {maySwitch && (
+            <div className="space-y-1">
+              <button type="button" role="switch" aria-checked={watchOn} data-testid="living-watch-switch"
+                onClick={handleSwitch} disabled={switching}
+                className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/70 hover:text-white hover:bg-white/10 transition disabled:opacity-50">
+                <span aria-hidden className={`relative inline-block h-3.5 w-6 rounded-full transition ${
+                  watchOn ? "bg-brand-500" : "bg-white/30"}`}>
+                  <span className={`absolute top-0.5 h-2.5 w-2.5 rounded-full bg-onsolid shadow transition-all ${
+                    watchOn ? "left-3" : "left-0.5"}`} />
+                </span>
+                {t("scenarioDetail.alerts.watchSwitch")}
+                {switching && <Loader2 size={11} className="animate-spin"/>}
+              </button>
+              {/* Off, a review stays in the watch while an address is subscribed to its alerts. */}
+              {!watchOn && status.email_subscribed && (
+                <p className="text-[10px] text-white/50" data-testid="living-watch-by-email">
+                  {t("scenarioDetail.alerts.watchByEmail")}
+                </p>
+              )}
+              <ActionError error={switchError} className="block" />
+            </div>
+          )}
           {!status.covered && (
             <p className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300"
               data-testid="daily-watch-not-covered">

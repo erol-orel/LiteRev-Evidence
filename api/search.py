@@ -2539,7 +2539,11 @@ def _prisma_with_rounds(previous: dict | None, figures: dict) -> dict:
     out = dict(figures or {})
     prev = previous if isinstance(previous, dict) else {}
     rounds = [r for r in (prev.get("rounds") or []) if isinstance(r, dict)]
-    if str(out.get("method") or "") == "populate":
+    # The weekly search of the living review (`living_watch`) re-identifies every record of the
+    # review each week: as a round, it would add the whole search to the sum every Sunday, and
+    # push the review's own searches out of the last PRISMA_MAX_ROUNDS. Its figures are the
+    # card's current ones; its new records reach the update's PRISMA through the versions.
+    if str(out.get("method") or "") == "populate" and not out.get("living_watch"):
         out["replayed_sources"] = replayed_record_keys(out.get("source_outcomes"))
         rounds = rounds + [{k: out[k] for k in _PRISMA_ROUND_KEYS if out.get(k) is not None}]
         rounds = rounds[-PRISMA_MAX_ROUNDS:]

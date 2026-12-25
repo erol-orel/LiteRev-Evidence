@@ -3684,6 +3684,7 @@ def _run_user_scenario_populate(
     lang: str | None = None,
     force_live: bool = False,
     auto_pipeline: bool = True,
+    watch: bool = False,
 ) -> int:
     """
     Construit le corpus d'un scénario = résultat de la REQUÊTE BOOLÉENNE sur
@@ -3709,6 +3710,11 @@ def _run_user_scenario_populate(
     le reçoit découpé de même au lieu de sa forme réduite, quand il tient en
     SPLIT_MAX_PARTS requêtes.
     `auto_pipeline=False` : ne pas enchaîner le pipeline complet après la recherche.
+    `watch=True` : la recherche hebdomadaire de la veille (living_review_scheduler.py). Elle
+    est la même, à deux choses près : sa carte PRISMA dit qu'elle vient de la veille
+    (`living_watch`), sans ajouter de tour à la somme des recherches de la revue (chaque
+    semaine réidentifierait les mêmes notices), et elle ne précalcule ni le clustering ni le
+    graphe (leurs résumés sont des appels au modèle : ils se calculent à l'ouverture).
     """
     from .relevance import _backfill_title_abstract_chunks, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
     from .relevance import empty_scoring_reason  # lazy, like the line above
@@ -4839,6 +4845,8 @@ def _run_user_scenario_populate(
                 kept_previous_failed_sources=list(_incomplete_sources),
                 kept_reviewed_links=_kept["reviewed"],
                 kept_added_links=_kept.get("added", 0))
+            if watch:
+                _figures["living_watch"] = True
             _store_prisma_identification(scenario_id, _figures)
             # Le même total pour tout le monde : le statut du job expose le corpus
             # RETENU (= article_count = « passés au screening » du PRISMA), et non le
@@ -5040,7 +5048,7 @@ def _run_user_scenario_populate(
         try:
             import threading as _vth
             _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
-                        daemon=True).start()
+                        kwargs={"maps": not watch}, daemon=True).start()
         except Exception as _e_viz:
             logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
 
@@ -5144,7 +5152,7 @@ def _maps_left_to_pipeline(scenario_id: str, launch_status: str | None,
 
 
 def _post_search_background(scenario_id: str, query: str, lang: str | None,
-                            follow_with_pipeline: bool) -> None:
+                            follow_with_pipeline: bool, maps: bool = True) -> None:
     """Après une recherche : le cross-encoder (réordonne le sous-ensemble pertinent), puis
     le pipeline complet s'il suit, puis le clustering UMAP/HDBSCAN et le knowledge graph
     (cache DB) qu'AUCUN pipeline ne calculera sur ce corpus.
@@ -5201,6 +5209,10 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
                 logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
         _left = _maps_left_to_pipeline(scenario_id, _st, _pending_at_corpus)
         plan = post_search_plan(_left)
+        if not maps:
+            # The weekly watch's search: the maps are computed when they are opened, and their
+            # summaries are model calls the watch does not pay for (`watch`, above).
+            plan = {**plan, "clustering": False, "knowledge_graph": False}
         if _left:
             logger.info(f"Post-populate {scenario_id}: {', '.join(sorted(_left))} laissé(s) au pipeline complet.")
         if plan["clustering"]:

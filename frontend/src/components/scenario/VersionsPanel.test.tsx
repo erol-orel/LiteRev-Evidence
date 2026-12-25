@@ -1,6 +1,7 @@
 // The frozen versions of a living review in step 7 (audit reporting_living-6): the owner freezes
 // the review as it is, the list says when, by whom and what it held; a reviewer only reads it.
-// And the daily watch says it searches PubMed alone (audit reporting_living-4).
+// And the daily watch says what it searches (PubMed nightly, the full search weekly), and its owner
+// can put the review in it without an e-mail address (lot 8b).
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../../i18n/LanguageProvider";
@@ -70,17 +71,72 @@ describe("the versions of a living review", () => {
   });
 });
 
+const STATUS = {
+  scenario_id: SID, covered: true, reason: null, reason_text: null,
+  schedule: { job: "living_review", at: "00:00", timezone: "Europe/Zurich", enabled: true, days: 7,
+              full_search_day: "sun" as string | null },
+  next_run_at: null, last_run: null, runs: [],
+  alerts: { schedule: { job: "alert_digests", at: "07:10", timezone: "Europe/Zurich", enabled: true },
+            last_run: null, next_run_at: null },
+  living_watch: false, email_subscribed: false, last_full_search_at: null, full_search_due: false,
+};
+
 describe("the daily watch says what it searches", () => {
-  it("names PubMed as its only source", async () => {
+  it("names PubMed every night and the full search once a week (lot 8b)", async () => {
+    localStorage.setItem("literev-lang", "en");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({ ...STATUS, full_search_due: true })));
+    render(<LanguageProvider><DailyWatchPanel scenarioId={SID} /></LanguageProvider>);
+    expect((await screen.findByTestId("daily-watch-scope")).textContent)
+      .toBe(AL.watchScope.replace("{day}", AL.weekdays.sun));
+    expect(screen.getByTestId("daily-watch-full-due").textContent).toBe(AL.watchFullDue);
+  });
+
+  it("names PubMed as its only source when the weekly search is off", async () => {
     localStorage.setItem("literev-lang", "en");
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({
-      scenario_id: SID, covered: true, reason: null, reason_text: null,
-      schedule: { job: "living_review", at: "00:00", timezone: "Europe/Zurich", enabled: true, days: 7 },
-      next_run_at: null, last_run: null, runs: [],
-      alerts: { schedule: { job: "alert_digests", at: "07:10", timezone: "Europe/Zurich", enabled: true },
-                last_run: null, next_run_at: null },
-    })));
+      ...STATUS, schedule: { ...STATUS.schedule, full_search_day: null } })));
     render(<LanguageProvider><DailyWatchPanel scenarioId={SID} /></LanguageProvider>);
-    expect((await screen.findByTestId("daily-watch-scope")).textContent).toBe(AL.watchScope);
+    expect((await screen.findByTestId("daily-watch-scope")).textContent).toBe(AL.watchScopePubmedOnly);
+  });
+});
+
+describe("the owner's switch", () => {
+  it("puts the review in the watch without an e-mail address", async () => {
+    localStorage.setItem("literev-lang", "en");
+    primeKeyAccess("user");
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(answer({ ...STATUS, covered: false, reason: "no_owner", reason_text: "Not watched." }))
+      .mockResolvedValueOnce(answer({ ...STATUS, living_watch: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<LanguageProvider><DailyWatchPanel scenarioId={SID} /></LanguageProvider>);
+    const sw = await screen.findByRole("switch", { name: AL.watchSwitch });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("daily-watch-not-covered").textContent).toBe("Not watched.");
+    fireEvent.click(sw);
+    await waitFor(() => expect(screen.getByRole("switch", { name: AL.watchSwitch }))
+      .toHaveAttribute("aria-checked", "true"));
+    expect(screen.queryByTestId("daily-watch-not-covered")).toBeNull();
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(url).toBe(`/api/user-scenarios/${SID}/living-watch?lang=en`);
+    expect((init as RequestInit).method).toBe("PUT");
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ enabled: true });
+  });
+
+  it("says an address keeps the review watched when the switch is off", async () => {
+    localStorage.setItem("literev-lang", "en");
+    primeKeyAccess("user");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({ ...STATUS, email_subscribed: true })));
+    render(<LanguageProvider><DailyWatchPanel scenarioId={SID} /></LanguageProvider>);
+    expect((await screen.findByTestId("living-watch-by-email")).textContent).toBe(AL.watchByEmail);
+  });
+
+  it("offers a reviewer no switch", async () => {
+    primeKeyAccess("user");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer(STATUS)));
+    render(<LanguageProvider><ScenarioRoleContext.Provider value="reviewer">
+      <DailyWatchPanel scenarioId={SID} />
+    </ScenarioRoleContext.Provider></LanguageProvider>);
+    expect(await screen.findByTestId("daily-watch-scope")).toBeInTheDocument();
+    expect(screen.queryByRole("switch")).toBeNull();
   });
 });

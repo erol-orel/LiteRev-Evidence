@@ -139,9 +139,9 @@ def living_review_status(lang: str | None = Query(None)):
 
 
 def _watched_scenarios() -> list[dict[str, Any]]:
-    """Les scénarios que la veille quotidienne lit : ceux qui ont une requête et l'adresse
-    d'un propriétaire (`living_review_scheduler._user_scenario_rows`, la requête même du
-    planificateur). Lève sur une erreur de base."""
+    """Les scénarios que la veille quotidienne lit : ceux qui ont une requête, et une adresse
+    abonnée ou l'interrupteur de leur propriétaire (`living_review_scheduler._user_scenario_rows`,
+    la requête même du planificateur). Lève sur une erreur de base."""
     return _scheduler()._user_scenario_rows()
 
 
