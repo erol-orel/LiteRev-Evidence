@@ -266,3 +266,15 @@ def test_the_included_studies_are_the_last_stage_reached(db_conn):
     csv_body = c.get(f"/user-scenarios/{SID}/included/export?format=csv").content.decode("utf-8")
     assert csv_body.startswith("\ufeffID,") and "Included paper 9230" in csv_body
     assert c.get(f"/user-scenarios/{SID}/included/export?format=doc").status_code == 400
+
+
+def test_an_exported_reference_file_comes_back_with_the_same_authors():
+    """The names of a RIS or BibTeX file are "Family, Given": joined by commas at the upload,
+    "de Souza, Maria" and "Li, X" came back as three people."""
+    from api.additions import parse_bibtex, parse_ris
+    from api.exports import ris_authors
+    ris = "TY  - JOUR\nTI  - A title long enough\nAU  - de Souza, Maria\nAU  - Li, X\nPY  - 2020\nER  - \n"
+    bib = "@article{k, title={A title long enough}, author={de Souza, Maria and Li, X}, year={2020}}"
+    for rec in (parse_ris(ris)[0], parse_bibtex(bib)[0]):
+        assert rec["authors"] == "de Souza, Maria; Li, X"
+        assert ris_authors({"authors": rec["authors"], "source": "upload"}) == ["de Souza, Maria", "Li, X"]
