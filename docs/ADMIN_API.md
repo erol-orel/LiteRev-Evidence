@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-327 routes (one per method and path), in the modules of the `api` package
+328 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -183,9 +183,10 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
 | GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted; `schedule`: the hour the API's worker runs it every day |
-| GET | `/user-scenarios/{id}/living-review/status?lang=` | open | one scenario's daily watch, as its Alerts tab shows it: `covered` (or `reason`: `no_owner`, `no_query`), the schedule (hour in Geneva, window in days), `last_run` (start, end, `new_papers`, `linked`, `error`, `triggered_by`), `next_run_at`, the runs before, and the alert digests' last run |
-| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review by hand (detached; `all`, the default: every scenario the watch reads, a query and an owner's address; `days` optional, otherwise the watch's 30 days); recorded in `scheduled_job_run`, never locked |
+| GET | `/user-scenarios/{id}/living-review/status?lang=` | open | one scenario's daily watch, as its Alerts tab shows it: `covered` (or `reason`: `no_owner`, `no_query`), the schedule (hour in Geneva, window in days, `full_search_day` of the weekly full search), `living_watch` (the owner's switch), `email_subscribed` (an address keeps it in, never served), `last_full_search_at`, `full_search_due`, `last_run` (start, end, `new_papers`, `linked`, `error`, `triggered_by`), `next_run_at`, the runs before, and the alert digests' last run |
+| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review by hand (detached; `all`, the default: every scenario the watch reads, a query and an address subscribed or the owner's switch; `days` optional, otherwise the watch's 30 days); recorded in `scheduled_job_run`, never locked |
 | POST | `/living-review/trigger?scenario_id=&dry_run=true` | ✅ | the scenario page's living review (its Alerts tab): lists what a run would fetch (`dry_run=true`) or launches it, for one scenario or, without `scenario_id`, for every scenario the watch reads |
+| PUT | `/user-scenarios/{id}/living-watch?lang=` | ✅ | the owner's switch "Watch this review every day": body `{enabled}`, puts the review in the living review without an e-mail address (`user_scenarios.living_watch`); the owner's only, 403 for a reviewer or a viewer; answers the watch's status |
 | POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests, once a day: a call that is not a dry run takes the day's lock that the API's worker also takes (07:10 in Geneva), and answers `already_ran_today` after it; `force=true` sends the due ones again |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
 | POST | `/user-scenarios/{id}/versions` | ✅ | the owner freezes the review as it is now: date, who, the PRISMA card's answer, the included and relevant ids, the written brief, the threshold; body `{label?}`; never rewritten (`api/review_versions.py`) |
@@ -244,6 +245,7 @@ name the code reads, with its default, is in `.env.example`.
 | `RAG_MIN_SIMILARITY` | 0.18 | RAG passage-match floor |
 | `LIVING_REVIEW_SCHEDULE_AT` / `MODEL_MONITOR_SCHEDULE_AT` / `ALERT_DIGESTS_SCHEDULE_AT` | 00:00 / 06:00 / 07:10 | the hour, in Geneva, at which the API's worker runs each daily job ("off" stops one); `SCHEDULED_JOBS_ENABLED=0` stops all three |
 | `LIVING_REVIEW_SCHEDULE_DAYS` | 7 | the window, in days, of the scheduled living review |
+| `LIVING_REVIEW_FULL_SEARCH_DAY` / `LIVING_REVIEW_FULL_SEARCH_WAIT_S` | sun / 10800 | the day the scheduled living review sends each review its full search instead of PubMed alone ("off": never), and how long it waits for each (ops-runbook, section 30) |
 
 > The **Server command (manual)** GitHub Action (`Actions → Server command`) runs `diagnose`
 > (in its public mode: states and counts, no journal), `migrate`, `restart`, `deploy`, or a

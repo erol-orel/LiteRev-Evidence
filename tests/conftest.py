@@ -36,6 +36,10 @@ os.environ.setdefault("ENRICHMENT_WORKER_ON_STARTUP", "0")
 # itself, past midnight in Geneva, would start the living review against PubMed. The tests of
 # the schedule turn it on (tests/test_scheduled_jobs.py).
 os.environ.setdefault("SCHEDULED_JOBS_ENABLED", "0")
+# Nor the living review's weekly full search (LIVING_REVIEW_FULL_SEARCH_DAY): a scheduled run of a
+# never-searched scenario would federate every live source. The tests of the schedule exercise the
+# PubMed pass; tests/test_the_living_review_searches_everything_weekly.py sets its own day.
+os.environ.setdefault("LIVING_REVIEW_FULL_SEARCH_DAY", "off")
 # Nor the document_search worker (lexical_search.worker_loop), which loops for the life of the
 # process once a test has entered the lifespan: it backfilled under the lexical tests, which
 # drive refresh_once themselves and count what each pass does.

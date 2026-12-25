@@ -2521,7 +2521,7 @@ look a minute), together with a third job, the stored monitor of every trained m
 
 | Job | Hour in Geneva (variable) | What it does |
 |---|---|---|
-| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every scenario with a query and an e-mail address subscribed to its alerts (`owner_email`), over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`): PubMed only, with the scenario's PubMed strategy, its facets and its years (`living_pubmed_query`), then the cosine scoring of the links it made, waited for up to `LIVING_REVIEW_SCORE_WAIT_S` (900 s) so that the digest counts them |
+| `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every scenario with a query and either an e-mail address subscribed to its alerts (`owner_email`) or its owner's switch "Watch this review every day" (`living_watch`). Every night, over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`): PubMed only, with the scenario's PubMed strategy, its facets and its years (`living_pubmed_query`), then the cosine scoring of the links it made, waited for up to `LIVING_REVIEW_SCORE_WAIT_S` (900 s) so that the digest counts them. Once a week (`LIVING_REVIEW_FULL_SEARCH_DAY`, Sunday by default): the review's full search instead (below) |
 | `model_monitor` | 06:00 (`MODEL_MONITOR_SCHEDULE_AT`) | the monitor of every scenario with an active trained model, stored in `model_monitor_runs` |
 | `alert_digests` | 07:10 (`ALERT_DIGESTS_SCHEDULE_AT`) | every subscription due by its frequency |
 
@@ -2609,6 +2609,30 @@ no longer counted under the threshold. The digest is written in the subscriber's
 (`alert_subscriptions.lang`, sent by the Alerts tab), else the review's (`pipeline_lang`), else
 English. The owner can freeze a version of the review in the same tab (`review_version`:
 the PRISMA answer, the included and relevant ids, the brief, the threshold).
+
+**The weekly full search (lot 8b, 25 December 2026).** Once a week the same run sends each watched
+review its FULL federated search instead of the PubMed pass: the job a relaunch of that review's
+search runs (`_launch_populate_job`, with `watch=True` and no pipeline after it), so every source of
+its plan, the library's dedupe, the links, their cosine scores, then Cohere on the new links only.
+`LIVING_REVIEW_FULL_SEARCH_DAY` (`mon` ... `sun`, default `sun`, `off` for the PubMed pass alone)
+names the day; the hour is the watch's (`LIVING_REVIEW_SCHEDULE_AT`). A review is due once that
+day has come since its last full search (the PRISMA card's `computed_at`), so a review relaunched by
+hand during the week is not searched again, and a Sunday missed (API down) or deferred is caught up
+the next night. Deferred, with the PubMed pass instead and `detail.full_search_deferred` saying why:
+the admin brake on or OpenAI off (`llm_calls_paused`), a search or a pipeline of the review running
+here or in another process (`search_or_pipeline_running`). No full search starts from 01:45 to
+02:50 UTC (the backup, section 25): it waits. The watch waits up to
+`LIVING_REVIEW_FULL_SEARCH_WAIT_S` (3 h) for each review's search; past it the search goes on by
+itself and the run is `partial` (`detail.still_running`). A source down (CORE's breaker, OpenAlex's
+quota) makes the run `partial` and names it; the search's own guards apply as on a relaunch. The
+run's `detail.mode` is `full` or `pubmed`. The sources take a year bound, not a date: the search is
+the review's, and the dedupe absorbs what the library holds. Its PRISMA figures carry
+`living_watch: true` and add no round to the review's sum (a weekly re-identification would
+inflate it and push the review's own searches out of the last 20 rounds). It does not precompute
+the clustering or the graph (their summaries are model calls): they are computed when opened.
+Cost per review and week: the embeddings of the new records only (a few cents for hundreds of
+abstracts), Cohere on the new links only, and no model call unless the stored strategy is missing
+or a natural-language facet has no cached translation (then one strategy call, as a relaunch).
 
 **Running one by hand.** `POST /living-review/run?scenario_id=<id>` (detached), or on the server
 `cd /opt/literev-api && .venv/bin/python living_review_scheduler.py --scenario <id>` (recorded as

@@ -2729,9 +2729,9 @@ copyQuery: "Copy",
       unsubscribed: "This address no longer receives the alerts of this scenario.",
       livingReviewPipeline: "Living Review Pipeline",
       livingReviewDesc:
-        "The Living Review queries PubMed with this scenario's PubMed strategy (its PubMed variant, its facets and its years, as the search sends it) over the last N days, reads every record of that window, adds to the library the articles it does not already hold and links them to this scenario. It does NOT query the other federated sources, and it does not generate embeddings, PICO or full texts: the background worker and the enrichment tab do that afterwards. The derived views (clustering, graph, concept map, recommended actions, SEIR projection) are invalidated for the scenarios that actually gained an article.",
+        "Every night, the Living Review queries PubMed with this scenario's PubMed strategy (its PubMed variant, its facets and its years, as the search sends it) over the last N days, reads every record of that window, adds to the library the articles it does not already hold and links them to this scenario. Once a week (LIVING_REVIEW_FULL_SEARCH_DAY, Sunday by default), the scheduled run sends each watched review its FULL search instead: every source of its plan, as a relaunch of its search does, deduplicated against the library, its new links scored. A run launched by hand, like the dry run below, is the PubMed pass. Neither generates PICO or full texts: the background worker and the enrichment tab do that afterwards. The derived views (clustering, graph, concept map, recommended actions, SEIR projection) are invalidated for the scenarios that actually gained an article.",
       stepMultiSource:
-        "Query: PubMed, with this scenario's PubMed strategy, facets and years (the preprints PubMed indexes are left out when the scenario leaves preprints out)",
+        "Query: PubMed every night, with this scenario's PubMed strategy, facets and years (the preprints PubMed indexes are left out when the scenario leaves preprints out); every source of the search once a week",
       stepInsert:
         "Insertion into the library of the articles not already held (deduplicated as a search does: identifier, DOI or title), a link to this scenario, and their similarity score, so that the morning digest counts them",
       stepInvalidate:
@@ -2768,7 +2768,21 @@ copyQuery: "Copy",
       watchDigestsNever: "Alert digests: no run recorded yet.",
       watchUnreadable: "The status of the watch cannot be read: {error}",
       watchScope:
-        "PubMed only: the watch sends this review's PubMed strategy (its facets and its years included) and scores what it links. The other sources of the search are not queried every night: run the search again to update them.",
+        "Every night PubMed alone: the watch sends this review's PubMed strategy (its facets and its years included) and scores what it links. Every {day}, it runs the review's full search instead, every source of it, as a relaunch of the search does. A review searched by hand since then is not searched again that week.",
+      watchScopePubmedOnly:
+        "PubMed only: the watch sends this review's PubMed strategy (its facets and its years included) and scores what it links. The weekly full search is off on this server: run the search again to update the other sources.",
+      watchFullDue: "Its next run is the weekly full search.",
+      watchSwitch: "Watch this review every day",
+      watchByEmail: "An address subscribed to the alerts keeps this review in the watch.",
+      weekdays: {
+        mon: "Monday",
+        tue: "Tuesday",
+        wed: "Wednesday",
+        thu: "Thursday",
+        fri: "Friday",
+        sat: "Saturday",
+        sun: "Sunday",
+      },
       versionsTitle: "Versions",
       versionsHint:
         "Freeze the review as it is now to report an update later: the date, who froze it, the PRISMA figures, the included and relevant papers, the written brief and the threshold are kept as they are.",

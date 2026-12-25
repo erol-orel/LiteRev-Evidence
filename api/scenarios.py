@@ -245,6 +245,11 @@ def _ensure_user_scenarios_table() -> None:
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS combinator VARCHAR(12)",
             # Propriétaire (email) : living review + alertes email par utilisateur.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS owner_email VARCHAR(255)",
+            # The owner's switch "Watch this review every day" (api/scheduled_jobs.py,
+            # `set_living_watch`): the living review reads the reviews with an address
+            # subscribed (`owner_email`) OR this, so an owner who wants no e-mail is watched
+            # too. A constant default: no table rewrite.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS living_watch BOOLEAN DEFAULT FALSE",
             # La NATURE de la question. Toute question n'appelle pas un modèle : une
             # revue de littérature se termine par une synthèse, et la moitié
             # prédictive de l'application ne lui sert à rien - elle lui coûte même un
@@ -1489,6 +1494,8 @@ SCENARIO_ROW_COPY: dict[str, str] = {
     "pipeline_status": ("CASE WHEN src.pipeline_status IS NULL OR src.pipeline_status = 'idle' "
                         "THEN src.pipeline_status ELSE 'done' END"),
     "created_at": "default", "updated_at": "default",
+    # Not watched: a copy enters the living review only when its own owner says so.
+    "living_watch": "default",
     # The original's runs, none of them the copy's. `pipeline_done_at` and `pipeline_done_sha`
     # empty: the copy has none of its original's outputs, so pinning it again later runs its own
     # pipeline instead of answering "up to date", and the relaunch of an unranked search, which
@@ -2295,7 +2302,8 @@ def _clear_populate_interrupted(scenario_id: str) -> None:
 
 def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_results: int,
                          include_live: bool = True, lang: str | None = None,
-                         force_live: bool = False, auto_pipeline: bool = True) -> str:
+                         force_live: bool = False, auto_pipeline: bool = True,
+                         watch: bool = False) -> str:
     """
     Démarre un job d'ingestion en arrière-plan pour un scénario, en garantissant
     qu'un seul job tourne à la fois (verrou partagé). Renvoie l'état : "started"
@@ -2339,7 +2347,7 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
         try:
             _run_user_scenario_populate(scenario_id, query, filters or {}, max_results, None, include_live,
                                         _norm_lang(lang) or "fr", force_live=force_live,
-                                        auto_pipeline=auto_pipeline)
+                                        auto_pipeline=auto_pipeline, watch=watch)
         except BaseException as _e:                          # noqa: BLE001
             logger.error(f"Populate {scenario_id} crashed before its own error handling: {_e}", exc_info=True)
             _job = _user_scenario_populate_jobs.get(scenario_id)

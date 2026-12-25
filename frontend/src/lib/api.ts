@@ -4750,11 +4750,32 @@ export interface LivingReviewStatus {
   covered: boolean;
   reason: "no_owner" | "no_query" | null;
   reason_text: string | null;
-  schedule: JobSchedule & { days: number };
+  /** `full_search_day`: the weekday ("sun") of the weekly full search, null when it is off. */
+  schedule: JobSchedule & { days: number; full_search_day?: string | null };
   next_run_at: string | null;
   last_run: ScheduledRun | null;
   runs: ScheduledRun[];
   alerts: { schedule: JobSchedule; last_run: ScheduledRun | null; next_run_at: string | null };
+  /** The owner's switch "Watch this review every day" (no e-mail needed). */
+  living_watch?: boolean;
+  /** An address is subscribed to the alerts, which keeps the review in the watch by itself. */
+  email_subscribed?: boolean;
+  /** When the review's last full search ran (a relaunch by hand or the weekly watch). */
+  last_full_search_at?: string | null;
+  /** The next run of the watch sends the review's full search, not the PubMed pass. */
+  full_search_due?: boolean;
+}
+
+/** The owner puts the review in the living review, or takes it out, without an e-mail address.
+ *  Answers the watch's status. */
+export async function setLivingWatch(scenarioId: string, enabled: boolean): Promise<LivingReviewStatus> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/living-watch?lang=${currentLang()}`, {
+    method: "PUT",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ enabled }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 export async function getLivingReviewStatus(scenarioId: string): Promise<LivingReviewStatus> {
