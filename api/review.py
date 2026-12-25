@@ -731,7 +731,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "decisions": "Title and abstract decisions",
         "dec_included": "Included by a reviewer", "dec_excluded": "Excluded",
         "dec_by_rule": "of which by a rule, before screening", "dec_pending": "Awaiting a decision",
-        "reason_other": "Other reasons ({n})",
+        "reason_other": "Other reasons ({n})", "no_reason": "(no reason given)",
         "assessed": "Reports assessed for eligibility",
         "retrieved": "Full text retrieved", "not_retrieved": "Full text not retrieved",
         "ft_excluded": "Reports excluded at full text",
@@ -778,7 +778,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "decisions": "Décisions sur titre et résumé",
         "dec_included": "Inclus par un relecteur", "dec_excluded": "Exclus",
         "dec_by_rule": "dont par une règle, avant la sélection", "dec_pending": "En attente de décision",
-        "reason_other": "Autres motifs ({n})",
+        "reason_other": "Autres motifs ({n})", "no_reason": "(sans motif)",
         "assessed": "Rapports évalués pour l'éligibilité",
         "retrieved": "Texte intégral obtenu", "not_retrieved": "Texte intégral non obtenu",
         "ft_excluded": "Rapports exclus sur texte intégral",
@@ -896,7 +896,10 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
     for i, r in enumerate(mc.get("excluded_by_reason") or []):
         if not isinstance(r, dict) or _prisma_n(r.get("articles")) is None:
             continue
+        # « (sans motif) » is the payload's mark of an exclusion without a reason: the file
+        # says it in its own language (audit reporting_living-15).
         label = (T["reason_other"].format(n=_prisma_n(r.get("reasons")) or 0) if r.get("other")
+                 else T["no_reason"] if r.get("reason") == "(sans motif)"
                  else str(r.get("reason") or T["other"]))
         reasons.append({"text": label, "n": _prisma_n(r["articles"]),
                         "field": f"manual_curation.excluded_by_reason[{i}].articles", "level": 2, "bold": False})

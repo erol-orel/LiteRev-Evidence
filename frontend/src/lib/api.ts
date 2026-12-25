@@ -2668,6 +2668,13 @@ export function screeningDecisionsExportUrl(scenarioId: string, format: "xlsx" |
   return `${API_BASE_URL}/user-scenarios/${scenarioId}/screening-decisions/export?format=${format}`;
 }
 
+/** The studies included in the review, at the last screening stage reached (full text once it
+ *  has a vote, else title and abstract), in one of the six formats: the table of included
+ *  studies, which the relevant set (the evidence the analyses read) is not. */
+export function includedStudiesExportUrl(scenarioId: string, format: RelevantExportFormat): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/included/export?format=${format}`;
+}
+
 export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`;
 }

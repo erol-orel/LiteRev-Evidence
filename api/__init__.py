@@ -5,6 +5,8 @@ functions). `main` at the repository root is the composition root and entry poin
 """
 MODULES = (
     "core",
+    # The Unicode font of every PDF (DejaVu Sans), registered once. Pure but for reportlab.
+    "pdf_fonts",
     # A record's language as ISO 639-1, from its source or its title and abstract. Pure: read
     # by the ingestion (sources), the corpus filters and the bulk exclusion.
     "languages",

@@ -54,7 +54,7 @@ def test_the_crossref_year_is_the_publication_not_the_deposit():
 
 def test_every_pubmed_author_is_kept():
     authors = _pubmed_authors(_article(authors=9))
-    assert authors.split("; ") == [f"Author{i} F{i}" for i in range(9)]
+    assert authors.split("; ") == [f"Author{i}, F{i}" for i in range(9)]      # Family, Given
     assert _pubmed_authors(_article()) is None
 
 
