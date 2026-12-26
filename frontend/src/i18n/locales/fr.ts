@@ -1103,6 +1103,7 @@ export const fr = {
     volumeInParts: "compté pendant la recherche",
     volumeNoAnswer: "pas de réponse pour l'instant",
     sourceNames: { EuropePMC: "Europe PMC", Preprints: "Préprints", OpenAlex: "OpenAlex" },
+    broadened: "La première version ne trouvait que {before} notices dans PubMed : elle a été réécrite, et celle-ci en trouve {after}. Relisez-la avant de lancer.",
     widestTitle: "Ces termes élargissent beaucoup la recherche",
     widestLine: "apporte à lui seul {n} notices sur {total}",
     widestHint: "Compté dans PubMed, titre et résumé. Gardez-les s'ils font partie de la question ; sinon, revenez à la stratégie pour les retirer.",

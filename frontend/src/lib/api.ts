@@ -6686,6 +6686,8 @@ export interface SearchStrategy {
   general: string;
   pubmed: string;
   explanation: string;
+  /** The first strategy found almost nothing in PubMed and was rewritten: its two counts. */
+  broadened?: { before: number; after: number };
   synonyms: string[][];
   /** No usable strategy: the search runs on the query as typed. */
   degraded?: boolean;

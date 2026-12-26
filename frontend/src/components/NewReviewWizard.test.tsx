@@ -191,6 +191,14 @@ describe("NewReviewWizard", () => {
     expect(screen.getByText("child*")).toBeTruthy();
   });
 
+  it("says a strategy was rewritten because it found almost nothing", async () => {
+    fetchSearchStrategy.mockResolvedValue({ ...STRATEGY, broadened: { before: 0, after: 640 } });
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    expect(await screen.findByText(N.broadened.replace("{before}", "0").replace("{after}", "640"))).toBeTruthy();
+  });
+
   it("does not ask what widens a small search", async () => {
     fetchSearchStrategy.mockResolvedValue(STRATEGY);
     estimateSearch.mockResolvedValue(ESTIMATE);

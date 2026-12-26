@@ -268,6 +268,11 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                     </p>
                   )}
                   {strategy?.degraded && <p className="text-[11px] text-amber-300">{t("newReview.strategyDegraded")}</p>}
+                  {strategy?.broadened && (
+                    <p className="text-[11px] text-amber-300">
+                      {t("newReview.broadened").replace("{before}", fmt(strategy.broadened.before)).replace("{after}", fmt(strategy.broadened.after))}
+                    </p>
+                  )}
                   <label htmlFor={strategyId} className="block text-xs font-medium text-white/80">{t("newReview.strategyLabel")}</label>
                   <p className="text-[11px] text-white/60">{t("newReview.strategyHint")}</p>
                   <textarea id={strategyId} value={strategyText} rows={5} disabled={busy}

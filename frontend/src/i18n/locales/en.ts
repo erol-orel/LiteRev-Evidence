@@ -1102,6 +1102,7 @@ export const en: Translations = {
     volumeInParts: "counted during the search",
     volumeNoAnswer: "no answer for now",
     sourceNames: { EuropePMC: "Europe PMC", Preprints: "Preprints", OpenAlex: "OpenAlex" },
+    broadened: "The first version found only {before} records in PubMed: it was rewritten, and this one finds {after}. Read it before launching.",
     widestTitle: "These terms widen the search a lot",
     widestLine: "brings {n} of the {total} records on its own",
     widestHint: "Counted in PubMed, title and abstract. Keep them if they belong to the question; otherwise go back to the strategy and take them out.",
