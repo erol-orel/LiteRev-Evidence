@@ -3397,7 +3397,11 @@ _STRATEGY_SYSTEM_PROMPT = (
     "phenomenon's group. When the question joins several interventions or conditions, they go "
     "in ONE group with OR. A group holds one concept: its exact term, its true synonyms, "
     "acronyms, older names, spelling variants, singular and plural, and its subtypes, all of "
-    "them, since a missing synonym loses articles. Never widen a group to a broader or a "
+    "them, since a missing synonym loses articles. Write each in the shortest form authors use "
+    "(statin, not high-dose statin therapy): a long phrase matches almost no abstract. An idea "
+    "made of two concepts is written as two groups, never as one phrase that joins them. For "
+    "an action or a change, give its everyday words and their truncations (vaccin*, "
+    "immuniz*), not only its technical name. Never widen a group to a broader or a "
     "neighbouring concept the question does not name (a question on the postpartum period is "
     "not one on pregnancy, birth or maternal health; a question on COVID-19 is not one on "
     "pandemics), and never put in a group, on its own, a word most articles carry (health, "
@@ -3440,7 +3444,86 @@ def _strategy_key(query: str) -> str:
 #:        laissées en place et ne sont plus lues).
 #:   v2 : un groupe garde le concept de la question et ses vrais synonymes, jamais un concept
 #:        plus large ou voisin (« postpartum » n'est pas « pregnancy »).
-_STRATEGY_PROMPT_VERSION = 2
+#:   v3 : la forme la plus courte de chaque terme, deux concepts en deux groupes, et une
+#:        réécriture quand PubMed ne trouve presque rien (`_rewrite_narrow_strategy`).
+_STRATEGY_PROMPT_VERSION = 3
+
+#: Under this many PubMed records on titles and abstracts, a strategy written from a question is
+#: sent back to its writer once. On nine published reviews (25 December 2026) the strategies
+#: under it found 9 of the 73 articles expected, one of them none of 35.
+STRATEGY_NARROW_BELOW = 200
+#: A rewriting that finds more than this is not kept: it left the question (53 records became
+#: 18,088 for a rare laboratory task). The figure from which the wizard calls a search wide.
+STRATEGY_REWRITE_MAX = 5_000
+
+
+def _open_truncated_phrases(general: str) -> str:
+    """A model's strategy with each truncated phrase written as its words: « "white matter
+    hyperintensit*" » becomes « ("white matter" AND hyperintensit*) ». Only PubMed truncates
+    inside a phrase; the other databases drop the star and look for the stem as a word, which no
+    abstract holds (1 of 10 expected articles on Europe PMC, 25 December 2026). Never applied to
+    a strategy a reviewer wrote. PURE."""
+    def _open(m) -> str:
+        words = m.group(1).split()
+        if len(words) == 1:
+            return f"{words[0]}*"
+        head = " ".join(words[:-1])
+        return f'("{head}" AND {words[-1]}*)' if len(words) > 2 else f"({head} AND {words[-1]}*)"
+    return re.sub(r'"([^"*]*\w)\*"', _open, general or "")
+
+
+def _strategy_groups(general: str) -> list[str]:
+    """The groups a strategy joins by AND, each for PubMed on titles and abstracts, exclusions
+    left out. [] when it joins none. PURE."""
+    portable = _portable_boolean(general or "")
+    if not (portable and _looks_boolean(portable)):
+        return []
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)))
+    except Exception:                                        # noqa: BLE001 - no group to count
+        return []
+    if ast is None or ast[0] != "and":
+        return []
+    return [g for g in (_boolean_to_pubmed_tiab(c, top=False) for c in ast[1]) if g]
+
+
+def _rewrite_narrow_strategy(first: dict, answer, count) -> dict:
+    """`first`, or its rewriting when PubMed finds fewer than STRATEGY_NARROW_BELOW records for
+    it on titles and abstracts. The writer is told how many each group finds alone and answers
+    once (`answer(message)`, the parsed JSON); its rewriting is kept only when it is a boolean
+    that finds more, up to STRATEGY_REWRITE_MAX, and carries `broadened` ({before, after}), which the interface says.
+    `count(term)` is PubMed's count. Whatever fails, the first strategy stands."""
+    try:
+        whole = pubmed_title_abstract(str(first.get("general") or ""))
+        groups = _strategy_groups(str(first.get("general") or ""))
+        if not whole or len(groups) < 2 or len(groups) > 8:
+            return first
+        before = count(whole)
+        if before >= STRATEGY_NARROW_BELOW:
+            return first
+        lines = "\n".join(f"- {count(g)} records for {g}" for g in groups)
+        second = answer(
+            f"PubMed finds only {before} records for this strategy on titles and abstracts: it "
+            f"misses relevant articles. Each group alone finds:\n{lines}\n"
+            "Write the strategy again, less strict, following the same rules: replace the long "
+            "phrases with the short words authors use, split a phrase that joins two concepts, "
+            "add the missing synonyms and everyday words, and remove any group a relevant "
+            "abstract could leave out. Stay on the question. Return the same JSON.")
+        if not isinstance(second, dict) or _strategy_is_degraded(second):
+            return first
+        after = count(pubmed_title_abstract(str(second.get("general") or "")) or whole)
+        if after <= before or after > STRATEGY_REWRITE_MAX:
+            return first
+        return {**second, "input_kind": "natural", "broadened": {"before": before, "after": after}}
+    except Exception as e:                                   # noqa: BLE001 - never blocks a search
+        logger.warning(f"narrow strategy not rewritten ({type(e).__name__})")
+        return first
+
+
+def _pubmed_count(term: str) -> int:
+    """How many records PubMed announces for `term`."""
+    from .sources import pubmed_esearch  # lazy: sources is loaded after this module
+    return int(pubmed_esearch(term, 0, 0, timeout=15).get("count") or 0)
 
 
 def _strategy_cache_key(query: str, strict: bool) -> str:
@@ -3567,6 +3650,13 @@ def _generate_search_strategy(query: str) -> dict:
         if isinstance(_result, dict) and (_strict or str(_result.get("input_kind") or "").strip().lower() == "boolean"):
             _result["general"] = query
             _result["pubmed"] = query
+        elif isinstance(_result, dict) and not _strategy_is_degraded(_result):
+            def _answer(message: str) -> object:
+                _messages.extend([{"role": "assistant", "content": _content},
+                                  {"role": "user", "content": message}])
+                return json.loads(_json_content(_ask(SEARCH_STRATEGY_MAX_TOKENS), label="search strategy"))
+            _result = _rewrite_narrow_strategy(_result, _answer, _pubmed_count)
+            _result["general"] = _open_truncated_phrases(str(_result.get("general") or ""))
         # Validité au sens du RESTE du code (_strategy_is_degraded : `general` vide, ou
         # sans opérateur booléen), pas seulement l'absence du drapeau `degraded`. Une
         # traduction qui « réussit » en renvoyant une requête inexploitable était sinon
