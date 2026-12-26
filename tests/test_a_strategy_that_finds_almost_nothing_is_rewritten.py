@@ -85,3 +85,22 @@ def test_a_strategy_a_reviewer_wrote_is_never_rewritten(monkeypatch):
     entered = '"biosimilar TNF inhibitor" AND retransition5b1c'
     out = S._generate_search_strategy(entered)
     assert out["general"] == entered and "broadened" not in out and len(seen) == 1
+
+
+def test_a_rewriting_that_leaves_the_question_is_not_kept():
+    out = S._rewrite_narrow_strategy(dict(NARROW), lambda m: dict(WIDE), _count(S.STRATEGY_REWRITE_MAX + 1))
+    assert out == NARROW
+
+
+@pytest.mark.parametrize("written, served", [
+    ('"white matter hyperintensit*" OR leukoaraiosis', '("white matter" AND hyperintensit*) OR leukoaraiosis'),
+    ('"behavior therap*" AND "forecast*"', "(behavior AND therap*) AND forecast*"),
+    ('"heart failure" AND dement*', '"heart failure" AND dement*')])
+def test_a_truncated_phrase_is_written_as_its_words(written, served):
+    assert S._open_truncated_phrases(written) == served
+
+
+def test_the_truncated_phrases_of_a_reviewer_stay_as_written(monkeypatch):
+    _writer(monkeypatch, [{"input_kind": "boolean"}, ])
+    entered = '"farm worker*" AND h5n1x5b1c'
+    assert S._generate_search_strategy(entered)["general"] == entered

@@ -3452,6 +3452,24 @@ _STRATEGY_PROMPT_VERSION = 3
 #: sent back to its writer once. On nine published reviews (25 December 2026) the strategies
 #: under it found 9 of the 73 articles expected, one of them none of 35.
 STRATEGY_NARROW_BELOW = 200
+#: A rewriting that finds more than this is not kept: it left the question (53 records became
+#: 18,088 for a rare laboratory task). The figure from which the wizard calls a search wide.
+STRATEGY_REWRITE_MAX = 5_000
+
+
+def _open_truncated_phrases(general: str) -> str:
+    """A model's strategy with each truncated phrase written as its words: « "white matter
+    hyperintensit*" » becomes « ("white matter" AND hyperintensit*) ». Only PubMed truncates
+    inside a phrase; the other databases drop the star and look for the stem as a word, which no
+    abstract holds (1 of 10 expected articles on Europe PMC, 25 December 2026). Never applied to
+    a strategy a reviewer wrote. PURE."""
+    def _open(m) -> str:
+        words = m.group(1).split()
+        if len(words) == 1:
+            return f"{words[0]}*"
+        head = " ".join(words[:-1])
+        return f'("{head}" AND {words[-1]}*)' if len(words) > 2 else f"({head} AND {words[-1]}*)"
+    return re.sub(r'"([^"*]*\w)\*"', _open, general or "")
 
 
 def _strategy_groups(general: str) -> list[str]:
@@ -3473,7 +3491,7 @@ def _rewrite_narrow_strategy(first: dict, answer, count) -> dict:
     """`first`, or its rewriting when PubMed finds fewer than STRATEGY_NARROW_BELOW records for
     it on titles and abstracts. The writer is told how many each group finds alone and answers
     once (`answer(message)`, the parsed JSON); its rewriting is kept only when it is a boolean
-    that finds more, and carries `broadened` ({before, after}), which the interface says.
+    that finds more, up to STRATEGY_REWRITE_MAX, and carries `broadened` ({before, after}), which the interface says.
     `count(term)` is PubMed's count. Whatever fails, the first strategy stands."""
     try:
         whole = pubmed_title_abstract(str(first.get("general") or ""))
@@ -3494,7 +3512,7 @@ def _rewrite_narrow_strategy(first: dict, answer, count) -> dict:
         if not isinstance(second, dict) or _strategy_is_degraded(second):
             return first
         after = count(pubmed_title_abstract(str(second.get("general") or "")) or whole)
-        if after <= before:
+        if after <= before or after > STRATEGY_REWRITE_MAX:
             return first
         return {**second, "input_kind": "natural", "broadened": {"before": before, "after": after}}
     except Exception as e:                                   # noqa: BLE001 - never blocks a search
@@ -3638,6 +3656,7 @@ def _generate_search_strategy(query: str) -> dict:
                                   {"role": "user", "content": message}])
                 return json.loads(_json_content(_ask(SEARCH_STRATEGY_MAX_TOKENS), label="search strategy"))
             _result = _rewrite_narrow_strategy(_result, _answer, _pubmed_count)
+            _result["general"] = _open_truncated_phrases(str(_result.get("general") or ""))
         # Validité au sens du RESTE du code (_strategy_is_degraded : `general` vide, ou
         # sans opérateur booléen), pas seulement l'absence du drapeau `degraded`. Une
         # traduction qui « réussit » en renvoyant une requête inexploitable était sinon
