@@ -140,16 +140,16 @@ def test_each_live_source_receives_the_query_the_search_builds():
     assert q["OpenAlex"] == {"query": S._clean_boolean(portable), "how": "whole", "param": "title_and_abstract"}
     assert q["Crossref"]["query"] == S._plain_keywords(BOOLEAN) and q["Crossref"]["how"] == "keywords"
     from api.sources import epmc_query
-    assert q["EuropePMC"]["query"] == f"({epmc_query(BOOLEAN)}) NOT SRC:PPR"
+    assert q["EuropePMC"]["query"] == f"(TITLE_ABS:({epmc_query(BOOLEAN)})) NOT SRC:PPR"
     assert q["Preprints"]["how"] == "skipped"
     # Without filters: no bounds, no exclusion, the preprint facet searched.
     q2 = S.live_source_queries(BOOLEAN, BOOLEAN, {})
     assert "[dp]" not in q2["PubMed"]["query"] and "preprint[pt]" not in q2["PubMed"]["query"]
     assert q2["Preprints"]["how"] == "whole" and "SRC:PPR" in q2["Preprints"]["query"]
-    # A strategy with a PubMed variant: the union with the PORTABLE boolean, like the
-    # populate, not with the tagged one.
+    # A strategy with a PubMed variant: the union with the general boolean on titles
+    # and abstracts, like the populate.
     q3 = S.live_source_queries(BOOLEAN, '"Influenza in Birds"[Majr]', {})
-    assert q3["PubMed"]["query"] == f'("Influenza in Birds"[Majr]) OR ({portable})'
+    assert q3["PubMed"]["query"] == f'("Influenza in Birds"[Majr]) OR ({S.pubmed_title_abstract(BOOLEAN)})'
 
 
 def test_a_boolean_the_search_splits_is_previewed_reduced_under_its_operator_cap():
@@ -722,7 +722,7 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
         assert epmc == {live["EuropePMC"]["query"]}
     else:
         assert live["EuropePMC"]["how"] == "parts" and "parts" in live["EuropePMC"]["note"]
-        assert len(live["EuropePMC"]["query"]) <= S.EPMC_MAX_QUERY_CHARS
+        assert len(live["EuropePMC"]["query"]) <= S.EPMC_MAX_QUERY_CHARS + len("(TITLE_ABS:()) NOT SRC:PPR")
     if not no_pp:
         assert epmc == set(plan["europepmc"]["sent"])
 

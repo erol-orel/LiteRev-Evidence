@@ -1061,6 +1061,24 @@ def pipeline_enrich_gate(scenario_id: str, scope: str, scoring_failed: bool = Fa
                        pipeline_auto_enrich_max(), scoring_failed)
 
 
+def set_scenario_search_option(scenario_id: str, key: str, value: bool | None) -> None:
+    """Record one option of the search in the scenario's filters, so that a later run makes the
+    same search: `databases_only` (`databases_only`), `europepmc_full_text`
+    (`searches_epmc_full_text`). None removes the key: the default applies."""
+    if key not in ("databases_only", "europepmc_full_text"):
+        raise ValueError(f"not a search option: {key!r}")
+    with engine.begin() as conn:
+        if value is None:
+            conn.execute(text("UPDATE user_scenarios SET filters = filters - CAST(:k AS text) "
+                              "WHERE id = :id AND jsonb_typeof(filters) = 'object'"),
+                         {"id": scenario_id, "k": key})
+        else:
+            conn.execute(text(
+                "UPDATE user_scenarios SET filters = (CASE WHEN jsonb_typeof(filters) = 'object' "
+                "THEN filters ELSE '{}'::jsonb END) || jsonb_build_object(CAST(:k AS text), "
+                "CAST(:v AS boolean)) WHERE id = :id"), {"id": scenario_id, "k": key, "v": bool(value)})
+
+
 def set_scenario_exclude_preprints(scenario_id: str, exclude: bool) -> None:
     """Enregistre l'exclusion des préprints dans les filtres du scénario, pour qu'une
     relance refasse la même recherche. La clé n'est écrite que quand elle est vraie : une

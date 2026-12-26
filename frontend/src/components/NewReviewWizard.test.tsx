@@ -5,7 +5,7 @@ import { en } from "../i18n/locales/en";
 import type { CallPrices, SearchEstimate, SearchStrategy } from "../lib/api";
 import { forgetKeyAccess, primeKeyAccess } from "../lib/access";
 import { forgetCallPrices } from "../lib/costs";
-import { articlesToRead, LARGE_VOLUME, parseYear, questionIsUsable, reviewCostUsd } from "../lib/newReview";
+import { articlesToRead, LARGE_VOLUME, WIDE_FROM, parseYear, questionIsUsable, reviewCostUsd } from "../lib/newReview";
 import { NewReviewWizard } from "./NewReviewWizard";
 
 // Lot B of the walk-through (9 December 2026): a review is created in three screens, the
@@ -13,7 +13,8 @@ import { NewReviewWizard } from "./NewReviewWizard";
 // expected volume, duration and cost before « Lancer ». The cost to the master key only: LiteRev
 // is free for a user key (10 December 2026).
 
-const { fetchSearchStrategy, estimateSearch } = vi.hoisted(() => ({
+const { fetchSearchStrategy, estimateSearch, fetchWidestTerms } = vi.hoisted(() => ({
+  fetchWidestTerms: vi.fn(),
   fetchSearchStrategy: vi.fn(),
   estimateSearch: vi.fn(),
 }));
@@ -21,6 +22,7 @@ vi.mock("../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/api")>()),
   fetchSearchStrategy,
   estimateSearch,
+  fetchWidestTerms,
 }));
 
 const N = en.newReview;
@@ -62,6 +64,8 @@ async function toStrategy() {
 beforeEach(() => {
   fetchSearchStrategy.mockReset();
   estimateSearch.mockReset();
+  fetchWidestTerms.mockReset();
+  fetchWidestTerms.mockResolvedValue({ total: null, terms: [], skipped: false, failed: false });
   forgetCallPrices(PRICES);
   localStorage.clear();
   primeKeyAccess("master");
@@ -141,8 +145,61 @@ describe("NewReviewWizard", () => {
       question: QUESTION,
       strategy: STRATEGY,
       eligibility: { year_min: 2015, year_max: 2020, languages: ["en", "fr"], study_designs: ["rct"] },
-      excludePreprints: true,
+      excludePreprints: true, includeLibrary: false, epmcFullText: false,
     });
+  });
+
+  it("offers the library and the full texts, unticked, and hands over the choice", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    const onLaunch = vi.fn(async () => {});
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={onLaunch} />);
+    await toStrategy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    const library = screen.getByLabelText(N.includeLibrary) as HTMLInputElement;
+    const fullText = screen.getByLabelText(N.epmcFullText) as HTMLInputElement;
+    expect([library.checked, fullText.checked]).toEqual([false, false]);
+    expect(screen.getByText(N.includeLibraryHint)).toBeTruthy();
+    fireEvent.click(library);
+    fireEvent.click(fullText);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    expect(estimateSearch).toHaveBeenCalledWith(expect.objectContaining({ europepmc_full_text: true }), expect.anything());
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.launch })); });
+    expect(onLaunch).toHaveBeenCalledWith(expect.objectContaining({ includeLibrary: true, epmcFullText: true }));
+  });
+
+  it("shows each database's total, and names the terms that widen a large search", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue({
+      ...ESTIMATE,
+      others: [
+        { source: "EuropePMC", count: WIDE_FROM + 1, reason: null },
+        { source: "Preprints", count: null, reason: "failed" },
+        { source: "OpenAlex", count: null, reason: "parts" },
+      ],
+    });
+    fetchWidestTerms.mockResolvedValue({ total: 9000, terms: [{ term: "child*", only: 7000 }], skipped: false, failed: false });
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await screen.findByText(N.widestTitle);
+    const totals = screen.getByRole("list", { name: N.volumeBySource }).textContent ?? "";
+    expect(totals).toContain((WIDE_FROM + 1).toLocaleString("en"));
+    expect(totals).toContain(N.volumeNoAnswer);
+    expect(totals).toContain(N.volumeInParts);
+    expect(screen.getByText("child*")).toBeTruthy();
+  });
+
+  it("does not ask what widens a small search", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await screen.findByText(N.volumePubmed.replace("{n}", "1,200"));
+    expect(fetchWidestTerms).not.toHaveBeenCalled();
   });
 
   it("checks a strategy the reviewer edited, and proposes a correction rather than applying it", async () => {

@@ -4170,6 +4170,9 @@ export interface UserScenarioCreatePayload {
 export interface SearchEstimate {
   pubmed: number | null;
   pubmed_error: string | null;
+  /** What Europe PMC, its preprints and OpenAlex announce for the query the search sends
+   *  them. `count` null: `parts` (the search sends several queries) or `failed`. */
+  others?: { source: "EuropePMC" | "Preprints" | "OpenAlex"; count: number | null; reason: "parts" | "failed" | null }[];
   per_source: number;
   budget_s: number;
   /** How many articles a pipeline reads a minute, measured over 60 days or typical. */
@@ -4182,8 +4185,31 @@ export interface SearchEstimate {
 export async function estimateSearch(body: {
   general: string; pubmed?: string | null; input_kind?: string | null;
   year_min?: number | null; year_max?: number | null; exclude_preprints?: boolean;
+  europepmc_full_text?: boolean;
 }, signal?: AbortSignal): Promise<SearchEstimate> {
   const r = await safeFetch(`${API_BASE_URL}/search/estimate`, {
+    method: 'POST',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The terms of a strategy that bring the most PubMed records on their own (title and
+ *  abstract): `only`, the records the strategy would no longer find without the term. */
+export interface WidestTerms {
+  total: number | null;
+  terms: { term: string; only: number }[];
+  skipped: boolean;
+  failed: boolean;
+}
+
+export async function fetchWidestTerms(body: {
+  general: string; year_min?: number | null; year_max?: number | null;
+}, signal?: AbortSignal): Promise<WidestTerms> {
+  const r = await safeFetch(`${API_BASE_URL}/search/widest-terms`, {
     method: 'POST',
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
@@ -4601,7 +4627,10 @@ export async function fetchSearchLimits(): Promise<SearchLimits | null> {
  *  (LIVE_MAX_PER_SOURCE). */
 export async function populateUserScenario(
   scenarioId: string,
-  opts?: { includeLive?: boolean; maxResults?: number; excludePreprints?: boolean },
+  opts?: {
+    includeLive?: boolean; maxResults?: number; excludePreprints?: boolean;
+    includeLibrary?: boolean; epmcFullText?: boolean;
+  },
 ): Promise<{ scenario_id: string; status: string; message?: string }> {
   const params = new URLSearchParams();
   if (opts?.maxResults !== undefined) params.set('max_results', String(opts.maxResults));
@@ -4612,6 +4641,8 @@ export async function populateUserScenario(
   if (opts?.excludePreprints !== undefined) {
     params.set('exclude_preprints', String(opts.excludePreprints));
   }
+  if (opts?.includeLibrary !== undefined) params.set('include_library', String(opts.includeLibrary));
+  if (opts?.epmcFullText !== undefined) params.set('europepmc_full_text', String(opts.epmcFullText));
   const r = await safeFetch(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/populate?${params}`,
     { method: 'POST', headers: authHeaders() },

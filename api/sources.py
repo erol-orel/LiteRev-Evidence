@@ -1017,11 +1017,12 @@ def openalex_page(payload: dict) -> SourcePage:
 
 
 def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str = "title_and_abstract",
-                   send=None, timeout: float = 20) -> SourcePage:
+                   send=None, timeout: float = 20, filters: list[str] | None = None) -> SourcePage:
     """One page of OpenAlex for `query`, sent as `mode` says (`OPENALEX_MODES`): `cursor` is
     OpenAlex's cursor ("*" for the first page), or the page number in mode `relevance`;
     `size` its `per-page`. Raises for an HTTP error: a 429 or a 500 is not "no results".
-    Through `openalex_params`: `mailto`, and the key in the URL when the server has one."""
+    `filters`: more filters, in OpenAlex's syntax (a count within some years). Through
+    `openalex_params`: `mailto`, and the key in the URL when the server has one."""
     import requests as _req
     if mode not in OPENALEX_MODES:
         raise ValueError(f"OpenAlex mode {mode!r}: one of {OPENALEX_MODES}")
@@ -1034,6 +1035,8 @@ def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str =
         # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
         sent = ({"filter": "title_and_abstract.search:" + query.replace(",", " ")}
                 if mode == "title_and_abstract" else {"search": query})
+        if filters:
+            sent["filter"] = ",".join([*([sent["filter"]] if "filter" in sent else []), *filters])
         params = openalex_params({**sent, "per-page": size, "cursor": cursor})
     resp = _send(send, lambda: _req.get("https://api.openalex.org/works", params=params, timeout=timeout),
                  "OpenAlex")

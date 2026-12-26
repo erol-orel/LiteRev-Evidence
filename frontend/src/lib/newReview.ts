@@ -5,6 +5,16 @@ import { estimateUsd } from "./costs";
 
 /** Above this many PubMed records, the summary suggests narrowing the question. */
 export const LARGE_VOLUME = 10_000;
+/** Above this many records in one database, the summary names the terms that widen the
+ *  strategy the most. */
+export const WIDE_FROM = 5_000;
+
+/** The largest total a database announced for this strategy. Pure. */
+export function largestCount(e: SearchEstimate | null): number {
+  if (!e) return 0;
+  return Math.max(e.pubmed ?? 0, ...(e.others ?? []).map((o) => o.count ?? 0));
+}
+
 /** The clusters a review's map is cut into, for the estimate of their summaries. */
 const CLUSTERS_ESTIMATE = 10;
 /** Articles per call of the concepts step (api/knowledge_graph.py, _CONCEPT_BATCH). */

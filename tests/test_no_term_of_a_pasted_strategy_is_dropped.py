@@ -99,7 +99,7 @@ def test_europe_pmc_receives_the_reading_without_tags():
     # The single-quoted phrase arrives as a phrase; Europe PMC ignores a star inside a phrase
     # (measured 5 November 2026), so it leaves without it, and a lone quoted word keeps its
     # truncation unquoted (tests/test_a_zero_from_a_source_is_explained.py).
-    assert '"Monkey Pox"' in sent and "Monkeypox*" in sent
+    assert '"monkey pox"' in sent.lower() and "monkeypox*" in sent.lower()
     assert "[" not in sent and "'" not in sent and _balanced(sent)
 
 

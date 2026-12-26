@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-328 routes (one per method and path), in the modules of the `api` package
+329 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -114,7 +114,7 @@ returns these caps and the budget. This is the full federation: every database o
 
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
-| POST | `/user-scenarios/{id}/populate` | ✅ | `max_results` (default `LIVE_MAX_PER_SOURCE`), `include_live` (default true), `exclude_preprints`. The search is always exhaustive; an `exhaustive` parameter from an older caller is ignored |
+| POST | `/user-scenarios/{id}/populate` | ✅ | `max_results` (default `LIVE_MAX_PER_SOURCE`), `include_live` (default true), `exclude_preprints`, `include_library` (the matching articles LiteRev already holds join a review too; off by default), `europepmc_full_text` (Europe PMC reads the full texts, not titles and abstracts alone; off by default). The search is always exhaustive; an `exhaustive` parameter from an older caller is ignored |
 | GET | `/user-scenarios/{id}/populate/status` | open | `{status, phase, ingested, sources, rerank_status}` - poll until `status=done` |
 | POST | `/user-scenarios/{id}/articles/upload` | ✅ | multipart `files` (up to 50, 30 MB each): PDFs (text read with pdftotext, title/abstract/DOI guessed from the first pages and completed from Crossref when a DOI is found, full text kept), or reference files (RIS, BibTeX, PubMed nbib, CSV/TSV, Excel .xlsx with title, abstract, DOI, PMID, year columns; an .xlsx larger than 200 MB once unzipped, or one declaring an XML entity, is refused before it is read, `check_office_archive`). Each record joins the library (one row per work), the corpus, and `scenario_additions`, so a later search keeps it; `?include=true` marks it as included by hand. A record that matches a library row another scenario links writes nothing on it (no abstract, no full text; `shared_text_kept` in the report), and a new row takes an `upload:` id, never a `pmid:` one. The cosine scoring of the new links starts at once. Returns a per-file and per-article report (`api/additions.py`) |
 | GET | `/user-scenarios/{id}/articles/added` | open | the papers added by hand to this scenario, with the file each came from (`live search panel` for a record added from the live search) and its screening status |

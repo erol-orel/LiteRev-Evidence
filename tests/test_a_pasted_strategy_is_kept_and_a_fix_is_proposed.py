@@ -145,9 +145,9 @@ def test_the_prompt_no_longer_asks_to_shorten_a_strategy():
     prompt = S._STRATEGY_SYSTEM_PROMPT
     boolean_part = prompt[prompt.index("If it is a BOOLEAN strategy"):prompt.index("If it is NATURAL language")]
     assert "Do NOT rewrite, shorten, simplify" in boolean_part
-    assert "2 to 4 concept groups" not in boolean_part
+    assert "Keep ONLY the concepts" not in boolean_part
     # The practical bound belongs to a translation only.
-    assert "2 to 4 concept groups" in prompt[prompt.index("If it is NATURAL language"):]
+    assert "Keep ONLY the concepts" in prompt[prompt.index("If it is NATURAL language"):]
     assert "em dash" in prompt
     assert chr(0x2014) not in prompt
 

@@ -17,10 +17,12 @@ a value a record can be compared with.
 The estimate (`POST /search/estimate`): how many records PubMed holds for the strategy, the
 very term the search will send (`pubmed_source_query` then `pubmed_source_term`, with the
 years and the preprints, and the model's PubMed variant replaced by the general strategy
-when that one finds more, as `_fetch_pubmed` does). PubMed alone is counted beforehand: the
-other databases receive the strategy in pieces (OpenAlex) or without the years (Europe
-PMC), and a sum of their totals would count the same record several times. One esearch
-with `retmax=0`, through the shared NCBI throttle: free, no model.
+when that one finds more, as `_fetch_pubmed` does). Europe PMC, its preprints and OpenAlex are
+counted beside it (`other_source_counts`), each with the query the search sends it, so that a
+database about to bring ten times the others is seen before the search, not after it. The
+counts are never added up: the same record sits in several databases. And
+`POST /search/widest-terms` names the terms that bring the most records on their own. One
+request per count, free, no model.
 
 The eligibility pre-screen (10 December 2026): each record of the review against its
 criteria, "meets", "fails" (and which criterion) or "uncertain" (and which one cannot be
@@ -120,6 +122,60 @@ class SearchEstimateIn(BaseModel):
     year_min: int | None = None
     year_max: int | None = None
     exclude_preprints: bool = False
+    #: Europe PMC reads the full texts too, not titles and abstracts alone.
+    europepmc_full_text: bool = False
+
+
+#: The databases counted beside PubMed, under the names of the live panel (`LIVE_PANEL_SOURCES`).
+#: The others are left out: their total answers a reduced query, or they announce none.
+ESTIMATED_SOURCES: tuple[str, ...] = ("EuropePMC", "Preprints", "OpenAlex")
+
+
+def _count_one_source(name: str, spec: dict[str, Any], lo: int | None, hi: int | None) -> int | None:
+    """The total one database announces for the query the search sends it, within the years
+    (the search drops the others when it assembles the corpus). None when that query is not
+    one whole query: a total of a part or of keywords is not the search's."""
+    from .sources import fetch_europepmc, fetch_openalex
+    query = str(spec.get("query") or "")
+    if spec.get("how") != "whole" or not query:
+        return None
+    if name == "OpenAlex":
+        years = ([f"from_publication_date:{lo}-01-01"] if lo is not None else []) + \
+                ([f"to_publication_date:{hi}-12-31"] if hi is not None else [])
+        return fetch_openalex(query, "*", 1, mode=spec.get("param") or "title_and_abstract",
+                              timeout=12, filters=years).total
+    if lo is not None or hi is not None:
+        query = f"({query}) AND (PUB_YEAR:[{lo or YEAR_FLOOR} TO {hi or _dt.date.today().year + 1}])"
+    return fetch_europepmc(query, "*", 1, timeout=12).total
+
+
+def other_source_counts(strategy: dict[str, Any], year_min: int | None, year_max: int | None,
+                        exclude_preprints: bool, europepmc_full_text: bool) -> list[dict[str, Any]]:
+    """For each of ESTIMATED_SOURCES the search will query: `source`, `count` (None when it
+    could not be counted) and `reason` (`parts`: the search sends it several queries; `failed`:
+    it did not answer). Asked at the same time. Never raises."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .search import live_source_queries
+    general = str(strategy.get("general") or "").strip()
+    lo, hi = _year(year_min), _year(year_max)
+    if lo is not None and hi is not None and lo > hi:
+        lo, hi = hi, lo
+    specs = live_source_queries(general, None, {"exclude_preprints": exclude_preprints,
+                                                "europepmc_full_text": europepmc_full_text})
+    asked = [n for n in ESTIMATED_SOURCES if (specs.get(n) or {}).get("how") not in (None, "skipped")]
+
+    def _ask(name: str) -> dict[str, Any]:
+        try:
+            count = _count_one_source(name, specs[name], lo, hi)
+            return {"source": name, "count": count, "reason": None if count is not None else "parts"}
+        except Exception as e:                                # noqa: BLE001 - said, not raised
+            logger.warning(f"search estimate: {name} did not count ({type(e).__name__})")
+            return {"source": name, "count": None, "reason": "failed"}
+    if not asked:
+        return []
+    with ThreadPoolExecutor(max_workers=len(asked)) as pool:
+        return list(pool.map(_ask, asked))
 
 
 def pubmed_estimate_terms(strategy: dict[str, Any], year_min: int | None, year_max: int | None,
@@ -176,6 +232,8 @@ def post_search_estimate(payload: SearchEstimateIn, _: None = Depends(require_ap
     strategy = {"general": payload.general, "pubmed": payload.pubmed, "input_kind": payload.input_kind}
     term, fallback = pubmed_estimate_terms(strategy, payload.year_min, payload.year_max,
                                            payload.exclude_preprints)
+    others = other_source_counts(strategy, payload.year_min, payload.year_max,
+                                 payload.exclude_preprints, payload.europepmc_full_text)
     count: int | None = None
     error: str | None = None
     try:
@@ -192,10 +250,118 @@ def post_search_estimate(payload: SearchEstimateIn, _: None = Depends(require_ap
                     "PubMed n'a pas répondu ; la recherche le comptera en tournant.")
     limits = search_limits()
     pace, basis = reading_pace()
-    return {"pubmed": count, "pubmed_error": error,
+    return {"pubmed": count, "pubmed_error": error, "others": others,
             "per_source": limits["per_source"], "budget_s": limits["budget_s"],
             # How fast the pipeline reads the relevant articles, for the duration.
             "read_per_minute": pace, "read_basis": basis}
+
+
+# ── The terms that widen a strategy ─────────────────────────────────────────
+#: Above this many terms the strategy is a librarian's, written term by term: nothing is asked.
+WIDEST_MAX_TERMS = 40
+#: A term is named when the strategy finds at least this share fewer records without it.
+WIDEST_MIN_SHARE = 0.15
+#: How many are named, the widest first.
+WIDEST_SHOWN = 5
+
+
+class WidestTermsIn(BaseModel):
+    """`POST /search/widest-terms`: the strategy and its period."""
+    general: str = Field(..., min_length=1, max_length=20000)
+    year_min: int | None = None
+    year_max: int | None = None
+
+
+def strategies_without_each_term(general: str) -> tuple[str, list[tuple[str, str]]]:
+    """(the strategy for PubMed on titles and abstracts, [(term, the same strategy without
+    that term)]): one entry per term of an OR group, the only terms that widen, but the one
+    written first, which is the concept the group is about (COVID-19 brings most of a
+    COVID-19 search, and is not a term to take out). A term met in several groups is taken
+    out of all of them. ("", []) when the text is not a boolean.
+    PURE."""
+    from .search import (_boolean_to_pubmed_tiab, _looks_boolean, _parse_boolean_ast,
+                         _portable_boolean, _positive_boolean, _tokenize_boolean)
+    portable = _portable_boolean(general or "")
+    if not (portable and _looks_boolean(portable)):
+        return "", []
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+    except Exception:                                         # noqa: BLE001 - nothing to name
+        return "", []
+    whole = _boolean_to_pubmed_tiab(ast) or ""
+    names: list[str] = []
+    heads: set[str] = set()
+    typed = portable.lower()
+
+    def _bare(name: str) -> str:
+        return name.removesuffix("[tiab]").strip('"')
+
+    def _collect(node) -> None:
+        if node[0] not in ("and", "or"):
+            return
+        terms = [n for n in (_boolean_to_pubmed_tiab(c) for c in node[1] if c[0] == "term") if n]
+        if node[0] == "or" and terms:
+            # The tree sorts its terms: the first is read in the strategy as written.
+            heads.add(min(terms, key=lambda n: (typed.find(_bare(n)) + 1) or len(typed) + 2))
+            names.extend(n for n in terms if n not in names)
+        for child in node[1]:
+            _collect(child)
+
+    def _without(node, name: str):
+        if node[0] == "term":
+            return None if _boolean_to_pubmed_tiab(node) == name else node
+        if node[0] == "not":
+            return node
+        kids = [k for k in (_without(c, name) for c in node[1]) if k is not None]
+        # A group emptied by the removal empties the AND it conditions, never widens it.
+        if not kids or (node[0] == "and" and len(kids) < len(node[1])):
+            return None
+        return kids[0] if len(kids) == 1 else (node[0], kids)
+
+    if ast is None or not whole:
+        return "", []
+    _collect(ast)
+    out = []
+    for name in names:
+        if name in heads:
+            continue
+        rest = _without(ast, name)
+        rendered = _boolean_to_pubmed_tiab(rest) if rest is not None else None
+        if rendered:
+            out.append((_bare(name), rendered))
+    return whole, out
+
+
+@app.post("/search/widest-terms")
+def post_widest_terms(payload: WidestTermsIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """The terms of a strategy that bring the most PubMed records nothing else in it brings:
+    how many the strategy finds on titles and abstracts (`total`), and for each of the widest
+    how many it would no longer find without it (`only`). `terms` is empty when no term stands
+    out, when the strategy has more than WIDEST_MAX_TERMS terms (`skipped`), or when PubMed did
+    not answer (`failed`). The reviewer decides: nothing is removed from the strategy."""
+    from .search import pubmed_source_term
+    from .sources import pubmed_esearch
+    lo, hi = _year(payload.year_min), _year(payload.year_max)
+    if lo is not None and hi is not None and lo > hi:
+        lo, hi = hi, lo
+    whole, without = strategies_without_each_term(payload.general)
+    out: dict[str, Any] = {"total": None, "terms": [], "skipped": len(without) > WIDEST_MAX_TERMS,
+                           "failed": False}
+    if not whole or not without or out["skipped"]:
+        return out
+
+    def _count(term: str) -> int:
+        return int(pubmed_esearch(pubmed_source_term(term, lo, hi), 0, 0, timeout=15).get("count") or 0)
+    try:
+        total = out["total"] = _count(whole)
+        found = [{"term": name, "only": max(0, total - _count(rest))} for name, rest in without] if total else []
+    except Exception as e:                                    # noqa: BLE001 - said, not raised
+        logger.warning(f"widest terms: PubMed did not count ({type(e).__name__})")
+        out["failed"] = True
+        return out
+    named = [f for f in found if f["only"] >= WIDEST_MIN_SHARE * total]
+    out["terms"] = sorted(named, key=lambda f: -f["only"])[:WIDEST_SHOWN]
+    return out
 
 
 # ── The eligibility pre-screen ───────────────────────────────────────────────
