@@ -599,7 +599,7 @@ def fetch_fulltext_batch(
     premiers articles sans texte, et chaque lot de la semaine les écartait sans aller plus
     loin. `retry_recent` : les redemander quand même.
     """
-    from .pipeline import (FULLTEXT_ROW_COLUMNS, download_fulltext, fulltext_todo_sql,  # lazy: pipeline imports this module's neighbours
+    from .pipeline import (FULLTEXT_ROW_COLUMNS, download_fulltext, fulltext_todo_sql, still_in_scope,  # lazy: pipeline imports this module's neighbours
                            rows_without_fulltext)
 
     scope = _scope(scope)
@@ -620,7 +620,8 @@ def fetch_fulltext_batch(
         if progress:
             progress(done, total)
 
-    res = download_fulltext(rows, progress=_progress, retry_recent=retry_recent)
+    res = download_fulltext(rows, progress=_progress, retry_recent=retry_recent,
+                            still_wanted=still_in_scope(scenario_id, scope) if scenario_id else None)
     # Les erreurs RÉELLES du téléchargement (un service ou le serveur a failli), distinctes
     # des articles sans accès ouvert : le lot disait `errors: 0` quoi qu'il arrive (A5-26).
     _errors = int(res.get("errors") or 0)

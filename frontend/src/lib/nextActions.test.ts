@@ -27,6 +27,17 @@ describe("the next action of a review", () => {
     expect(todos[0]).toMatchObject({ key: "screenOne", vars: { n: 1 } });
   });
 
+  it("asks for the full texts once the titles and abstracts are screened, before the reading", () => {
+    const screened = counts({ above_excluded: 33, included: 15, pending: 0, relevant: 15 });
+    const todos = reviewTodos({ states: { extraction: { state: "todo" } }, counts: screened, thresholdChosen: true, fullTextLeft: 15 });
+    expect(todos[0]).toMatchObject({ key: "fullText", vars: { n: 15 }, place: "screening", go: "fullText" });
+    expect(keys(todos)).toEqual(["fullText", "readStart"]);
+    expect(keys(reviewTodos({ states: {}, counts: screened, thresholdChosen: true, fullTextLeft: 1 }))).toEqual(["fullTextOne"]);
+    expect(keys(reviewTodos({ states: {}, counts: screened, thresholdChosen: true, fullTextLeft: 0 }))).toEqual([]);
+    // Not while records are left to screen.
+    expect(keys(reviewTodos({ states: {}, counts: counts(), thresholdChosen: true, fullTextLeft: 3 }))).toEqual(["screen"]);
+  });
+
   it("asks for no screening once the threshold was declared the screening", () => {
     const todos = reviewTodos({ states: { records: { state: "done" }, extraction: { state: "todo" } }, counts: counts(),
                                 thresholdChosen: true, screeningByThreshold: true });

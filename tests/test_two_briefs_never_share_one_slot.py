@@ -238,7 +238,8 @@ def test_a_report_whose_corpus_has_not_moved_is_confirmed_not_rewritten(seeded, 
         cur.execute("UPDATE scenario_settings SET brief_generated_at = NOW() - INTERVAL '2 days', "
                     "corpus_moved_at = NOW() - INTERVAL '1 hour' WHERE scenario_id = %s", (SID,))
         o = {x["key"]: x for x in main.scenario_outputs(SID, lang="en")["outputs"]}
-        assert o["brief_report"]["state"] == "stale", "the panel's reading before the fix"
+        # The panel read "stale" on the dates alone; it now asks the report's own print too.
+        assert o["brief_report"]["state"] == "ready", "the date of a corpus move is not a changed study"
 
     out = main._generate_evidence_brief_llm(SID, lang="fr")
     assert out.get("executive_summary"), "the cached report came back"

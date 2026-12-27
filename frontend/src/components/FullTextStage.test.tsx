@@ -123,6 +123,53 @@ describe("the full-text queue", () => {
   });
 });
 
+describe("a review screened by one reviewer", () => {
+  const DECIDED = { id: 90, title: "A paper already read", year: 2023, final_status: "excluded",
+                    final_reason: "wrong_design", final_notes: "A letter", final_at: null, final_by_name: null };
+  const renderAlone = () => {
+    localStorage.setItem("literev-lang", "en");
+    const base = api();
+    const m = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/fulltext/queue")) {
+        return json({ reviewer: null, remaining: 1, articles: [ITEM], one_reviewer: true, decided: [DECIDED] });
+      }
+      if (url.includes("/fulltext/kappa")) return json({ ...KAPPA, conflicts: 0, one_reviewer: true });
+      if (url.includes("/fulltext/conflicts")) return json([]);
+      return base(input);
+    });
+    vi.stubGlobal("fetch", m);
+    const onDecided = vi.fn();
+    render(<LanguageProvider><FullTextStage scenarioId={SID} reviewerCode="" onDecided={onDecided} /></LanguageProvider>);
+    return { m, onDecided };
+  };
+
+  it("needs no code: the decision and its note are sent, and the page is told", async () => {
+    const { m, onDecided } = renderAlone();
+    await screen.findByText(ITEM.title);
+    expect(screen.queryByText(FT.enterCodeFirst)).not.toBeInTheDocument();
+    expect(screen.queryByText(FT.kappaTitle)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: FT.note }), { target: { value: "Good cohort" } });
+    fireEvent.click(screen.getByRole("button", { name: FT.include }));
+    await waitFor(() => expect(posts(m)).toHaveLength(1));
+    expect(posts(m)[0].body).toEqual({ article_id: 77, status: "included", notes: "Good cohort" });
+    await waitFor(() => expect(onDecided).toHaveBeenCalled());
+  });
+
+  it("lists the decisions taken, to withdraw or to correct", async () => {
+    const { m } = renderAlone();
+    const list = within(await screen.findByTestId("fulltext-decided"));
+    expect(list.getByText(DECIDED.title)).toBeInTheDocument();
+    fireEvent.click(list.getByRole("button", { name: FT.undo }));
+    await waitFor(() => expect(posts(m)).toHaveLength(1));
+    expect(posts(m)[0].body).toEqual({ article_id: 90, status: "undecided" });
+    fireEvent.click(list.getByRole("button", { name: FT.correct }));
+    fireEvent.click(list.getByRole("button", { name: FT.include }));
+    await waitFor(() => expect(posts(m)).toHaveLength(2));
+    expect(posts(m)[1].body).toEqual({ article_id: 90, status: "included", notes: "A letter" });
+  });
+});
+
 describe("the Double-blind sub-tab", () => {
   it("switches between the title-and-abstract stage and the full-text stage", async () => {
     localStorage.setItem(`literev_reviewer_code:${SID}`, "R-1");

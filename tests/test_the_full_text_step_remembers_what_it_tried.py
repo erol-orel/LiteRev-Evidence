@@ -334,7 +334,7 @@ def test_the_library_batch_leaves_out_recent_attempts_before_its_limit(seeded, m
         cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id IN (9861, 9862)")
     taken: list = []
 
-    def _download(rows, progress=None, retry_recent=False):
+    def _download(rows, progress=None, retry_recent=False, **_k):
         taken.append([r["id"] for r in rows])
         return {"total": len(rows), "fetched": 0, "failed": len(rows), "errors": 0, "skipped_recent": 0}
     monkeypatch.setattr(P, "download_fulltext", _download)

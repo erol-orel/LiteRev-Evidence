@@ -1,5 +1,6 @@
-// The full-text stage of the double blind: the records retained at title and abstract, read in
-// full by the same two reviewers, who vote again; its queue, conflicts and kappa
+// The full-text stage: the records retained at title and abstract, read in full. By two
+// reviewers, who vote again (queue, conflicts, kappa), or, while the review has no second seat,
+// by one, whose decision counts at once and can be corrected or withdrawn
 // (api/fulltext_stage.py).
 import React from "react";
 import { ExternalLink, FileText } from "lucide-react";
@@ -97,7 +98,14 @@ function FullTextLinks({ item }: { item: FullTextQueueItem }) {
   );
 }
 
-export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string; reviewerCode: string }) {
+export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBlind }: {
+  scenarioId: string;
+  reviewerCode: string;
+  /** A decision was written: the page's counts are read again. */
+  onDecided?: () => void;
+  /** Where a reviewer registers their code, when the stage is shown outside the double blind. */
+  onDoubleBlind?: () => void;
+}) {
   const { t } = useI18n();
   const [kappa, setKappa] = React.useState<FullTextKappa | null>(null);
   const [conflicts, setConflicts] = React.useState<FullTextConflict[]>([]);
@@ -107,12 +115,19 @@ export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string
   const [excluding, setExcluding] = React.useState<{ id: number; arbitration: boolean } | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
+  // The note a lone reviewer writes beside their next decision on a record.
+  const [notes, setNotes] = React.useState<Record<number, string>>({});
+  const [correcting, setCorrecting] = React.useState<number | null>(null);
+  const alone = kappa?.one_reviewer === true;
+
   const reload = React.useCallback(() => {
-    Promise.all([
-      fetchFullTextKappa(scenarioId),
+    // The stage says first whether one reviewer decides: their queue takes no code.
+    fetchFullTextKappa(scenarioId).then(k => Promise.all([
+      k,
       fetchFullTextConflicts(scenarioId),
-      reviewerCode ? fetchFullTextQueue(scenarioId, reviewerCode).catch(() => null) : null,
-    ]).then(([k, c, q]) => { setKappa(k); setConflicts(c); setQueue(q); })
+      k.one_reviewer ? fetchFullTextQueue(scenarioId, "")
+        : reviewerCode ? fetchFullTextQueue(scenarioId, reviewerCode).catch(() => null) : null,
+    ])).then(([k, c, q]) => { setKappa(k); setConflicts(c); setQueue(q); })
       .catch(e => setError(errorText(e)));
   }, [scenarioId, reviewerCode]);
   React.useEffect(() => { reload(); }, [reload]);
@@ -122,16 +137,20 @@ export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string
     try {
       await run();
       setExcluding(null);
+      setCorrecting(null);
+      setNotes(({ [id]: _said, ...rest }) => rest);
       reload();
+      onDecided?.();
     } catch (e) {
       setError(errorText(e));
     } finally {
       setBusy(null);
     }
   };
-  const vote = (id: number, status: "included" | "excluded", reason?: FullTextReason, text?: string) =>
+  const vote = (id: number, status: "included" | "excluded" | "undecided", reason?: FullTextReason, text?: string) =>
     act(id, () => submitFullTextVote(scenarioId, {
-      article_id: id, status, reviewer_code: reviewerCode, reason, reason_text: text }));
+      article_id: id, status, reviewer_code: alone ? undefined : reviewerCode, reason, reason_text: text,
+      notes: alone ? notes[id]?.trim() || undefined : undefined }));
   const arbitrate = (id: number, status: "included" | "excluded", reason?: FullTextReason, text?: string) =>
     act(id, () => resolveFullTextConflict(scenarioId, id, status, reason, text));
 
@@ -144,15 +163,38 @@ export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string
   };
   const counts = kappa?.counts;
   const open = conflicts.filter(c => c.final_status == null);
+  const decided = (alone && queue?.decided) || [];
+  const noteField = (id: number, stored = "") => (
+    <input value={notes[id] ?? stored} maxLength={2000} aria-label={t("scenarioDetail.fullText.note")}
+      placeholder={t("scenarioDetail.fullText.note")}
+      onChange={e => { const said = e.target.value; setNotes(n => ({ ...n, [id]: said })); }}
+      className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-white/80 focus:outline-none" />
+  );
+  const choices = (id: number) => (excluding?.id === id && !excluding.arbitration ? (
+    <ReasonPicker busy={busy === id} confirmLabel={t("scenarioDetail.fullText.confirmExclude")}
+      onConfirm={(r, x) => vote(id, "excluded", r, x)} onCancel={() => setExcluding(null)} />
+  ) : (
+    <div className="flex gap-2">
+      <button type="button" disabled={busy === id} onClick={() => vote(id, "included")}
+        className="flex-1 rounded-lg border border-brand-500/30 bg-brand-500/15 py-1.5 text-[10px] text-brand-300 hover:bg-brand-500/25 disabled:opacity-50">
+        {t("scenarioDetail.fullText.include")}
+      </button>
+      <button type="button" disabled={busy === id} onClick={() => setExcluding({ id, arbitration: false })}
+        className="flex-1 rounded-lg border border-rose-500/20 bg-rose-500/10 py-1.5 text-[10px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50">
+        {t("scenarioDetail.fullText.exclude")}
+      </button>
+    </div>
+  ));
 
   return (
     <div className="space-y-4">
-      <p className="text-[10px] text-faint leading-relaxed">{t("scenarioDetail.fullText.intro")}</p>
+      <p className="text-[10px] text-faint leading-relaxed">{t(alone ? "scenarioDetail.fullText.introAlone" : "scenarioDetail.fullText.intro")}</p>
       {error && <p role="alert" className="text-[10px] text-rose-300">{error}</p>}
 
       {kappa && (
         <div className="space-y-2">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.fullText.kappaTitle")}</p>
+          {/* The agreement of two reviewers: nothing to measure with one. */}
+          {!alone && <><p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.fullText.kappaTitle")}</p>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {[
               { label: t("scenarioDetail.doubleBlind.statEvaluated"), value: kappa.n_evaluated },
@@ -165,7 +207,7 @@ export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string
                 <div className="text-[10px] text-faint mt-0.5">{s.label}</div>
               </div>
             ))}
-          </div>
+          </div></>}
           {counts && (
             <p className="text-[10px] text-white/55">
               {t("scenarioDetail.fullText.counts")
@@ -175,12 +217,24 @@ export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string
                 .replace("{awaiting}", counts.awaiting.toLocaleString())}
             </p>
           )}
+          {!alone && (counts?.decided_alone ?? 0) > 0 && (
+            <p className="text-[10px] text-gold-300">
+              {t("scenarioDetail.fullText.toConfirm").replace("{n}", (counts?.decided_alone ?? 0).toLocaleString())}
+            </p>
+          )}
           {!kappa.started && <p className="text-[10px] text-faint">{t("scenarioDetail.fullText.notStarted")}</p>}
         </div>
       )}
 
-      {!reviewerCode ? (
-        <p className="text-[10px] text-gold-300">{t("scenarioDetail.fullText.enterCodeFirst")}</p>
+      {kappa && !alone && !reviewerCode ? (
+        <p className="flex flex-wrap items-center gap-2 text-[10px] text-gold-300">
+          {t("scenarioDetail.fullText.enterCodeFirst")}
+          {onDoubleBlind && (
+            <button type="button" onClick={onDoubleBlind} className="underline hover:text-white">
+              {t("scenarioDetail.fullText.openDoubleBlind")}
+            </button>
+          )}
+        </p>
       ) : queue && (
         <div className="space-y-2">
           <p className="text-[10px] font-bold uppercase tracking-wider text-brand-300">
@@ -199,25 +253,48 @@ export function FullTextStage({ scenarioId, reviewerCode }: { scenarioId: string
                   </div>
                   {a.abstract && <p className="text-[10px] text-white/55 leading-4 line-clamp-4">{a.abstract}</p>}
                   <FullTextLinks item={a} />
-                  {excluding?.id === a.id && !excluding.arbitration ? (
-                    <ReasonPicker busy={busy === a.id} confirmLabel={t("scenarioDetail.fullText.confirmExclude")}
-                      onConfirm={(r, x) => vote(a.id, "excluded", r, x)} onCancel={() => setExcluding(null)} />
-                  ) : (
-                    <div className="flex gap-2">
-                      <button type="button" disabled={busy === a.id} onClick={() => vote(a.id, "included")}
-                        className="flex-1 rounded-lg border border-brand-500/30 bg-brand-500/15 py-1.5 text-[10px] text-brand-300 hover:bg-brand-500/25 disabled:opacity-50">
-                        {t("scenarioDetail.fullText.include")}
-                      </button>
-                      <button type="button" disabled={busy === a.id} onClick={() => setExcluding({ id: a.id, arbitration: false })}
-                        className="flex-1 rounded-lg border border-rose-500/20 bg-rose-500/10 py-1.5 text-[10px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50">
-                        {t("scenarioDetail.fullText.exclude")}
-                      </button>
-                    </div>
-                  )}
+                  {alone && noteField(a.id)}
+                  {choices(a.id)}
                 </div>
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {decided.length > 0 && (
+        <div className="space-y-2" data-testid="fulltext-decided">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">
+            {t("scenarioDetail.fullText.decidedTitle").replace("{n}", decided.length.toLocaleString())}
+          </p>
+          <div className="space-y-2 max-h-[400px] overflow-y-auto">
+            {decided.map(d => (
+              <div key={d.id} className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-2">
+                <p className="text-xs font-semibold text-white/80 leading-4">{d.title}</p>
+                <p className="text-[10px] text-white/55">
+                  <span className={d.final_status === "included" ? "text-brand-300" : "text-rose-300"}>
+                    {t(`scenarioDetail.fullText.status.${d.final_status}`)}
+                  </span>
+                  {d.final_reason ? ` · ${reasonOf(d.final_reason)}` : ""}
+                  {d.final_notes ? ` · ${d.final_notes}` : ""}
+                </p>
+                {correcting === d.id ? (
+                  <>{noteField(d.id, d.final_notes ?? "")}{choices(d.id)}</>
+                ) : (
+                  <div className="flex gap-3 text-[10px]">
+                    <button type="button" className="text-brand-300 underline hover:text-brand-200"
+                      onClick={() => { setNotes(n => ({ ...n, [d.id]: d.final_notes ?? "" })); setCorrecting(d.id); }}>
+                      {t("scenarioDetail.fullText.correct")}
+                    </button>
+                    <button type="button" disabled={busy === d.id} onClick={() => vote(d.id, "undecided")}
+                      className="text-white/60 underline hover:text-white disabled:opacity-50">
+                      {t("scenarioDetail.fullText.undo")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

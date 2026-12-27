@@ -2419,6 +2419,52 @@ def _autoscore_note(scenario_id: str, rep: dict) -> None:
             st["timer"] = _schedule_autoscore(scenario_id, delay + 1.0)
 
 
+#: Between two looks at the reviews whose records wait for a score, and how many of them one
+#: look starts scoring.
+LATE_SCORE_EVERY_S = _env_int("LATE_SCORE_EVERY_S", 600, 60)
+_LATE_SCORE_REVIEWS = 3
+_late_score_last = [0.0]
+
+
+def score_late_records(force: bool = False) -> list[str]:
+    """Start the cosine scoring of the reviews already ranked that hold records waiting for
+    a score; the reviews started. Called by the background worker.
+
+    A record found again with its abstract after the ranking (`_backfill_abstracts_once`) has
+    its score erased, since it read the title alone, and nothing gave it another before a
+    corpus page was opened: a reviewer who screened in the queue kept "ranking the records"
+    in the header, and the record out of the queue and of the PRISMA flow. A review searching
+    or running its pipeline is left to it; a pass that got nothing waits its interval
+    (`_maybe_autorerank`)."""
+    import time as _t
+    if not force and _t.time() - _late_score_last[0] < LATE_SCORE_EVERY_S:
+        return []
+    _late_score_last[0] = _t.time()
+    with engine.connect() as conn:
+        ids = conn.execute(text(f"""
+            SELECT us.id FROM user_scenarios us
+            WHERE COALESCE(us.populate_status, '') <> 'running'
+              AND COALESCE(us.pipeline_status, '') NOT IN ('running', 'starting')
+              AND EXISTS (SELECT 1 FROM article_scenarios s
+                          WHERE s.scenario_id = us.id AND s.similarity_score IS NOT NULL)
+              AND EXISTS (SELECT 1 FROM article_scenarios asn
+                          JOIN literature_document ld ON ld.id = asn.document_id
+                          WHERE asn.scenario_id = us.id AND ld.is_duplicate IS NOT TRUE
+                            AND {unscored_sql('ld', 'asn')} AND {_scorable_text_sql('ld')}
+                            AND {_not_given_up_sql('asn')})
+            ORDER BY us.updated_at DESC NULLS LAST, us.id
+        """)).scalars().all()
+    started: list[str] = []
+    for sid in ids:
+        if len(started) >= _LATE_SCORE_REVIEWS:
+            break
+        if _maybe_autorerank(str(sid)):
+            started.append(str(sid))
+    if started:
+        logger.info(f"late records: scoring started in {len(started)} reviews of {len(ids)}")
+    return started
+
+
 def _openai_configured() -> bool:
     """Ce processus peut-il appeler OpenAI ? Sans clé, ou avec OPENAI_ENABLED=0, un nouvel
     essai programmé ne pourrait pas réussir avant un redémarrage, qui relance de toute façon

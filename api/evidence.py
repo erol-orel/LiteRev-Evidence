@@ -397,6 +397,62 @@ def stored_llm_brief(scenario_id: str) -> dict[str, Any] | None:
     return None
 
 
+def same_studies(brief: dict[str, Any] | None, doc_ids: list, lang: str | None) -> bool:
+    """The report was written over exactly these studies, in this language. Its own threshold is
+    used: a threshold moved without a study entering or leaving changes nothing it says. PURE."""
+    return bool(brief and brief.get("_corpus_fingerprint")
+                and brief["_corpus_fingerprint"] == _evidence_fingerprint(
+                    doc_ids, brief.get("_threshold"), lang, BRIEF_CONTEXT_VERSION))
+
+
+def _relevant_ids(scenario_id: str) -> list:
+    return [a["id"] for a in _get_above_threshold_articles(
+        scenario_id, _get_scenario_threshold(scenario_id), full_rows=0)]
+
+
+def _analysis_print(scenario_id: str) -> tuple[str, str]:
+    """The analysis a report is written over (step 5, pooled estimates and parameters), as its
+    prompt reads it, and its print; both empty without one."""
+    from .pooling import analysis_prompt_block
+    from .scenario_store import is_one_health
+    block = analysis_prompt_block(scenario_id, is_one_health(scenario_id))
+    return block, hashlib.sha256(block.encode("utf-8")).hexdigest()[:16] if block else ""
+
+
+def brief_kept_for_same_studies(scenario_id: str, lang: str | None) -> bool:
+    """A pipeline pass keeps this review's report: it exists, over the same studies and in the
+    same language. When the analysis it quotes has changed since, the report says it is out of
+    date (`_analysis_moved`), for the reviewer to rewrite. Never raises: a doubt writes it."""
+    try:
+        brief = stored_llm_brief(scenario_id)
+        if not same_studies(brief, _relevant_ids(scenario_id), lang):
+            return False
+        moved = (brief.get("_analysis_fingerprint") or "") != _analysis_print(scenario_id)[1]
+        if moved != bool(brief.get("_analysis_moved")):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE scenario_settings
+                    SET evidence_brief_llm_json = jsonb_set(evidence_brief_llm_json, '{_analysis_moved}',
+                                                            to_jsonb(CAST(:moved AS boolean)))
+                    WHERE scenario_id = :sid AND jsonb_typeof(evidence_brief_llm_json) = 'object'
+                """), {"sid": scenario_id, "moved": moved})
+        return True
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"brief_kept_for_same_studies {scenario_id}: {_e}")
+        return False
+
+
+def report_studies_unchanged(scenario_id: str) -> bool:
+    """The stored report covers today's studies, in whatever language it was written: the date
+    of a corpus move (a score written, a threshold set) does not make it out of date alone."""
+    try:
+        brief = stored_llm_brief(scenario_id)
+        return any(same_studies(brief, ids, lang) for ids in [_relevant_ids(scenario_id)] for lang in ("fr", "en"))
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"report_studies_unchanged {scenario_id}: {_e}")
+        return False
+
+
 def _confirm_brief_is_current(scenario_id: str) -> bool:
     """Date le rapport d'aujourd'hui sans le réécrire : son corpus n'a pas bougé.
 
@@ -974,11 +1030,7 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
     # the pooling on every read, and a print folded into the corpus's would have made every
     # brief written over an analysis read as stale forever. "" without an analysis, as the
     # briefs written before it carry, so a review without one keeps its brief.
-    from .pooling import analysis_prompt_block
-    from .scenario_store import is_one_health
-    _analysis_block = analysis_prompt_block(scenario_id, is_one_health(scenario_id))
-    _analysis_fp = (hashlib.sha256(_analysis_block.encode("utf-8")).hexdigest()[:16]
-                    if _analysis_block else "")
+    _analysis_block, _analysis_fp = _analysis_print(scenario_id)
     # How far the map has read this subset (PICO, findings, concepts, cards, full texts): the
     # digest the brief is written over moves with it while no relevant id does. A brief written
     # while part of the corpus was unread is not this corpus's brief once it is read; kept
@@ -1443,7 +1495,8 @@ def get_llm_evidence_brief(scenario_id: str, lang: str | None = Query(None)) -> 
         # subset still unread is not current once the rest is read (`digest.map_state`).
         from .digest import map_state, map_state_moved
         _map_moved = bool(articles) and map_state_moved(brief.get("_map_state"), map_state(scenario_id, threshold))
-        fresh = brief.get("_corpus_fingerprint") == _want_fp and not _map_moved
+        fresh = (brief.get("_corpus_fingerprint") == _want_fp and not _map_moved
+                 and not brief.get("_analysis_moved"))
         brief["_cached"] = True
         brief["stale"] = not fresh
         brief["_map_moved"] = _map_moved

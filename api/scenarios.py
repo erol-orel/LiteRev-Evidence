@@ -3123,6 +3123,9 @@ def _scenario_counts(scenario_id: str, row: dict | None = None) -> dict[str, Any
         # /embedding-status : un panneau qui affiche un nombre d'articles lit cet
         # objet plutôt que de compter lui-même.
         "counts": c,
+        # What is left to read in full once the titles and abstracts are screened, for the
+        # review's next action (api/fulltext_stage.py).
+        "fulltext_stage": _fulltext_progress(scenario_id),
         "consistent": ok,
         "mismatches": mismatches,
         "checked_at": _dt.now(_tz.utc).isoformat(),
@@ -3181,6 +3184,11 @@ def get_activity(request: Request = None) -> dict[str, Any]:
             "article_count": int(r["article_count"] or 0),
         })
     return {"running": items, "count": len(items), "checked_at": _dt.now(_tz.utc).isoformat()}
+
+
+def _fulltext_progress(scenario_id: str) -> dict[str, Any] | None:
+    from .fulltext_stage import fulltext_progress  # lazy: fulltext_stage may load after this module
+    return fulltext_progress(scenario_id)
 
 
 def _score_failures_for(scenario_id: str) -> dict[str, Any]:

@@ -9,7 +9,7 @@ import type { ReviewCost } from "../../../lib/reviewCost";
 import type { PlaceKey } from "./places";
 
 /** The to-dos whose button has words of its own on the step it names (`next.goHere.<go>`). */
-const HERE_WORDS: ReadonlySet<string> = new Set(["threshold", "screening"]);
+const HERE_WORDS: ReadonlySet<string> = new Set(["threshold", "screening", "fullText"]);
 
 function said(t: (k: string) => string, todo: ReviewTodo): string {
   return Object.entries(todo.vars ?? {}).reduce(
@@ -34,7 +34,8 @@ function CostLine({ cost }: { cost: ReviewCost }) {
 export function NextAction({ todos, onPlace, here = null, cost = null }: {
   /** Null while what the review holds is still being read: nothing is said yet. */
   todos: ReviewTodo[] | null;
-  onPlace: (place: PlaceKey) => void;
+  /** `go` says what to open there: the full texts are a part of the screening step. */
+  onPlace: (place: PlaceKey, go?: string) => void;
   /** The place open under it: a to-do there is done below, and its button says so. */
   here?: PlaceKey | null;
   /** The review's cost (lib/reviewCost.ts); null when a price is unknown. */
@@ -56,7 +57,7 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
             </span>
             <span className="font-semibold" data-testid="next-action-text">{said(t, first)}</span>
           </p>
-          <button type="button" onClick={() => onPlace(first.place)} data-testid="next-action-go"
+          <button type="button" onClick={() => onPlace(first.place, first.go)} data-testid="next-action-go"
             data-here={first.place === here ? "true" : undefined}
             className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3 py-1.5 text-xs font-semibold text-onsolid hover:brightness-90 transition">
             {first.place === here
@@ -72,7 +73,7 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
       {waiting.map((w) => (
         <p key={w.key} className="flex items-center gap-2 text-xs text-white/70" role="status">
           <Loader2 size={12} className="animate-spin text-gold-300" /> {said(t, w)}
-          <button type="button" onClick={() => onPlace(w.place)}
+          <button type="button" onClick={() => onPlace(w.place, w.go)}
             className="text-[11px] text-white/60 underline underline-offset-2 hover:text-white">
             {t(`scenarioDetail.next.go.${w.go}`)}
           </button>
@@ -82,7 +83,7 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/70">
           <span className="text-muted">{t("scenarioDetail.next.then")}</span>
           {then.map((x) => (
-            <button key={x.key} type="button" onClick={() => onPlace(x.place)}
+            <button key={x.key} type="button" onClick={() => onPlace(x.place, x.go)}
               className="rounded-full border border-white/10 px-2.5 py-0.5 text-[11px] text-white/75 hover:bg-white/8 hover:text-white">
               {said(t, x)}
             </button>

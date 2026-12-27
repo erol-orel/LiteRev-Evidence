@@ -12,7 +12,7 @@ import { screeningState, type PlaceState } from "./stepStates";
 // Nothing is asked of the server for it alone. Pure.
 //
 // The order is the order of a review: the search, the ranking of the records, the threshold,
-// the screening, the reading of the papers, the analysis (the parameters), the brief, written
+// the screening (titles and abstracts, then full texts), the reading of the papers, the analysis (the parameters), the brief, written
 // last over them. Not a to-do:
 //   - a step done, or whose state could not be measured;
 //   - the parameters never asked for: an extraction on demand, not a step every review takes;
@@ -46,8 +46,11 @@ export function reviewTodos(input: {
   thresholdChosen?: boolean | null;
   /** A reviewer declared that the threshold IS the screening: nothing is left to screen. */
   screeningByThreshold?: boolean;
+  /** The records retained at title and abstract still without a full-text decision. */
+  fullTextLeft?: number | null;
 }): ReviewTodo[] {
-  const { states, counts, inProgress = false, thresholdChosen = null, screeningByThreshold = false } = input;
+  const { states, counts, inProgress = false, thresholdChosen = null, screeningByThreshold = false,
+          fullTextLeft = null } = input;
   const out: ReviewTodo[] = [];
   const st = (k: string) => states[k];
 
@@ -80,6 +83,12 @@ export function reviewTodos(input: {
   if (scr && (scr.state === "todo" || scr.state === "partial")) {
     const left = Math.max(0, (scr.of ?? 0) - decided);
     if (left > 0) out.push({ key: left === 1 ? "screenOne" : "screen", vars: { n: left }, place: "screening", go: "screening" });
+  }
+
+  // 4 bis. The full text of the records retained, once their titles and abstracts are screened.
+  if (scr?.state === "done" && (fullTextLeft ?? 0) > 0) {
+    const n = fullTextLeft ?? 0;
+    out.push({ key: n === 1 ? "fullTextOne" : "fullText", vars: { n }, place: "screening", go: "fullText" });
   }
 
   // 5. The reading of the relevant papers (full texts, reading cards, extraction).
