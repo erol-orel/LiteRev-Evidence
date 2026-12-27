@@ -3914,15 +3914,31 @@ export interface FullTextQueueItem {
   fulltext_held: boolean;
 }
 
+/** A decision taken by a review's only reviewer, which they can correct or withdraw. */
+export interface FullTextDecided {
+  id: number;
+  title: string;
+  year: number | null;
+  final_status: "included" | "excluded";
+  final_reason: string | null;
+  final_notes: string | null;
+  final_at: string | null;
+  final_by_name: string | null;
+}
+
 export interface FullTextQueue {
-  reviewer: 1 | 2;
+  reviewer: 1 | 2 | null;
   remaining: number;
   articles: FullTextQueueItem[];
+  /** Taken while one reviewer screens the review; empty with two. */
+  decided?: FullTextDecided[];
 }
 
 export interface FullTextKappa extends Omit<KappaStats, "strata" | "audit_sample_size" | "covers"> {
   started: boolean;
-  counts: { assessed: number; included: number; excluded: number; awaiting: number; conflicts_open: number;
+  /** No second seat is registered: who reads decides alone, without a code. */
+  one_reviewer?: boolean;
+  counts: { decided_alone?: number; assessed: number; included: number; excluded: number; awaiting: number; conflicts_open: number;
             excluded_by_reason: { reason: string; articles: number }[] };
 }
 
@@ -3939,8 +3955,10 @@ export interface FullTextConflict {
 
 const fullTextBase = (scenarioId: string) => `${API_BASE_URL}/user-scenarios/${scenarioId}/double-blind/fulltext`;
 
+/** Without a code: the queue of a review screened by one reviewer. */
 export async function fetchFullTextQueue(scenarioId: string, reviewerCode: string, limit = 25): Promise<FullTextQueue> {
-  const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (reviewerCode) qs.set("reviewer_code", reviewerCode);
   const r = await safeFetch(`${fullTextBase(scenarioId)}/queue?${qs}`);
   if (!r.ok) throw await fail(r);
   return r.json();
@@ -3958,10 +3976,11 @@ export async function fetchFullTextConflicts(scenarioId: string): Promise<FullTe
   return r.json();
 }
 
-/** A full-text vote, once per reviewer; an exclusion names its reason (`reason_text` for "other"). */
+/** A full-text vote, once per reviewer, or a lone reviewer's decision (no code; sent again it
+ *  corrects the first, and `undecided` withdraws it); an exclusion names its reason (`reason_text` for "other"). */
 export async function submitFullTextVote(scenarioId: string, payload: {
-  article_id: number; status: "included" | "excluded"; reviewer_code: string;
-  reason?: FullTextReason; reason_text?: string;
+  article_id: number; status: "included" | "excluded" | "undecided"; reviewer_code?: string;
+  reason?: FullTextReason; reason_text?: string; notes?: string;
 }): Promise<{ agreement: boolean | null; final_status: string | null }> {
   const r = await safeFetch(`${fullTextBase(scenarioId)}/decision`, {
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload),
@@ -4557,6 +4576,9 @@ export interface ScenarioCounts {
   embedded: number;
   /** Le jeu complet, d'un seul instantané : ce que TOUS les panneaux affichent. */
   counts: CorpusCounts;
+  /** What is left to read in full (api/fulltext_stage.py); null when it could not be told. */
+  fulltext_stage?: { awaiting: number; assessed: number; included: number; excluded: number;
+                     started: boolean; one_reviewer: boolean } | null;
   consistent: boolean;
   mismatches: Array<{ field: string; value: number; expected: number }>;
   checked_at: string;
@@ -7388,7 +7410,7 @@ export interface ScenarioOutput {
   over?: "corpus" | "relevant";
   generated_at: string | null;
   /** Un CODE, traduit par l'interface (`readiness.why.*`), jamais une phrase du serveur. */
-  why: "corpus_moved" | "no_date" | "date_unreadable" | "not_measured" | "map_moved" | null;
+  why: "corpus_moved" | "no_date" | "date_unreadable" | "not_measured" | "map_moved" | "analysis_moved" | null;
   /** `free` ne dépense rien, `one_call` un appel, `one_pass` un appel PAR ARTICLE. */
   cost: "free" | "one_call" | "one_pass";
   stage: string;

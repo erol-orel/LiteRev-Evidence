@@ -172,7 +172,7 @@ def test_the_full_text_batch_downloads_texts_with_the_pipelines_code(monkeypatch
         asked.update(sid=sid, scope=scope, limit=limit, retry_recent=retry_recent)
         return [{"id": 1}, {"id": 2}]
 
-    def download(rows_, progress=None, retry_recent=False):
+    def download(rows_, progress=None, retry_recent=False, **_k):
         progress(1, 2, 0)
         progress(2, 2, 1)
         return {"total": 2, "fetched": 1, "failed": 1}

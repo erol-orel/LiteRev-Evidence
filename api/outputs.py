@@ -81,7 +81,9 @@ WHY_NO_DATE = "no_date"                     # rien n'a noté quand il a été co
 WHY_DATE_UNREADABLE = "date_unreadable"     # une date qu'on ne sait pas lire
 WHY_NOT_MEASURED = "not_measured"           # la lecture a échoué : on ne sait pas
 WHY_MAP_MOVED = "map_moved"                 # plus d'articles ont été lus depuis sa rédaction
-WHY_CODES = (WHY_CORPUS_MOVED, WHY_NO_DATE, WHY_DATE_UNREADABLE, WHY_NOT_MEASURED, WHY_MAP_MOVED)
+WHY_ANALYSIS_MOVED = "analysis_moved"       # l'analyse qu'il cite a changé depuis sa rédaction
+WHY_CODES = (WHY_CORPUS_MOVED, WHY_NO_DATE, WHY_DATE_UNREADABLE, WHY_NOT_MEASURED, WHY_MAP_MOVED,
+             WHY_ANALYSIS_MOVED)
 
 
 def _artefact(key: str, column: str, stamp: str, stage: str, cost: str,
@@ -386,7 +388,8 @@ def _settings(conn, scenario_id: str) -> dict[str, Any]:
         if o.get("map_path"):
             cols.append(f"{o['map_path']} AS map_{o['key']}")
     rows = _rows(conn, f"""
-        SELECT {', '.join(cols)}, similarity_threshold_set_at, corpus_moved_at
+        SELECT {', '.join(cols)}, similarity_threshold_set_at, corpus_moved_at,
+               evidence_brief_llm_json ->> '_analysis_moved' = 'true' AS analysis_moved_brief_report
         FROM scenario_settings WHERE scenario_id = :sid
     """, scenario_id, 0.0)
     return dict(rows[0]) if rows else {}
@@ -429,6 +432,8 @@ def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int
             state, because = STALE, (WHY_DATE_UNREADABLE if at else WHY_NO_DATE)
         elif o.get("map_path") and map_state_moved(settings.get(f"map_{o['key']}"), map_now):
             state, because = STALE, WHY_MAP_MOVED
+        elif settings.get(f"analysis_moved_{o['key']}"):
+            state, because = STALE, WHY_ANALYSIS_MOVED
         return {**out, "state": state, "n": None, "of": None, "n_done": None,
                 "generated_at": when.isoformat() if when else None, "why": because}
 
@@ -506,6 +511,13 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     rows = []
     for o in OUTPUTS:
         state = _state_of(o, settings, counts, touched, caps, unread, map_now)
+        # The report keeps the print of the studies it was written over: a corpus that "moved"
+        # without a study entering or leaving (a score written, a threshold set) left it
+        # exactly as current as it was. Read only when the dates say otherwise.
+        if o["key"] == "brief_report" and state["why"] == WHY_CORPUS_MOVED:
+            from .evidence import report_studies_unchanged  # lazy: evidence is loaded after this module
+            if report_studies_unchanged(scenario_id):
+                state = _state_of(o, settings, counts, None, caps, unread, map_now)
         state["name"] = o["name_en"] if english else o["name_fr"]
         rows.append(state)
 

@@ -257,7 +257,7 @@ def test_the_button_fetches_the_waiting_texts_before_it_reads(seeded, monkeypatc
     events: list = []
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
-    def download(rows, progress=None, retry_recent=False):
+    def download(rows, progress=None, retry_recent=False, **_k):
         events.append(("download", sorted(int(r["id"]) for r in rows)))
         assert all("title" in r and "abstract" in r for r in rows), "the landing-page check needs them"
         with seeded.cursor() as cur:
@@ -448,7 +448,7 @@ def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once_it_is_se
     seen: list = []
     real = P.download_fulltext
 
-    def download(rows, progress=None, retry_recent=False):
+    def download(rows, progress=None, retry_recent=False, **_k):
         seen.append(([int(r["id"]) for r in rows], retry_recent))
         return real(rows, progress=progress, retry_recent=retry_recent)
     monkeypatch.setattr(P, "download_fulltext", download)

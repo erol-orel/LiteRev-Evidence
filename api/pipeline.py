@@ -11,7 +11,7 @@ import os
 import re
 import threading
 import time as _time
-from typing import Any
+from typing import Any, Callable
 
 import requests as _requests
 
@@ -1506,6 +1506,28 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
         """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()]
 
 
+def still_in_scope(scenario_id: str, scope: str) -> Callable[[int], bool]:
+    """Whether an article is STILL in the scope of the lot that is being downloaded, asked
+    just before each fetch (`download_fulltext(still_wanted=...)`). The lot was listed once
+    and fetched for an hour: 1,257 texts were asked for in a review whose reviewer had
+    finished the screening meanwhile with 15 studies. One read by key per article; a read
+    that fails keeps the article."""
+    sql = text(f"""
+        SELECT 1 FROM literature_document ld
+        JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+        WHERE ld.id = :doc AND ({scenario_scope_sql(scope, doc="ld", link="asn")})
+    """)
+
+    def _wanted(document_id: int) -> bool:
+        try:
+            with engine.connect() as conn:
+                return conn.execute(sql, {"sid": scenario_id, "doc": int(document_id)}).first() is not None
+        except Exception as e:                               # noqa: BLE001 - never loses a paper
+            logger.warning(f"still_in_scope {scenario_id} {document_id}: {e}")
+            return True
+    return _wanted
+
+
 def rows_waiting_for_fulltext(scenario_id: str, ids: list[int] | None = None,
                               errors_only: bool = False, due_only: bool = False) -> list[dict]:
     """Les articles PERTINENTS d'un scénario dont l'extraction attend le texte : sans texte
@@ -1562,7 +1584,8 @@ def settle_waiting_fulltexts(scenario_id: str, ids: list[int] | None = None, err
         rows = rows_waiting_for_fulltext(scenario_id, ids=ids, errors_only=errors_only or k > 0)
         if not rows:
             break
-        res = download_fulltext(rows, progress=progress, retry_recent=True)
+        res = download_fulltext(rows, progress=progress, retry_recent=True,
+                                still_wanted=still_in_scope(scenario_id, "relevant"))
         out["passes"] += 1
         out["total"] += len(rows) if k == 0 else 0
         out["fetched"] += int(res.get("fetched") or 0)
@@ -1908,8 +1931,13 @@ def classify_legacy_fulltext_outcomes(conn) -> str:
     return detail
 
 
+#: The answer of a download that was not made: the article left the scope meanwhile.
+_NO_LONGER_WANTED = "no_longer_wanted"
+
+
 def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False,
-                      workers: int | None = None) -> dict[str, int]:
+                      workers: int | None = None,
+                      still_wanted: Callable[[int], bool] | None = None) -> dict[str, int]:
     """Télécharge le texte intégral en accès ouvert de ces articles, en parallèle, et le
     range en chunks (embeddés si une clé OpenAI est réglée). `progress(done, total,
     failed)` est appelé au fil de l'eau. Chaque tentative écrit son issue
@@ -1921,11 +1949,14 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
     ouvert), `errors` (un service n'a pas répondu, ou le serveur a failli : la ligne est
     redemandée au bout de FULLTEXT_ERROR_RETRY_S) et `skipped_recent` (cherchés il y a
     moins de FULLTEXT_RECHECK_AFTER_S, ou de FULLTEXT_ERROR_RETRY_S pour une erreur, non
-    redemandés sauf `retry_recent`). Le lot disait `errors: 0` quoi qu'il arrive (audit
+    redemandés sauf `retry_recent`) et `no_longer_wanted` (`still_wanted(id)`, demandé juste
+    avant chaque téléchargement, a répondu non : l'article a été exclu depuis que le lot a
+    été dressé ; rien n'est demandé ni écrit pour lui). Le lot disait `errors: 0` quoi qu'il arrive (audit
     A5-26)."""
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    _empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0}
+    _empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0,
+              "no_longer_wanted": 0}
     if not rows:
         return dict(_empty)
     emb_client = None
@@ -1939,11 +1970,18 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
     todo = [r for r in rows if r.get("id") not in _recent]
     skipped = len(rows) - len(todo)
     total, fetched, failed, errors, done = len(rows), 0, 0, 0, skipped
+    dropped = 0
     lock = threading.Lock()
+
+    def _one(row):
+        if still_wanted is not None and not still_wanted(row["id"]):
+            return False, _NO_LONGER_WANTED
+        return _fetch_and_store_fulltext(row, emb_client)
+
     if not todo:
         return {**_empty, "total": total, "skipped_recent": skipped}
     with ThreadPoolExecutor(max_workers=max(1, int(workers or FULLTEXT_WORKERS))) as executor:
-        futures = [executor.submit(_fetch_and_store_fulltext, row, emb_client) for row in todo]
+        futures = [executor.submit(_one, row) for row in todo]
         for future in as_completed(futures):
             try:
                 ok, why = future.result()
@@ -1954,6 +1992,8 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
                 done += 1
                 if ok:
                     fetched += 1
+                elif why == _NO_LONGER_WANTED:
+                    dropped += 1
                 elif why is None or why in FULLTEXT_NOT_FOUND_REASONS:
                     failed += 1
                 else:
@@ -1964,7 +2004,7 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
                     except Exception:                        # noqa: BLE001
                         pass
     return {"total": total, "fetched": fetched, "failed": failed, "errors": errors,
-            "skipped_recent": skipped}
+            "skipped_recent": skipped, "no_longer_wanted": dropped}
 
 
 # ── Cache des réponses des sources (par fetcher et par requête) ──────────────────
@@ -5902,8 +5942,13 @@ def _evidence_step(scenario_id: str, lang: str, enrich_waits: bool, wait_reason:
 
     Un rapport rendu en erreur (quota, délai, aucun article pertinent) met l'étape en
     ERREUR : elle se lisait « done », et la fin du passage ne pouvait pas savoir qu'il
-    n'avait pas produit ce qu'il devait (cf. `pipeline_produced_its_outputs`)."""
-    from .evidence import (_build_evidence_brief, _generate_evidence_brief_llm,  # lazy: evidence is loaded after this module
+    n'avait pas produit ce qu'il devait (cf. `pipeline_produced_its_outputs`).
+
+    A report already written over the SAME studies, in the same language, is kept as it is:
+    a pass rewrote it an hour later, without being asked, over a reviewer's own (and over the
+    one a frozen version quotes). What was read or analysed since makes it out of date, which
+    the page says, and its button rewrites it."""
+    from .evidence import (brief_kept_for_same_studies, _build_evidence_brief, _generate_evidence_brief_llm,  # lazy: evidence is loaded after this module
                            store_evidence_brief)
     try:
         update_step("evidence", "running")
@@ -5914,6 +5959,9 @@ def _evidence_step(scenario_id: str, lang: str, enrich_waits: bool, wait_reason:
             logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
         if enrich_waits:
             update_step("evidence", "skipped", reason=wait_reason, portrait=_portrait)
+            return
+        if brief_kept_for_same_studies(scenario_id, lang):
+            update_step("evidence", "done", kept=True)
             return
         _brief = _generate_evidence_brief_llm(scenario_id, lang=lang)
         if isinstance(_brief, dict) and _brief.get("error"):
@@ -6409,6 +6457,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             try:
                 _ft = download_fulltext(
                     rows_without_fulltext(scenario_id, _enrich_scope),
+                    # An article excluded while the step runs is no longer looked for.
+                    still_wanted=still_in_scope(scenario_id, _enrich_scope),
                     progress=lambda d, t, f: update_step("fulltext", "running", done=d, total=t, paywall=f,
                                                          pct=round(d / t * 100, 1) if t else 0))
                 # Ce que l'étape vient de laisser en erreur, et les erreurs d'avant encore dans
@@ -6423,7 +6473,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 update_step("fulltext", "done", fetched=_ft["fetched"] + _settle["fetched"], total=_ft["total"],
                             paywall_or_failed=_ft["failed"], errors=_ft.get("errors", 0),
                             retried=_settle["total"], still_errors=_settle["errors"],
-                            skipped_recent=_ft.get("skipped_recent", 0), scope=_enrich_scope)
+                            skipped_recent=_ft.get("skipped_recent", 0),
+                            no_longer_wanted=_ft.get("no_longer_wanted", 0), scope=_enrich_scope)
             except Exception as e:
                 update_step("fulltext", "error", error=str(e))
 

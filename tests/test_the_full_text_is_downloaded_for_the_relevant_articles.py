@@ -33,9 +33,11 @@ def test_the_download_counts_texts_and_reports_progress(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     seen = []
     out = P.download_fulltext([{"id": i} for i in range(1, 22)], progress=lambda d, t, f: seen.append((d, t, f)))
-    assert out == {"total": 21, "fetched": 11, "failed": 10, "errors": 0, "skipped_recent": 0}
+    assert out == {"total": 21, "fetched": 11, "failed": 10, "errors": 0, "skipped_recent": 0,
+                                       "no_longer_wanted": 0}
     assert seen[-1] == (21, 21, 10) and all(t == 21 for _d, t, _f in seen)
-    assert P.download_fulltext([]) == {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0}
+    assert P.download_fulltext([]) == {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0,
+                                       "no_longer_wanted": 0}
 
 
 def test_the_pipeline_downloads_after_the_scores_and_waits_for_a_chosen_threshold():

@@ -2410,7 +2410,7 @@ def _new_cycle_record() -> dict:
     """Ce qu'un cycle du worker a fait, pour le moniteur d'administration (GET /admin/monitor) :
     rempli par `_enrichment_cycle` étape par étape, puis noté à la fin du cycle
     (`_worker_note(last_cycle=...)`), une erreur comprise."""
-    return {"relaunched": 0, "abstracts_filled": 0, "embedded": 0, "embed_failed": 0,
+    return {"relaunched": 0, "abstracts_filled": 0, "late_scoring": 0, "embedded": 0, "embed_failed": 0,
             "pico_done": 0, "pico": None, "pico_rereads": 0, "pico_rereads_room": None, "error": None}
 
 
@@ -2527,6 +2527,14 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["resumed_after_provider"] = len(resume_cut_pipelines() or [])
     except Exception as _rpe:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG reprise des pipelines coupés par le fournisseur: {_rpe}")
+
+    # The records that wait for a score in a review already ranked (an abstract found since):
+    # without this they waited for someone to open the corpus page.
+    try:
+        from .relevance import score_late_records  # lazy: relevance is loaded after this module
+        _did["late_scoring"] = len(score_late_records())
+    except Exception as _lse:                     # noqa: BLE001 - never blocking
+        logger.warning(f"BG late records: {_lse}")
 
     # ── 1 bis. LES TEXTES INTÉGRAUX EN ATTENTE SUR UNE ERREUR ─────────────────
     # Une erreur ne compte qu'espacée de la précédente : après une panne, l'article

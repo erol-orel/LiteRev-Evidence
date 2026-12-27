@@ -53,6 +53,8 @@ import { ScreeningQueue } from "../review/ScreeningQueue";
 import { ThresholdScreening } from "../review/ThresholdScreening";
 import { useCanWrite, useIsMaster } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
+import { FullTextStage } from "../review/FullTextStage";
+import { readReviewerIdentity } from "../../../lib/reviewerIdentity";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
 import { EvidencesSection } from "../evidence/EvidencesSection";
 import { PicoSection } from "../evidence/PicoSection";
@@ -68,19 +70,22 @@ const VariablesModelTab = lazy(() =>
 const KEPT_ALIVE: ReadonlySet<PlaceKey> = new Set<PlaceKey>(["records", "map"]);
 
 // Step 3 decides: the same list as step 2, with the decision of each record, the import of
-// decisions made elsewhere and the bulk exclusions; then double-blind screening and the full
-// text; then the PRISMA flow that counts it all.
+// decisions made elsewhere and the bulk exclusions; then the full text of the records kept, read
+// alone or by two; double-blind screening; then the PRISMA flow that counts it all.
 const DECIDING: ScreeningModeValue = { mode: "screening" };
 
-function ScreeningStep({ scenarioId, focus, onPlace }: {
+function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
   scenarioId: string;
   /** Changes when the next action asks for this step while it is open: back to the queue. */
   focus: number;
+  /** What the next action asked to open: the full texts, else the titles and abstracts. */
+  aim: string | null;
   onPlace: (place: PlaceKey) => void;
 }) {
   const { t } = useI18n();
   const page = useScenarioCounts();
-  const [sub, setSub] = useState<"decide" | "screening" | "prisma">("decide");
+  const [sub, setSub] = useState<"decide" | "fulltext" | "screening" | "prisma">(
+    aim === "fullText" ? "fulltext" : "decide");
   // The records are screened one at a time (ScreeningQueue), or in the list, which holds the
   // bulk exclusions and the import of decisions made elsewhere. A key that cannot decide here
   // reads the list.
@@ -91,9 +96,9 @@ function ScreeningStep({ scenarioId, focus, onPlace }: {
   // since the step was already open.
   useEffect(() => {
     if (focus === 0) return;
-    setSub("decide");
+    setSub(aim === "fullText" ? "fulltext" : "decide");
     setView("queue");
-  }, [focus]);
+  }, [focus, aim]);
   return (
     <div className="space-y-4">
       {/* The screening can also be the threshold's: said, or offered, first. */}
@@ -102,6 +107,7 @@ function ScreeningStep({ scenarioId, focus, onPlace }: {
         onNext={() => onPlace("extraction")} />
       <SubTabs label={t("scenarioDetail.steps.screening")} current={sub} onSelect={setSub} items={[
         { key: "decide", label: t("scenarioDetail.steps.titleAbstract"), icon: <ListChecks size={12} /> },
+        { key: "fulltext", label: t("scenarioDetail.steps.fullText"), icon: <BookOpen size={12} /> },
         { key: "screening", label: t("scenarioDetail.steps.doubleBlind"), icon: <Users size={12} /> },
         { key: "prisma", label: t("scenarioDetail.steps.prismaFlow"), icon: <Shield size={12} /> },
       ]} />
@@ -126,6 +132,11 @@ function ScreeningStep({ scenarioId, focus, onPlace }: {
               <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
             </ScreeningModeContext.Provider>
           )}
+        </ErrorBoundary>
+      ) : sub === "fulltext" ? (
+        <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
+          <FullTextStage scenarioId={scenarioId} reviewerCode={readReviewerIdentity(scenarioId).code}
+            onDecided={page.refresh} onDoubleBlind={() => setSub("screening")} />
         </ErrorBoundary>
       ) : (
         <ReviewTab scenarioId={scenarioId} only={sub} />
@@ -188,12 +199,14 @@ function AnalysisStep({ scenarioId, detail }: { scenarioId: string; detail: Scen
   );
 }
 
-function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, onPlace }: {
+function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, aim, onPlace }: {
   place: PlaceKey; scenarioId: string; detail: ScenarioDetail; openModel: boolean;
   /** Step 2's mode: the list without its decisions, and a way to step 3. */
   reading: ScreeningModeValue;
   /** Changes when the next action asks for the place already open. */
   focus: number;
+  /** What the next action asked to open in it. */
+  aim: string | null;
   onPlace: (place: PlaceKey) => void;
 }) {
   switch (place) {
@@ -203,7 +216,7 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, on
         <ReviewTab scenarioId={scenarioId} only="corpus" />
       </ScreeningModeContext.Provider>
     );
-    case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} onPlace={onPlace} />;
+    case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} aim={aim} onPlace={onPlace} />;
     case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
     case "analysis": return <AnalysisStep scenarioId={scenarioId} detail={detail} />;
     case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
@@ -337,7 +350,8 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
     () => (outputs?.for === scenarioId && counts
       ? reviewTodos({ states, counts: counts.counts, inProgress: counts.in_progress,
                       thresholdChosen: chosen?.for === scenarioId ? chosen.chosen : null,
-                      screeningByThreshold: byThreshold })
+                      screeningByThreshold: byThreshold,
+                      fullTextLeft: counts.fulltext_stage?.awaiting ?? null })
       : null),
     [outputs, scenarioId, counts, states, chosen, byThreshold]);
   const next = (todos ?? []).find((x) => !x.waiting)?.place ?? null;
@@ -351,7 +365,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   const railButton = (key: PlaceKey, icon: React.ReactNode, label: string, hint: string | null, n: number | null) => {
     const active = key === place;
     return (
-      <button type="button" onClick={() => onPlace(key)} aria-current={active ? "step" : undefined}
+      <button type="button" onClick={() => { setAim(null); onPlace(key); }} aria-current={active ? "step" : undefined}
         title={hint ?? undefined} data-place={key}
         // `relative`: the words of its state for a screen reader (`sr-only`, absolutely placed)
         // stay inside the rail, which scrolls on a phone. Placed by the page instead, they
@@ -387,8 +401,12 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   // (`focus`), and the page scrolls to it. It changed nothing before, so "Screen" on step 3,
   // Screening, read as broken.
   const [focus, setFocus] = useState(0);
+  // What it asked to open there (the full texts of the screening step); forgotten when the
+  // rail opens a step.
+  const [aim, setAim] = useState<string | null>(null);
   const content = useRef<HTMLDivElement>(null);
-  const go = (to: PlaceKey) => {
+  const go = (to: PlaceKey, what?: string) => {
+    setAim(what ?? null);
     if (to !== place) { onPlace(to); return; }
     setFocus((n) => n + 1);
     content.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
@@ -430,7 +448,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
                 <HoldLanguage hold={!open}>
                   <ErrorBoundary resetKey={`${generation}:${open}`} label="scenarioDetail.page.errorBoundaryLabel">
                     <PlaceContent place={key} scenarioId={scenarioId} detail={detail} openModel={openModel}
-                      reading={reading} focus={focus} onPlace={onPlace} />
+                      reading={reading} focus={focus} aim={aim} onPlace={onPlace} />
                   </ErrorBoundary>
                 </HoldLanguage>
               </div>
