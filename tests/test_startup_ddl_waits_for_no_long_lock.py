@@ -131,3 +131,32 @@ def test_a_duplicate_index_goes_only_when_its_twin_is_valid(own_table):
     assert SB._drop_duplicate_index("probe_dup", "probe_keep") is True
     assert not present("probe_dup") and present("probe_keep")
     assert SB._drop_duplicate_index("probe_dup", "probe_keep") is False, "already gone"
+
+
+def test_a_default_or_a_not_null_already_so_asks_for_no_lock(own_table):
+    """The deploy of 27 December 2026 was rolled back over a DROP DEFAULT with nothing to drop."""
+    class _Conn:                                   # the check reads through `text()`
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            for k in (params or {}):
+                sql = sql.replace(f":{k}", f"%({k})s")
+            return _Row(own_table.execute(sql, params))
+
+    class _Row:
+        def __init__(self, cur):
+            self.cur = cur
+
+        def first(self):
+            return self.cur.fetchone()
+
+    def so(sql):
+        return SB._column_already_so(_Conn(), sql)
+
+    assert so("ALTER TABLE probe ALTER COLUMN here DROP DEFAULT") is True
+    assert so("ALTER TABLE probe ALTER COLUMN here SET DEFAULT 3") is False
+    assert so("ALTER TABLE probe ALTER COLUMN here SET NOT NULL") is False
+    own_table.execute("ALTER TABLE probe ALTER COLUMN here SET DEFAULT 3, ALTER COLUMN here SET NOT NULL")
+    assert so("ALTER TABLE probe ALTER COLUMN here DROP DEFAULT") is False
+    assert so("ALTER TABLE probe ALTER COLUMN here SET DEFAULT 3") is True
+    assert so("ALTER TABLE probe ALTER COLUMN here SET NOT NULL") is True
+    assert so("ALTER TABLE probe ALTER COLUMN gone DROP DEFAULT") is False

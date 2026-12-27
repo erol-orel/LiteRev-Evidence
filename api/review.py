@@ -23,6 +23,7 @@ from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_thres
                              screening_by_threshold_at, screening_status_sql, to_screen_sql,
                              undecided_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
+from .bulk_screening import LEARNED_STOP
 from .double_blind import _write_ars_screening
 from .fulltext_stage import fulltext_prisma
 from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
@@ -40,6 +41,14 @@ AUTOMATION_RULE_CRITERIA = ("language_other", "language_unknown", "eligibility_l
 
 #: The sources that are trial registers: PRISMA 2020 counts them apart from the databases.
 PRISMA_REGISTERS = frozenset({"clinicaltrials"})
+
+
+#: Excluded by a bulk rule before screening. A batch that ENDED a screening on the learned
+#: ranking (api/screening_stop.py) is no such rule: its records went through the screening.
+#: Never NULL. Reads `:sid`.
+_BY_RULE = ("(ars.screening_batch_id IS NOT NULL AND ars.screening_batch_id NOT IN ("
+            "SELECT sb.id FROM screening_bulk_action sb WHERE sb.scenario_id = :sid"
+            f" AND jsonb_exists(sb.criteria -> 'criteria', '{LEARNED_STOP}')))")
 
 
 def screening_complete_rule(unique: int, above: int, to_screen: int, by_threshold: bool) -> bool:
@@ -60,7 +69,7 @@ def _title_abstract_flow(*, unique: int, above: int, below: int, no_abstract: in
                          excluded: int, by_rule: int, rule_above: int, rule_below: int,
                          by_rule_reasons: list[dict[str, Any]], to_screen: int, kept_above: int,
                          below_undecided: int, unscored_undecided: int, no_abs_undecided: int,
-                         complete: bool, by_threshold: bool) -> dict[str, Any]:
+                         complete: bool, by_threshold: bool, stopped: int = 0) -> dict[str, Any]:
     """The title and abstract stage of PRISMA 2020, from the counts of the PRISMA route. PURE.
 
     Every record that passed the search is in exactly one place, so the diagram closes:
@@ -75,8 +84,10 @@ def _title_abstract_flow(*, unique: int, above: int, below: int, no_abstract: in
       - excluded: by a reviewer (with reasons), and, once the screening is complete (the
         owner's decision of 25 December 2026), by the automation tool: the records below the
         similarity threshold no one screened, those the rerank threshold leaves out of a
-        screening by the threshold, and the records without an abstract, which no queue ever
-        shows (they are reported as such, not as judged on their title);
+        screening by the threshold, and the records without an abstract no one
+        decided, whose queue is apart and optional (they are reported as such, not as judged on their title). At any time, those
+        the reviewer left out by stopping on the learned ranking (`stopped`,
+        api/screening_stop.py), an automation tool too;
       - not yet screened, while the screening is under way: the queue above the threshold,
         the records below it, those without an abstract; and at any time the records without
         a similarity score yet, which no tool has judged.
@@ -84,7 +95,7 @@ def _title_abstract_flow(*, unique: int, above: int, below: int, no_abstract: in
     rule_auto = min(by_rule, sum(int(r.get("articles") or 0) for r in by_rule_reasons if r.get("automation")))
     rule_other = by_rule - rule_auto
     rule_no_abs = max(0, by_rule - rule_above - rule_below)
-    by_reviewer = max(0, excluded - by_rule)
+    by_reviewer = max(0, excluded - by_rule - stopped)
     kept = kept_above if by_threshold else 0
     below_rerank = max(0, to_screen - kept_above) if by_threshold else 0
     awaiting = 0 if (complete or by_threshold) else to_screen
@@ -92,7 +103,7 @@ def _title_abstract_flow(*, unique: int, above: int, below: int, no_abstract: in
     no_abs_left_out = no_abs_undecided if complete else 0
     below_not_yet = 0 if complete else below_undecided
     no_abs_not_yet = 0 if complete else no_abs_undecided
-    excluded_total = by_reviewer + tool_similarity + below_rerank + no_abs_left_out
+    excluded_total = by_reviewer + tool_similarity + below_rerank + no_abs_left_out + stopped
     not_yet = awaiting + below_not_yet + no_abs_not_yet + unscored_undecided
     return {
         "complete": complete,
@@ -113,6 +124,7 @@ def _title_abstract_flow(*, unique: int, above: int, below: int, no_abstract: in
         "excluded_by_reviewer": by_reviewer,
         "excluded_by_automation_tool": tool_similarity,
         "excluded_below_rerank": below_rerank,
+        "excluded_by_learned_ranking": stopped,
         "no_abstract_not_screened": no_abs_left_out,
         "not_yet_screened": not_yet,
         "awaiting_in_queue": awaiting,
@@ -384,13 +396,16 @@ def get_user_scenario_prisma(
                 -- Of them, excluded by a bulk rule (no abstract, a language: api/bulk_screening.py),
                 -- PRISMA's records excluded before screening: no reviewer judged them.
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded'
-                           AND ars.screening_batch_id IS NOT NULL THEN 1 ELSE 0 END) AS excluded_by_rule,
+                           AND {_BY_RULE} THEN 1 ELSE 0 END) AS excluded_by_rule,
+                -- Left out when the reviewer stopped on the learned ranking: screened, by a tool.
+                COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {screening_status_sql('d', 'ars')} = 'excluded'
+                                   AND ars.screening_batch_id IS NOT NULL AND NOT {_BY_RULE}) AS excluded_by_stop,
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND ({screening_status_sql('d', 'ars')} IS NULL OR {screening_status_sql('d', 'ars')} = 'pending')
                          THEN 1 ELSE 0 END) AS pending,
                 -- The undecided records, by where they are: in the screening queue (above the
                 -- threshold, with an abstract: `to_screen_sql`), and of those the ones the
                 -- relevance gate keeps (the rerank threshold too); below the threshold, in no
-                -- queue; without an abstract, in no queue either. PRISMA reports each apart.
+                -- queue; without an abstract, in a queue apart. PRISMA reports each apart.
                 COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {to_screen_sql('d', 'ars', ':thr')}) AS to_screen,
                 COUNT(*) FILTER (WHERE {to_screen_sql('d', 'ars', ':thr')}
                                    AND {relevant_gate_sql('d', 'ars', ':thr')}) AS kept_above,
@@ -403,10 +418,10 @@ def get_user_scenario_prisma(
                 -- The records a bulk rule excluded, by where the threshold put them: PRISMA
                 -- counts them as removed before screening, out of the records screened.
                 COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {screening_status_sql('d', 'ars')} = 'excluded'
-                                   AND ars.screening_batch_id IS NOT NULL
+                                   AND {_BY_RULE}
                                    AND {above_threshold_sql('d', 'ars', ':thr')}) AS rule_above,
                 COUNT(*) FILTER (WHERE {not_duplicate_sql('d')} AND {screening_status_sql('d', 'ars')} = 'excluded'
-                                   AND ars.screening_batch_id IS NOT NULL
+                                   AND {_BY_RULE}
                                    AND NOT {above_threshold_sql('d', 'ars', ':thr')} IS TRUE
                                    AND {has_abstract_sql('d')}) AS rule_below,
                 -- manually included but not pre-selected (below threshold, or no abstract)
@@ -545,7 +560,7 @@ def get_user_scenario_prisma(
                 LEFT JOIN screening_bulk_action b ON b.id = ars.screening_batch_id
                 WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                   AND {screening_status_sql('d', 'ars')} = 'excluded'
-                  AND ars.screening_batch_id IS NOT NULL
+                  AND {_BY_RULE}
                 GROUP BY 1, 2
                 ORDER BY 3 DESC, 1
             """), {"sid": scenario_id, "auto": list(AUTOMATION_RULE_CRITERIA)}).mappings().all()
@@ -589,6 +604,7 @@ def get_user_scenario_prisma(
         by_rule_reasons=by_rule_reasons, to_screen=to_screen, kept_above=kept_above,
         below_undecided=below_undecided, unscored_undecided=unscored_undecided,
         no_abs_undecided=no_abs_undecided, complete=screening_done,
+        stopped=int(stats["excluded_by_stop"] or 0),
         by_threshold=by_threshold_at is not None)
     title_abstract["automation"] = _automation_provenance(
         scenario_id, eff_threshold, rerank_threshold, by_threshold_at, screening_done)
@@ -985,16 +1001,17 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "screened": "Records screened",
         "above": "Above the similarity threshold ({thr})",
         "below": "Below the similarity threshold",
-        "no_abstract": "Without an abstract (in no screening queue)",
+        "no_abstract": "Without an abstract (in a queue apart)",
         "excluded": "Records excluded",
         "excluded_reviewer": "By a reviewer",
         "excluded_tool": "By an automation tool: similarity below {thr}, {method}; {who}",
         "excluded_rerank": "By an automation tool: rerank score below {thr}",
-        "no_abstract_out": "Without an abstract: never shown to a reviewer, not screened",
+        "excluded_learned": "By an automation tool: ranking learned from the decisions, screening stopped",
+        "no_abstract_out": "Without an abstract: not screened by a reviewer",
         "not_yet": "Not yet screened",
         "awaiting_queue": "In the screening queue (above the threshold)",
         "below_not_yet": "Below the similarity threshold: excluded by the tool once the queue is finished",
-        "no_abstract_not_yet": "Without an abstract, in no screening queue",
+        "no_abstract_not_yet": "Without an abstract, to screen apart on the title",
         "not_scored": "Without a similarity score yet",
         "reason_other": "Other reasons ({n})", "no_reason": "(no reason given)",
         "not_assessed": "Full-text eligibility not yet assessed",
@@ -1057,16 +1074,17 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "screened": "Enregistrements passés à la sélection",
         "above": "Au-dessus du seuil de similarité ({thr})",
         "below": "Sous le seuil de similarité",
-        "no_abstract": "Sans résumé (dans aucune file de tri)",
+        "no_abstract": "Sans résumé (dans une file à part)",
         "excluded": "Enregistrements exclus",
         "excluded_reviewer": "Par un relecteur",
         "excluded_tool": "Par un outil automatique : similarité sous {thr}, {method} ; {who}",
         "excluded_rerank": "Par un outil automatique : score de rerank sous {thr}",
-        "no_abstract_out": "Sans résumé : jamais présentés à un relecteur, non triés",
+        "excluded_learned": "Par un outil automatique : classement appris des décisions, tri arrêté",
+        "no_abstract_out": "Sans résumé : non triés par un relecteur",
         "not_yet": "Pas encore triés",
         "awaiting_queue": "Dans la file de tri (au-dessus du seuil)",
         "below_not_yet": "Sous le seuil de similarité : exclus par l'outil une fois la file terminée",
-        "no_abstract_not_yet": "Sans résumé, dans aucune file de tri",
+        "no_abstract_not_yet": "Sans résumé, à trier à part sur le titre",
         "not_scored": "Sans score de similarité pour l'instant",
         "reason_other": "Autres motifs ({n})", "no_reason": "(sans motif)",
         "not_assessed": "Éligibilité sur texte intégral pas encore évaluée",
@@ -1251,6 +1269,7 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
         line(tool_text, ta, "excluded_by_automation_tool", "title_abstract", 1, keep_zero=False),
         line(T["excluded_rerank"].format(thr=rerank_txt), ta, "excluded_below_rerank", "title_abstract", 1,
              keep_zero=False),
+        line(T["excluded_learned"], ta, "excluded_by_learned_ranking", "title_abstract", 1, keep_zero=False),
         line(T["no_abstract_out"], ta, "no_abstract_not_screened", "title_abstract", 1, keep_zero=False),
         # What no one has judged yet, as a box line of its own: no part of the excluded.
         line(T["not_yet"], ta, "not_yet_screened", "title_abstract", 0, bold=True, keep_zero=False),

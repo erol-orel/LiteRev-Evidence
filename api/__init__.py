@@ -69,6 +69,7 @@ MODULES = (
     "review_versions",
     # The corpus filters on a record's properties and the bulk exclusion by a rule, undoable.
     "bulk_screening",
+    "screening_stop",
     "subsets",
     "evidence",
     "report",

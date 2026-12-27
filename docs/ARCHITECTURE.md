@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  81,000 lines of Python in the `api` package, 69 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 329 routes (one per method and path of `main.app.routes`),
+  81,000 lines of Python in the `api` package, 70 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 331 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -652,6 +652,7 @@ for the scripts, tools and tests.
 | `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |
 | `review_versions` | the frozen versions of a living review: the owner freezes the review as it is (date, who, the PRISMA card's answer, the included and the relevant ids, the written brief, the threshold), once and never rewritten (`review_version`); listed and read by any member. The PRISMA-for-updates diagram that compares two versions is to come |
 | `bulk_screening` | the corpus filters on a record's own properties (abstract, language, full text), counted in one statement, and the bulk exclusion by a rule: set-based, one transaction, the PRISMA reason and the author recorded, never over a reviewer's decision or a double-blind vote (a pre-screening step in double-blind), refused when the count confirmed has changed, and undoable batch by batch (`screening_bulk_action`, `screening_bulk_prior`) |
+| `screening_stop` | when a reviewer screening alone can stop: the order of the queue (`learned_score` first), 200 exclusions in a row or the hypergeometric recall test of Callaghan and Müller-Hansen (95% of the queue's studies, 95% confidence), and the stop itself, one undoable batch of `bulk_screening` that PRISMA reports as excluded by an automation tool |
 | `subsets` | narrowing a corpus by cluster or by concept, written as exclusions on the scenario's own links (so PRISMA and every extraction see it), previewed, exported and undoable |
 | `evidence` | evidence brief (structured, LLM, PDF), evidence gaps |
 | `report` | the evidence brief as a citable document: inline citations, numbered references, figures, no LLM call of its own |
@@ -857,7 +858,7 @@ The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (
 lines), over one module per tab and section under `frontend/src/components/scenario/`, the
 largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,200 lines), with
 what the tabs share in `scenario/shared.tsx`, `scenario/palettes.ts` and
-`scenario/sharedValues.ts` (WP-37). The API client `frontend/src/lib/api.ts` (about 6,900
+`scenario/sharedValues.ts` (WP-37). The API client `frontend/src/lib/api.ts` (about 7,700
 lines) and the panels of `frontend/src/components/` hold the rest.
 
 ```mermaid

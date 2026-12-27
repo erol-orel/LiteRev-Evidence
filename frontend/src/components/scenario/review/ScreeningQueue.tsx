@@ -5,11 +5,17 @@
 //
 // The records are those the next action counts (`to_screen`, api/scenarios.py): above the
 // threshold, with an abstract, and decided by nobody in this review. They are read twenty at a
-// time; a decision is written at once, and the queue moves on only once it is saved.
+// time, the likeliest first once the decisions have taught the model; a decision is written at
+// once, and the queue moves on only once it is saved. Said above the record: the order, and,
+// once reading on has stopped paying, that the screening can stop (api/screening_stop.py).
+// The records without an abstract have a queue of their own, judged on their title.
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, Clock, ExternalLink, Loader2, RotateCcw, X } from "lucide-react";
+import { Check, Clock, ExternalLink, Flag, Loader2, RotateCcw, X } from "lucide-react";
 import { useI18n } from "../../../i18n/LanguageProvider";
-import { errorText, fetchScenarioCorpus, screenArticle, type CorpusArticle } from "../../../lib/api";
+import {
+  errorText, fetchScenarioCorpus, fetchScreeningStop, screenArticle, stopScreening, undoBulkExclusion,
+  type CorpusArticle, type ScreeningStop,
+} from "../../../lib/api";
 import { ErrorBox, LoadingSpinner } from "../shared";
 import { EligibilityBadge } from "./Eligibility";
 
@@ -42,10 +48,145 @@ function typing(e: KeyboardEvent): boolean {
   return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
 }
 
+const fill = (text: string, vars: Record<string, string | number>) =>
+  Object.entries(vars).reduce((s, [k, v]) => s.split(`{${k}}`).join(typeof v === "number" ? v.toLocaleString() : v), text);
+
+/** The order of the queue, and the cue that the screening can stop, with its button. */
+function StopCue({ scenarioId, cue, onStopped }: {
+  scenarioId: string; cue: ScreeningStop; onStopped: (batch: number, n: number) => void;
+}) {
+  const { t } = useI18n();
+  const q = (k: string) => t(`scenarioDetail.queue.${k}`);
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const stop = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await stopScreening(scenarioId, cue.left);
+      onStopped(r.batch_id, r.excluded);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+      setAsking(false);
+    }
+  };
+  return (
+    <>
+      <p className="text-[11px] text-muted" data-testid="queue-order">
+        {cue.ordering === "learned"
+          ? fill(q("orderLearned"), { included: cue.included, excluded: cue.excluded })
+          : fill(q("orderRelevance"), { min: cue.min_per_class })}
+      </p>
+      {cue.level && cue.left > 0 && (
+        <div className="space-y-2 rounded-2xl border border-gold-500/30 bg-gold-500/5 p-3" data-testid="queue-stop">
+          <p className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Flag size={13} className="text-gold-300" /> {q(cue.level === "statistical" ? "stopTitle" : "stopTitleRun")}
+          </p>
+          <p className="text-xs leading-5 text-white/75">
+            {fill(q(cue.level === "statistical" ? "stopStatistical" : "stopRun"), {
+              run: cue.since_last_inclusion, target: Math.round(cue.recall_target * 100),
+              confidence: Math.round(cue.confidence * 100) })}
+            {cue.expected_left != null && <> {fill(q("stopExpected"), {
+              x: cue.expected_left < 1 ? q("lessThanOne") : Math.round(cue.expected_left), left: cue.left })}</>}
+          </p>
+          {asking ? (
+            <div className="space-y-2" role="group" aria-label={q("stopTitle")}>
+              <p className="text-xs leading-5 text-white/85">{fill(q("stopConfirm"), { n: cue.left })}</p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => void stop()} disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3 py-1.5 text-xs font-semibold text-onsolid hover:brightness-90 disabled:opacity-50">
+                  {busy && <Loader2 size={12} className="animate-spin" />} {fill(q("stopYes"), { n: cue.left })}
+                </button>
+                <button type="button" onClick={() => setAsking(false)} disabled={busy}
+                  className="rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/75 hover:bg-white/10">
+                  {q("stopNo")}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" onClick={() => setAsking(true)}
+              className="rounded-xl border border-gold-500/40 bg-gold-500/10 px-3 py-1.5 text-xs font-semibold text-gold-300 hover:bg-gold-500/20">
+              {q("stopButton")}
+            </button>
+          )}
+          {error && <ErrorBox message={error} />}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function ScreeningQueue({ scenarioId, onDecided }: {
   scenarioId: string;
   /** After each decision saved (or undone): the page reads its counts again. */
   onDecided?: () => void;
+}) {
+  const { t } = useI18n();
+  const q = (k: string) => t(`scenarioDetail.queue.${k}`);
+  const [titles, setTitles] = useState(false);
+  const [cue, setCue] = useState<ScreeningStop | null>(null);
+  const [stopped, setStopped] = useState<{ batch: number; n: number } | null>(null);
+  const [round, setRound] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  // Read with each batch of the queue. Without it the queue works as before: a cue missing is
+  // no reason to stop a screening.
+  const readCue = useCallback(() => {
+    fetchScreeningStop(scenarioId).then(setCue).catch(() => setCue(null));
+  }, [scenarioId]);
+  const restart = () => { setRound((n) => n + 1); onDecided?.(); };
+  const undoStop = async () => {
+    if (!stopped) return;
+    setError(null);
+    try {
+      await undoBulkExclusion(scenarioId, stopped.batch);
+      setStopped(null);
+      restart();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <div className="space-y-3">
+      {(titles || (cue?.titles_left ?? 0) > 0) && (
+        <div role="group" aria-label={q("whichLabel")} className="flex flex-wrap gap-2">
+          {[false, true].map((v) => (
+            <button key={String(v)} type="button" aria-pressed={titles === v} onClick={() => setTitles(v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] transition ${titles === v
+                ? "border-gold-400/40 bg-gold-500/15 text-gold-300"
+                : "border-white/15 bg-white/5 text-white/70 hover:text-white"}`}>
+              {v ? fill(q("whichTitles"), { n: cue?.titles_left ?? 0 }) : q("whichAbstracts")}
+            </button>
+          ))}
+        </div>
+      )}
+      {!titles && cue && (
+        <StopCue scenarioId={scenarioId} cue={cue} onStopped={(batch, n) => { setStopped({ batch, n }); restart(); }} />
+      )}
+      {stopped && !titles && (
+        <p className="flex flex-wrap items-center gap-2 text-xs text-white/75" role="status" data-testid="queue-stopped">
+          <span>{fill(q("stopDone"), { n: stopped.n })}</span>
+          <button type="button" onClick={() => void undoStop()}
+            className="inline-flex items-center gap-1 text-white/70 underline underline-offset-2 hover:text-white">
+            <RotateCcw size={11} /> {q("stopUndo")}
+          </button>
+        </p>
+      )}
+      {error && <ErrorBox message={error} />}
+      <Queue key={`${titles}:${round}`} scenarioId={scenarioId} titles={titles} onDecided={onDecided} onRead={readCue} />
+    </div>
+  );
+}
+
+function Queue({ scenarioId, titles, onDecided, onRead }: {
+  scenarioId: string;
+  /** The records without an abstract, judged on their title. */
+  titles: boolean;
+  onDecided?: () => void;
+  /** Each time a batch is asked for: the order and the cue are read again with it. */
+  onRead: () => void;
 }) {
   const { t } = useI18n();
   const q = (k: string) => t(`scenarioDetail.queue.${k}`);
@@ -65,7 +206,8 @@ export function ScreeningQueue({ scenarioId, onDecided }: {
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    fetchScenarioCorpus(scenarioId, { toScreen: true, limit: BATCH + laterIds.current.size })
+    onRead();
+    fetchScenarioCorpus(scenarioId, { toScreen: true, noAbstract: titles, limit: BATCH + laterIds.current.size })
       .then((d) => {
         if (!alive) return;
         setItems(d.articles.filter((a) => !laterIds.current.has(a.id)));
@@ -75,7 +217,7 @@ export function ScreeningQueue({ scenarioId, onDecided }: {
       .catch((e) => { if (alive) setLoadError(errorText(e)); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [scenarioId, readNonce]);
+  }, [scenarioId, readNonce, titles, onRead]);
 
   const fromLater = items.length === 0;
   const current: CorpusArticle | null = items[0] ?? later[0] ?? null;
@@ -208,13 +350,15 @@ export function ScreeningQueue({ scenarioId, onDecided }: {
               {q("source")} <ExternalLink size={11} />
             </a>
           )}
-          <p className="whitespace-pre-line text-sm leading-6 text-white/85">{current.abstract}</p>
+          <p className="whitespace-pre-line text-sm leading-6 text-white/85">
+            {titles ? <span className="text-muted">{q("noAbstract")}</span> : current.abstract}
+          </p>
           {current.keywords && <p className="text-[11px] text-muted">{current.keywords}</p>}
         </article>
       ) : (
         <p className="flex items-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-4 text-sm text-white/85"
           data-testid="queue-done">
-          <Check size={14} className="text-emerald-300" /> {q("done")}
+          <Check size={14} className="text-emerald-300" /> {q(titles ? "doneTitles" : "done")}
         </p>
       )}
 

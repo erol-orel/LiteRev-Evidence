@@ -101,6 +101,33 @@ def _columns_already_there(conn, sql: str) -> bool:
     return set(cols) <= have
 
 
+_ALTER_DEFAULT_RE = re.compile(r"^ALTER\s+COLUMN\s+(\w+)\s+(DROP\s+DEFAULT|SET\s+NOT\s+NULL|SET\s+DEFAULT\s+(.+))$",
+                               re.IGNORECASE | re.DOTALL)
+
+
+def _column_already_so(conn, sql: str) -> bool:
+    """True when `sql` only drops a default already gone, or sets one or a NOT NULL already
+    there. Sent at every start all the same, it asked for the whole table: on 27 December 2026
+    a read held `scenario_settings` for five seconds, and the deploy was rolled back over a
+    statement that had nothing left to change."""
+    m = _ALTER_TABLE_RE.match(sql)
+    c = _ALTER_DEFAULT_RE.match(m.group(2)) if m else None
+    if not c:
+        return False
+    row = conn.execute(text(
+        "SELECT column_default, is_nullable FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = :t AND column_name = :c"),
+        {"t": m.group(1).lower(), "c": c.group(1).lower()}).first()
+    if row is None:
+        return False
+    what = " ".join(c.group(2).upper().split())
+    if what == "DROP DEFAULT":
+        return row[0] is None
+    if what == "SET NOT NULL":
+        return row[1] == "NO"
+    return row[0] is not None and row[0].lower() == c.group(3).strip().lower()
+
+
 def _is_lock_timeout(e: Exception) -> bool:
     """Whether `e` is Postgres's `lock_not_available` (SQLSTATE 55P03)."""
     orig = getattr(e, "orig", e)
@@ -131,7 +158,7 @@ def _exec_ddl_isolated(statements, label: str, record: bool = True) -> list[str]
     for _sql in statements:
         try:
             with engine.begin() as _c:
-                if _columns_already_there(_c, _sql):
+                if _columns_already_there(_c, _sql) or _column_already_so(_c, _sql):
                     continue
                 _c.execute(text(f"SET LOCAL lock_timeout = '{STARTUP_DDL_LOCK_TIMEOUT}'"))
                 _c.execute(text(_sql))
