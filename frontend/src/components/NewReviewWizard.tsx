@@ -16,7 +16,7 @@ import {
   type EligibilityDesign, type EligibilityLanguage,
 } from "../lib/eligibility";
 import {
-  articlesToRead, LARGE_VOLUME, largestCount, parseYear, questionIsUsable, reviewCostUsd, WIDE_FROM, YEAR_FLOOR,
+  durationText, LARGE_VOLUME, largestCount, parseYear, questionIsUsable, readingPlan, reviewCostUsd, WIDE_FROM, YEAR_FLOOR,
 } from "../lib/newReview";
 import { acceptProposal, keepEnteredQuery } from "../lib/queryProposal";
 import { useAction } from "../lib/useAction";
@@ -197,9 +197,17 @@ export function NewReviewWizard({ onClose, onLaunch }: {
     return () => ctrl.abort();
   }, [step, wide, general, eligibility.year_min, eligibility.year_max]);
 
-  const n = articlesToRead(estimate);
-  const usd = n !== null ? reviewCostUsd(prices, n) : null;
+  const plan = readingPlan(estimate);
   const fmt = (x: number) => x.toLocaleString(lang);
+  const max = estimate?.auto_read_max ?? 0;
+  const pace = Math.max(1, estimate?.read_per_minute ?? 1);
+  const usd = (n: number) => reviewCostUsd(prices, n);
+  const costLine = (): string => {
+    const [lo, hi] = plan ? (plan.waits ? [null, usd(max)] : [usd(plan.low), usd(plan.high)]) : [null, null];
+    if (hi === null) return t("newReview.costUnknown");
+    if (lo === null) return t("newReview.costWaits").replace("{usd}", formatUsdEstimate(hi)).replace("{max}", fmt(max));
+    return t("newReview.costLine").replace("{low}", formatUsdEstimate(lo)).replace("{high}", formatUsdEstimate(hi));
+  };
 
   const periodText = eligibility.year_min !== null && eligibility.year_max !== null
     ? t("newReview.periodBetween").replace("{from}", String(eligibility.year_min)).replace("{to}", String(eligibility.year_max))
@@ -417,7 +425,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                       <p>{t("newReview.volumePubmed").replace("{n}", fmt(estimate.pubmed))}</p>
                       {estimate.pubmed === 0
                         ? <p className="text-amber-300">{t("newReview.volumeNone")}</p>
-                        : <p className="text-[11px] text-white/60">{t("newReview.volumeOthers")}</p>}
+                        : !estimate.relevant && <p className="text-[11px] text-white/60">{t("newReview.volumeOthers")}</p>}
                       {largestCount(estimate) > LARGE_VOLUME && <p className="text-amber-300">{t("newReview.volumeLarge")}</p>}
                     </div>
                   )}
@@ -432,16 +440,31 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                       ))}
                     </ul>
                   )}
+                  {estimate?.relevant && (
+                    <div className="mt-2 space-y-1 text-xs text-white/80" data-testid="new-review-relevant">
+                      <p>
+                        {t("newReview.volumeRelevant")
+                          .replace("{low}", fmt(estimate.relevant.low)).replace("{high}", fmt(estimate.relevant.high))}
+                      </p>
+                      <p className="text-[11px] text-white/60">
+                        {t(estimate.relevant.complete ? "newReview.volumeRelevantBasis" : "newReview.volumeRelevantPartial")}
+                      </p>
+                    </div>
+                  )}
                 </div>
                 <div className="rounded-lg border border-white/10 bg-white/5 p-3">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wide text-white/60">{t("newReview.durationTitle")}</h3>
                   <div className="mt-1 space-y-1 text-xs text-white/80">
                     {estimate && <p>{t("newReview.durationSearch").replace("{minutes}", fmt(Math.max(1, Math.round(estimate.budget_s / 60))))}</p>}
-                    {estimate && n !== null && n > 0 && (
+                    {plan && !plan.waits && (
                       <p>
                         {t("newReview.durationReading")
-                          .replace("{minutes}", fmt(Math.max(1, Math.ceil(n / Math.max(1, estimate.read_per_minute)))))
-                          .replace("{n}", fmt(n))}
+                          .replace("{low}", durationText(plan.low / pace, lang)).replace("{high}", durationText(plan.high / pace, lang))}
+                      </p>
+                    )}
+                    {plan && (plan.waits || plan.capped) && (
+                      <p className={plan.waits ? "text-amber-300" : "text-[11px] text-white/60"}>
+                        {t(plan.waits ? "newReview.readingWaits" : "newReview.readingMayWait").replace("{max}", fmt(max))}
                       </p>
                     )}
                     <p className="text-[11px] text-white/60">{t("newReview.durationNote")}</p>
@@ -451,7 +474,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                   <div className="rounded-lg border border-white/10 bg-white/5 p-3" data-testid="new-review-cost">
                     <h3 className="text-[11px] font-semibold uppercase tracking-wide text-white/60">{t("newReview.costTitle")}</h3>
                     <p className="mt-1 text-xs text-white/80">
-                      {usd !== null ? t("newReview.costLine").replace("{usd}", formatUsdEstimate(usd)) : t("newReview.costUnknown")}
+                      {costLine()}
                     </p>
                   </div>
                 )}

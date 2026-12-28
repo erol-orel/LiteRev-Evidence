@@ -4236,9 +4236,13 @@ export interface SearchEstimate {
   others?: { source: "EuropePMC" | "Preprints" | "OpenAlex"; count: number | null; reason: "parts" | "failed" | null }[];
   per_source: number;
   budget_s: number;
-  /** How many articles a pipeline reads a minute, measured over 60 days or typical. */
+  /** The relevant articles to expect, all databases together: 8 past searches in 10 fell in
+   *  such a range. `complete` false: a database could not be counted. Null: nothing to go by. */
+  relevant: { low: number; high: number; complete: boolean } | null;
+  /** How many relevant articles a pipeline gets through a minute, their full texts included. */
   read_per_minute: number;
-  read_basis: "measured" | "typical";
+  /** Above this many relevant articles, nothing is read before a threshold is chosen. */
+  auto_read_max: number;
 }
 
 /** The PubMed count of a strategy, the very term the search will send (years and preprints

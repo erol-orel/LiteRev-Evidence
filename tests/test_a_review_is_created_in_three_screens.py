@@ -125,7 +125,8 @@ def test_the_estimate_counts_the_term_in_pubmed(client, monkeypatch):
     out = r.json()
     assert out["pubmed"] == 1234 and out["pubmed_error"] is None
     assert out["per_source"] > 0 and out["budget_s"] > 0
-    assert out["read_per_minute"] > 0 and out["read_basis"] in ("measured", "typical")
+    assert out["read_per_minute"] > 0 and out["auto_read_max"] >= 0
+    assert out["relevant"] is None or out["relevant"]["low"] <= out["relevant"]["high"]
     # One count, never a page of identifiers.
     assert seen and all(retmax == 0 for _, retmax in seen)
     assert "2015:2020[dp]" in seen[0][0]
@@ -143,15 +144,31 @@ def test_the_general_strategy_is_read_when_it_finds_clearly_more(client, monkeyp
     assert client.post("/search/estimate", json=body, headers=H).json()["pubmed"] == 500
 
 
-def test_the_reading_pace_is_measured_or_typical(monkeypatch):
-    pace, basis = E.reading_pace()
-    assert pace > 0 and basis in ("measured", "typical")
+def _others(epmc, openalex):
+    return [{"source": "EuropePMC", "count": epmc}, {"source": "OpenAlex", "count": openalex}]
 
-    class Broken:
-        def connect(self):
-            raise RuntimeError("no database")
-    monkeypatch.setattr(E, "engine", Broken())
-    assert E.reading_pace() == (float(E.READ_PER_MINUTE_TYPICAL), "typical")
+
+def test_the_relevant_articles_are_a_range_over_the_three_databases():
+    """The audit review of 26 December 2026: 797 records in PubMed, "at most 797 articles to
+    read", and 1,260 were relevant."""
+    r = E.expected_relevant(797, _others(770, 1708), 100_000, 2000)
+    assert r == {"low": 420, "high": 2900, "complete": True}
+    assert r["low"] <= 1260 <= r["high"]
+    # The three other searches made since a search reads titles and abstracts (#568).
+    for pubmed, epmc, openalex, relevant in ((13245, 15004, 2245, 11897), (162, 572, 136, 1141), (1095, 10354, 416, 2216)):
+        got = E.expected_relevant(pubmed, _others(epmc, openalex), 100_000, 2000)
+        assert got["low"] <= relevant <= got["high"], (pubmed, got)
+
+
+def test_a_database_not_counted_is_said_and_nothing_found_is_no_range():
+    full = E.expected_relevant(797, _others(770, 1708), 100_000, 2000)
+    part = E.expected_relevant(797, _others(None, 1708), 100_000, 2000)
+    assert part["complete"] is False and part["high"] < full["high"]
+    assert E.expected_relevant(None, _others(770, 1708), 100_000, 2000)["complete"] is False
+    assert E.expected_relevant(None, [], 100_000, 2000) is None
+    assert E.expected_relevant(0, _others(0, 0), 100_000, 2000) is None
+    # No source brings more than the search takes from it.
+    assert E.expected_relevant(10**6, _others(0, None), 1000, 2000)["high"] == 550
 
 
 def test_pubmed_silent_is_said_never_zero(client, monkeypatch):
