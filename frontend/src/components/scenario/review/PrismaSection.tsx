@@ -858,6 +858,9 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
               <PrismaRow label={t("scenarioDetail.prisma.excludedByRerank").replace("{thr}", num(sem.rerank_threshold).toFixed(2))}
                 value={num(ta.excluded_below_rerank)} />
             )}
+            {num(ta.excluded_by_learned_ranking) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.excludedByLearned")} value={num(ta.excluded_by_learned_ranking)} />
+            )}
             {num(ta.no_abstract_not_screened) > 0 && (
               <PrismaRow label={t("scenarioDetail.prisma.noAbstractNotScreened")} value={num(ta.no_abstract_not_screened)} />
             )}

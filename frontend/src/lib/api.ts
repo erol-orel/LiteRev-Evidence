@@ -1530,6 +1530,8 @@ export interface PrismaTitleAbstract {
   excluded_by_reviewer: number;
   excluded_by_automation_tool: number;
   excluded_below_rerank: number;
+  /** Left out when the reviewer stopped on the learned ranking; absent from an old answer. */
+  excluded_by_learned_ranking?: number;
   no_abstract_not_screened: number;
   not_yet_screened: number;
   awaiting_in_queue: number;
@@ -1634,7 +1636,8 @@ export async function fetchScenarioCorpus(
     concepts?: string[];
     conceptMode?: ConceptMode;
     /** Only the records left to screen: above the threshold of the view and decided by
-     *  nobody in this review, in the order of relevance (the screening queue). */
+     *  nobody in this review, in the queue's order (the likeliest first once the model has
+     *  learned). With `noAbstract`, the undecided records without an abstract instead. */
     toScreen?: boolean;
     /** Only the records that fail this criterion of the review (the eligibility pre-screen). */
     eligibility?: EligibilityCheck;
@@ -3766,6 +3769,45 @@ export interface LearningStatus {
    *  1,442 articles the search did not retain is a different review. */
   suggested_in_queue?: number;
   suggested?: Array<{ id: number; title: string; year?: number | null; learned_score?: number | null }>;
+}
+
+/** Where the screening of the queue stands, and whether it can stop (api/screening_stop.py). */
+export interface ScreeningStop {
+  /** `learned`: the queue follows what the decisions taught; `relevance` before that. */
+  ordering: "learned" | "relevance";
+  min_per_class: number;
+  decided: number;
+  included: number;
+  excluded: number;
+  left: number;
+  /** The undecided records without an abstract, in a queue of their own. */
+  titles_left: number;
+  since_last_inclusion: number;
+  /** An ESTIMATE of the studies still among the records left. */
+  expected_left: number | null;
+  recall_target: number;
+  confidence: number;
+  /** `run`: a long run of exclusions; `statistical`: the recall target held as reached. */
+  level: "run" | "statistical" | null;
+  one_reviewer: boolean;
+}
+
+export async function fetchScreeningStop(scenarioId: string): Promise<ScreeningStop> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/screening-stop`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Stop here: the records left are excluded by the learned ranking, as one batch that
+ *  `undoBulkExclusion` puts back. `expected`: the number of records left that was confirmed. */
+export async function stopScreening(
+  scenarioId: string, expected: number,
+): Promise<{ batch_id: number; excluded: number }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/screening-stop`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ expected }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 export interface DoubleBlindQueue {

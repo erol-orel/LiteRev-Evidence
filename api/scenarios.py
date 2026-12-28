@@ -56,6 +56,7 @@ from .scenario_store import (
     scenario_threshold_info,
     screening_status_sql,
     to_screen_sql,
+    undecided_sql,
     set_scenario_exclude_preprints,
     set_scenario_search_option,
     unmark_scenario_deleted,
@@ -1861,8 +1862,10 @@ def get_user_scenario_corpus(
     worker.
 
     `to_screen=true` keeps the records left to screen: above the threshold of the view (a
-    score at or over it, and an abstract) and decided by nobody in this review, in the order
-    of relevance. The screening queue reads them one at a time (Lot C), and their number is
+    score at or over it, and an abstract) and decided by nobody in this review, the likeliest
+    first once the model has learned from the decisions (`learned_score`, api/learning.py),
+    in the order of relevance before. With `no_abstract=true`, the undecided records without
+    an abstract instead, to judge on their title. The screening queue reads them one at a time (Lot C), and their number is
     the one the next action says: the candidates of `screeningState`, `above_threshold`,
     less those already included or excluded. It answers the records and `filtered_total`,
     how many are left, and none of the counts of the whole corpus nor its distributions:
@@ -1987,7 +1990,10 @@ def get_user_scenario_corpus(
     if relevant_only:
         conditions.append(relevant_gate_sql(doc="d", link="ars", thr=":threshold"))
     if to_screen:
-        conditions.append(to_screen_sql("d", "ars", ":threshold"))
+        # The records without an abstract are in no other queue: asked for with `no_abstract`,
+        # they are the ones left to judge on their title.
+        conditions.append(undecided_sql("d", "ars") if no_abstract
+                          else to_screen_sql("d", "ars", ":threshold"))
     # The concepts a record carries, in the concept table, brought up to date first for the
     # scenario's relevant records at the threshold of the view.
     concepts_pending = None
@@ -2023,6 +2029,10 @@ def get_user_scenario_corpus(
     # The whole answer, unless a later page asks for its articles only (`page_only`). A
     # direct caller gets the plain default, False.
     whole = not (offset > 0 and page_only is True)
+    # The queue follows what the decisions taught; a record the model has not scored yet comes
+    # after those it has, in the order of relevance.
+    if to_screen and not _year_order:
+        _year_order = "ars.learned_score DESC NULLS LAST, "
     # The screening queue counts what is left to screen, and nothing else (see above).
     counting = whole and not to_screen
     counts: dict[str, Any] = {}

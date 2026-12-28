@@ -126,6 +126,11 @@ BULK_REASONS = {
     "concept": "Concept",
 }
 
+#: The criterion of the batch that ends a screening on the learned ranking
+#: (api/screening_stop.py): undone like the others, and no filter of the list makes it. PRISMA
+#: counts its records as screened and excluded by an automation tool, not as removed before.
+LEARNED_STOP = "learned_stop"
+
 
 def check_filters(abstract: bool | None, language: str | None, fulltext: bool | None,
                   eligibility: str | None = None) -> None:
@@ -456,6 +461,46 @@ class BulkExclusionIn(BaseModel):
     expected: int | None = None
 
 
+def exclude_batch(conn, scenario_id: str, batch_id: int, ids: list[int], reason: str,
+                  by: str | None) -> tuple[int, int]:
+    """Exclude these records as one batch, their state before it kept for the undo: how many
+    were written, and how many of them the analyses read. Shared by the bulk exclusion and by
+    the end of a screening (api/screening_stop.py)."""
+    # ONE statement on those links alone: locked, their state kept, excluded. The
+    # decision predicate is read again on the locked rows (READ COMMITTED re-checks a
+    # row a concurrent decision changed), so a decision made meanwhile is never
+    # overwritten.
+    row = conn.execute(text(f"""
+        WITH old AS (
+            SELECT ars.document_id, ars.screening_status, ars.screening_reason,
+                   ars.screened_at, ars.screened_by, ({_GATE_NOW}) IS TRUE AS was_relevant
+            FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id
+            WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
+              AND NOT {reviewer_decision_sql('ars')}
+            FOR UPDATE OF ars
+        ), upd AS (
+            UPDATE article_scenarios ars
+            SET screening_status = 'excluded', screening_reason = :reason,
+                screened_at = NOW(), screened_by = :by, screening_batch_id = :bid
+            FROM old
+            WHERE ars.scenario_id = :sid AND ars.document_id = old.document_id
+            RETURNING ars.document_id
+        ), kept AS (
+            INSERT INTO screening_bulk_prior (batch_id, scenario_id, document_id, prior_status,
+                                              prior_reason, prior_screened_at, prior_screened_by)
+            SELECT :bid, :sid, old.document_id, old.screening_status, old.screening_reason,
+                   old.screened_at, old.screened_by
+            FROM old JOIN upd USING (document_id)
+            RETURNING document_id
+        )
+        SELECT (SELECT COUNT(*) FROM kept) AS excluded,
+               (SELECT COUNT(*) FROM old WHERE was_relevant) AS was_relevant
+    """), {"sid": scenario_id, "reason": reason, "by": by, "bid": batch_id,
+           "ids": ids}).mappings().first()
+    return int(row["excluded"] or 0), int(row["was_relevant"] or 0)
+
+
 @app.post("/user-scenarios/{scenario_id}/bulk-exclusions")
 def apply_bulk_exclusion(scenario_id: str, payload: BulkExclusionIn, request: Request = None,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
@@ -510,39 +555,7 @@ def apply_bulk_exclusion(scenario_id: str, payload: BulkExclusionIn, request: Re
             WHERE {_scope_where(f.abstract, f.language, f.fulltext, concept[0], el[0])}
               AND NOT {reviewer_decision_sql('ars')}
         """), {"sid": scenario_id, **concept[1], **el[1]}).scalars().all()]
-        # Then ONE statement on those links alone: locked, their state kept, excluded. The
-        # decision predicate is read again on the locked rows (READ COMMITTED re-checks a
-        # row a concurrent decision changed), so a decision made meanwhile is never
-        # overwritten.
-        row = conn.execute(text(f"""
-            WITH old AS (
-                SELECT ars.document_id, ars.screening_status, ars.screening_reason,
-                       ars.screened_at, ars.screened_by, ({_GATE_NOW}) IS TRUE AS was_relevant
-                FROM article_scenarios ars
-                JOIN literature_document d ON d.id = ars.document_id
-                WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
-                  AND NOT {reviewer_decision_sql('ars')}
-                FOR UPDATE OF ars
-            ), upd AS (
-                UPDATE article_scenarios ars
-                SET screening_status = 'excluded', screening_reason = :reason,
-                    screened_at = NOW(), screened_by = :by, screening_batch_id = :bid
-                FROM old
-                WHERE ars.scenario_id = :sid AND ars.document_id = old.document_id
-                RETURNING ars.document_id
-            ), kept AS (
-                INSERT INTO screening_bulk_prior (batch_id, scenario_id, document_id, prior_status,
-                                                  prior_reason, prior_screened_at, prior_screened_by)
-                SELECT :bid, :sid, old.document_id, old.screening_status, old.screening_reason,
-                       old.screened_at, old.screened_by
-                FROM old JOIN upd USING (document_id)
-                RETURNING document_id
-            )
-            SELECT (SELECT COUNT(*) FROM kept) AS excluded,
-                   (SELECT COUNT(*) FROM old WHERE was_relevant) AS was_relevant
-        """), {"sid": scenario_id, "reason": plan["reason"], "by": by, "bid": batch_id,
-               "ids": ids}).mappings().first()
-        excluded, was_relevant = int(row["excluded"] or 0), int(row["was_relevant"] or 0)
+        excluded, was_relevant = exclude_batch(conn, scenario_id, batch_id, ids, plan["reason"], by)
         if f.expected is not None and excluded != int(f.expected):
             # Raised inside the transaction: everything above is rolled back.
             raise HTTPException(status_code=409, detail=coded(

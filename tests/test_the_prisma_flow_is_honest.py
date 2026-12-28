@@ -4,7 +4,7 @@
   while the queue above it is being screened, and "excluded by an automation tool" (the
   threshold, the method, who set it) once the queue is finished or the threshold was declared
   the screening: the owner's decision of 25 December 2026. Never "awaiting a decision".
-- Records without an abstract are said to be in no queue, never "judged on the title".
+- Records without an abstract no one decided are said not screened, never "judged on the title".
 - A bulk rule's exclusions are removed before screening, as automation tools when a machine
   decided (language, design, concepts), never inside the records screened.
 - Before any full-text decision, no eligibility figure is drawn; "full text not available" is
@@ -108,12 +108,12 @@ def test_below_the_threshold_is_not_yet_screened_then_excluded_by_the_tool():
             declared["excluded_by_automation_tool"], declared["basis"]) == (3, 2, 1, 6, "threshold")
 
 
-def test_records_without_an_abstract_are_said_to_be_in_no_queue():
+def test_records_without_an_abstract_no_one_decided_are_said_not_screened():
     ta = _flow(unique=5, above=3, no_abstract=2, included=3, no_abs_undecided=2, complete=True)
     assert ta["no_abstract_not_screened"] == 2
     text = {ln["text"] for st in review.prisma_flow({"title_abstract": ta})["stages"]
             for ln in st["main"] + st["side"]}
-    assert "Without an abstract: never shown to a reviewer, not screened" in text
+    assert "Without an abstract: not screened by a reviewer" in text
     assert not any("judged on the title" in t for t in text)
     for lang in ("en", "fr"):
         assert not any("judged on the title" in v or "jugés sur le titre" in v

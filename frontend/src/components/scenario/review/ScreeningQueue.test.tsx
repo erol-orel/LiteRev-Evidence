@@ -24,17 +24,38 @@ function answer(body: unknown, status = 200) {
 
 let storedAuthors: string | null = null;
 let decisions: Array<{ id: number; status: string; reason: string | null }>;
+let cue: Record<string, unknown> | null = null;
+let batches: string[] = [];
+
+const CUE = { ordering: "learned", min_per_class: 3, decided: 260, included: 12, excluded: 248, left: 3, titles_left: 0,
+              since_last_inclusion: 210, expected_left: 0.4, recall_target: 0.95, confidence: 0.95,
+              level: "run", one_reviewer: true };
 
 function stubServer() {
   decisions = [];
   const queue = [article(1, "First paper"), article(2, "Second paper"), article(3, "Third paper")];
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://x");
     const screened = url.pathname.match(/\/articles\/(\d+)\/screen$/);
     if (screened) {
       decisions.push({ id: Number(screened[1]), status: url.searchParams.get("status") ?? "",
                        reason: url.searchParams.get("reason") });
       return answer({ id: Number(screened[1]), status: url.searchParams.get("status"), updated: true });
+    }
+    if (url.pathname.endsWith("/screening-stop")) {
+      if (init?.method === "POST") {
+        batches.push(String(init.body));
+        queue.length = 0;
+        return answer({ batch_id: 7, excluded: 3 });
+      }
+      return cue ? answer(cue) : answer({ detail: "not here" }, 404);
+    }
+    if (url.pathname.endsWith("/bulk-exclusions/7/undo")) {
+      queue.push(article(1, "First paper"));
+      return answer({ restored: 3, kept: 0 });
+    }
+    if (url.pathname.endsWith("/corpus") && url.searchParams.get("no_abstract") === "true") {
+      return answer({ scenario_id: SID, filtered_total: 1, articles: [{ ...article(9, "A title alone"), abstract: null }] });
     }
     if (url.pathname.endsWith("/corpus") && url.searchParams.get("to_screen") === "true") {
       const decided = new Set(decisions.filter((d) => d.status !== "pending").map((d) => d.id));
@@ -56,6 +77,8 @@ beforeEach(() => {
 
 afterEach(() => {
   storedAuthors = null;
+  cue = null;
+  batches = [];
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   localStorage.clear();
@@ -136,5 +159,42 @@ describe("the screening queue", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(decisions).toEqual([]);
     expect(shown()).toBe("First paper");
+  });
+
+  const show = () => render(<LanguageProvider><ScreeningQueue scenarioId={SID} /></LanguageProvider>);
+
+  it("says which order it follows, and no cue before there is one", async () => {
+    cue = { ...CUE, ordering: "relevance", level: null, included: 1, excluded: 1 };
+    show();
+    expect(await screen.findByTestId("queue-order")).toHaveTextContent(Q.orderRelevance.replaceAll("{min}", "3"));
+    expect(screen.queryByTestId("queue-stop")).toBeNull();
+  });
+
+  it("offers to stop, asks first, leaves the rest out, and resumes", async () => {
+    cue = CUE;
+    show();
+    const box = await screen.findByTestId("queue-stop");
+    expect(box).toHaveTextContent("210 exclusions in a row");
+    expect(box).toHaveTextContent("fewer than one");
+    fireEvent.click(within(box).getByRole("button", { name: Q.stopButton }));
+    expect(batches).toEqual([]);
+    fireEvent.click(within(box).getByRole("button", { name: Q.stopYes.replace("{n}", "3") }));
+    expect(await screen.findByTestId("queue-stopped")).toHaveTextContent("3 records left out");
+    expect(batches).toEqual([JSON.stringify({ expected: 3 })]);
+    expect(await screen.findByTestId("queue-done")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: Q.stopUndo }));
+    await waitFor(() => expect(shown()).toBe("First paper"));
+    expect(screen.queryByTestId("queue-stopped")).toBeNull();
+  });
+
+  it("gives the records without an abstract a queue of their own, on their title", async () => {
+    cue = { ...CUE, level: null, titles_left: 1 };
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: Q.whichTitles.replace("{n}", "1") }));
+    await waitFor(() => expect(shown()).toBe("A title alone"));
+    expect(screen.getByTestId("queue-article")).toHaveTextContent(Q.noAbstract);
+    fireEvent.keyDown(window, { key: "i" });
+    expect(await screen.findByTestId("queue-done")).toHaveTextContent(Q.doneTitles);
+    expect(decisions).toEqual([{ id: 9, status: "included", reason: null }]);
   });
 });
