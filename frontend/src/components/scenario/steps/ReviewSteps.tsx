@@ -56,6 +56,7 @@ import { ReviewTab } from "../review/ReviewTab";
 import { FullTextStage } from "../review/FullTextStage";
 import { readReviewerIdentity } from "../../../lib/reviewerIdentity";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
+import { GridSummary } from "../evidence/GridSummary";
 import { EvidencesSection } from "../evidence/EvidencesSection";
 import { PicoSection } from "../evidence/PicoSection";
 import { VizTab } from "../viz/VizTab";
@@ -174,26 +175,30 @@ function ExtractionStep({ scenarioId, detail }: { scenarioId: string; detail: Sc
 }
 
 /** Step 5: what the studies say together. The pooled proportions and odds ratios of a One Health
- *  review's observations (PooledPanel, which the extraction showed at its foot), and the
- *  epidemiological parameters pooled for any review. A review without observations has the
- *  parameters alone. */
-function AnalysisStep({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
+ *  review's observations (PooledPanel, which the extraction showed at its foot), what the review's
+ *  own grid says, column by column, and the epidemiological parameters pooled for any review. A
+ *  review without observations has the last two, one under the other: most questions have no
+ *  epidemiological parameter, and the step was then empty. */
+function AnalysisStep({ scenarioId, detail, onPlace }: {
+  scenarioId: string; detail: ScenarioDetail; onPlace: (place: PlaceKey) => void;
+}) {
   const { t } = useI18n();
   const oneHealth = hasOneHealth(detail);
-  const [sub, setSub] = useState<"meta" | "params">(oneHealth ? "meta" : "params");
+  const [sub, setSub] = useState<"meta" | "grid" | "params">("meta");
   return (
     <div className="space-y-4" data-testid="analysis-step">
       {oneHealth && (
         <SubTabs label={t("scenarioDetail.steps.analysis")} current={sub} onSelect={setSub} items={[
           { key: "meta", label: t("scenarioDetail.steps.metaAnalyses"), icon: <Sigma size={12} /> },
+          { key: "grid", label: t("scenarioDetail.steps.ownGrid"), icon: <ClipboardList size={12} /> },
           { key: "params", label: t("scenarioDetail.steps.epiParameters"), icon: <BarChart3 size={12} /> },
         ]} />
       )}
-      <p className="max-w-3xl text-[11px] leading-5 text-muted">{t("scenarioDetail.steps.analysisIntro")}</p>
+      <p className="max-w-3xl text-[11px] leading-5 text-muted">{t(oneHealth ? "scenarioDetail.steps.analysisIntro" : "scenarioDetail.steps.analysisIntroAny")}</p>
       <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
-        {oneHealth && sub === "meta"
-          ? <PooledPanel scenarioId={scenarioId} tick={0} />
-          : <EpidemicParametersPanel scenarioId={scenarioId} />}
+        {oneHealth && sub === "meta" && <PooledPanel scenarioId={scenarioId} tick={0} />}
+        {(!oneHealth || sub === "grid") && <GridSummary scenarioId={scenarioId} onExtraction={() => onPlace("extraction")} />}
+        {(!oneHealth || sub === "params") && <EpidemicParametersPanel scenarioId={scenarioId} />}
       </ErrorBoundary>
     </div>
   );
@@ -218,7 +223,7 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, ai
     );
     case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} aim={aim} onPlace={onPlace} />;
     case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
-    case "analysis": return <AnalysisStep scenarioId={scenarioId} detail={detail} />;
+    case "analysis": return <AnalysisStep scenarioId={scenarioId} detail={detail} onPlace={onPlace} />;
     case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
     case "updates": return <AlertsSection scenarioId={scenarioId} />;
     case "ask": return <RagSection scenarioId={scenarioId} detail={detail} />;

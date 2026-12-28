@@ -103,6 +103,8 @@ MODULES = (
     # A review's own Excel extraction template, filled per paper with quotes, and the
     # reviewers' workbook given back filled; reads extraction's text and checks at import.
     "extraction_templates",
+    # What that template says, column by column, for the analysis step: reads its answers.
+    "grid_summary",
     # Le registre des variables d'intérêt lit tous les précédents (codebook, extraction,
     # géographie, devis, clusters, pooling) : il vient donc en dernier, et peut les
     # importer au niveau du module.

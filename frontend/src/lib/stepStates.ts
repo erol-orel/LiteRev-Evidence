@@ -94,11 +94,15 @@ export function placeStates(outputs: readonly ScenarioOutput[] | null | undefine
   }
   if (outputs) {
     const byKey = new Map(outputs.map((o) => [o.key, o]));
+    // Outside a One Health review (whose extraction applies), the epidemiological parameters are
+    // read on demand: a question that has none is not asked for them at every visit.
+    const optional = (o: ScenarioOutput) => o.key === "epi_params" && !o.n
+      && byKey.get("extraction")?.state === "not_applicable";
     for (const [place, keys] of Object.entries(OUTPUTS_OF)) {
       let worst: { state: StepState; o: ScenarioOutput } | null = null;
       for (const key of keys) {
         const o = byKey.get(key);
-        if (!o) continue;
+        if (!o || optional(o)) continue;
         const st = stateOf(o);
         if (st && (!worst || WORST[st] > WORST[worst.state])) worst = { state: st, o };
       }

@@ -498,18 +498,48 @@ describe("steps 4 to 6: the extraction, the analysis over it, the brief written 
     await waitFor(() => expect(called(fetchMock, "/epidemic-parameters/candidates")).toBe(true));
   });
 
-  it("gives a review without observations its parameters alone", async () => {
-    const fetchMock = stubServer(["review_steps"], [], (url) => (url.includes("/detail") ? answer({
-      id: SID, title: "Mpox review", kind: "review", description: "", cluster: "user", query: "mpox",
-      capabilities: [], recommended_actions: [], boolean_queries: [], nl_queries: [],
-      evidence_extraction_prompt: "", keywords: [], extraction_profile: "generic",
-      corpus_stats: { total: 3, with_fulltext: 0, years_covered: 1, journals_count: 0 },
-    }) : null));
+  const GENERIC = (url: string) => (url.includes("/detail") ? answer({
+    id: SID, title: "Emicizumab review", kind: "review", description: "", cluster: "user", query: "emicizumab",
+    capabilities: [], recommended_actions: [], boolean_queries: [], nl_queries: [],
+    evidence_extraction_prompt: "", keywords: [], extraction_profile: "generic",
+    corpus_stats: { total: 3, with_fulltext: 0, years_covered: 1, journals_count: 0 },
+  }) : null);
+  const COLUMN = { sheet: "S1", sheet_name: "Studies", one_row: true, quote_not_found: 0, numbers: null, categories: null };
+
+  it("gives a review of another question its own grid, and its parameters below", async () => {
+    const fetchMock = stubServer(["review_steps"], [], (url) => GENERIC(url) ?? (
+      url.includes("/extraction-template/summary/values") ? answer({ total: 1, values: [{ id: 7, ref: "LR7", title: "A trial",
+        year: 2021, value: "85", quote: "85 participants were enrolled", quote_found: true, where: null }] })
+      : url.includes("/extraction-template/summary") ? answer({ template: { id: 1, name: "Grid" }, relevant: 17, read: 15, stale: 0,
+        columns: [
+          { ...COLUMN, col: "C", label: "Participants", papers: 15, values: 15,
+            numbers: { papers: 10, median: 62.5, min: 1, max: 389, unit: null } },
+          { ...COLUMN, col: "D", label: "Half-life", papers: 6, values: 6, quote_not_found: 1,
+            numbers: { papers: 4, median: 28, min: 26, max: 30, unit: "day" } },
+          { ...COLUMN, col: "E", label: "Bleeding rate", papers: 10, values: 10 },
+        ] }) : null));
     page();
     await openStep(T.analysis);
     const step = await screen.findByTestId("analysis-step");
-    await waitFor(() => expect(called(fetchMock, "/epidemic-parameters/candidates")).toBe(true));
     expect(within(step).queryByRole("tablist")).not.toBeInTheDocument();
+    const participants = await within(step).findByTestId("grid-column-S1-C");
+    expect(participants).toHaveTextContent("Median 62.5, from 1 to 389 (10 articles of 15 give a single number)");
+    expect(within(step).getByTestId("grid-column-S1-D")).toHaveTextContent("Median 28 days, from 26 to 30 days");
+    expect(within(step).getByTestId("grid-column-S1-D")).toHaveTextContent("1 values of 6: quote not found");
+    expect(within(step).getByTestId("grid-column-S1-E")).toHaveTextContent(en.scenarioDetail.gridSummary.sideBySide);
+    expect(step).toHaveTextContent(en.scenarioDetail.gridSummary.notPooled);
+    fireEvent.click(within(participants).getByRole("button"));
+    expect(await within(participants).findByText(/85 participants were enrolled/)).toBeInTheDocument();
+    await waitFor(() => expect(called(fetchMock, "/epidemic-parameters/candidates")).toBe(true));
     expect(called(fetchMock, "/extraction/pooled?")).toBe(false);
+  });
+
+  it("sends a review without a grid to the step where one is added", async () => {
+    stubServer(["review_steps"], [], (url) => GENERIC(url) ?? (url.includes("/extraction-template/summary")
+      ? answer({ template: null, relevant: 0, read: 0, stale: 0, columns: [] }) : null));
+    page();
+    await openStep(T.analysis);
+    fireEvent.click(await screen.findByRole("button", { name: en.scenarioDetail.gridSummary.goExtraction }));
+    await waitFor(() => expect(screen.queryByTestId("analysis-step")).not.toBeInTheDocument());
   });
 });
