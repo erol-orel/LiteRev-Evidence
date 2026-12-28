@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  81,000 lines of Python in the `api` package, 70 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 331 routes (one per method and path of `main.app.routes`),
+  81,000 lines of Python in the `api` package, 71 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 333 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -677,6 +677,7 @@ for the scripts, tools and tests.
 | `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
 | `extraction_items` | what the papers report, item by item, as files: the papers that report an item of the extraction view's cards, or not, with their values (`/extraction/coverage/export`) |
 | `extraction_templates` | a review's own Excel extraction template (runbook section 32): the workbook uploaded (`extraction_templates`), read without a model (the header row, an instruction under it or in its comment or an instructions sheet, the drop-down lists, the record columns filled from the article), corrected by the reviewer before anything is paid; one call per relevant paper, every value with its quote checked against the paper, cached per template and paper (`template_extractions`), a run carried to its end by the background worker; the reviewers' own file given back filled, with LiteRev's evidence and papers sheets |
+| `grid_summary` | what a review's own grid says, column by column, over every relevant paper read with it, for the analysis step: the values side by side with their quotes, a median and a range only when a column reads as one number per paper in one unit, the repeated values counted; descriptive, nothing pooled, no model |
 | `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
 | `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
 | `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |

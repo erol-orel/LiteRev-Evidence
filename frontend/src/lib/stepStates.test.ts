@@ -41,6 +41,16 @@ describe("the state of each step", () => {
     expect(states.forecast).toBeUndefined();
   });
 
+  it("does not ask a review of another question for epidemiological parameters", () => {
+    const analysis = (extraction: ScenarioOutput["state"], n: number) => placeStates([
+      out("extraction", extraction, { shape: "coverage" }),
+      out("epi_params", "partial", { shape: "coverage", n, of: 17, n_done: n }),
+    ], COUNTS).analysis;
+    expect(analysis("not_applicable", 0)).toBeUndefined();
+    expect(analysis("not_applicable", 3)).toEqual({ state: "partial", n: 3, of: 17 });
+    expect(analysis("ready", 0)).toEqual({ state: "partial", n: 0, of: 17 });
+  });
+
   it("counts the screening decided among the records above the threshold", () => {
     // 20 excluded above, 105 included of which 5 below: 120 of the 400 above are decided.
     expect(screeningState(COUNTS)).toEqual({ state: "partial", n: 120, of: 400 });

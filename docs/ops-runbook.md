@@ -2900,6 +2900,11 @@ replacing a template that has papers read, then says what was kept (`replaced` i
 asked for) and `template_extractions` (per paper: its rows, the version of the template it was
 read with, its attempts and error). A copied review does not take the template.
 
+The Analysis step shows what the grid says, column by column (`api/grid_summary.py`, `GET .../extraction-template/summary`
+and `/summary/values`): each paper's answer with its quote, the values a column repeats, and a median with its range only
+when at least three papers and half of those that fill the column give one number, in one unit. Nothing is pooled and no
+model is called. The epidemiological parameters come below; a review outside One Health that has none is not asked for them.
+
 **On the server** (read-only):
 
 ```sql

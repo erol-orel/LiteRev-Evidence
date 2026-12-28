@@ -156,6 +156,48 @@ export const fetchTemplatePapers = async (sid: string, opts: { state?: PaperStat
   return json<{ total: number; papers: TemplatePaper[] }>(await safeFetch(`${base(sid)}/papers?${q.toString()}`));
 };
 
+/** One column of the grid over the papers read with it (api/grid_summary.py). */
+export interface GridColumn {
+  sheet: string;
+  sheet_name: string;
+  col: string;
+  label: string;
+  one_row: boolean;
+  papers: number;
+  values: number;
+  quote_not_found: number;
+  /** Only when the column reads as one number per paper, in one unit. Never a pooled estimate. */
+  numbers: { papers: number; median: number; min: number; max: number; unit: string | null } | null;
+  categories: Array<{ value: string; papers: number }> | null;
+  categories_total?: number;
+}
+
+export interface GridSummary {
+  template: { id: number; name: string } | null;
+  relevant: number;
+  read: number;
+  stale: number;
+  columns: GridColumn[];
+}
+
+export interface GridValue {
+  id: number;
+  ref: string;
+  title: string | null;
+  year: number | null;
+  value: string | number;
+  quote: string | null;
+  quote_found: boolean;
+  where: string | null;
+}
+
+export const fetchGridSummary = async (sid: string) => json<GridSummary>(await safeFetch(`${base(sid)}/summary`));
+
+export const fetchGridColumn = async (sid: string, sheet: string, col: string, opts: { limit: number; offset: number }) => {
+  const q = new URLSearchParams({ sheet, col, limit: String(opts.limit), offset: String(opts.offset) });
+  return json<{ total: number; values: GridValue[] }>(await safeFetch(`${base(sid)}/summary/values?${q.toString()}`));
+};
+
 export const templateExportUrl = (sid: string) => `${base(sid)}/export`;
 
 /** The papers a run would read: those never read with this template, plus, when asked, those an
