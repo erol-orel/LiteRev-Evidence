@@ -5,7 +5,7 @@ import { en } from "../i18n/locales/en";
 import type { CallPrices, SearchEstimate, SearchStrategy } from "../lib/api";
 import { forgetKeyAccess, primeKeyAccess } from "../lib/access";
 import { forgetCallPrices } from "../lib/costs";
-import { articlesToRead, LARGE_VOLUME, WIDE_FROM, parseYear, questionIsUsable, reviewCostUsd } from "../lib/newReview";
+import { durationText, LARGE_VOLUME, WIDE_FROM, parseYear, questionIsUsable, readingPlan, reviewCostUsd } from "../lib/newReview";
 import { NewReviewWizard } from "./NewReviewWizard";
 
 // Lot B of the walk-through (9 December 2026): a review is created in three screens, the
@@ -36,7 +36,7 @@ const STRATEGY: SearchStrategy = {
 };
 const ESTIMATE: SearchEstimate = {
   pubmed: 1200, pubmed_error: null, per_source: 2000, budget_s: 600,
-  read_per_minute: 60, read_basis: "measured",
+  relevant: { low: 280, high: 1200, complete: true }, read_per_minute: 14, auto_read_max: 1500,
 };
 const PRICES: CallPrices = {
   provider: "openai", window_days: 60,
@@ -73,7 +73,7 @@ beforeEach(() => {
 afterEach(() => { forgetCallPrices(); forgetKeyAccess(); });
 
 describe("the arithmetic of the summary", () => {
-  it("wants a sentence, a plausible year, and reads at most what one source brings", () => {
+  it("wants a sentence and a plausible year", () => {
     expect(questionIsUsable("measles")).toBe(false);
     expect(questionIsUsable("measles vaccine")).toBe(false);
     expect(questionIsUsable(QUESTION)).toBe(true);
@@ -82,10 +82,23 @@ describe("the arithmetic of the summary", () => {
     expect(parseYear("1700")).toBeNull();
     expect(parseYear(" 2015 ")).toBe(2015);
     expect(parseYear(String(new Date().getFullYear() + 2))).toBeNull();
-    expect(articlesToRead(null)).toBeNull();
-    expect(articlesToRead({ ...ESTIMATE, pubmed: null })).toBeNull();
-    expect(articlesToRead(ESTIMATE)).toBe(1200);
-    expect(articlesToRead({ ...ESTIMATE, pubmed: 50_000 })).toBe(2000);
+  });
+
+  it("reads by itself up to the server's ceiling, and waits for a threshold above it", () => {
+    const with_ = (low: number, high: number) => readingPlan({ ...ESTIMATE, relevant: { low, high, complete: true } });
+    expect(readingPlan(null)).toBeNull();
+    expect(readingPlan({ ...ESTIMATE, relevant: null })).toBeNull();
+    expect(with_(280, 1200)).toEqual({ low: 280, high: 1200, capped: false, waits: false });
+    expect(with_(280, 9000)).toEqual({ low: 280, high: 1500, capped: true, waits: false });
+    expect(with_(1600, 9000)?.waits).toBe(true);
+    expect(readingPlan({ ...ESTIMATE, auto_read_max: 0 })?.waits).toBe(true);
+  });
+
+  it("says a duration in minutes, then in hours", () => {
+    expect(durationText(0.2, "en")).toBe("1 min");
+    expect(durationText(20, "en")).toBe("20 min");
+    expect(durationText(107, "en")).toBe("2 h");
+    expect(durationText(150, "fr")).toBe("2,5 h");
   });
 
   it("prices one reading per article, the concepts in batches of eight, and the syntheses", () => {
@@ -135,8 +148,10 @@ describe("NewReviewWizard", () => {
       year_min: 2015, year_max: 2020, exclude_preprints: true,
     }), expect.anything());
     expect(screen.getByText(N.durationSearch.replace("{minutes}", "10"))).toBeTruthy();
-    expect(screen.getByText(N.durationReading.replace("{minutes}", "20").replace("{n}", "1,200"))).toBeTruthy();
-    expect(screen.getByText(N.costLine.replace("{usd}", "$2.17"))).toBeTruthy();
+    expect(screen.getByText(N.volumeRelevant.replace("{low}", "280").replace("{high}", "1,200"))).toBeTruthy();
+    expect(screen.getByText(N.durationReading.replace("{low}", "20 min").replace("{high}", "86 min"))).toBeTruthy();
+    // 280 x 0.001 + 35 x 0.004 + 0.37, then 1200 articles.
+    expect(screen.getByText(N.costLine.replace("{low}", "$0.79").replace("{high}", "$2.17"))).toBeTruthy();
     // The criteria are said in a line, in the order of the lists.
     expect(screen.getByText(`${N.periodBetween.replace("{from}", "2015").replace("{to}", "2020")} · ${N.languages.en}, ${N.languages.fr} · ${N.designs.rct}`)).toBeTruthy();
 
@@ -234,13 +249,19 @@ describe("NewReviewWizard", () => {
 
   it("says a question is too large, or finds nothing, before launching", async () => {
     fetchSearchStrategy.mockResolvedValue(STRATEGY);
-    estimateSearch.mockResolvedValueOnce({ ...ESTIMATE, pubmed: LARGE_VOLUME + 1 });
+    estimateSearch.mockResolvedValueOnce({
+      ...ESTIMATE, pubmed: LARGE_VOLUME + 1, relevant: { low: 1600, high: 9000, complete: false },
+    });
     wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
     await toStrategy();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
     await screen.findByText(N.volumeLarge);
-    estimateSearch.mockResolvedValueOnce({ ...ESTIMATE, pubmed: 0 });
+    // Too many to be read without asking: no duration, and what reading the ceiling costs.
+    expect(screen.getByText(N.readingWaits.replace("{max}", "1,500"))).toBeTruthy();
+    expect(screen.getByText(N.costWaits.replace("{max}", "1,500").replace("{usd}", "$2.62"))).toBeTruthy();
+    expect(screen.getByText(N.volumeRelevantPartial)).toBeTruthy();
+    estimateSearch.mockResolvedValueOnce({ ...ESTIMATE, pubmed: 0, relevant: null });
     fireEvent.click(screen.getByRole("button", { name: N.back }));
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
     await screen.findByText(N.volumeNone);
@@ -263,7 +284,7 @@ describe("NewReviewWizard", () => {
 
   it("goes on with the question as typed when no strategy could be written", async () => {
     fetchSearchStrategy.mockRejectedValue(new Error("model unavailable"));
-    estimateSearch.mockResolvedValue({ ...ESTIMATE, pubmed: null, pubmed_error: "PubMed did not answer." });
+    estimateSearch.mockResolvedValue({ ...ESTIMATE, pubmed: null, pubmed_error: "PubMed did not answer.", relevant: null });
     const onLaunch = vi.fn(async () => {});
     wrap(<NewReviewWizard onClose={() => {}} onLaunch={onLaunch} />);
     await toStrategy();

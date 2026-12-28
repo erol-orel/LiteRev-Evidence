@@ -35,11 +35,22 @@ export function parseYear(raw: string): number | null {
   return y >= YEAR_FLOOR && y <= new Date().getFullYear() + 1 ? y : null;
 }
 
-/** The articles the pipeline would read at most: PubMed's count, within what one source
- *  brings (`per_source`). Pure. */
-export function articlesToRead(e: SearchEstimate | null): number | null {
-  if (!e || e.pubmed === null) return null;
-  return e.per_source > 0 ? Math.min(e.pubmed, e.per_source) : e.pubmed;
+/** What the pipeline would read by itself: between `low` and `high` articles, `high` held to
+ *  what it reads without asking. `capped`: more may be relevant, and those reviews wait for a
+ *  threshold; `waits`: this one surely does, nothing is read before. Null when there is nothing
+ *  to go by. Pure. */
+export interface ReadingPlan { low: number; high: number; capped: boolean; waits: boolean }
+export function readingPlan(e: SearchEstimate | null): ReadingPlan | null {
+  if (!e?.relevant) return null;
+  const { low, high } = e.relevant;
+  const max = e.auto_read_max;
+  return { low, high: Math.min(high, max), capped: high > max, waits: low > max || max <= 0 };
+}
+
+/** A duration as one reads it: "40 min", then "2.5 h" from an hour and a half on. Pure. */
+export function durationText(minutes: number, lang: string): string {
+  if (minutes < 90) return `${Math.max(1, Math.round(minutes))} min`;
+  return `${(Math.round(minutes / 30) / 2).toLocaleString(lang)} h`;
 }
 
 /** What the paid steps of the pipeline would cost for `n` relevant articles, in dollars:

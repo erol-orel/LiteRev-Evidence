@@ -20,7 +20,8 @@ years and the preprints, and the model's PubMed variant replaced by the general 
 when that one finds more, as `_fetch_pubmed` does). Europe PMC, its preprints and OpenAlex are
 counted beside it (`other_source_counts`), each with the query the search sends it, so that a
 database about to bring ten times the others is seen before the search, not after it. The
-counts are never added up: the same record sits in several databases. And
+counts are not shown added up: the same record sits in several databases; their sum only gives
+the range of relevant articles past searches led to (`expected_relevant`). And
 `POST /search/widest-terms` names the terms that bring the most records on their own. One
 request per count, free, no model.
 
@@ -64,14 +65,16 @@ ELIGIBILITY_DESIGNS: tuple[str, ...] = tuple(k for k in STUDY_TYPES if k != "not
 #: The oldest year a period may start from: below it, a typing error.
 YEAR_FLOOR = 1800
 
-#: How fast a pipeline reads its articles (the reading card, `pipeline_pico:chat`), in
-#: articles a minute, when too few minutes were metered to measure it: the median of the
-#: 60 days to 9 December 2026 was 56 (90th percentile 92), rounded down.
-READ_PER_MINUTE_TYPICAL = 50
-#: Below this many metered minutes of reading, the typical pace is used instead.
-READ_MINUTES_MIN = 30
-#: The window the measured pace reads.
-READ_WINDOW_DAYS = 60
+#: The relevant articles of a review (above the default threshold, with an abstract), as shares
+#: of the records PubMed, Europe PMC and OpenAlex bring together: 8 searches in 10 fell between
+#: the two. Measured on the 39 distinct searches of 26 October to 26 December 2026; on searches
+#: left out of the measure the range held 30 times in 39, where "at most PubMed's count", which
+#: the summary said before, held 7 times.
+RELEVANT_SHARE: tuple[float, float] = (0.08, 0.55)
+#: How many relevant articles a pipeline takes from "relevant" to "read" in a minute: their full
+#: text is looked for first, and that is what takes the time (the model alone reads 50 or more).
+#: The four whole, uninterrupted passes of 10 to 26 December 2026 made 5, 13, 16 and 26.
+READ_PER_MINUTE = 14
 
 
 def _year(value: Any) -> int | None:
@@ -201,24 +204,28 @@ def pubmed_estimate_terms(strategy: dict[str, Any], year_min: int | None, year_m
     return term, fallback
 
 
-def reading_pace() -> tuple[float, str]:
-    """(articles a minute, `measured` or `typical`): the median number of reading cards a
-    pipeline wrote in a minute when it was reading, over READ_WINDOW_DAYS. Never raises."""
-    try:
-        with engine.connect() as conn:
-            row = conn.execute(text("""
-                WITH m AS (
-                    SELECT date_trunc('minute', ts) AS mn, COUNT(*) AS n FROM llm_usage
-                    WHERE purpose = 'pipeline_pico:chat' AND ts > now() - make_interval(days => :d)
-                    GROUP BY 1
-                )
-                SELECT COUNT(*) AS minutes, percentile_cont(0.5) WITHIN GROUP (ORDER BY n) AS p50 FROM m
-            """), {"d": READ_WINDOW_DAYS}).mappings().first()
-        if row and int(row["minutes"] or 0) >= READ_MINUTES_MIN and row["p50"]:
-            return float(row["p50"]), "measured"
-    except Exception as e:                                    # noqa: BLE001 - the typical pace
-        logger.warning(f"reading pace not measured ({type(e).__name__})")
-    return float(READ_PER_MINUTE_TYPICAL), "typical"
+def _two_figures(n: float) -> int:
+    """`n` to two significant figures: a range has no third one to give. PURE."""
+    size = 10 ** max(0, len(str(int(n))) - 2)
+    return int(round(n / size) * size)
+
+
+def expected_relevant(pubmed: int | None, others: list[dict[str, Any]], per_source: int,
+                      ranked_per_source: int) -> dict[str, Any] | None:
+    """The relevant articles to expect (`low`, `high`), from what each database announces:
+    RELEVANT_SHARE of the records PubMed, Europe PMC and OpenAlex would bring, each within
+    `per_source`, OpenAlex's most relevant full texts (`ranked_per_source`) included.
+    `complete` is False when one of the three could not be counted: the range may then be too
+    low. None when nothing was counted, or nothing found. PURE."""
+    counts = {o["source"]: o["count"] for o in others}
+    three = (pubmed, counts.get("EuropePMC"), counts.get("OpenAlex"))
+    found = sum(min(n, per_source) for n in three if n)
+    if not found:
+        return None
+    if counts.get("OpenAlex") is not None:
+        found += ranked_per_source
+    low, high = (_two_figures(found * share) for share in RELEVANT_SHARE)
+    return {"low": low, "high": high, "complete": all(n is not None for n in three)}
 
 
 @app.post("/search/estimate")
@@ -226,8 +233,11 @@ def post_search_estimate(payload: SearchEstimateIn, _: None = Depends(require_ap
     """What the search of a review not yet created would find in PubMed, and the limits it
     runs under, for the summary of the creation wizard. `pubmed` is None, with `pubmed_error`
     saying why in a sentence, when PubMed did not answer: the summary then says it could
-    not count, never zero. `read_per_minute` is how fast a pipeline reads its relevant
-    articles (`reading_pace`), which the summary turns into a duration."""
+    not count, never zero. `relevant` is the range of articles the review would have to read
+    (`expected_relevant`), `read_per_minute` how fast a pipeline gets through them, and
+    `auto_read_max` how many it reads without asking: above, its paid steps wait for a chosen
+    threshold (`enrich_gate`). The summary makes a duration and a cost of the three."""
+    from .scenario_store import pipeline_auto_enrich_max
     from .sources import pubmed_esearch, search_limits
     strategy = {"general": payload.general, "pubmed": payload.pubmed, "input_kind": payload.input_kind}
     term, fallback = pubmed_estimate_terms(strategy, payload.year_min, payload.year_max,
@@ -249,11 +259,10 @@ def post_search_estimate(payload: SearchEstimateIn, _: None = Depends(require_ap
         error = say("PubMed did not answer; the search will count it when it runs.",
                     "PubMed n'a pas répondu ; la recherche le comptera en tournant.")
     limits = search_limits()
-    pace, basis = reading_pace()
     return {"pubmed": count, "pubmed_error": error, "others": others,
             "per_source": limits["per_source"], "budget_s": limits["budget_s"],
-            # How fast the pipeline reads the relevant articles, for the duration.
-            "read_per_minute": pace, "read_basis": basis}
+            "relevant": expected_relevant(count, others, limits["per_source"], limits["ranked_per_source"]),
+            "read_per_minute": READ_PER_MINUTE, "auto_read_max": pipeline_auto_enrich_max()}
 
 
 # ── The terms that widen a strategy ─────────────────────────────────────────

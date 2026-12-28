@@ -439,7 +439,7 @@ describe("a user key lands on its reviews and creates one there", () => {
     const fetchMock = stubApi((url, init) => {
       if (url.includes("/search-strategy")) return answer(STRATEGY);
       if (url.includes("/search/estimate")) {
-        return answer({ pubmed: 420, pubmed_error: null, per_source: 2000, budget_s: 600, read_per_minute: 50, read_basis: "typical" });
+        return answer({ pubmed: 420, pubmed_error: null, per_source: 2000, budget_s: 600, relevant: { low: 200, high: 1400, complete: true }, read_per_minute: 14, auto_read_max: 1500 });
       }
       if (/\/user-scenarios\?/.test(url) && init?.method === "POST") {
         return answer({ ...SCENARIO, id: "usr-new-0001", name: QUESTION, query: QUESTION, article_count: 0 }, 201);
