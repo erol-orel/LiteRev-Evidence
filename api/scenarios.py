@@ -2090,9 +2090,6 @@ def get_user_scenario_corpus(
                 d.study_design, d.sample_size, d.country, d.citation_count,
                 d.open_access, d.pmid, d.publication_type, d.quality_score,
                 {screening_status_sql('d', 'ars')} AS screening_status,
-                -- Le vote de CETTE revue, et lui seul : le repli sur la colonne globale du
-                -- document montrait le vote d'une autre revue (audit A4-27).
-                ars.reviewer_1_status AS reviewer_1_status,
                 -- NULL quand l'article n'est pas encore scoré : l'afficher 0.00 le
                 -- confondait avec un vrai zéro. La porte le compte 0, l'écran dit « non scoré ».
                 ars.similarity_score AS similarity_score,

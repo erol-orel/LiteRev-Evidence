@@ -10,13 +10,14 @@ import {
   errorText, patchScenarioSettings, fetchKappaStats, fetchDoubleBlindConflicts,
   fetchDoubleBlindQueue, learnedSuggestionsExportUrl, screeningDecisionsExportUrl, type DoubleBlindQueue,
   registerDoubleBlindReviewer, resolveDoubleBlindConflict, submitDoubleBlindDecision,
-  changeDoubleBlindDecision, fetchMyDoubleBlindDecisions, type KappaStats, type MyDecisions,
+  changeDoubleBlindDecision, fetchMyDoubleBlindDecisions, releaseReviewerSeat, type KappaStats, type MyDecisions,
 } from "../../../lib/api";
 import { withQueued, withoutQueued } from "../../../lib/doubleBlindQueue";
 import {
   clearReviewerIdentity, legacyReviewerCode, readReviewerIdentity, saveReviewerIdentity,
 } from "../../../lib/reviewerIdentity";
 import { actorLabel } from "../../../lib/actor";
+import { useIsScenarioOwner } from "../../../lib/access";
 import { KeyedDownloadLink } from "../../KeyedDownloadLink";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { LoadingSpinner, SectionHeader } from "../shared";
@@ -33,6 +34,9 @@ const AUDIT_SAMPLE_SIZE = 100;
     elle évite d'écrire le même motif de dix façons. */
 const EXCLUSION_REASONS = ["population", "exposure", "outcome", "design",
                            "setting", "language", "duplicate", "notRetrievable"] as const;
+
+const voteColour = (status: string) =>
+  status === "included" ? "text-brand-300" : status === "excluded" ? "text-rose-300" : "text-gold-300";
 
 /** Each reviewer's decisions as one file (CSV or XLSX): every vote side by side, the final
  *  decision and who made it, the kappa. Reviewers are coded, for a public deposit; no abstract. */
@@ -59,6 +63,8 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
   // Le score de rerank d'un article de la file, seulement cross-encoder allumé.
   const ceOn = useCrossEncoderOn();
+  // The owner arbitrates and reads both votes; a reviewer does not (the server refuses it).
+  const owner = useIsScenarioOwner();
   const [kappa, setKappa] = React.useState<KappaStats | null>(null);
   const [conflicts, setConflicts] = React.useState<any[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -140,7 +146,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
     let queueFailed: string | null = null;
     Promise.all([
       fetchKappaStats(scenarioId),
-      fetchDoubleBlindConflicts(scenarioId),
+      owner ? fetchDoubleBlindConflicts(scenarioId) : [],
       // Le lot à juger : sans lui, le panneau n'offrait aucun moyen de voter, donc
       // aucun conflit ne pouvait apparaître et aucun kappa ne pouvait être calculé.
       reviewerCode ? fetchDoubleBlindQueue(scenarioId, reviewerCode)
@@ -153,7 +159,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
     })
       .catch(() => {})
       .finally(() => { if (readSeq.current === mine) setLoading(false); });
-  }, [scenarioId, reviewerCode]);
+  }, [scenarioId, reviewerCode, owner]);
 
   React.useEffect(() => { reload(); }, [reload]);
 
@@ -217,16 +223,32 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
     }
   };
 
+  // Why the arbitrator decided so, by record: kept with the decision.
+  const [notes, setNotes] = React.useState<Record<number, string>>({});
   const arbitrate = async (articleId: number, finalStatus: "included"|"excluded") => {
     setSubmitting(articleId);
     setNotice(null);
     try {
-      await resolveDoubleBlindConflict(scenarioId, articleId, finalStatus);
+      await resolveDoubleBlindConflict(scenarioId, articleId, finalStatus, notes[articleId]?.trim() || undefined);
       reload();
     } catch (e) {
       setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
+    }
+  };
+
+  // The seat of a reviewer who left, freed for the next one, after a confirmation in place.
+  const [releasing, setReleasing] = React.useState<1|2|null>(null);
+  const release = async (seat: 1|2) => {
+    setNotice(null);
+    try {
+      await releaseReviewerSeat(scenarioId, seat);
+      reload();
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
+    } finally {
+      setReleasing(null);
     }
   };
 
@@ -322,6 +344,39 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         </div>
       )}
 
+      {(kappa?.seats?.length ?? 0) > 0 && (
+        <ul className="space-y-1.5 rounded-2xl border border-white/8 bg-white/2 px-4 py-3" data-testid="seats"
+          aria-label={t("scenarioDetail.doubleBlind.seats")}>
+          {kappa!.seats!.map(s => (
+            <li key={s.reviewer} className="flex flex-wrap items-center gap-2 text-[11px] text-white/75">
+              <span className="font-semibold">{t("scenarioDetail.doubleBlind.reviewerPrefix")} {s.reviewer}</span>
+              {s.released ? <span className="text-gold-300">{t("scenarioDetail.doubleBlind.seatFree")}</span> : (
+                <>
+                  <span className="font-mono text-muted">{s.reviewer_code}</span>
+                  {actorLabel(t, s.held_by_name) && <span className="text-muted">{actorLabel(t, s.held_by_name)}</span>}
+                  {releasing === s.reviewer ? (
+                    <>
+                      <span>{t("scenarioDetail.doubleBlind.seatReleaseConfirm")}</span>
+                      <button type="button" onClick={() => void release(s.reviewer)} className="font-semibold text-rose-300 underline">
+                        {t("scenarioDetail.doubleBlind.seatReleaseYes")}
+                      </button>
+                      <button type="button" onClick={() => setReleasing(null)} className="text-muted underline hover:text-white">
+                        {t("scenarioDetail.fullText.cancel")}
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" onClick={() => setReleasing(s.reviewer)}
+                      className="text-brand-300 underline underline-offset-2 hover:text-brand-200">
+                      {t("scenarioDetail.doubleBlind.seatRelease")}
+                    </button>
+                  )}
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
       {/* The stage: title and abstract, or the full text of what they retained. */}
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("scenarioDetail.fullText.stageSwitch")}>
         {(["title_abstract", "full_text"] as const).map(st => (
@@ -373,6 +428,23 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
             <div className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.expectedByChance")} {Math.round((kappa.pe_expected || 0) * 100)}%</div>
           </div>
         </div>
+      )}
+      {(kappa?.maybes ?? 0) > 0 && (
+        <p className="text-[11px] text-muted">
+          {t("scenarioDetail.doubleBlind.maybesLeftOut").replace("{n}", kappa!.maybes!.toLocaleString())}
+        </p>
+      )}
+      {(kappa?.arbitrated_by_a_voter ?? 0) > 0 && (
+        <p className="text-[11px] text-gold-300" data-testid="voter-arbitrations">
+          {t("scenarioDetail.doubleBlind.arbitratedByAVoter")
+            .replace("{n}", kappa!.arbitrated_by_a_voter!.toLocaleString())
+            .replace("{total}", (kappa!.arbitrated ?? 0).toLocaleString())}
+        </p>
+      )}
+      {!owner && (kappa?.open_conflicts ?? 0) > 0 && (
+        <p className="text-[11px] text-muted" data-testid="conflicts-wait">
+          {t("scenarioDetail.doubleBlind.conflictsWaitForOwner").replace("{n}", kappa!.open_conflicts!.toLocaleString())}
+        </p>
       )}
       {kappa?.n_evaluated === 0 && (audit?.n_evaluated ?? 0) === 0 && (suggested?.n_evaluated ?? 0) === 0 && (
         <div className="rounded-xl border border-gold-500/20 bg-gold-500/5 p-3 text-xs text-gold-300">
@@ -670,9 +742,14 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                 <p className="text-xs font-semibold text-white/80 leading-4">{art.title}</p>
                 <div className="flex flex-wrap items-center gap-4 text-[10px] text-white/50">
                   <ArticleIdChip id={art.id} />
-                  <span>R1 {art.reviewer_1_code ? <span className="font-mono text-muted">[{art.reviewer_1_code}]</span> : ''} : <span className={art.reviewer_1_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_1_status}</span>{actorLabel(t, art.reviewer_1_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_1_by_name)}</span> : null}</span>
-                  <span>R2 {art.reviewer_2_code ? <span className="font-mono text-muted">[{art.reviewer_2_code}]</span> : ''} : <span className={art.reviewer_2_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_2_status}</span>{actorLabel(t, art.reviewer_2_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_2_by_name)}</span> : null}</span>
+                  <span>R1 {art.reviewer_1_code ? <span className="font-mono text-muted">[{art.reviewer_1_code}]</span> : ''} : <span className={voteColour(art.reviewer_1_status)}>{t(`scenarioDetail.doubleBlind.status.${art.reviewer_1_status}`)}</span>{art.reviewer_1_reason ? <span className="text-white/60"> · {art.reviewer_1_reason}</span> : null}{actorLabel(t, art.reviewer_1_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_1_by_name)}</span> : null}</span>
+                  <span>R2 {art.reviewer_2_code ? <span className="font-mono text-muted">[{art.reviewer_2_code}]</span> : ''} : <span className={voteColour(art.reviewer_2_status)}>{t(`scenarioDetail.doubleBlind.status.${art.reviewer_2_status}`)}</span>{art.reviewer_2_reason ? <span className="text-white/60"> · {art.reviewer_2_reason}</span> : null}{actorLabel(t, art.reviewer_2_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_2_by_name)}</span> : null}</span>
                 </div>
+                <input value={notes[art.id] ?? ""} maxLength={2000}
+                  onChange={e => { const said = e.target.value; setNotes(n => ({ ...n, [art.id]: said })); }}
+                  placeholder={t("scenarioDetail.doubleBlind.arbitrationNote")}
+                  aria-label={t("scenarioDetail.doubleBlind.arbitrationNote")}
+                  className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-white/80 focus:outline-none" />
                 {/* ARBITRAGE, pas un vote : ces boutons appelaient l'endpoint de
                     décision, qui réécrivait le vote d'un relecteur. r1 == r2 devenait
                     alors vrai et le kappa comptait une concordance que personne

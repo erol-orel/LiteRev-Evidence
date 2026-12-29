@@ -183,12 +183,13 @@ def test_the_pico_list_shows_an_unreadable_confidence_as_none(seeded):
     assert conf.get(9983, "absent") in (None, "absent") and conf.get(9981) == 0.9
 
 
-def test_the_corpus_listing_shows_this_reviews_vote_only(seeded):
+def test_the_corpus_listing_shows_no_vote(seeded):
+    """It once carried another review's vote, then this review's: a reviewer read there what
+    the other had voted (29 December 2026)."""
     r = _client().get(f"/user-scenarios/{SID}/corpus")
     assert r.status_code == 200, r.text[:300]
-    votes = {a["id"]: a["reviewer_1_status"] for a in r.json()["articles"]}
-    assert votes[9981] is None, "the global column carried another review's vote"
-    assert votes[9982] == "included"
+    assert {9981, 9982} <= {a["id"] for a in r.json()["articles"]}
+    assert not [k for a in r.json()["articles"] for k in a if k.startswith("reviewer_")]
 
 
 # ── A4-02: a one-shot data migration runs once per database ──────────────────

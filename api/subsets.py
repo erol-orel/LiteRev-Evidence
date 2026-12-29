@@ -32,6 +32,7 @@ from sqlalchemy import text
 
 from .core import TwoLanguageError, actor_of, app, coded, engine, logger, require_api_key, say
 from .scenario_store import (
+    decision_origin,
     mark_corpus_moved,
     _get_scenario_threshold,
     _get_user_scenario_or_404,
@@ -965,6 +966,7 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any], request: Re
         # revenait « en attente, sans motif » : sous le seuil et sans inclusion, il
         # quittait le corpus pertinent, et le travail du relecteur avec lui.
         _was = relevant_ids_among(conn, scenario_id, ids)
+        decision_origin(conn, "scope")
         n = conn.execute(text("""
             UPDATE article_scenarios
             SET prior_screening_status = COALESCE(prior_screening_status, screening_status),
@@ -1027,6 +1029,7 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None, request: R
         # inclusion, avec son motif. À défaut d'état conservé (découpage appliqué par
         # une version antérieure), on retombe sur 'pending', l'ancien comportement.
         # Un article exclu est hors de la porte : il n'a changé de côté que s'il y rentre.
+        decision_origin(conn, "scope_undo")
         back = conn.execute(text(f"""
             UPDATE article_scenarios ars
             SET screening_status = COALESCE(prior_screening_status, 'pending'),

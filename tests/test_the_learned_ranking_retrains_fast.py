@@ -298,18 +298,14 @@ def test_a_second_retraining_reads_no_vector_and_a_rewritten_one_reads_that_one(
 
 
 def test_the_worker_skips_what_changed_nothing_and_retrains_what_did(seeded, statements):
-    """`force=False`: the second, agreeing vote of a double-blind pair teaches nothing, so
-    nothing is fitted or written; a new decision is fitted; scores erased by another write
+    """`force=False`: a first vote, which waits for the other reviewer's, teaches nothing, so
+    nothing is fitted or written; the pair it settles, or a new decision, is fitted; scores erased by another write
     are written again even though no decision moved."""
     _embed(seeded)
-    with seeded.cursor() as cur:                       # 906: one vote so far, already a label
-        cur.execute("UPDATE article_scenarios SET reviewer_1_status = 'included'"
-                    " WHERE scenario_id = %s AND document_id = 906", (SID,))
     assert learning.retrain(SID, force=False).get("skipped") is None, "nothing known yet: it trains"
     trained = _scores(seeded)
-    with seeded.cursor() as cur:                       # the second reviewer agrees
-        cur.execute("UPDATE article_scenarios SET reviewer_2_status = 'included', screening_status = 'included',"
-                    " kappa_resolved = TRUE, kappa_final_status = 'included'"
+    with seeded.cursor() as cur:                       # 906: one vote, and no decision yet
+        cur.execute("UPDATE article_scenarios SET reviewer_1_status = 'included'"
                     " WHERE scenario_id = %s AND document_id = 906", (SID,))
     statements.clear()
     state = learning.retrain(SID, force=False)
@@ -317,6 +313,11 @@ def test_the_worker_skips_what_changed_nothing_and_retrains_what_did(seeded, sta
     assert not any(q.lstrip().upper().startswith(("UPDATE", "INSERT")) for q, _ in statements), "nothing written"
     assert _scores(seeded) == trained
     assert learning.retrain(SID).get("skipped") is None, "the endpoint's retraining is never skipped"
+    with seeded.cursor() as cur:                       # the second reviewer agrees
+        cur.execute("UPDATE article_scenarios SET reviewer_2_status = 'included', screening_status = 'included',"
+                    " kappa_resolved = TRUE, kappa_final_status = 'included'"
+                    " WHERE scenario_id = %s AND document_id = 906", (SID,))
+    assert learning.retrain(SID, force=False).get("skipped") is None, "the settled pair teaches"
     with seeded.cursor() as cur:                       # a new decision
         cur.execute("UPDATE article_scenarios SET screening_status = 'excluded'"
                     " WHERE scenario_id = %s AND document_id = 907", (SID,))

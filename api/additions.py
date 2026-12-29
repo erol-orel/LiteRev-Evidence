@@ -49,8 +49,8 @@ from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
 from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
-from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, has_abstract,
-                             has_abstract_sql, in_gate_sql, mark_corpus_change)
+from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, decision_origin,
+                             has_abstract, has_abstract_sql, in_gate_sql, mark_corpus_change)
 from .sources import _ingest_doc_direct, linked_to_another_scenario
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -757,6 +757,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
             if status in ("included", "excluded"):
                 kept_decision = True
             else:
+                decision_origin(c, "added")
                 change = max(change, _write_ars_screening(c, scenario_id, doc_id, "included", None,
                                                           f"Added by hand from {filename[:120]}",
                                                           mark_moved=False, by=by))

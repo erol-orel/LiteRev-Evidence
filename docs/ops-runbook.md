@@ -1841,8 +1841,25 @@ startup a seat registered before this goes to the one user key that cast its vot
 did. The other reviewer's code is shown to the review's owner only, and the queue never carries
 the other reviewer's vote. An extraction-review label belongs, in its scenario, to the user key
 that first wrote under it (the master key's rows bind it to no one). A member refused on a seat
-that should be theirs: the owner reads `scenario_reviewer` for the review and, if it is wrong,
-sets `registered_by` to NULL so the right key takes it at its next vote.
+that should be theirs: the review's owner frees the seat in the double-blind panel ("Free this
+seat"), and the right key registers its code. A seat is freed by itself when its member leaves the
+review or is removed (29 December 2026): its row stays (`released_at`, code `free:1` or `free:2`),
+so that the review keeps two seats and never falls back to one reviewer's decisions, and the votes
+keep their author.
+
+**The journal of the screening** (29 December 2026, `api/decision_log.py`). `screening_event` holds
+every decision, vote, full-text decision and move of the threshold, with what it replaced, the
+author and how it was made (`via`). Triggers write it, so a `UPDATE` by hand is journalled too, with
+`via` empty; to say who and how, start the transaction with `SELECT set_config('literev.via',
+'by hand', true), set_config('literev.actor', 'master', true)`. Nothing before 29 December 2026 is in it.
+It goes with the scenario when that is deleted, and follows the record kept when duplicates are
+merged. `evidence_brief_version` keeps each brief another one replaced.
+
+**The double blind stays blind** (29 December 2026). The disagreements are the owner's to read and
+arbitrate (403 for a reviewer); a vote teaches the learned ranking once its pair is settled; the
+kappa reads the votes as first cast (`reviewer_N_first_status`), two categories, the pairs with a
+maybe counted apart and arbitrated; with two seats, one person's decision is refused (409) on a
+record waiting for a vote or an arbitration.
 
 **Issuing a key.** Open the app with `#admin` (the admin key), section "Users and keys": a name
 and an optional email, then "Issue a key". The key is shown **once**: copy it and send it to the

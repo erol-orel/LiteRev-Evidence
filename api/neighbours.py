@@ -59,12 +59,13 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from .core import (_env_int, actor_of, app, engine, logger, register_job_registry, require_api_key, say)
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, not_duplicate_sql,
+from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, decision_origin, not_duplicate_sql,
                              relevance_order_sql, relevant_gate_sql, scenario_deleted,
                              scenario_row_exists, screening_status_sql)
 from .documents import title_key
 from .double_blind import _write_ars_screening
 from .exports import _formula_safe, _slug, article_ref
+from .fulltext_stage import has_fulltext_votes
 
 #: The neighbours kept per article, and shown for one article.
 NEIGHBOURS_K = 12
@@ -544,6 +545,7 @@ def decide_duplicate_pair(scenario_id: str, payload: DuplicateDecisionIn, reques
             SELECT * FROM duplicate_pair_decision
             WHERE scenario_id = :sid AND document_id = :a AND other_id = :b FOR UPDATE
         """), key).mappings().first()
+        decision_origin(conn, "duplicate")
         if prior and prior["decision"] == "same_record" and prior["kept_id"] is not None:
             written = _undo_same_record(conn, scenario_id, prior, by)
         if decision == UNDECIDED:
@@ -561,6 +563,11 @@ def decide_duplicate_pair(scenario_id: str, payload: DuplicateDecisionIn, reques
                 keep = int(keep)
                 drop = b if keep == a else a
                 row.update(kept_id=keep, prior_status=status[drop], prior_reason=links[drop]["screening_reason"])
+                if status[drop] != "excluded" and has_fulltext_votes(conn, scenario_id, drop):
+                    raise HTTPException(status_code=409, detail=say(
+                        "This record has been read in full: exclude it there, with the reason \"duplicate\".",
+                        "Cet article a été lu en texte intégral : excluez-le à cette étape, avec le motif "
+                        "« doublon »."))
                 if status[drop] != "excluded":
                     _write_ars_screening(conn, scenario_id, drop, "excluded", DUPLICATE_REASON,
                                          f"Same record as {article_ref(keep)}", by=by)

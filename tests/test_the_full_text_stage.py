@@ -208,8 +208,9 @@ def test_votes_decide_conflicts_are_arbitrated_and_an_exclusion_is_the_reviews(s
     conflicts = c.get(f"{BASE}/fulltext/conflicts", headers=HA).json()
     assert [(x["id"], x["reviewer_1_status"], x["reviewer_2_reason"], x["reviewer_1_code"], x["final_status"])
             for x in conflicts] == [(T_ARBITRATED, "included", "wrong_outcome", R1, None)]
-    # Only a conflict is arbitrated, and once.
-    r = c.post(f"{BASE}/fulltext/resolve", headers=HA, params={"article_id": T_AGREE, "final_status": "included"})
+    # What two votes decided may be corrected too (test_the_screening_keeps_its_journal), not
+    # a record both have not voted on.
+    r = c.post(f"{BASE}/fulltext/resolve", headers=HA, params={"article_id": T_HAND, "final_status": "included"})
     assert r.status_code == 409
     r = c.post(f"{BASE}/fulltext/resolve", headers=HA, params={"article_id": T_ARBITRATED, "final_status": "excluded"})
     assert r.status_code == 422                                    # an exclusion names its reason
@@ -219,8 +220,6 @@ def test_votes_decide_conflicts_are_arbitrated_and_an_exclusion_is_the_reviews(s
     assert r.status_code == 200, r.text[:300]
     assert r.json()["reason"] == "other: conference abstract only"
     assert _link(db_conn, T_ARBITRATED) == ("excluded", "full text: other: conference abstract only")
-    r = c.post(f"{BASE}/fulltext/resolve", headers=HA, params={"article_id": T_ARBITRATED, "final_status": "included"})
-    assert r.status_code == 409
     assert c.get(f"{BASE}/fulltext/conflicts", headers=HA).json()[0]["final_status"] == "excluded"
 
     _ft_vote(c, T_HAND, "included", R1, HA)

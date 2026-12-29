@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-336 routes (one per method and path), in the modules of the `api` package
+340 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -212,6 +212,9 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |
 | PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder (an empty name is refused 422) |
 | POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
+| GET | `/user-scenarios/{id}/decision-log?article_id=&limit=&before=` | open | the journal of the screening, newest first: each decision, vote, move of the threshold and seat, what it replaced, who, when, how; one record's history with `article_id`; `before` takes the `next_before` of the page before |
+| GET | `/user-scenarios/{id}/evidence-brief/versions` | open | the briefs written for the review and replaced since, without their text; `/versions/{version_id}` reads one |
+| POST | `/user-scenarios/{id}/double-blind/seats/{reviewer}/release` | ✅ | the owner frees the seat of a reviewer who left: the votes stay, the next code registered takes the seat. Done by itself when a member leaves or is removed |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
 | GET | `/user-scenarios/{id}/members` | open | who works on the review: its owner, its members and their role (`reviewer`, `viewer`), `my_role`, and for the owner the invitations still waiting (never their token); any member reads it |
 | PUT | `/user-scenarios/{id}/members/{user_id}` | ✅ | `{role}`: the owner gives a member another role (422 for a role not `reviewer` or `viewer`, 404 for someone who is not a member) |

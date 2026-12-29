@@ -122,16 +122,14 @@ except Exception as _e:  # pragma: no cover - a database without the base tables
 def decision_label(screening_status: str | None, reviewer_1_status: str | None,
                    reviewer_2_status: str | None, kappa_final_status: str | None) -> int | None:
     """1 for an article the review includes, 0 for one it excludes, None when nothing has
-    been decided. The review's own status wins (a decision by hand, an agreement, an
-    arbitration); failing that a single reviewer's vote counts, since a vote is a
-    decision in progress; two votes that disagree teach nothing until arbitrated."""
+    been decided. The review's own decision alone teaches (a decision by hand, an agreement,
+    an arbitration). A vote waiting for the other reviewer's teaches nothing: it moved the
+    order and the scores of the queue the other reviewer reads, which told them how their
+    colleague had voted. The votes stay in the signature: what a row carries, and does not teach."""
     for s in (screening_status, kappa_final_status):
         if s in DECIDED:
             return 1 if s == "included" else 0
-    votes = [v for v in (reviewer_1_status, reviewer_2_status) if v in DECIDED]
-    if not votes or len(set(votes)) > 1:
-        return None
-    return 1 if votes[0] == "included" else 0
+    return None
 
 
 def choose_representation(n_labelled: int, n_labelled_embedded: int,
@@ -490,8 +488,8 @@ def retrain(scenario_id: str, *, force: bool = True) -> dict[str, Any]:
 
     `force=False`, the background worker: nothing is trained or written when the
     decisions, the articles, what the model reads of them and the scores in place are all
-    as this process last left them (the second, agreeing vote of a double-blind pair
-    teaches nothing new). The state then comes back with `skipped`."""
+    as this process last left them (a first vote, waiting for the other
+    reviewer's, teaches nothing). The state then comes back with `skipped`."""
     import numpy as np
     t0 = time.perf_counter()
     with engine.connect() as conn:

@@ -202,7 +202,7 @@ def stop_screening(scenario_id: str, payload: ScreeningStopIn, request: Request 
             "criteria": [LEARNED_STOP], "level": cue["level"], "decided": cue["decided"],
             "included": cue["included"], "since_last_inclusion": cue["since_last_inclusion"],
             "p_value": cue["p_value"], "expected_left": cue["expected_left"]})}).scalar())
-        excluded, was_relevant = exclude_batch(conn, scenario_id, batch_id, ids, reason, by)
+        excluded, was_relevant = exclude_batch(conn, scenario_id, batch_id, ids, reason, by, via="stop")
         conn.execute(text("UPDATE screening_bulk_action SET excluded = :n, was_relevant = :r WHERE id = :id"),
                      {"n": excluded, "r": was_relevant, "id": batch_id})
         mark_corpus_change(conn, scenario_id, corpus_change(was_relevant > 0))

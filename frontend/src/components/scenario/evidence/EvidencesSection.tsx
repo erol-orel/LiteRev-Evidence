@@ -3,14 +3,14 @@
 import React from "react";
 import { levelBadge, levelText } from "../../../lib/gradeLevels";
 import { useI18n } from "../../../i18n/LanguageProvider";
-import { LONG_DATE, formatDate } from "../../../lib/formatDate";
+import { DATE_TIME, LONG_DATE, formatDate } from "../../../lib/formatDate";
 import { buildBriefHtml } from "../../../lib/briefPdf";
 import {
   ChevronDown, ChevronUp, FileText, RefreshCw, Search, Zap, AlertTriangle, CheckCircle2,
   AlertCircle, Loader2, Download, BookOpen, Sparkles,
 } from "lucide-react";
 import {
-  errorText, fetchEvidenceBrief, getLlmEvidenceBrief, generateEvidenceBrief,
+  errorText, fetchEvidenceBrief, fetchBriefVersion, fetchBriefVersions, type BriefVersion, getLlmEvidenceBrief, generateEvidenceBrief,
   getBriefGenerationStatus, fetchEvidenceGaps, type EvidenceGaps, fetchStudyDesignVocabulary,
   type StudyDesignVocabulary, downloadEvidenceReport, type ScenarioDetail, type EvidenceBriefData,
   type LlmEvidenceBrief,
@@ -266,7 +266,11 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
   const [briefError, setBriefError] = React.useState<string | null>(null);
 
   // ── LLM Brief data ───────────────────────────────────────────────────────────
-  const [llmData, setLlmData] = React.useState<LlmEvidenceBrief | null>(null);
+  const [current, setCurrent] = React.useState<LlmEvidenceBrief | null>(null);
+  // The briefs this one replaced, and the one of them being read in its place.
+  const [versions, setVersions] = React.useState<BriefVersion[]>([]);
+  const [older, setOlder] = React.useState<(BriefVersion & { brief: LlmEvidenceBrief }) | null>(null);
+  const llmData = older ? older.brief : current;
   const [llmLoading, setLlmLoading] = React.useState(true);
   const [llmError, setLlmError] = React.useState<string | null>(null);
   const [regenerating, setRegenerating] = React.useState(false);
@@ -321,8 +325,11 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
     const mine = ++llmSeq.current;
     setLlmLoading(true);
     setLlmError(null);
+    setOlder(null);
+    // An aid: the brief is read without it.
+    fetchBriefVersions(scenarioId).then(v => { if (llmSeq.current === mine) setVersions(v); }).catch(() => {});
     getLlmEvidenceBrief(scenarioId)
-      .then(d => { if (llmSeq.current === mine) { setLlmData(d); setLlmLoading(false); } })
+      .then(d => { if (llmSeq.current === mine) { setCurrent(d); setLlmLoading(false); } })
       .catch(e => { if (llmSeq.current === mine) { setLlmError(errorText(e)); setLlmLoading(false); } });
     // `lang` in deps: switching the UI language re-requests the brief in that
     // language (the backend regenerates it when the cached language differs).
@@ -361,11 +368,11 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
 
   // Polling si génération LLM en cours
   React.useEffect(() => {
-    if (!llmData || llmData.status !== 'generating') return;
+    if (!current || current.status !== 'generating') return;
     setGenStatus(t("scenarioDetail.evidences.generatingInProgress"));
     followBrief("scenarioDetail.evidences.genError", false);
     return () => { pollRef.current?.cancel(); };
-  }, [llmData, followBrief, t]);
+  }, [current, followBrief, t]);
 
   const handleRegenerate = async () => {
     setRegenerating(true);
@@ -378,6 +385,13 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
       setGenStatus(null);
       setLlmError(errorText(e));
     }
+  };
+
+  const readVersion = async (id: number | null) => {
+    setLlmError(null);
+    if (id === null) { setOlder(null); return; }
+    try { setOlder(await fetchBriefVersion(scenarioId, id)); }
+    catch (e) { setLlmError(errorText(e)); }
   };
 
   // ── PDF export ───────────────────────────────────────────────────────────────
@@ -496,6 +510,33 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
       {(hasLlmContent || llmLoading) && (
         <div className="border-t border-gold-500/20 pt-2">
           <p className="text-[10px] font-bold uppercase tracking-wider text-gold-400/60">{t("scenarioDetail.evidences.narrativeBriefLlm")}</p>
+        </div>
+      )}
+
+      {versions.length > 0 && !llmLoading && (
+        <div className={`space-y-1 ${older ? "rounded-2xl border border-gold-500/30 bg-gold-500/5 px-4 py-2.5" : ""}`} data-testid="brief-versions">
+          <label className="flex flex-wrap items-center gap-2 text-[11px] text-white/75">
+            {t("scenarioDetail.evidences.versionShown")}
+            <select value={older?.id ?? ""} onChange={e => void readVersion(e.target.value ? Number(e.target.value) : null)}
+              className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-white/85 focus:outline-none">
+              <option value="">{t("scenarioDetail.evidences.versionCurrent")}</option>
+              {versions.map(v => (
+                <option key={v.id} value={v.id}>
+                  {t(v.corpus_n != null ? "scenarioDetail.evidences.versionOf" : "scenarioDetail.evidences.versionOfDate")
+                    .replace("{when}", formatDate(v.written_at ?? v.replaced_at, lang, DATE_TIME))
+                    .replace("{n}", (v.corpus_n ?? 0).toLocaleString())}
+                </option>
+              ))}
+            </select>
+          </label>
+          {older && (
+            <p className="text-[11px] leading-5 text-gold-300">
+              {t("scenarioDetail.evidences.versionOld").replace("{when}", formatDate(older.replaced_at, lang, DATE_TIME))}{" "}
+              <button type="button" onClick={() => setOlder(null)} className="underline underline-offset-2 hover:text-white">
+                {t("scenarioDetail.evidences.versionBack")}
+              </button>
+            </p>
+          )}
         </div>
       )}
 
