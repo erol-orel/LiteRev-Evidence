@@ -35,6 +35,9 @@ LOG_PAGE_MAX = 1000
 #: The stages of an event. A vote's says whose it is.
 DECISION, FULL_TEXT, THRESHOLD, THRESHOLD_SCREENING, SEAT = (
     "decision", "full_text", "threshold", "threshold_screening", "seat")
+#: A full text supplied for the record (api/fulltext_supply.py): no decision, but it says on what
+#: text the record was read.
+TEXT_SUPPLIED = "text"
 VOTE_STAGES = {"reviewer_1": 1, "reviewer_2": 2, "full_text_1": 1, "full_text_2": 2}
 
 #: Who asked: what the transaction said, else the author the row names.

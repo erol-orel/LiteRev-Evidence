@@ -781,7 +781,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
                     if not _ok:
                         logger.info(f"add_records {scenario_id}: the full text of {doc_id} reads as "
                                     f"{_why} ({_signals}); kept, a reviewer added it")
-                    _insert_fulltext_chunks_ft(doc_id, chunks, "upload")
+                    _insert_fulltext_chunks_ft(doc_id, chunks, "upload", open_access=None)
                     fulltext_stored = True
         except Exception as e:                               # noqa: BLE001 - the record is in
             logger.warning(f"add_records {scenario_id} full text of {doc_id}: {e}")

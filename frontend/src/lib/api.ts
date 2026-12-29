@@ -3756,6 +3756,54 @@ export async function fetchDecisionHistory(scenarioId: string, articleId: number
   return (await r.json()).events;
 }
 
+/** What the last search for a full text met. */
+export interface FullTextWhy {
+  outcome: string | null;
+  refused_reason: string | null;
+}
+
+/** What LiteRev holds of a record's full text, and what may be supplied (api/fulltext_supply.py). */
+export interface FullTextState extends FullTextWhy {
+  article_id: number;
+  held: boolean;
+  source: string | null;
+  checked_at: string | null;
+  /** Another review holds the article: a text supplied here is theirs too. */
+  shared: boolean;
+  can_supply: boolean;
+  can_replace: boolean;
+}
+
+export interface FullTextSupplied {
+  stored: boolean;
+  /** Why the text does not read as this article: nothing is stored until it is confirmed. */
+  to_confirm: string | null;
+  replaced?: boolean;
+  /** Read from its abstract before: a new reading is offered in the extraction step. */
+  reread_offered?: boolean;
+}
+
+export async function fetchArticleFullTextState(scenarioId: string, articleId: number): Promise<FullTextState> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/articles/${articleId}/fulltext`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function supplyArticleFullText(scenarioId: string, articleId: number, given: {
+  file: File | null; url: string; replace: boolean; confirmed: boolean;
+}): Promise<FullTextSupplied> {
+  const form = new FormData();
+  if (given.file) form.append("file", given.file);
+  else form.append("url", given.url);
+  form.append("replace", String(given.replace));
+  form.append("confirmed", String(given.confirmed));
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/articles/${articleId}/fulltext`, {
+    method: "POST", headers: authHeaders(), body: form,
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 /** Frees the seat of a reviewer who no longer screens; their votes stay. */
 export async function releaseReviewerSeat(scenarioId: string, reviewer: 1 | 2): Promise<void> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/double-blind/seats/${reviewer}/release`,
@@ -4002,6 +4050,8 @@ export interface FullTextQueueItem {
   pmcid: string | null;
   /** LiteRev holds its full text (read from /documents/{id}). */
   fulltext_held: boolean;
+  fulltext_outcome?: string | null;
+  fulltext_refused_reason?: string | null;
 }
 
 /** A decision taken by a review's only reviewer, which they can correct or withdraw. */

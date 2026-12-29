@@ -12,6 +12,8 @@ import {
 } from "../../../lib/api";
 import { actorLabel } from "../../../lib/actor";
 import { useIsScenarioOwner } from "../../../lib/access";
+import { whyNoText } from "../../../lib/whyNoText";
+import { FullTextSupply } from "./FullTextSupply";
 
 const PUBMED = "https://pubmed.ncbi.nlm.nih.gov/";
 const PMC = "https://www.ncbi.nlm.nih.gov/pmc/articles/";
@@ -53,7 +55,9 @@ function ReasonPicker({ busy, confirmLabel, onConfirm, onCancel }: {
 }
 
 /** The full text LiteRev holds, read in the panel; the links say where else to read it. */
-function FullTextLinks({ item }: { item: FullTextQueueItem }) {
+function FullTextLinks({ item, scenarioId, onSupplied }: {
+  item: FullTextQueueItem; scenarioId: string; onSupplied: () => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = React.useState(false);
   const [text, setText] = React.useState<string | null>(null);
@@ -89,7 +93,14 @@ function FullTextLinks({ item }: { item: FullTextQueueItem }) {
           </a>
         ))}
       </div>
-      {!item.fulltext_held && <p className="text-[9px] text-faint">{t("scenarioDetail.fullText.noHeldText")}</p>}
+      {!item.fulltext_held && (
+        <p className="text-[10px] text-muted">
+          {whyNoText(t, { outcome: item.fulltext_outcome ?? null, refused_reason: item.fulltext_refused_reason ?? null })
+            ?? t("scenarioDetail.fullText.noHeldText")}
+        </p>
+      )}
+      <FullTextSupply scenarioId={scenarioId} articleId={item.id}
+        onStored={() => { setOpen(false); setText(null); setError(null); onSupplied(); }} />
       {open && (
         <div className="max-h-[360px] overflow-y-auto rounded-lg border border-white/5 bg-white/2 p-2 text-[10px] leading-4 text-white/65 whitespace-pre-line">
           {error ?? text ?? t("scenarioDetail.fullText.loadingText")}
@@ -310,7 +321,7 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
                     {a.journal ? <span className="font-sans">{a.journal}</span> : null}
                   </div>
                   {a.abstract && <p className="text-[10px] text-white/55 leading-4 line-clamp-4">{a.abstract}</p>}
-                  <FullTextLinks item={a} />
+                  <FullTextLinks item={a} scenarioId={scenarioId} onSupplied={reload} />
                   {alone && noteField(a.id)}
                   {choices(a.id)}
                 </div>
