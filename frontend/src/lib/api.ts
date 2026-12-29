@@ -948,6 +948,9 @@ export interface ScenarioDetail {
   description: string;
   cluster: string;
   query?: string;   // requête d'origine (user scenarios) - pour un libellé localisé
+  /** The criteria the screening judges by, or null (api/eligibility.py). */
+  eligibility?: Eligibility | null;
+  filters?: Record<string, unknown>;
   // Multi-facet search (user scenarios): the WHOLE expression "(A) AND (B)" and the
   // ordered facets with the operator actually applied to each one (none on the main
   // query). `query` alone is only the main facet, which hid the AND/OR.
@@ -4607,7 +4610,8 @@ export async function deleteUserScenario(scenarioId: string): Promise<{ deleted:
 
 export async function patchUserScenario(
   scenarioId: string,
-  patch: { name?: string; pinned?: boolean; mode?: string; kind?: ScenarioKind; filters?: Record<string, any>; folder_id?: string | null },
+  patch: { name?: string; pinned?: boolean; mode?: string; kind?: ScenarioKind; filters?: Record<string, any>; folder_id?: string | null;
+           eligibility?: Eligibility | null },
 ): Promise<UserScenario> {
   // `lang`: pinning starts the full pipeline; everything it caches is produced in the
   // interface language, so no tab has to generate at its first opening.
@@ -7652,7 +7656,11 @@ export interface ScenarioOutputs {
    *  interdit `complete` : un panneau de complétude ne peut pas se taire sur sa panne. */
   errors?: Record<string, string>;
   cost_of_todo: Record<string, number>;
+  /** The reviewer's own tasks: pairs of the double blind to arbitrate, observations checked
+   *  (accepted, corrected or rejected) over all of them. Null when they could not be read. */
+  human?: HumanWork | null;
 }
+export interface HumanWork { open_conflicts: number; observations: number; checked: number }
 
 /** L'état de complétude d'un scénario. Lecture seule : deux requêtes SQL, aucun appel de
  *  modèle, rien d'écrit. */

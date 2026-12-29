@@ -38,6 +38,8 @@ DECISION, FULL_TEXT, THRESHOLD, THRESHOLD_SCREENING, SEAT = (
 #: A full text supplied for the record (api/fulltext_supply.py): no decision, but it says on what
 #: text the record was read.
 TEXT_SUPPLIED = "text"
+#: The review's eligibility criteria corrected after its creation (api/scenarios.py).
+CRITERIA = "criteria"
 VOTE_STAGES = {"reviewer_1": 1, "reviewer_2": 2, "full_text_1": 1, "full_text_2": 2}
 
 #: Who asked: what the transaction said, else the author the row names.
@@ -176,6 +178,13 @@ def log_seat(conn, scenario_id: str, index: int, was: str | None, now: str | Non
     conn.execute(text("INSERT INTO screening_event (scenario_id, stage, from_status, to_status, reason, actor, via) "
                       "VALUES (:sid, :stage, :was, :now, :n, :by, 'seat')"),
                  {"sid": scenario_id, "stage": SEAT, "was": was, "now": now, "n": str(index), "by": by})
+
+
+def log_criteria(conn, scenario_id: str, was: str | None, now: str | None, by: str | None) -> None:
+    """The eligibility criteria of the review corrected, as text, before and after."""
+    conn.execute(text("INSERT INTO screening_event (scenario_id, stage, from_status, to_status, actor, via) "
+                      "VALUES (:sid, :stage, :was, :now, :by, NULL)"),
+                 {"sid": scenario_id, "stage": CRITERIA, "was": was, "now": now, "by": by})
 
 
 def held_seat(conn, scenario_id: str, actor: str) -> int | None:

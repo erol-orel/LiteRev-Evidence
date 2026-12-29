@@ -91,7 +91,7 @@ HISTORY_WHAT = {
     "reviewer_2": "title and abstract vote", "full_text": "full-text decision",
     "full_text_1": "full-text vote", "full_text_2": "full-text vote",
     "threshold": "similarity threshold", "threshold_screening": "screening by the threshold",
-    "seat": "double-blind seat",
+    "seat": "double-blind seat", "criteria": "eligibility criteria",
 }
 HISTORY_HOW = {
     "single": "one reviewer", "vote": "double blind", "agreement": "agreement of the two votes",

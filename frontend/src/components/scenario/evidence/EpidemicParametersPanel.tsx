@@ -3,6 +3,7 @@
 import React from "react";
 import { formatEpiInterval, formatEpiNumber } from "../../../lib/epiFormat";
 import { useI18n } from "../../../i18n/LanguageProvider";
+import { tOr } from "../../../i18n/tOr";
 import {
   errorText, getScenarioVariables, fetchEpidemicParameterCandidates, extractEpidemicParameters,
   type EpidemicParameterCandidates, type EpiPooling, type EpiPoolingMethod,
@@ -100,20 +101,25 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
   const [pooled, setPooled] = React.useState<Record<string, PooledEpidemicParameter> | null>(null);
   const [running, setRunning] = React.useState(false);
   const [note, setNote] = React.useState<string | null>(null);
+  // A read that failed is said: the panel looked empty, as if no article gave a parameter.
+  const [readError, setReadError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let alive = true;
+    const failed = (e: unknown) => { if (alive) setReadError(errorText(e)); };
     fetchEpidemicParameterCandidates(scenarioId, 0)
       .then(c => { if (alive) setCands(c); })
-      .catch(() => {});
+      .catch(failed);
     // Ce qui est déjà en commun, s'il y en a : on ne relance rien pour l'afficher.
     getScenarioVariables(scenarioId)
       .then((v: any) => {
         if (!alive) return;
-        const block = v?.epidemic_parameters_pooled ?? v?.model_spec?.epidemic_parameters;
+        // The pooled block alone: the values of the model's own specification are not a pool of
+        // studies, and read here as one ("R0 1.3, 0 studies").
+        const block = v?.epidemic_parameters_pooled;
         if (block?.params) setPooled(block.params);
       })
-      .catch(() => {});
+      .catch(failed);
     return () => { alive = false; };
   }, [scenarioId]);
 
@@ -136,7 +142,8 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
   // qui ne trouverait rien, et on ne laisse pas un panneau vide sans explication.
   if (cands && cands.n_candidates === 0 && !pooled) return null;
 
-  const rows = Object.entries(pooled ?? {});
+  const name = (k: string) => tOr(t, `scenarioDetail.seir.params.${k}`, k);
+  const rows = Object.entries(pooled ?? {}).filter(([, p]) => p.n_studies !== 0);
   return (
     <div className="rounded-2xl border border-white/8 bg-white/3 p-4 space-y-3">
       <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -164,13 +171,14 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
         )}
       </div>
 
+      {readError && <p role="alert" className="text-[11px] text-rose-300">{readError}</p>}
       {cands && (
         <p className="text-[11px] text-muted">
           {t("scenarioDetail.epiParams.candidates").replace("{n}", String(cands.n_candidates))}
           {Object.keys(cands.by_parameter).length > 0
             ? " · " + Object.entries(cands.by_parameter)
                 .sort((a, b) => b[1] - a[1])
-                .map(([k, n]) => `${k} (${n})`).join(", ")
+                .map(([k, n]) => `${name(k)} (${n})`).join(", ")
             : ""}
         </p>
       )}
@@ -179,7 +187,7 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
         <div className="space-y-1.5">
           {rows.map(([k, p]) => (
             <div key={k} className="grid grid-cols-12 items-baseline gap-2 text-[11px] border-b border-white/5 pb-1.5">
-              <code className="col-span-4 sm:col-span-3 font-mono text-white/75">{k}</code>
+              <span className="col-span-4 sm:col-span-3 text-white/75">{name(k)}</span>
               <span className="col-span-3 sm:col-span-2 font-mono text-white/90">
                 {formatEpiNumber(p.value, p.unit)}{p.unit && p.unit !== "proportion" ? ` ${unitLabel(t, p.unit)}` : ""}
               </span>

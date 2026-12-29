@@ -6,6 +6,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { ReadinessStrip } from "./ReadinessStrip";
 import { HoldLanguage, useI18n } from "../i18n/LanguageProvider";
 import { CrossEncoderContext, crossEncoderOnIn } from "../lib/crossEncoder";
+import { pipelineStepLabel } from "../lib/pipelineStep";
 import { useAction } from "../lib/useAction";
 import { moveFocusAmongTabs } from "../lib/a11y";
 import { ActionError } from "./ActionError";
@@ -125,7 +126,7 @@ function CountsBanners({ justFinished, onDismiss, onRefreshAll }: {
       {counts.in_progress && (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-200/90">
           <RotateCcw size={13} className="mt-0.5 shrink-0 animate-spin text-amber-300" />
-          <span>{t("scenarioDetail.page.pipelineRunning").replace("{step}", counts.current_step ?? "…")}</span>
+          <span>{t("scenarioDetail.page.pipelineRunning").replace("{step}", pipelineStepLabel(t, counts.current_step))}</span>
         </div>
       )}
       {!counts.in_progress && !counts.consistent && (

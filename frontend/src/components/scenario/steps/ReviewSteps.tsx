@@ -31,8 +31,8 @@ import { PooledPanel } from "../../PooledPanel";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
 import {
-  fetchScenarioOutputs, getLivingReviewStatus, getScenarioSettings, patchScenarioSettings, hasOneHealth, type LivingReviewStatus,
-  type ScenarioDetail, type ScenarioOutput,
+  errorText, fetchScenarioOutputs, getLivingReviewStatus, getScenarioSettings, patchScenarioSettings, hasOneHealth, type LivingReviewStatus,
+  type HumanWork, type ScenarioDetail, type ScenarioOutput,
 } from "../../../lib/api";
 import { DATE_TIME, formatDate } from "../../../lib/formatDate";
 import { useScenarioCounts } from "../../../lib/scenarioCounts";
@@ -86,8 +86,8 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
 }) {
   const { t } = useI18n();
   const page = useScenarioCounts();
-  const [sub, setSub] = useState<"decide" | "fulltext" | "screening" | "prisma">(
-    aim === "fullText" ? "fulltext" : "decide");
+  const aimed = aim === "fullText" ? "fulltext" : aim === "doubleBlind" ? "screening" : "decide";
+  const [sub, setSub] = useState<"decide" | "fulltext" | "screening" | "prisma">(aimed);
   // The records are screened one at a time (ScreeningQueue), or in the list, which holds the
   // bulk exclusions and the import of decisions made elsewhere. A key that cannot decide here
   // reads the list.
@@ -104,9 +104,9 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
   // since the step was already open.
   useEffect(() => {
     if (focus === 0) return;
-    setSub(aim === "fullText" ? "fulltext" : "decide");
+    setSub(aimed);
     setView("queue");
-  }, [focus, aim]);
+  }, [focus, aimed]);
   return (
     <div className="space-y-4">
       {/* The screening can also be the threshold's: said, or offered, first. */}
@@ -164,11 +164,15 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
   );
 }
 
-function ExtractionStep({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
+function ExtractionStep({ scenarioId, detail, focus, aim }: {
+  scenarioId: string; detail: ScenarioDetail; focus: number; aim: string | null;
+}) {
   const { t } = useI18n();
   // The reading cards first: one per relevant paper, made for every review; then the codebook and
   // its observations, which the analysis (step 5) pools.
-  const [sub, setSub] = useState<"pico" | "extraction" | "register" | "automatic">("pico");
+  const [sub, setSub] = useState<"pico" | "extraction" | "register" | "automatic">(aim === "check" ? "extraction" : "pico");
+  // "Check the values" pressed while on this step: the observations, where they are accepted.
+  useEffect(() => { if (focus !== 0 && aim === "check") setSub("extraction"); }, [focus, aim]);
   return (
     <div className="space-y-4">
       <SubTabs label={t("scenarioDetail.steps.extraction")} current={sub} onSelect={setSub} items={[
@@ -223,7 +227,7 @@ function AnalysisStep({ scenarioId, detail, onPlace }: {
   );
 }
 
-function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, aim, onPlace }: {
+function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, aim, unscreened, onPlace }: {
   place: PlaceKey; scenarioId: string; detail: ScenarioDetail; openModel: boolean;
   /** Step 2's mode: the list without its decisions, and a way to step 3. */
   reading: ScreeningModeValue;
@@ -231,6 +235,8 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, ai
   focus: number;
   /** What the next action asked to open in it. */
   aim: string | null;
+  /** The records above the threshold nobody decided on yet. */
+  unscreened: number;
   onPlace: (place: PlaceKey) => void;
 }) {
   switch (place) {
@@ -241,12 +247,12 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, ai
       </ScreeningModeContext.Provider>
     );
     case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} aim={aim} onPlace={onPlace} />;
-    case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
+    case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} focus={focus} aim={aim} />;
     case "analysis": return <AnalysisStep scenarioId={scenarioId} detail={detail} onPlace={onPlace} />;
     case "synthesis": return (
       <div className="space-y-4">
         <NoticesPanel scenarioId={scenarioId} />
-        <EvidencesSection scenarioId={scenarioId} detail={detail} />
+        <EvidencesSection scenarioId={scenarioId} detail={detail} unscreened={unscreened} />
       </div>
     );
     case "updates": return <AlertsSection scenarioId={scenarioId} />;
@@ -335,7 +341,10 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   // the outputs. A write the API accepts for this scenario (a decision, a threshold applied, a
   // brief generated) reads both again, two seconds after the last of a run of writes.
   const { counts } = useScenarioCounts();
-  const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[] } | null>(null);
+  const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[]; human: HumanWork | null } | null>(null);
+  // The read of the outputs that failed: said, or the next action and the marks were just absent.
+  const [failed, setFailed] = useState<string | null>(null);
+  const [again, setAgain] = useState(0);
   const [watch, setWatch] = useState<{ for: string; status: LivingReviewStatus } | null>(null);
   // Whether a person set the threshold, and whether a reviewer declared it the screening.
   const [chosen, setChosen] = useState<{ for: string; chosen: boolean | null; byThreshold: boolean; threshold: number | null } | null>(null);
@@ -351,12 +360,16 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   }, [scenarioId]);
   const read = useRef<{ for: string; at: number }>({ for: "", at: 0 });
   useEffect(() => {
-    const key = `${scenarioId}:${generation}:${written}`;
+    const key = `${scenarioId}:${generation}:${written}:${again}`;
     if (read.current.for === key && Date.now() - read.current.at < 20_000) return;
     read.current = { for: key, at: Date.now() };
     fetchScenarioOutputs(scenarioId, currentLang())
-      .then((d) => { if (read.current.for === key) setOutputs({ for: scenarioId, list: d.outputs ?? [] }); })
-      .catch(() => {});
+      .then((d) => {
+        if (read.current.for !== key) return;
+        setOutputs({ for: scenarioId, list: d.outputs ?? [], human: d.human ?? null });
+        setFailed(null);
+      })
+      .catch((e) => { if (read.current.for === key) setFailed(errorText(e)); });
     getScenarioSettings(scenarioId)
       .then((s) => {
         if (read.current.for === key) {
@@ -368,12 +381,15 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
     getLivingReviewStatus(scenarioId)
       .then((st) => { if (read.current.for === key) setWatch({ for: scenarioId, status: st }); })
       .catch(() => {});
-  }, [scenarioId, generation, place, written]);
+  }, [scenarioId, generation, place, written, again]);
   const byThreshold = chosen?.for === scenarioId && chosen.byThreshold;
   const states = useMemo(
     () => placeStates(outputs?.for === scenarioId ? outputs.list : null, counts?.counts,
-                      watch?.for === scenarioId ? watch.status : null, byThreshold),
+                      watch?.for === scenarioId ? watch.status : null, byThreshold,
+                      outputs?.for === scenarioId ? outputs.human : null,
+                      counts?.fulltext_stage),
     [outputs, scenarioId, counts, watch, byThreshold]);
+  const arbitrates = useIsScenarioOwner();
   // What to do next, in plain words (lib/nextActions.ts): said once the outputs and the counts
   // are read, never from half of them. The rail marks the step of the first thing to do.
   const todos = useMemo(
@@ -382,9 +398,13 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
                       thresholdChosen: chosen?.for === scenarioId ? chosen.chosen : null,
                       threshold: chosen?.for === scenarioId ? chosen.threshold : null,
                       screeningByThreshold: byThreshold,
-                      fullTextLeft: counts.fulltext_stage?.awaiting ?? null })
+                      fullTextLeft: counts.fulltext_stage?.awaiting ?? null,
+                      human: outputs.human, arbitrates })
       : null),
-    [outputs, scenarioId, counts, states, chosen, byThreshold]);
+    [outputs, scenarioId, counts, states, chosen, byThreshold, arbitrates]);
+  const scr = states.screening;
+  // The step may wait for its full texts alone (`words`): its records are then all screened.
+  const unscreened = scr && scr.state !== "done" && !scr.words ? Math.max(0, (scr.of ?? 0) - (scr.n ?? 0)) : 0;
   // Keeping the starting threshold makes it the review's choice; the outputs and the settings are
   // read again by the write itself (`onApiWrite`), and the button goes at once.
   const mayWrite = useCanWrite();
@@ -453,6 +473,13 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   const places: PlaceKey[] = [...STEPS.map((s) => s.key), ...tools.map((x) => x.key)];
   return (
     <div className="space-y-4">
+    {failed && todos === null && (
+      <p role="alert" className="rounded-2xl border border-rose-500/20 bg-rose-500/5 px-4 py-3 text-xs text-rose-200">
+        {t("scenarioDetail.next.failed").replace("{why}", failed)}{" "}
+        <button type="button" onClick={() => setAgain((n) => n + 1)}
+          className="font-semibold underline underline-offset-2">{t("common.retry")}</button>
+      </p>
+    )}
     <NextAction todos={todos} onPlace={go} here={place} cost={cost} onKeepThreshold={mayWrite ? keepThreshold : undefined} />
     <div className="flex flex-col gap-4 md:flex-row md:items-start" data-testid="review-steps">
       <nav aria-label={t("scenarioDetail.steps.railLabel")}
@@ -486,7 +513,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
                 <HoldLanguage hold={!open}>
                   <ErrorBoundary resetKey={`${generation}:${open}`} label="scenarioDetail.page.errorBoundaryLabel">
                     <PlaceContent place={key} scenarioId={scenarioId} detail={detail} openModel={openModel}
-                      reading={reading} focus={focus} aim={aim} onPlace={onPlace} />
+                      reading={reading} focus={focus} aim={aim} unscreened={unscreened} onPlace={onPlace} />
                   </ErrorBoundary>
                 </HoldLanguage>
               </div>

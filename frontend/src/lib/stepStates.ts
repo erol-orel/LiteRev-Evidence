@@ -1,4 +1,4 @@
-import type { CorpusCounts, LivingReviewStatus, ScenarioOutput } from "./api";
+import type { CorpusCounts, HumanWork, LivingReviewStatus, ScenarioOutput } from "./api";
 
 // The state of each step of the seven-step review (scenario/steps/ReviewSteps.tsx), read from
 // what the page already has: the scenario's outputs (`GET /user-scenarios/{id}/outputs`, two
@@ -65,6 +65,15 @@ export function screeningState(c: CorpusCounts, byThreshold = false): PlaceState
   return { state: decided >= candidates ? "done" : decided > 0 ? "partial" : "todo", n: decided, of: candidates };
 }
 
+/** Extraction, once the AI has read every relevant paper: its observations checked by a person. */
+export function extractionState(human: HumanWork | null | undefined): PlaceState {
+  const of = human?.observations ?? 0;
+  if (of <= 0) return { state: "done", words: { key: "readByAi" } };
+  const n = Math.min(of, human?.checked ?? 0);
+  return n >= of ? { state: "done", words: { key: "checked" } }
+    : { state: "partial", n, of, words: { key: "readByAiChecked", vars: { n: String(n), of: String(of) } } };
+}
+
 /** Living updates: watched every day (done, with its next run), watched but its last run
  *  failed, or not watched and why (`GET /user-scenarios/{id}/living-review/status`). */
 export function updatesState(s: LivingReviewStatus | null | undefined): PlaceState | null {
@@ -83,13 +92,21 @@ export function updatesState(s: LivingReviewStatus | null | undefined): PlaceSta
 export function placeStates(outputs: readonly ScenarioOutput[] | null | undefined,
                             counts: CorpusCounts | null | undefined,
                             updates?: LivingReviewStatus | null,
-                            screeningByThreshold = false): Record<string, PlaceState> {
+                            screeningByThreshold = false,
+                            human?: HumanWork | null,
+                            fullTexts?: { awaiting: number; included: number; excluded: number } | null): Record<string, PlaceState> {
   const states: Record<string, PlaceState> = {};
   const u = updatesState(updates);
   if (u) states.updates = u;
   if (counts) {
     states.search = { state: (counts.total ?? 0) > 0 ? "done" : "todo" };
-    const s = screeningState(counts, screeningByThreshold);
+    let s = screeningState(counts, screeningByThreshold);
+    // The full texts are a part of this step: it is not done while some wait for a decision.
+    if (s?.state === "done" && fullTexts && fullTexts.awaiting > 0) {
+      const decided = fullTexts.included + fullTexts.excluded;
+      s = { state: "partial", n: decided, of: decided + fullTexts.awaiting,
+            words: { key: "fullTextLeft", vars: { n: String(fullTexts.awaiting) } } };
+    }
     if (s) states.screening = s;
   }
   if (outputs) {
@@ -112,6 +129,10 @@ export function placeStates(outputs: readonly ScenarioOutput[] | null | undefine
         ? { state: worst.state, n: worst.o.n_done ?? worst.o.n, of: worst.o.of }
         : { state: worst.state };
     }
+    // Written by the AI is not checked by a person: the step says how many observations a
+    // reviewer checked, and is done once they all are. The reading cards have no such check:
+    // a review with nothing else says who read its papers.
+    if (states.extraction?.state === "done") states.extraction = extractionState(human);
   }
   return states;
 }

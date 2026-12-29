@@ -17,12 +17,12 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
-from .core import (SCENARIO_OWNER, _msg, _norm_lang, app, caller_of, client_ip, engine, logger,
-                   redact_keys, require_api_key, register_job_registry, say, scenario_role,
+from .core import (SCENARIO_OWNER, _msg, _norm_lang, actor_of, app, caller_of, client_ip, engine,
+                   logger, redact_keys, require_api_key, register_job_registry, say, scenario_role,
                    visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .eligibility import (ELIGIBILITY_CHECKS, design_key_sql, eligibility_checks_sql,
-                          eligibility_filter_sql, normalise_eligibility, record_eligibility)
+                          eligibility_filter_sql, eligibility_text, normalise_eligibility, record_eligibility)
 from .notices import with_notices
 from .scenario_store import (
     CORPUS_IDS_MAX,
@@ -589,6 +589,9 @@ class UserScenarioPatch(BaseModel):
     # l'autre, une spec déjà produite attend simplement qu'on rouvre l'onglet.
     kind: str | None = Field(default=None, max_length=_MODE_MAX)
     filters: dict[str, Any] | None = None
+    #: The eligibility criteria, corrected after the creation; sent null, they are removed. Its
+    #: period is the search's too: both move together.
+    eligibility: dict[str, Any] | None = None
     # Assigner à un dossier (None = hors dossier, "" = retirer du dossier)
     folder_id: str | None = Field(default=None, max_length=_FOLDER_ID_MAX)
 
@@ -1366,6 +1369,19 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
     if payload.filters is not None:
         updates.append("filters = CAST(:filters AS jsonb)")
         params["filters"] = json.dumps(payload.filters)
+    criteria = None
+    if "eligibility" in payload.model_fields_set:
+        criteria = normalise_eligibility(payload.eligibility)
+        updates.append("eligibility = CAST(:eligibility AS jsonb)")
+        params["eligibility"] = json.dumps(criteria) if criteria else None
+        # The years bound the search itself, by the filters every source reads: the next search
+        # follows the corrected period, the records already found stay for the screening to judge.
+        years = {k: (criteria or {}).get(k) for k in ("year_min", "year_max")}
+        kept = {k: v for k, v in (payload.filters if payload.filters is not None else (before.get("filters") or {})).items()
+                if k not in years}
+        if payload.filters is None:
+            updates.append("filters = CAST(:filters AS jsonb)")
+        params["filters"] = json.dumps({**kept, **{k: v for k, v in years.items() if v is not None}})
     if payload.folder_id is not None:
         # Permettre d'assigner ou de retirer d'un dossier ("" = retirer)
         updates.append("folder_id = :folder_id")
@@ -1380,6 +1396,10 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
         conn.execute(text(f"""
             UPDATE user_scenarios SET {', '.join(updates)} WHERE id = :id
         """), params)
+        was = before.get("eligibility") or None
+        if "eligibility" in payload.model_fields_set and was != criteria:
+            from .decision_log import log_criteria           # lazy: loaded after this module
+            log_criteria(conn, scenario_id, eligibility_text(was), eligibility_text(criteria), actor_of(request))
     # Épinglage via PATCH → scénario SAUVEGARDÉ : enrichissement complet côté serveur,
     # sauf quand rien n'a changé depuis le dernier passage fini (audit A4-22).
     if payload.pinned is True:
@@ -1789,6 +1809,8 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None),
         # This key's role in the review (api/core.py, `scenario_role`): what the page shows it.
         "my_role": scenario_role(caller_of(request), scenario_id) or SCENARIO_OWNER,
         "filters": row.get("filters") or {},
+        # The criteria the screening judges by, shown and corrected at step 1.
+        "eligibility": row.get("eligibility") or None,
         "pinned": bool(row.get("pinned", False)),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         # L'interrupteur du cross-encoder, lu À LA LECTURE (cf. scenario_store) : la page

@@ -241,7 +241,7 @@ describe("the next action of a user key", () => {
     });
   };
 
-  it("opens the page on what to do next, with its button, and two more after it", async () => {
+  it("opens the page on what to do next, with its button, and what comes after it", async () => {
     reviewServer(true);
     page();
     const head = await screen.findByTestId("next-action");
@@ -249,7 +249,8 @@ describe("the next action of a user key", () => {
     await waitFor(() => expect(within(head).getByTestId("next-action-text"))
       .toHaveTextContent(N.todo.screen.replace("{n}", "280")));
     expect(within(head).getByText(N.todo.read.replace("{n}", "190").replace("{of}", "380"))).toBeInTheDocument();
-    expect(within(head).getByText(N.todo.brief)).toBeInTheDocument();
+    // The brief is not proposed yet: it would count the 280 records nobody screened as kept.
+    expect(within(head).queryByText(N.todo.brief)).not.toBeInTheDocument();
     // The rail marks the same step.
     const rail = screen.getByRole("navigation", { name: T.railLabel });
     expect(within(rail).getByTestId("next-step").closest("button")).toHaveAttribute("data-place", "screening");

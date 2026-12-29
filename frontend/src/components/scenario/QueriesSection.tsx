@@ -17,6 +17,7 @@ import {
 } from "../../lib/api";
 import { useCanWrite } from "../../lib/access";
 import { SectionHeader } from "./shared";
+import { CriteriaPanel } from "./CriteriaPanel";
 import { DEFAULT_SIMILARITY_THRESHOLD } from "./sharedValues";
 import { CostHint } from "../CostHint";
 
@@ -249,6 +250,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
           )}
         </div>
       )}
+      <CriteriaPanel key={scenarioId} scenarioId={scenarioId} saved={detail.eligibility ?? null} />
       {/* La question sur laquelle les deux scores jugent. Une stratégie booléenne dit
           quels articles entrent ; elle ne dit à aucun des deux modèles ce qu'on cherche,
           puisqu'ils comparent un article à une question. Ce bloc rend la phrase lisible,

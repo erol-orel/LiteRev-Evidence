@@ -11,7 +11,7 @@ import type { ReviewCost } from "../../../lib/reviewCost";
 import type { PlaceKey } from "./places";
 
 /** The to-dos whose button has words of its own on the step it names (`next.goHere.<go>`). */
-const HERE_WORDS: ReadonlySet<string> = new Set(["threshold", "screening", "fullText"]);
+const HERE_WORDS: ReadonlySet<string> = new Set(["threshold", "screening", "fullText", "doubleBlind", "check"]);
 
 function said(t: (k: string) => string, todo: ReviewTodo, lang: string): string {
   return Object.entries(todo.vars ?? {}).reduce(

@@ -41,6 +41,19 @@ describe("the state of each step", () => {
     expect(states.forecast).toBeUndefined();
   });
 
+  it("does not call done what no person has done", () => {
+    const read = [out("pico", "ready", { shape: "coverage" })];
+    const screened = { ...COUNTS, above_excluded: 300, included: 100, included_below: 0 };
+    const human = { open_conflicts: 0, observations: 41, checked: 12 };
+    const at = (h: typeof human | null, awaiting = 0) => placeStates(read, screened, null, false, h, { awaiting, included: 2, excluded: 1 });
+    expect(at(human).extraction).toMatchObject({ state: "partial", n: 12, of: 41, words: { key: "readByAiChecked" } });
+    expect(at({ ...human, checked: 41 }).extraction).toEqual({ state: "done", words: { key: "checked" } });
+    expect(at(null).extraction).toEqual({ state: "done", words: { key: "readByAi" } });
+    // The full texts are a part of the screening.
+    expect(at(null).screening.state).toBe("done");
+    expect(at(null, 7).screening).toEqual({ state: "partial", n: 3, of: 10, words: { key: "fullTextLeft", vars: { n: "7" } } });
+  });
+
   it("does not ask a review of another question for epidemiological parameters", () => {
     const analysis = (extraction: ScenarioOutput["state"], n: number) => placeStates([
       out("extraction", extraction, { shape: "coverage" }),

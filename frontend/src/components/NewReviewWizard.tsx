@@ -11,18 +11,16 @@ import {
 } from "../lib/api";
 import { useIsMaster } from "../lib/access";
 import { formatUsdEstimate, useCallPrices } from "../lib/costs";
+import { criteriaOf, NO_CRITERIA, type CriteriaDraft, type Eligibility } from "../lib/eligibility";
 import {
-  ELIGIBILITY_DESIGNS, ELIGIBILITY_LANGUAGES, type Eligibility,
-  type EligibilityDesign, type EligibilityLanguage,
-} from "../lib/eligibility";
-import {
-  durationText, LARGE_VOLUME, largestCount, parseYear, questionIsUsable, readingPlan, reviewCostUsd, WIDE_FROM, YEAR_FLOOR,
+  durationText, LARGE_VOLUME, largestCount, questionIsUsable, readingPlan, reviewCostUsd, WIDE_FROM,
 } from "../lib/newReview";
 import { acceptProposal, keepEnteredQuery } from "../lib/queryProposal";
 import { useAction } from "../lib/useAction";
 import { useEscape } from "../lib/useEscape";
 import { ActionError } from "./ActionError";
 import { Backdrop } from "./Backdrop";
+import { EligibilityFields } from "./EligibilityFields";
 
 /** What the wizard hands over at « Lancer ». `strategy` is null when no strategy could be
  *  written: the search then runs on the question as typed. */
@@ -35,10 +33,6 @@ export interface NewReviewDraft {
   includeLibrary: boolean;
   /** Europe PMC reads the full texts, not titles and abstracts alone. */
   epmcFullText: boolean;
-}
-
-function toggled<T>(list: readonly T[], value: T): T[] {
-  return list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
 }
 
 export function NewReviewWizard({ onClose, onLaunch }: {
@@ -65,10 +59,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
   const [proposal, setProposal] = useState<SearchStrategy | null>(null);
 
   // Screen 2: the criteria.
-  const [yearFrom, setYearFrom] = useState("");
-  const [yearTo, setYearTo] = useState("");
-  const [languages, setLanguages] = useState<EligibilityLanguage[]>([]);
-  const [designs, setDesigns] = useState<EligibilityDesign[]>([]);
+  const [criteria, setCriteria] = useState<CriteriaDraft>(NO_CRITERIA);
   const [excludePreprints, setExcludePreprints] = useState(false);
   const [includeLibrary, setIncludeLibrary] = useState(false);
   const [epmcFullText, setEpmcFullText] = useState(false);
@@ -83,17 +74,15 @@ export function NewReviewWizard({ onClose, onLaunch }: {
 
   const launch = useAction((draft: NewReviewDraft) => onLaunch(draft));
   const busy = proposing || checking || launch.busy;
-  const close = () => { if (!launch.busy) onClose(); };
+  // A stray click beside the dialog or an Escape must not throw a written question away.
+  const close = () => {
+    if (launch.busy) return;
+    if ((question.trim() || strategyText.trim()) && !window.confirm(t("newReview.discard"))) return;
+    onClose();
+  };
   useEscape(true, close);
 
-  const yearMin = parseYear(yearFrom);
-  const yearMax = parseYear(yearTo);
-  const eligibility: Eligibility = useMemo(() => ({
-    year_min: yearMin !== null && yearMax !== null ? Math.min(yearMin, yearMax) : yearMin,
-    year_max: yearMin !== null && yearMax !== null ? Math.max(yearMin, yearMax) : yearMax,
-    languages: ELIGIBILITY_LANGUAGES.filter((l) => languages.includes(l)),
-    study_designs: ELIGIBILITY_DESIGNS.filter((d) => designs.includes(d)),
-  }), [yearMin, yearMax, languages, designs]);
+  const eligibility: Eligibility = useMemo(() => criteriaOf(criteria), [criteria]);
 
   const propose = async () => {
     const q = question.trim();
@@ -316,50 +305,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
 
           {step === 2 && (
             <>
-              <fieldset className="space-y-2">
-                <legend className="text-xs font-medium text-white/80">{t("newReview.periodLabel")}</legend>
-                <div className="flex flex-wrap gap-3">
-                  <label className="space-y-1 text-[11px] text-white/60">
-                    <span className="block">{t("newReview.yearFrom")}</span>
-                    <input type="number" inputMode="numeric" min={YEAR_FLOOR} max={new Date().getFullYear() + 1}
-                      value={yearFrom} onChange={(e) => setYearFrom(e.target.value)} className={`${box} w-28`} />
-                  </label>
-                  <label className="space-y-1 text-[11px] text-white/60">
-                    <span className="block">{t("newReview.yearTo")}</span>
-                    <input type="number" inputMode="numeric" min={YEAR_FLOOR} max={new Date().getFullYear() + 1}
-                      value={yearTo} onChange={(e) => setYearTo(e.target.value)} className={`${box} w-28`} />
-                  </label>
-                </div>
-                <p className="text-[11px] text-white/60">{t("newReview.periodHint")}</p>
-              </fieldset>
-
-              <fieldset className="space-y-2">
-                <legend className="text-xs font-medium text-white/80">{t("newReview.languagesLabel")}</legend>
-                <div className="flex flex-wrap gap-x-4 gap-y-1">
-                  {ELIGIBILITY_LANGUAGES.map((l) => (
-                    <label key={l} className="flex items-center gap-1.5 text-xs text-white/80">
-                      <input type="checkbox" checked={languages.includes(l)} className="accent-brand-500"
-                        onChange={() => setLanguages((v) => toggled(v, l))} />
-                      {t(`newReview.languages.${l}`)}
-                    </label>
-                  ))}
-                </div>
-                <p className="text-[11px] text-white/60">{t("newReview.languagesHint")}</p>
-              </fieldset>
-
-              <fieldset className="space-y-2">
-                <legend className="text-xs font-medium text-white/80">{t("newReview.designsLabel")}</legend>
-                <div className="grid gap-x-4 gap-y-1 sm:grid-cols-2">
-                  {ELIGIBILITY_DESIGNS.map((d) => (
-                    <label key={d} className="flex items-start gap-1.5 text-xs text-white/80">
-                      <input type="checkbox" checked={designs.includes(d)} className="mt-0.5 accent-brand-500"
-                        onChange={() => setDesigns((v) => toggled(v, d))} />
-                      {t(`newReview.designs.${d}`)}
-                    </label>
-                  ))}
-                </div>
-                <p className="text-[11px] text-white/60">{t("newReview.designsHint")}</p>
-              </fieldset>
+              <EligibilityFields value={criteria} onChange={setCriteria} />
 
               <p className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-[11px] leading-4 text-white/70">
                 {t("newReview.criteriaNote")}
