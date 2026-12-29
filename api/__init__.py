@@ -44,6 +44,9 @@ MODULES = (
     # The evidence gap map, the one gap rule (read by digest and alerts), and the concepts
     # around one concept by lift: SQL over the concept table.
     "concept_gaps",
+    # The retractions, concerns and corrections published against an article, copied from
+    # Crossref: read by every list of articles and by the exports.
+    "notices",
     "double_blind",
     # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
     "fulltext_stage",

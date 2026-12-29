@@ -1,6 +1,7 @@
 // The evidence of a scenario: the corpus figures, the brief written over the whole relevant
 // corpus, the levels of evidence and the gaps.
 import React from "react";
+import { NoticeBadge } from "../review/NoticeBadge";
 import { levelBadge, levelText } from "../../../lib/gradeLevels";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { DATE_TIME, LONG_DATE, formatDate } from "../../../lib/formatDate";
@@ -827,7 +828,8 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
                           {r.title || t("scenarioDetail.evidences.untitled")}
                         </a>
                       ) : (r.title || t("scenarioDetail.evidences.untitled"))}
-                      {r.journal ? `. ${r.journal}` : ""}{r.year ? `. ${r.year}` : ""}.
+                      {r.journal ? `. ${r.journal}` : ""}{r.year ? `. ${r.year}` : ""}.{" "}
+                      <NoticeBadge notice={r.notice} />
                     </span>
                   </li>
                 ))}

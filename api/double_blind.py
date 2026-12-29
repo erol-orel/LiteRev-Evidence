@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from .core import (MASTER_ACTOR, actor_name_sql, actor_of, app, caller_may_review, caller_of, caller_owns,
                    engine, require_api_key, say)
+from .notices import with_notices
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, decision_origin, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -1114,7 +1115,7 @@ def get_user_scenario_double_blind_queue(
         "audit_sample_size": n_audit, "returned": len(rows),
         "ordering": "learned" if learning.get("trained") else "relevance",
         "learning": learning,
-        "articles": [dict(r) for r in rows],
+        "articles": with_notices(rows),
     }
 
 

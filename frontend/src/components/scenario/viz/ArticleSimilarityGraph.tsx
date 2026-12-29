@@ -34,7 +34,7 @@ type DrawnNode = { id: number; x: number; y: number; r: number; color: string; l
 const EXCLUSION_REASONS = [
   ["wrong-population", "reasonWrongPopulation"], ["wrong-intervention", "reasonWrongIntervention"],
   ["wrong-outcome", "reasonWrongOutcome"], ["no-fulltext", "reasonNoFulltext"],
-  ["duplicate", "reasonDuplicate"], ["other", "reasonOther"],
+  ["duplicate", "reasonDuplicate"], ["retracted", "reasonRetracted"], ["other", "reasonOther"],
 ] as const;
 
 /** The server's positions (unit square) on the canvas. A graph cached before the server

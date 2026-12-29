@@ -10,7 +10,7 @@ import { errorText, fetchDecisionHistory, type DecisionEvent } from "../../../li
 const REASONS: Record<string, string> = {
   "wrong-population": "reasonWrongPopulation", "wrong-intervention": "reasonWrongIntervention",
   "wrong-outcome": "reasonWrongOutcome", "no-fulltext": "reasonNoFulltext",
-  duplicate: "reasonDuplicate", other: "reasonOther",
+  retracted: "reasonRetracted", duplicate: "reasonDuplicate", other: "reasonOther",
 };
 
 /** Read when it is opened, and again when the record's decision changes under it. */

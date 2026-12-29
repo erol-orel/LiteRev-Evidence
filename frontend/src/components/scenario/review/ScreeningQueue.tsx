@@ -1,6 +1,6 @@
 // The screening queue of step 3 (Lot C, 10 December 2026): the records left to screen, one at
 // a time, in the order of relevance, with three decisions and their keys. Include (I), Exclude
-// (E, then the reason, 1 to 6: PRISMA counts the exclusions by reason), Later (P or L: to the
+// (E, then the reason, 1 to 7: PRISMA counts the exclusions by reason), Later (P or L: to the
 // end of the queue, in this page only, still to screen). The last decisions can be undone (Z).
 //
 // The records are those the next action counts (`to_screen`, api/scenarios.py): above the
@@ -19,6 +19,7 @@ import {
 } from "../../../lib/api";
 import { ErrorBox, LoadingSpinner } from "../shared";
 import { EligibilityBadge } from "./Eligibility";
+import { NoticeBadge } from "./NoticeBadge";
 
 const BATCH = 20;
 
@@ -30,6 +31,7 @@ const EXCLUSION_REASONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "no-fulltext", label: "reasonNoFulltext" },
   { value: "duplicate", label: "reasonDuplicate" },
   { value: "other", label: "reasonOther" },
+  { value: "retracted", label: "reasonRetracted" },
 ];
 
 type Decided = { article: CorpusArticle; status: "included" | "excluded" };
@@ -329,7 +331,7 @@ function Queue({ scenarioId, titles, onDecided, onRead }: {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || typing(e)) return;
       const k = e.key.toLowerCase();
-      if (choosing && /^[1-6]$/.test(k)) {
+      if (choosing && /^[1-7]$/.test(k)) {
         e.preventDefault();
         void decide("excluded", EXCLUSION_REASONS[Number(k) - 1].value);
       } else if (choosing && k === "escape") {
@@ -381,6 +383,7 @@ function Queue({ scenarioId, titles, onDecided, onRead }: {
         <article className="rounded-2xl border border-white/10 bg-white/5 p-4 space-y-3" data-testid="queue-article">
           {fromLater && <p className="text-[11px] text-gold-300">{q("laterBack")}</p>}
           <h3 className="text-base font-semibold leading-snug text-white">{current.title}</h3>
+          <NoticeBadge notice={current.notice} />
           <p className="text-xs text-muted">
             {[current.year, current.journal, authors].filter(Boolean).join(" · ")}
           </p>

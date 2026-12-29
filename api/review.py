@@ -1045,7 +1045,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
                       "and the SVG export draws the diagram.",
         "wrong_population": "Wrong population", "wrong_exposure": "Wrong exposure or intervention",
         "wrong_outcome": "Wrong outcome", "wrong_design": "Wrong study design",
-        "no_full_text": "Full text not available", "duplicate": "Duplicate", "other": "Other",
+        "no_full_text": "Full text not available", "retracted": "Retracted", "duplicate": "Duplicate", "other": "Other",
     },
     "fr": {
         "title": "Diagramme de flux PRISMA 2020",
@@ -1118,7 +1118,7 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
                       "l'export SVG dessine le diagramme.",
         "wrong_population": "Population hors sujet", "wrong_exposure": "Exposition ou intervention hors sujet",
         "wrong_outcome": "Critère de jugement hors sujet", "wrong_design": "Type d'étude hors sujet",
-        "no_full_text": "Texte intégral indisponible", "duplicate": "Doublon", "other": "Autre",
+        "no_full_text": "Texte intégral indisponible", "retracted": "Rétracté", "duplicate": "Doublon", "other": "Autre",
     },
 }
 

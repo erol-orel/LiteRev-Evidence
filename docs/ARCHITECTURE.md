@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  81,000 lines of Python in the `api` package, 74 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 342 routes (one per method and path of `main.app.routes`),
+  81,000 lines of Python in the `api` package, 75 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 343 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -411,7 +411,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 69 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 70 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -477,6 +477,7 @@ erDiagram
 > | `scenario_reviewer` | `api/double_blind.py` |
 > | `scenario_score_pass` | `api/schema_boot.py` |
 > | `scenario_settings` | `api/schema_boot.py` |
+> | `article_notice` | `api/notices.py` |
 > | `scheduled_job_run` | `api/schema_boot.py` |
 > | `schema_migration` | `api/schema_boot.py` |
 > | `screening_bulk_action` | `api/bulk_screening.py` |
@@ -637,6 +638,7 @@ for the scripts, tools and tests.
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `concept_table` | the concepts of every article as a table, one row per (article, concept) (`document_concepts`), with the key of the map and its export; kept by triggers on `literature_document` that mark an article stale whoever writes it (`document_concepts_state`), read again by the background worker and, for a scenario's relevant articles, by every read before it counts; the one-time walk of the library per version of the reading; `GET /user-scenarios/{id}/concepts` (the concepts of the relevant papers with their counts) and the concept filter of the corpus list and of the bulk exclusion |
 | `concept_gaps` | the evidence gap map (`/gap-map`, two concept types as axes, each cell its relevant papers and their study designs, `/gap-map/papers`), THE gap rule (`is_gap`: two concepts of at least three relevant papers each, none carrying both, none naming both in its title or abstract) that the Evidence tab, the concept map and the living-review alert (`gaps_filled`) read, and the concepts around one concept by lift with a minimum support (`/concepts/cooccurring`) |
+| `notices` | the retractions, expressions of concern and corrections published against an article: Crossref's list (Retraction Watch included) copied every night into `article_notice`, compared by DOI, and PubMed's own mark; shown on the lists, the queues, the exports, the pooled studies and the references, and never an exclusion |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa, `_write_ars_screening` (every screening decision goes through it); the queue follows `learned_score` once a model is trained |
 | `fulltext_stage` | the full-text stage of the double blind: the records retained at title and abstract read in full by the same two reviewers, their votes with a reason from a closed list (`fulltext_screening`), conflicts and arbitration, or, while no second seat is registered, by one reviewer whose vote is the decision (correctable, withdrawable, logged in `history`), the kappa, and the full-text figures of PRISMA once the stage has a vote; an exclusion becomes the review's decision |
 | `decision_log` | the journal of the screening (`screening_event`): every decision, vote, full-text decision and move of the threshold, what it replaced, who, when and how, written by triggers on `article_scenarios`, `fulltext_screening` and `scenario_settings`, so that no writer can forget it; the writer says how it came (`scenario_store.decision_origin`); a vote is shown to the other reviewer once the pair is settled; and the briefs replaced since (`evidence_brief_version`) |

@@ -20,9 +20,11 @@ process, a restart, the old crontab) finds it and skips. A run whose process die
 The living review is PubMed alone every night, and once a week (LIVING_REVIEW_FULL_SEARCH_DAY,
 Sunday by default, at its hour) each review's full federated search (`full_search_due`).
 
-The hours: LIVING_REVIEW_SCHEDULE_AT, FORECASTS_SCHEDULE_AT, ALERT_DIGESTS_SCHEDULE_AT and
-MODEL_MONITOR_SCHEDULE_AT ("HH:MM" in Geneva, or "off"); SCHEDULED_JOBS_ENABLED=0 stops all
-four (the tests do). A job
+The retractions published against articles are copied from Crossref every night (api/notices.py).
+
+The hours: LIVING_REVIEW_SCHEDULE_AT, ARTICLE_NOTICES_SCHEDULE_AT, FORECASTS_SCHEDULE_AT, ALERT_DIGESTS_SCHEDULE_AT and
+MODEL_MONITOR_SCHEDULE_AT ("HH:MM" in Geneva, or "off"); SCHEDULED_JOBS_ENABLED=0 stops them
+all (the tests do). A job
 is due from its hour to the end of its day: an API that was down at that hour runs it at its
 first look afterwards. Except on the first look ever at a job (no run of it recorded, the day
 of the deploy that brings the schedule, `first_look`): the living review the old crontab ran
@@ -56,12 +58,14 @@ JOB_MODEL_MONITOR = "model_monitor"
 #: The day of every active forecast (api/forecasts.py): its feeds, its run, and its scores on
 #: past seasons when they are a week old.
 JOB_FORECASTS = "forecasts"
+#: The retractions and corrections published since the last look (api/notices.py).
+JOB_NOTICES = "article_notices"
 #: In the order a look runs them: the digests carry what the night's living review brought.
-JOBS = (JOB_LIVING_REVIEW, JOB_FORECASTS, JOB_MODEL_MONITOR, JOB_ALERT_DIGESTS)
+JOBS = (JOB_LIVING_REVIEW, JOB_NOTICES, JOB_FORECASTS, JOB_MODEL_MONITOR, JOB_ALERT_DIGESTS)
 #: "HH:MM" in Geneva when each job runs, unless its variable says otherwise. Midnight is the
 #: hour of the old crontab line, 07:10 that of /etc/cron.d/literev-alerts. The forecasts run
 #: before the day's work starts, once the night's feeds are out.
-SCHEDULE_DEFAULTS = {JOB_LIVING_REVIEW: "00:00", JOB_FORECASTS: "05:40", JOB_MODEL_MONITOR: "06:00",
+SCHEDULE_DEFAULTS = {JOB_LIVING_REVIEW: "00:00", JOB_NOTICES: "04:00", JOB_FORECASTS: "05:40", JOB_MODEL_MONITOR: "06:00",
                      JOB_ALERT_DIGESTS: "07:10"}
 SCHEDULE_TIMEZONE = "Europe/Zurich"
 #: The `scenario_id` of a job of the whole server (the alert digests).
@@ -121,6 +125,8 @@ def _schedule_setting(job: str) -> str | None:
         return os.getenv("MODEL_MONITOR_SCHEDULE_AT")
     if job == JOB_FORECASTS:
         return os.getenv("FORECASTS_SCHEDULE_AT")
+    if job == JOB_NOTICES:
+        return os.getenv("ARTICLE_NOTICES_SCHEDULE_AT")
     return None
 
 
@@ -672,6 +678,8 @@ def first_look(job: str, day: date, now: datetime | None = None) -> str | None:
             logger.warning(f"scheduled jobs: {job}: the night's report not recorded ({redact_keys(e)})")
             return None
         return f"seeded {seeded} runs from the crontab's report of today" if seeded is not None else None
+    if job == JOB_NOTICES:
+        return None                                          # its table is empty until it runs
     slot = slot_at(job, day)
     if slot is not None and geneva_now(now) - slot > timedelta(hours=FIRST_LOOK_GRACE_H):
         return f"late: its hour ({slot:%H:%M}) passed more than {FIRST_LOOK_GRACE_H} h ago"
@@ -823,7 +831,17 @@ def forecasts_day(day: date) -> bool:
     return complete
 
 
+def notices_day(day: date) -> bool:
+    """The day's copy of Crossref's notices, under the server's lock. False when the lock could
+    not be read: the next look tries again."""
+    from .notices import notices_outcome, refresh_notices
+    status, _ = run_recorded(JOB_NOTICES, SERVER_WIDE, refresh_notices, triggered_by="worker",
+                             outcome=notices_outcome, day=day)
+    return status != "unlocked"
+
+
 _RUNNERS: dict[str, Callable[[date], bool]] = {
+    JOB_NOTICES: notices_day,
     JOB_LIVING_REVIEW: living_review_day,
     JOB_FORECASTS: forecasts_day,
     JOB_ALERT_DIGESTS: alert_digests_day,

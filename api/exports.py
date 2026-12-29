@@ -27,6 +27,7 @@ from sqlalchemy import text
 from starlette.background import BackgroundTask
 
 from .core import app, engine, logger, say
+from .notices import notice_sql
 from .search import _combined_query_text
 from .sources import split_author_name
 from .scenario_store import (CORPUS_IDS_MAX, _get_scenario_rerank_threshold, _get_scenario_threshold,
@@ -83,7 +84,7 @@ def article_ref(doc_id: Any, prefix: str = ARTICLE_ID_PREFIX) -> str:
 EXPORT_COLUMNS = (
     ARTICLE_ID_COLUMN, "rank", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
     "study_design", "similarity_score", "rerank_score", "quality_score", "citation_count",
-    "screening_status", "keywords", "pico_population", "pico_intervention", "pico_comparator",
+    "screening_status", "notice", "keywords", "pico_population", "pico_intervention", "pico_comparator",
     "pico_outcome", "abstract",
 )
 
@@ -172,6 +173,9 @@ def _export_row(i: int, a: dict, include_abstract: bool) -> dict:
                           if a.get("quality_score") is not None else None),
         "citation_count": a.get("citation_count"),
         "screening_status": a.get("screening_status") or "",
+        # Retracted, under an expression of concern or corrected, with the date of the notice.
+        "notice": " ".join(str(v) for v in ((a.get("notice") or {}).get("kind"),
+                                            (a.get("notice") or {}).get("date")) if v),
         "keywords": (a.get("keywords") or "").strip() if isinstance(a.get("keywords"), str)
                     else "; ".join(str(k) for k in (a.get("keywords") or [])),
         "pico_population": _pico(a, "P"),
@@ -762,7 +766,7 @@ def _export_columns_sql(design: str = "d.study_design", include_abstract: bool =
             f" d.citation_count, d.quality_score, {abstract}, d.pico_json,"
             f" {screening_status_sql('d', 'ars')} AS screening_status,"
             f" ars.similarity_score, ars.rerank_score,"
-            f" d.pmid, d.source, d.url, d.keywords, d.language")
+            f" d.pmid, d.source, d.url, d.keywords, d.language, {notice_sql('d')} AS notice")
 
 
 def open_snapshot():
