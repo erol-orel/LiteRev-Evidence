@@ -14,7 +14,7 @@ from fastapi import Depends, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, may_spend, require_api_key, register_job_registry, asked_lang, TwoLanguageError)
+                   engine, logger, may_spend, require_api_key, register_job_registry, asked_lang, say, TwoLanguageError)
 from .documents import _llm_lang_directive
 from .scenario_store import (_get_scenario_name, _get_scenario_threshold, relevant_gate_sql,
                              relevant_gate_tail_sql)
@@ -2080,21 +2080,31 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         _failed = int(targeted.get("n_batches_failed") or 0)
         _nb = int(targeted.get("n_batches") or 0)
         _unexamined = int(targeted.get("n_not_examined") or 0)
+        # In both languages: the pass runs in a thread, which has no reader's language, and
+        # `_epi_extract_job_view` says it in the one of whoever reads (audit of 26 December 2026:
+        # a French sentence in an English review).
         if _st == "no_key":
-            _message = ("Aucune clé de modèle n'est configurée : l'extraction n'a pas eu "
-                    "lieu. Ce n'est pas un constat sur les articles.")
+            _message = {"fr": "Aucune clé de modèle n'est configurée : l'extraction n'a pas eu lieu. "
+                              "Ce n'est pas un constat sur les articles.",
+                        "en": "No model key is configured: the extraction did not run. "
+                              "This says nothing about the articles."}
         elif _st == "llm_unavailable":
-            _message = (f"L'extraction n'a pas pu être faite : les {_nb} lots ont tous "
-                    f"échoué et {_unexamined} articles n'ont pas été examinés. "
-                    "Ce n'est pas un constat sur les articles.")
+            _message = {"fr": f"L'extraction n'a pas pu être faite : les {_nb} lots ont tous échoué et "
+                              f"{_unexamined} articles n'ont pas été examinés. Ce n'est pas un constat "
+                              "sur les articles.",
+                        "en": f"The extraction could not be done: all {_nb} batches failed and "
+                              f"{_unexamined} articles were not examined. This says nothing about the articles."}
         elif _st == "llm_partial":
-            _message = (f"Extraction partielle : {_failed} lots sur {_nb} ont échoué et "
-                    f"{_unexamined} articles n'ont pas été examinés. Aucune valeur "
-                    "exploitable dans ceux qui l'ont été.")
+            _message = {"fr": f"Extraction partielle : {_failed} lots sur {_nb} ont échoué et {_unexamined} "
+                              "articles n'ont pas été examinés. Aucune valeur exploitable dans ceux qui l'ont été.",
+                        "en": f"Partial extraction: {_failed} batches of {_nb} failed and {_unexamined} articles "
+                              "were not examined. No usable value in those that were."}
         elif targeted.get("n_candidates"):
-            _message = "Aucune valeur exploitable dans les articles qui mentionnent un paramètre."
+            _message = {"fr": "Aucune valeur exploitable dans les articles qui mentionnent un paramètre.",
+                        "en": "No usable value in the articles that mention a parameter."}
         else:
-            _message = "Aucun article du corpus ne rapporte de paramètre épidémiologique."
+            _message = {"fr": "Aucun article du corpus ne rapporte de paramètre épidémiologique.",
+                        "en": "No article of the corpus reports an epidemiological parameter."}
         return {"status": ("llm_unavailable" if _st in ("llm_unavailable", "no_key")
                            else "partial" if _st == "llm_partial" else "no_parameters"),
                 "scenario_id": scenario_id,
@@ -2102,7 +2112,7 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
                 "n_articles_examined": targeted.get("n_articles_used", 0),
                 "n_batches": _nb, "n_batches_failed": _failed,
                 "n_not_examined": _unexamined,
-                "message": _message}
+                "message": _message["fr"], "message_i18n": _message}
 
     # Pool de provenance : les articles du contexte UNION ceux qui ont fourni une mesure.
     thr = _get_scenario_threshold(scenario_id)
@@ -2204,6 +2214,10 @@ def _epi_extract_job_view(scenario_id: str) -> dict[str, Any]:
     job = dict(_EPI_EXTRACT_JOBS.get(scenario_id) or {"status": "idle"})
     if job.get("status") == "running" and not _job_is_active(job, stale_after=EPI_EXTRACT_STALE_S):
         job["status"] = "stalled"
+    said = (job.get("result") or {}).get("message_i18n")
+    if said:
+        job["result"] = {**job["result"], "message": say(said["en"], said["fr"])}
+        del job["result"]["message_i18n"]
     return {"scenario_id": scenario_id, **job}
 
 

@@ -2,7 +2,9 @@
 // button, and at most two more after it, in plain words (lib/nextActions.ts). What the server
 // is doing on its own (the search, the ranking) is said beside them, without a button to act.
 import { ArrowDown, ArrowRight, Check, Loader2 } from "lucide-react";
+import { useState } from "react";
 import { useI18n } from "../../../i18n/LanguageProvider";
+import { errorText } from "../../../lib/api";
 import { CONFIRM_ABOVE_USD, formatUsdEstimate } from "../../../lib/costs";
 import type { ReviewTodo } from "../../../lib/nextActions";
 import type { ReviewCost } from "../../../lib/reviewCost";
@@ -11,9 +13,9 @@ import type { PlaceKey } from "./places";
 /** The to-dos whose button has words of its own on the step it names (`next.goHere.<go>`). */
 const HERE_WORDS: ReadonlySet<string> = new Set(["threshold", "screening", "fullText"]);
 
-function said(t: (k: string) => string, todo: ReviewTodo): string {
+function said(t: (k: string) => string, todo: ReviewTodo, lang: string): string {
   return Object.entries(todo.vars ?? {}).reduce(
-    (text, [k, v]) => text.replace(`{${k}}`, v.toLocaleString()),
+    (text, [k, v]) => text.replace(`{${k}}`, v.toLocaleString(lang)),
     t(`scenarioDetail.next.todo.${todo.key}`));
 }
 
@@ -31,7 +33,7 @@ function CostLine({ cost }: { cost: ReviewCost }) {
   );
 }
 
-export function NextAction({ todos, onPlace, here = null, cost = null }: {
+export function NextAction({ todos, onPlace, here = null, cost = null, onKeepThreshold }: {
   /** Null while what the review holds is still being read: nothing is said yet. */
   todos: ReviewTodo[] | null;
   /** `go` says what to open there: the full texts are a part of the screening step. */
@@ -40,8 +42,23 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
   here?: PlaceKey | null;
   /** The review's cost (lib/reviewCost.ts); null when a price is unknown. */
   cost?: ReviewCost | null;
+  /** Keeps the starting threshold as the review's choice; absent for a key that only reads. */
+  onKeepThreshold?: (threshold: number) => Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const [keeping, setKeeping] = useState(false);
+  const [keepError, setKeepError] = useState<string | null>(null);
+  const keep = async (threshold: number) => {
+    setKeeping(true);
+    setKeepError(null);
+    try {
+      await onKeepThreshold?.(threshold);
+    } catch (e) {
+      setKeepError(errorText(e));
+    } finally {
+      setKeeping(false);
+    }
+  };
   if (todos === null) return null;
   const waiting = todos.filter((x) => x.waiting);
   const acts = todos.filter((x) => !x.waiting);
@@ -55,8 +72,14 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
             <span className="mr-2 text-[10.5px] font-semibold uppercase tracking-wider text-brand-300">
               {t("scenarioDetail.next.title")}
             </span>
-            <span className="font-semibold" data-testid="next-action-text">{said(t, first)}</span>
+            <span className="font-semibold" data-testid="next-action-text">{said(t, first, lang)}</span>
           </p>
+          {first.key === "thresholdStart" && onKeepThreshold && (
+            <button type="button" disabled={keeping} onClick={() => void keep(first.vars?.threshold ?? 0)}
+              className="rounded-xl border border-brand-500/40 bg-white/5 px-3 py-1.5 text-xs font-semibold text-brand-300 hover:bg-white/10 disabled:opacity-50">
+              {t("scenarioDetail.next.keepThreshold").replace("{threshold}", (first.vars?.threshold ?? 0).toLocaleString(lang))}
+            </button>
+          )}
           <button type="button" onClick={() => onPlace(first.place, first.go)} data-testid="next-action-go"
             data-here={first.place === here ? "true" : undefined}
             className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3 py-1.5 text-xs font-semibold text-onsolid hover:brightness-90 transition">
@@ -70,9 +93,10 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
           <Check size={14} className="text-emerald-300" /> {t("scenarioDetail.next.upToDate")}
         </p>
       ) : null}
+      {keepError && <p role="alert" className="text-xs text-rose-300">{keepError}</p>}
       {waiting.map((w) => (
         <p key={w.key} className="flex items-center gap-2 text-xs text-white/70" role="status">
-          <Loader2 size={12} className="animate-spin text-gold-300" /> {said(t, w)}
+          <Loader2 size={12} className="animate-spin text-gold-300" /> {said(t, w, lang)}
           <button type="button" onClick={() => onPlace(w.place, w.go)}
             className="text-[11px] text-white/60 underline underline-offset-2 hover:text-white">
             {t(`scenarioDetail.next.go.${w.go}`)}
@@ -85,7 +109,7 @@ export function NextAction({ todos, onPlace, here = null, cost = null }: {
           {then.map((x) => (
             <button key={x.key} type="button" onClick={() => onPlace(x.place, x.go)}
               className="rounded-full border border-white/10 px-2.5 py-0.5 text-[11px] text-white/75 hover:bg-white/8 hover:text-white">
-              {said(t, x)}
+              {said(t, x, lang)}
             </button>
           ))}
         </div>

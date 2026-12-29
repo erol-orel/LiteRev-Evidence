@@ -315,7 +315,7 @@ describe("the next action of a user key", () => {
     reviewServer(false, false);
     page();
     const head = await screen.findByTestId("next-action");
-    await waitFor(() => expect(within(head).getByTestId("next-action-text")).toHaveTextContent(N.todo.threshold));
+    await waitFor(() => expect(within(head).getByTestId("next-action-text")).toHaveTextContent(N.todo.thresholdStart.replace("{threshold}", "0.45")));
     // The page opens on step 2, where the threshold is set: the button says it is below.
     expect(within(head).getByTestId("next-action-go")).toHaveTextContent(N.goHere.threshold);
     expect(within(head).getByText(N.todo.screen.replace("{n}", "400"))).toBeInTheDocument();

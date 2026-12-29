@@ -399,6 +399,13 @@ _CLUSTER_MESSAGES = {
         "fr": "Corpus insuffisant pour le clustering (minimum 5 articles avec abstract requis)",
         "en": "Not enough articles for clustering (at least 5 articles with an abstract are required)",
     },
+    # The computation ended and the articles form no group: said, or "0 clusters" reads as a fault.
+    "no_groups": {
+        "fr": "Aucun groupe thématique : ces articles sont trop peu nombreux, ou trop proches les uns "
+              "des autres, pour se séparer en thèmes. La carte les montre tous.",
+        "en": "No thematic group: these articles are too few, or too close to each other, to separate "
+              "into themes. The map shows them all.",
+    },
     "running": {
         "fr": "Calcul en cours. Revenez dans 30-60s.",
         "en": "Computing. Check back in 30-60 s.",
@@ -494,6 +501,8 @@ def _localize_clusters_payload(payload: dict, lang: str | None, max_points: int 
     out["points_total"] = total_points
     out["points_shown"] = shown
     code = out.get("message_code")
+    if code is None and clusters and all(c.get("is_noise") for c in clusters):
+        code = out["message_code"] = "no_groups"      # read, not stored: the results kept say it too
     if code in _CLUSTER_MESSAGES:
         out["message"] = _CLUSTER_MESSAGES[code][want]
     out["lang"] = want

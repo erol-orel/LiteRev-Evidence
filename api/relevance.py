@@ -2688,6 +2688,17 @@ def _corpus_already_ingested(scenario_id: str) -> bool:
         return False
 
 
+def _reading_waits_for_the_threshold(scenario_id: str) -> bool:
+    """The paid steps wait for a person to choose the threshold (`pipeline_enrich_gate`). Read
+    before the choice is written; in doubt, yes: a pass too many only finds little left to do."""
+    from .scenario_store import pipeline_enrich_gate, pipeline_enrich_scope
+    try:
+        return bool(pipeline_enrich_gate(scenario_id, pipeline_enrich_scope())["waits"])
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_reading_waits_for_the_threshold {scenario_id}: {e}")
+        return True
+
+
 @app.patch("/scenarios/{scenario_id}/settings")
 def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
                              lang: str | None = None,
@@ -2756,7 +2767,16 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     # Un champ DORMANT n'est pas un déplacement : le cross-encoder éteint, `rerank_threshold`
     # ne découpe rien (cf. cross_encoder_enabled), donc l'enregistrer ne doit ni oublier les
     # caches ni relancer le pipeline. La réponse le dit déjà (`rerank_threshold_dormant`).
-    moved = "similarity_threshold" in updates or ("rerank_threshold" in updates and CROSS_ENCODER_ENABLED)
+    # The threshold already in force, applied as it is, is a choice and not a move: the relevant
+    # articles are the same, and nothing written from them is out of date. The next action offers
+    # to keep the starting value in one click, which must not redo the review.
+    kept = ("similarity_threshold" in updates
+            and abs(updates["similarity_threshold"] - scenario_threshold_info(scenario_id)["threshold"]) < 1e-9)
+    moved = (("similarity_threshold" in updates and not kept)
+             or ("rerank_threshold" in updates and CROSS_ENCODER_ENABLED))
+    # Too many articles to read without a choice: the last pass ended without its paid steps, and
+    # its print says "up to date" (same question, same threshold). This choice is what it awaited.
+    awaited = kept and _reading_waits_for_the_threshold(scenario_id)
 
     with engine.begin() as conn:
         # Upsert
@@ -2840,11 +2860,12 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     # The fields as the request named them (the declaration is written under its date's name).
     _asked = ["screening_by_threshold" if k == "screening_by_threshold_at" else k for k in updates]
     rebuild = None
-    if moved:
+    if moved or kept:
         try:
             if _corpus_already_ingested(scenario_id):
                 from .scenarios import _launch_full_pipeline  # lazy: ordre de chargement
-                rebuild = _launch_full_pipeline(scenario_id, lang=lang)
+                rebuild = _launch_full_pipeline(scenario_id, lang=lang,
+                                                only_if_changed=not (moved or awaited))
             else:
                 rebuild = "no_corpus"
         except Exception as _e:                              # noqa: BLE001 - jamais bloquant

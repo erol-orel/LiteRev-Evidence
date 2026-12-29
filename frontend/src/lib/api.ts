@@ -3586,6 +3586,15 @@ export interface ArticleNeighbours {
 const neighboursBase = (scenarioId: string) =>
   `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/neighbours`;
 
+/** The other records of the review with the same title (api/neighbours.py), for the queue. */
+export async function fetchSameTitle(
+  scenarioId: string, articleId: number,
+): Promise<{ total: number; records: Array<NeighbourArticle & { ref: string }> }> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/articles/${articleId}/same-title`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export async function fetchNeighbourDuplicates(
   scenarioId: string, minSimilarity = 0.95,
 ): Promise<NeighbourDuplicates | NeighboursPending> {

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request
@@ -279,6 +280,14 @@ DATA_DOI_PREFIXES = (
     "10.7910/",     # Harvard Dataverse
     "10.3886/",     # ICPSR
     "10.15482/",    # USDA Ag Data Commons
+    # The copies universities and publishers deposit of their articles, under the article's own
+    # title (audit of 26 December 2026: seven of a review's 40 same-title groups).
+    "10.25384/",    # figshare (SAGE)
+    "10.25405/",    # figshare (Newcastle University)
+    "10.48350/",    # BORIS (University of Bern)
+    "10.5167/",     # ZORA (University of Zurich)
+    "10.24451/",    # ARBOR (Bern University of Applied Sciences)
+    "10.17615/",    # Carolina Digital Repository (UNC)
 )
 
 
@@ -351,6 +360,16 @@ def _external_key(external_id: str | None) -> str | None:
     return k or None
 
 
+def title_key(title: str | None, title_norm: str | None = None) -> str:
+    """The title two records of one work share. `title_norm` keeps a-z and 0-9 alone, so a title
+    in Cyrillic, Chinese or Arabic was empty (or "3", or "a") and its copies were never joined:
+    such a title keeps its own letters. A Latin title keeps its stored form. PURE."""
+    t = (title or "").lower()
+    if any(c.isalpha() and not unicodedata.name(c, "").startswith(("LATIN", "GREEK", "MICRO")) for c in t):
+        return re.sub(r"[\W_]+", " ", t).strip()
+    return title_norm if title_norm is not None else _normalize_title(title)
+
+
 def same_work_survivors(records) -> dict[int, int]:
     """{id: id du survivant} pour chaque notice qui double une autre notice du lot.
 
@@ -361,7 +380,9 @@ def same_work_survivors(records) -> dict[int, int]:
       - sous un même titre long (20 caractères normalisés au moins), les préprints et les
         dépôts de données rejoignent la version publiée quand il n'y en a qu'une, et se
         rejoignent entre eux quand il n'y en a aucune ;
-      - une notice sans DOI rejoint le travail de même titre long quand il n'y en a qu'un.
+      - une notice sans DOI rejoint le travail de même titre long quand il n'y en a qu'un ;
+      - two records without a DOI join when they share their title, however short, and their
+        whole abstract (`abstract_key`, optional): "Emicizumab" from two sources.
     Deux DOI de revue de racines différentes restent deux travaux, même titre ou non.
     Le survivant est la version publiée, puis le préprint, puis le dépôt, puis la notice
     sans DOI ; à rang égal le plus petit id, la règle de `scripts/_softdedup.py`."""
@@ -407,13 +428,18 @@ def same_work_survivors(records) -> dict[int, int]:
             if len(roots) == 1:
                 return next(iter(roots))
         ext = _external_key(r.get("external_id"))
-        if ext:
-            return "ext:" + ext
+        same = f"ta:{r['abstract_key']}:{tn}" if tn and r.get("abstract_key") else None
+        if ext and same:
+            union("ext:" + ext, same)
+        if ext or same:
+            return "ext:" + ext if ext else str(same)
         return "tn:" + tn if len(tn) >= 20 else f"id:{r['id']}"
 
     groups: dict[str, list[dict]] = defaultdict(list)
-    for r in recs:
-        groups[key(r)].append(r)
+    keys = [(key(r), r) for r in recs]
+    for k, r in keys:
+        # Read once every union is made: a later record can join two keys already given.
+        groups[find(k) if k.startswith(("ext:", "ta:")) else k].append(r)
     out: dict[int, int] = {}
     for members in groups.values():
         if len(members) < 2:

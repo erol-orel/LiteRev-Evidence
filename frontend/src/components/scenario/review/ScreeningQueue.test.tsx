@@ -42,6 +42,10 @@ function stubServer() {
                        reason: url.searchParams.get("reason") });
       return answer({ id: Number(screened[1]), status: url.searchParams.get("status"), updated: true });
     }
+    if (url.pathname.endsWith("/articles/1/same-title")) {
+      return answer({ total: 1, records: [{ id: 41, ref: "LR41", title: "First paper", year: 2021, journal: "Blood",
+        doi: "10.1182/x", pmid: null, url: null, status: "excluded", reason: null, similarity_score: 0.5, relevant: false }] });
+    }
     if (url.pathname.endsWith("/screening-stop")) {
       if (init?.method === "POST") {
         batches.push(String(init.body));
@@ -95,6 +99,16 @@ describe("the screening queue", () => {
     render(<LanguageProvider><ScreeningQueue scenarioId={SID} onDecided={vi.fn()} /></LanguageProvider>);
     await waitFor(() => expect(shown()).toBe("First paper"));
     expect(screen.getByTestId("queue-article")).toHaveTextContent(`Journal · ${shownAs}`);
+  });
+
+  it("says when another record has the same title, with what was decided for it", async () => {
+    render(<LanguageProvider><ScreeningQueue scenarioId={SID} onDecided={vi.fn()} /></LanguageProvider>);
+    const note = await screen.findByTestId("queue-same-title");
+    expect(note).toHaveTextContent("LR41 · 2021 · Blood · 10.1182/x (excluded)");
+    // The next record has none, and the answer that fails (404 here) says nothing.
+    fireEvent.keyDown(window, { key: "i" });
+    await waitFor(() => expect(shown()).toBe("Second paper"));
+    expect(screen.queryByTestId("queue-same-title")).not.toBeInTheDocument();
   });
 
   it("shows one record at a time and includes it with I", async () => {

@@ -23,7 +23,7 @@
 // `analysis_prompt_block`) and comes after it.
 //   tools                  Ask the corpus, Map the field, Situation reports, and Forecast for a
 //                          predictive scenario (Variables & Model), until it has its own workspace.
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, BookOpen, Check, Circle, ClipboardList, HelpCircle, ListChecks, ListTree, RefreshCw, Shield, Sigma, Users, Zap } from "lucide-react";
 import { ErrorBoundary } from "../../ErrorBoundary";
 import { ExtractionSection } from "../../ExtractionSection";
@@ -31,7 +31,7 @@ import { PooledPanel } from "../../PooledPanel";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
 import {
-  fetchScenarioOutputs, getLivingReviewStatus, getScenarioSettings, hasOneHealth, type LivingReviewStatus,
+  fetchScenarioOutputs, getLivingReviewStatus, getScenarioSettings, patchScenarioSettings, hasOneHealth, type LivingReviewStatus,
   type ScenarioDetail, type ScenarioOutput,
 } from "../../../lib/api";
 import { DATE_TIME, formatDate } from "../../../lib/formatDate";
@@ -314,7 +314,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   const [outputs, setOutputs] = useState<{ for: string; list: ScenarioOutput[] } | null>(null);
   const [watch, setWatch] = useState<{ for: string; status: LivingReviewStatus } | null>(null);
   // Whether a person set the threshold, and whether a reviewer declared it the screening.
-  const [chosen, setChosen] = useState<{ for: string; chosen: boolean | null; byThreshold: boolean } | null>(null);
+  const [chosen, setChosen] = useState<{ for: string; chosen: boolean | null; byThreshold: boolean; threshold: number | null } | null>(null);
   const [written, setWritten] = useState(0);
   useEffect(() => {
     let timer: number | undefined;
@@ -336,10 +336,11 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
     getScenarioSettings(scenarioId)
       .then((s) => {
         if (read.current.for === key) {
-          setChosen({ for: scenarioId, chosen: s.threshold_chosen ?? null, byThreshold: !!s.screening_by_threshold });
+          setChosen({ for: scenarioId, chosen: s.threshold_chosen ?? null, byThreshold: !!s.screening_by_threshold,
+                      threshold: s.similarity_threshold ?? null });
         }
       })
-      .catch(() => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: null, byThreshold: false }); });
+      .catch(() => { if (read.current.for === key) setChosen({ for: scenarioId, chosen: null, byThreshold: false, threshold: null }); });
     getLivingReviewStatus(scenarioId)
       .then((st) => { if (read.current.for === key) setWatch({ for: scenarioId, status: st }); })
       .catch(() => {});
@@ -355,10 +356,18 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
     () => (outputs?.for === scenarioId && counts
       ? reviewTodos({ states, counts: counts.counts, inProgress: counts.in_progress,
                       thresholdChosen: chosen?.for === scenarioId ? chosen.chosen : null,
+                      threshold: chosen?.for === scenarioId ? chosen.threshold : null,
                       screeningByThreshold: byThreshold,
                       fullTextLeft: counts.fulltext_stage?.awaiting ?? null })
       : null),
     [outputs, scenarioId, counts, states, chosen, byThreshold]);
+  // Keeping the starting threshold makes it the review's choice; the outputs and the settings are
+  // read again by the write itself (`onApiWrite`), and the button goes at once.
+  const mayWrite = useCanWrite();
+  const keepThreshold = useCallback(async (threshold: number) => {
+    await patchScenarioSettings(scenarioId, { similarity_threshold: threshold });
+    setChosen((c) => (c?.for === scenarioId ? { ...c, chosen: true } : c));
+  }, [scenarioId]);
   const next = (todos ?? []).find((x) => !x.waiting)?.place ?? null;
   // The review's cost, said once, under its next action (Lot D), to the master key only: LiteRev
   // is free for a user key, which is never shown a cost.
@@ -420,7 +429,7 @@ export function ReviewSteps({ scenarioId, detail, place, onPlace, generation, op
   const places: PlaceKey[] = [...STEPS.map((s) => s.key), ...tools.map((x) => x.key)];
   return (
     <div className="space-y-4">
-    <NextAction todos={todos} onPlace={go} here={place} cost={cost} />
+    <NextAction todos={todos} onPlace={go} here={place} cost={cost} onKeepThreshold={mayWrite ? keepThreshold : undefined} />
     <div className="flex flex-col gap-4 md:flex-row md:items-start" data-testid="review-steps">
       <nav aria-label={t("scenarioDetail.steps.railLabel")}
         className="md:sticky md:top-4 md:w-60 md:shrink-0">
