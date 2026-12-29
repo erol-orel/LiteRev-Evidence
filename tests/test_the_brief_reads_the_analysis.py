@@ -53,8 +53,12 @@ def test_nothing_pooled_is_no_analysis():
 def test_the_analysis_cites_every_pooled_figure_with_its_interval_k_and_heterogeneity():
     block = analysis_to_prompt(POOLED, EPI)
     assert "812 lignes" in block, "it says how many observations it pooled: all of them"
-    assert "Seroprevalence : 12.0 % (IC95 8.4 % a 15.6 %), k=7 etudes, n=280, I2=82 %" in block
-    assert "Rapport de cotes cullers contre others (occupation) : 2.40 (IC95 1.30 a 4.40), k=4" in block
+    # Every estimate names its outcome, and one that has none says so: it is never read as a rate
+    # of something (lot 4, audit analysis-1).
+    assert ("Seroprevalence ; issue non enregistree : 12.0 % (IC95 8.4 % a 15.6 %), k=7 etudes, "
+            "n=280, I2=82 %") in block
+    assert "issue non enregistree" in block and "UNE issue" in block
+    assert "Rapport de cotes cullers contre others (occupation) ; issue non enregistree : 2.40 (IC95 1.30 a 4.40), k=4" in block
     assert "R0 : 1.8 (IC95 1.4 a 2.3), 5 etude(s), methode random_effects" in block
     assert "incubation_days : 6.2 days, 3 etude(s)" in block
     # A lone study is not a pooled estimate, and a parameter without a value is not one.

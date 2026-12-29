@@ -3826,6 +3826,10 @@ def _ensure_scenario_settings_table():
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_request JSONB",
         # And for the study card's catch-up pass (api/study_card.py, `resume_requested_card_passes`).
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS study_card_request JSONB",
+        # The analysis settings of the review (api/pooling.py, `analysis_settings`): which
+        # rows the pooled estimates rest on and the minimum number of studies. One place, so
+        # the panel, the evidence brief, the extraction report and the exports agree.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS analysis_json JSONB",
         # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
         # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
         # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et

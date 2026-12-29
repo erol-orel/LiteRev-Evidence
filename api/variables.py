@@ -299,7 +299,9 @@ _EPI_EXTRACT_SYSTEM = (
     "serial_interval_days, incubation_period_days, infectious_period_days, cfr, "
     "immunity_duration_days>, \"value\": <number>, \"ci_low\": <number or null>, "
     "\"ci_high\": <number or null>, \"interval\": <\"ci\", \"iqr\", \"range\" or null>, "
-    "\"level\": <number or null>, \"sd\": <number or null>, \"n\": <integer or null>}]}]}. "
+    "\"level\": <number or null>, \"sd\": <number or null>, \"n\": <integer or null>, "
+    "\"quote\": <the sentence of the text that states this value, copied exactly, at most "
+    "300 characters, containing the figure>}]}]}. "
     "An article that reports no usable value gets an empty parameters list."
 )
 
@@ -630,6 +632,12 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
         logger.info(f"Paramètres épidémiologiques {scenario_id}: {_written} articles mis en "
                     f"cache, {len(cached)} relus depuis le cache.")
     import seir_model as _seir
+    from .diseases import disease_key                     # lazy: diseases is loaded after this module
+    from .extraction import quote_in_text
+    # What each article's answer was read from (title, abstract and the full-text passages),
+    # exactly as `_epi_extract_batch` sent it.
+    texts = {int(a["id"]): " ".join(str(a.get(k) or "") for k in ("title", "abstract", "fulltext_passages"))
+             for a in candidates}
     for res in [cached] + fresh:
         for art in res:
             try:
@@ -639,6 +647,10 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
             if aid not in valid_ids:
                 continue                                     # id inventé : ignoré
             got = False
+            # The disease this article measured, on EVERY observation: an R0 of A(H9N2) is
+            # not an R0 of A(H5N1), and the pools are kept apart by it below.
+            art_disease = str(art.get("disease") or "").strip() or None
+            source_text = texts.get(aid, "")
             for p in (art.get("parameters") or []):
                 if not isinstance(p, dict):
                     continue
@@ -646,7 +658,15 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                 val = _seir._num_or_none(p.get("value"))
                 if name not in _PARAM_PHRASES or val is None:
                     continue
-                obs = {"article_id": aid, "value": val}
+                obs = {"article_id": aid, "value": val, "disease": art_disease,
+                       "disease_key": disease_key(art_disease) if art_disease else ""}
+                # The sentence the value was read in, and whether it is really in the text
+                # the model was given: the structured extraction has checked its quotes
+                # since the start, these had none at all (audit analysis-7).
+                quote = str(p.get("quote") or "").strip()[:300] or None
+                if quote:
+                    obs["quote"] = quote
+                    obs["quote_verified"] = quote_in_text(quote, source_text) if source_text else None
                 lo, hi = _seir._num_or_none(p.get("ci_low")), _seir._num_or_none(p.get("ci_high"))
                 if lo is not None and hi is not None and lo < hi:
                     obs["ci_low"], obs["ci_high"] = lo, hi
@@ -659,9 +679,8 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                 got = True
             if got:
                 out["n_with_values"] += 1
-                _d = str(art.get("disease") or "").strip()
-                if _d:
-                    diseases[_d] = diseases.get(_d, 0) + 1
+                if art_disease:
+                    diseases[art_disease] = diseases.get(art_disease, 0) + 1
     # Les articles réellement examinés : ceux relus du cache, plus ceux dont un lot a
     # répondu. Il annonçait `len(candidates)` quoi qu'il arrive, donc 205 articles
     # examinés sur une panne où aucun ne l'avait été.
@@ -673,12 +692,48 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                      else "ok")
     if diseases:
         out["disease"] = max(diseases.items(), key=lambda kv: kv[1])[0]
+    # Each parameter is pooled WITHIN one disease. Every observation of `r0` went into one
+    # pool, so a review of A(H5N1) that also holds A(H9N2) papers published one R0 for both
+    # (audit analysis-7). The review's disease stays in `params`; the others are kept aside,
+    # named and counted, rather than averaged in.
+    out["params"], out["params_other_diseases"], out["n_other_disease_observations"] = \
+        split_params_by_disease(out["params"], disease_key(out["disease"]) if out.get("disease") else "")
+    if out["n_other_disease_observations"]:
+        logger.info(f"Paramètres épidémiologiques {scenario_id}: {out['n_other_disease_observations']} "
+                    f"observations d'une autre maladie que {out.get('disease')!r} tenues à part "
+                    f"({', '.join(sorted(out['params_other_diseases']))}).")
     # Ce que la passe a lu sans avoir à le demander : les pertinents qui ne mesurent rien.
     out["n_dated"] = _epi_stamp_considered(scenario_id, threshold, sorted(valid_ids))
     logger.info(f"Paramètres épidémiologiques {scenario_id}: {len(candidates)} articles candidats, "
                 f"{out['n_with_values']} avec une valeur, {out['n_dated']} sans terme de "
                 f"mesure, paramètres={sorted(out['params'])}")
     return out
+
+
+def split_params_by_disease(params: dict[str, Any], main_key: str) -> tuple[dict, dict, int]:
+    """(the review's disease, the others, how many observations the others hold). PURE.
+
+    `params` is {parameter: {"observations": [...]}} where each observation says which
+    disease its article measured (`disease_key`). The parameters of the review's disease,
+    and the observations that name no disease, stay in the first block; every other disease
+    gets its own, so nothing is lost and nothing is averaged across two diseases. With no
+    main disease (none was read), everything stays as it was."""
+    if not main_key:
+        return params, {}, 0
+    kept: dict[str, Any] = {}
+    others: dict[str, dict[str, Any]] = {}
+    n = 0
+    for name, blk in params.items():
+        obs = (blk or {}).get("observations") or []
+        mine = [o for o in obs if not o.get("disease_key") or o["disease_key"] == main_key]
+        if mine:
+            kept[name] = {**blk, "observations": mine}
+        for o in obs:
+            key = o.get("disease_key")
+            if key and key != main_key:
+                n += 1
+                (others.setdefault(key, {}).setdefault(name, {"observations": []})["observations"].append(o))
+    return kept, others, n
 
 
 def _epi_meta(targeted: dict) -> dict[str, Any]:
@@ -693,6 +748,12 @@ def _epi_meta(targeted: dict) -> dict[str, Any]:
         "epidemic_parameter_batches_split": int(targeted.get("n_batches_split", 0)),
         "epidemic_parameter_not_examined": int(targeted.get("n_not_examined", 0)),
         "epidemic_parameter_failed_article_ids": list(targeted.get("failed_article_ids") or []),
+        # Observations of a disease other than the review's, kept out of the pools and named.
+        "epidemic_parameter_other_disease_observations": int(targeted.get("n_other_disease_observations", 0)),
+        "epidemic_parameter_other_diseases": sorted(targeted.get("params_other_diseases") or {}),
+        "epidemic_parameter_quotes": sum(
+            1 for blk in (targeted.get("params") or {}).values()
+            for o in (blk or {}).get("observations") or [] if o.get("quote")),
     }
 
 

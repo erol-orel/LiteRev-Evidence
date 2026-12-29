@@ -1,7 +1,8 @@
 import React from "react";
 import { AlertTriangle, ChevronDown, ChevronUp, Download, Info } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { fetchPooled, pooledExportUrl } from "../lib/api";
+import { fetchAnalysisSettings, fetchPooled, pooledExportUrl, saveAnalysisSettings } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import { articleRef } from "../lib/articleId";
 import type { DiseaseSpelling, PooledComparison, PooledGroup, PooledResponse, PooledStudy } from "../lib/api";
 import {
@@ -81,6 +82,24 @@ function Forest({ studies, pooled, domain, log, nullLine, T }: {
   );
 }
 
+/** WHAT a pool counts, and whether it is a rate or the make-up of the samples: the two keys
+ *  that decide whether its number means anything. */
+function Outcome({ g, T }: { g: PooledGroup; T: (k: string) => string }) {
+  const written = (g.outcome_as_written ?? []).join(" · ");
+  return (
+    <span title={g.outcome ? (written ? T("outcomeAsWritten").replace("{list}", written) : undefined) : T("outcomeNoneHint")}>
+      {g.outcome ? (g.outcome_display ?? g.outcome) : <span className="text-gold-400/70">{T("outcomeNone")}</span>}
+      {/* A rate needs no word: only the make-up of the samples is said, and only where the
+          outcome itself does not already say it. */}
+      {g.composition && g.outcome !== "composition" && (
+        <span className="block text-[9px] leading-3 text-faint" title={T("kindCompositionHint")}>
+          {T("kindComposition")}
+        </span>
+      )}
+    </span>
+  );
+}
+
 /** "As written: HPAI H5N1 (5) · H5N1 (3)", or nothing when the pool merged no other spelling. */
 function writtenText(disease: string | null, spellings: DiseaseSpelling[] | undefined, T: (k: string) => string): string | undefined {
   const sp = mergedSpellings(disease, spellings);
@@ -114,7 +133,13 @@ function HetChip({ g, T }: { g: { I2: number; band: string; tau2: number }; T: (
 export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: number }) {
   const { t } = useI18n();
   const T = (k: string) => t(`scenarioDetail.extraction.pooled.${k}`);
-  const [opts, setOpts] = React.useState({ reviewedOnly: false, verifiedOnly: true, splitDisease: true });
+  // The review's OWN settings, read once and written back when they change: the evidence
+  // brief, the extraction report and the exports read the same ones, so what is on screen
+  // is what the review publishes (audit analysis-3).
+  const canWrite = useCanWrite();
+  const [opts, setOpts] = React.useState({ reviewedOnly: false, verifiedOnly: true, splitDisease: true, minStudies: 3 });
+  const [loaded, setLoaded] = React.useState(false);
+  const [saveError, setSaveError] = React.useState<string | null>(null);
   const [data, setData] = React.useState<PooledResponse | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [open, setOpen] = React.useState<string | null>(null);
@@ -123,11 +148,35 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
 
   React.useEffect(() => {
     let alive = true;
+    setLoaded(false);
+    fetchAnalysisSettings(scenarioId)
+      .then(({ settings }) => {
+        if (!alive) return;
+        setOpts({
+          reviewedOnly: settings.reviewed_only, verifiedOnly: settings.verified_only,
+          splitDisease: settings.split_disease, minStudies: settings.min_studies,
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => { if (alive) setLoaded(true); });
+    return () => { alive = false; };
+  }, [scenarioId]);
+
+  /** A change is the review's: stored, so every reader computes with it. */
+  const change = (next: typeof opts) => {
+    setOpts(next);
+    setSaveError(null);
+    if (canWrite) saveAnalysisSettings(scenarioId, next).catch((e: Error) => setSaveError(e.message));
+  };
+
+  React.useEffect(() => {
+    if (!loaded) return undefined;
+    let alive = true;
     fetchPooled(scenarioId, opts)
       .then((d) => { if (alive) { setData(d); setError(null); } })
       .catch((e: Error) => { if (alive) setError(e.message); });
     return () => { alive = false; };
-  }, [scenarioId, opts, tick]);
+  }, [scenarioId, opts, tick, loaded]);
 
   // The file comes from the server, whole: every label (those with too few studies too) and
   // every comparison. Built from the page in hand, it carried 120 labels and no comparison.
@@ -146,7 +195,8 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
     g.label_display ?? (g.label_path ?? g.label).replace(/_/g, " ");
   const excluded = data ? Object.entries(data.excluded).filter(([, n]) => n > 0) : [];
 
-  const toggles: { k: keyof typeof opts; label: string; hint?: string }[] = [
+  type Toggle = "reviewedOnly" | "verifiedOnly" | "splitDisease";
+  const toggles: { k: Toggle; label: string; hint?: string }[] = [
     { k: "verifiedOnly", label: T("optVerified") }, { k: "reviewedOnly", label: T("optReviewed") },
     { k: "splitDisease", label: T("optDisease"), hint: T("optDiseaseHint") },
   ];
@@ -165,17 +215,34 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
         )}
       </div>
 
-      <div className="flex flex-wrap gap-x-4 gap-y-1">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         {toggles.map((o) => (
           <label key={o.k} title={o.hint} className="flex items-center gap-1.5 text-[10px] text-white/55 cursor-pointer">
-            <input type="checkbox" checked={opts[o.k]} onChange={(e) => setOpts((p) => ({ ...p, [o.k]: e.target.checked }))} className="accent-brand-500" />
+            <input type="checkbox" checked={opts[o.k]} disabled={!loaded}
+              onChange={(e) => change({ ...opts, [o.k]: e.target.checked })} className="accent-brand-500" />
             {o.label}
           </label>
         ))}
+        <label className="flex items-center gap-1.5 text-[10px] text-white/55">
+          {T("minStudies")}
+          <select value={opts.minStudies} disabled={!loaded}
+            onChange={(e) => change({ ...opts, minStudies: Number(e.target.value) })}
+            className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-white/80">
+            {[2, 3, 4, 5, 6, 8, 10].map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
       </div>
+      <p className="text-[10px] text-faint">{canWrite ? T("settingsShared") : T("settingsReadOnly")}</p>
+      {saveError && <p className="text-[11px] text-rose-300">{T("settingsFailed").replace("{error}", saveError)}</p>}
 
       <div className="flex items-start gap-2 rounded-xl border border-gold-400/20 bg-gold-400/5 px-3 py-2 text-[11px] text-gold-400/90">
-        <Info size={13} className="mt-0.5 shrink-0" /><span>{T("caution")}</span>
+        <Info size={13} className="mt-0.5 shrink-0" />
+        <span>
+          {T("oneOutcome")} {T("caution")}
+          {(data?.companion_rows_dropped ?? 0) > 0 && (
+            <span className="block mt-1">{T("companionFolded").replace("{n}", String(data!.companion_rows_dropped))}</span>
+          )}
+        </span>
       </div>
 
       {error && <p className="text-[11px] text-rose-300"><AlertTriangle size={11} className="inline mr-1" />{error}</p>}
@@ -187,14 +254,14 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
           <table className="w-full text-[10px] border-collapse">
             <thead>
               <tr className="border-b border-white/5 bg-white/3">
-                {["colLabel", "colDisease", "colStudies", "colPeople", "colPooled", "colPrediction", "colHet"].map((h) => (
+                {["colLabel", "colOutcome", "colDisease", "colStudies", "colPeople", "colPooled", "colPrediction", "colHet"].map((h) => (
                   <th key={h} className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
               {big.map((g: PooledGroup) => {
-                const id = `${g.sheet}|${g.group}|${g.label}|${g.disease}`;
+                const id = `${g.sheet}|${g.group}|${g.label}|${g.disease}|${g.outcome ?? ""}|${g.composition ? "c" : "r"}`;
                 const isOpen = open === id;
                 const written = writtenText(g.disease, g.disease_spellings, T);
                 return (
@@ -208,13 +275,14 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                           className="inline-flex items-center gap-1.5 text-left">
                           {isOpen ? <ChevronUp size={11} className="text-brand-300" /> : <ChevronDown size={11} className="text-muted" />}
                           {name(g)}{!g.mapped && <span className="text-gold-400/70"> ({t("scenarioDetail.extraction.unmapped")})</span>}
-                          {(g.k_composition ?? 0) > 0 && (
+                          {(g.k_composition ?? 0) > 0 && !g.composition && (
                             <span className="text-gold-400/70">
                               {" "}({T("compositionMark").replace("{n}", String(g.k_composition)).replace("{k}", String(g.k))})
                             </span>
                           )}
                         </button>
                       </td>
+                      <td className="px-3 py-2 text-white/60"><Outcome g={g} T={T} /></td>
                       <td className="px-3 py-2 text-white/50"><DiseaseName disease={g.disease} spellings={g.disease_spellings} T={T} line /></td>
                       <td className="px-3 py-2 font-mono text-white/65">{g.k}</td>
                       <td className="px-3 py-2 font-mono text-white/55">{g.events_total}/{g.n_total}</td>
@@ -224,7 +292,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                     </tr>
                     {isOpen && (
                       <tr className="border-b border-white/5 bg-white/2">
-                        <td colSpan={7} className="px-4 py-3">
+                        <td colSpan={8} className="px-4 py-3">
                           <Forest T={T} log={false} nullLine={null} domain={proportionDomain(g)}
                             studies={g.studies.map((s) => ({ label: studyLabel(s), est: s.p ?? 0, lo: s.ci_low ?? 0, hi: s.ci_high ?? 0, w: s.weight_pct ?? 1, n: `${s.x}/${s.n}` }))}
                             pooled={{ est: g.pooled!.p, lo: g.pooled!.ci_low, hi: g.pooled!.ci_high, pLo: g.pooled!.pi_low, pHi: g.pooled!.pi_high }} />
@@ -269,7 +337,9 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                 <div key={id} className="rounded-xl border border-white/5">
                   <button onClick={() => setOpen(isOpen ? null : id)} className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-[11px]">
                     <span className="text-white/80">{c.a_display ?? c.a.replace(/_/g, " ")} <span className="text-faint">{T("versus")}</span> {c.b_display ?? c.b.replace(/_/g, " ")}
-                      <span className="ml-2 text-muted"><DiseaseName disease={c.disease} spellings={c.disease_spellings} T={T} />, {T("papers").replace("{n}", String(c.k))}
+                      <span className="ml-2 text-muted">
+                        {c.outcome ? (c.outcome_display ?? c.outcome) : <span className="text-gold-400/70">{T("outcomeNone")}</span>}
+                        {", "}<DiseaseName disease={c.disease} spellings={c.disease_spellings} T={T} />, {T("papers").replace("{n}", String(c.k))}
                         {(c.excluded_composition ?? 0) > 0 && `, ${T("papersLeftOut").replace("{n}", String(c.excluded_composition))}`}</span></span>
                     <span className="font-mono text-white">OR {fmtOr(c.pooled.or)} <span className="text-muted">({intervalText(c.pooled.ci_low, c.pooled.ci_high, fmtOr, T("interval"))})</span>
                       {" "}<HetChip g={c.heterogeneity} T={T} /></span>

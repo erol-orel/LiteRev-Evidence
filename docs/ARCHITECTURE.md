@@ -67,7 +67,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   81,000 lines of Python in the `api` package, 76 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 349 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 351 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -684,7 +684,7 @@ for the scripts, tools and tests.
 | `extraction_review` | accept, edit or reject each extracted observation, per reviewer, stored apart from the extraction |
 | `geography` | a study's place resolved to a country and a NUTS region; the Eurostat NUTS list (`/geo/nuts/*`) |
 | `extraction` | the structured extraction in the shape of the partners' data extraction template: one row per observation, each with its quote, read once per paper |
-| `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity |
+| `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity. One estimate combines ONE outcome (what the rows count, read against the review's outcome vocabulary), one kind of row (a rate, or the make-up of the samples) and one disease, and counts a study once (the reports a reviewer called companions are folded into one). The settings (which rows, which diseases, the minimum number of studies) are stored on the scenario and read by the panel, the evidence brief, the extraction report and the exports alike |
 | `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
 | `extraction_items` | what the papers report, item by item, as files: the papers that report an item of the extraction view's cards, or not, with their values (`/extraction/coverage/export`) |
 | `extraction_templates` | a review's own Excel extraction template (runbook section 32): the workbook uploaded (`extraction_templates`), read without a model (the header row, an instruction under it or in its comment or an instructions sheet, the drop-down lists, the record columns filled from the article), corrected by the reviewer before anything is paid; one call per relevant paper, every value with its quote checked against the paper, cached per template and paper (`template_extractions`), a run carried to its end by the background worker; the reviewers' own file given back filled, with LiteRev's evidence and papers sheets |

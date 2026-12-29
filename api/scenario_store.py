@@ -2040,6 +2040,7 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "rerank_threshold": "always", "double_blind_below_sample": "always",
     "scores_question_sha": "always", "scores_stale_since": "always",
     "codebook_json": "always", "codebook_by": "always", "seir_observed_json": "always",
+    "analysis_json": "always",
     "corpus_moved_at": "now", "updated_at": "now",
     "evidence_brief_json": "never", "evidence_brief_at": "never", "brief_generated_at": "never",
     "evidence_brief_llm_json": "never",
