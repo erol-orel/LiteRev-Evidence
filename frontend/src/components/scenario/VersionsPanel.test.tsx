@@ -42,6 +42,38 @@ describe("the versions of a living review", () => {
     expect(panel.textContent).toContain("by Uma");
   });
 
+  it("shows the update since a version as the server draws it, with its files", async () => {
+    primeKeyAccess("user");
+    localStorage.setItem("literev-lang", "en");
+    const line = (text: string, n: number | null, level = 0) => ({ text, n, level, bold: level === 0 });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(answer({ scenario_id: SID, versions: [V1] }))
+      .mockResolvedValueOnce(answer({ flow: { title: "The update", notes: ["A note."], stages: [
+        { label: "Previous", main: [line("Studies before", 12)], side: [line("No longer included", 2), line("Excluded since", 2, 1)] },
+        { label: "Total", main: [line("Total studies", 1310)], side: [] }] } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<LanguageProvider><VersionsPanel scenarioId={SID} /></LanguageProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: AL.versionCompare }));
+    const flow = await screen.findByTestId("prisma-update");
+    expect(fetchMock.mock.calls[1][0]).toBe(`/api/user-scenarios/${SID}/versions/3/prisma-update?lang=en`);
+    expect(flow.textContent).toContain("Studies before12");
+    expect(flow.textContent).toContain("Excluded since2");
+    expect(flow.textContent).toContain("1,310");
+    expect(flow.textContent).toContain("A note.");
+    fireEvent.click(screen.getByRole("button", { name: AL.versionCompareHide }));
+    expect(screen.queryByTestId("prisma-update")).toBeNull();
+  });
+
+  it("says why a version cannot be compared", async () => {
+    primeKeyAccess("user");
+    localStorage.setItem("literev-lang", "en");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(answer({ scenario_id: SID, versions: [V1] }))
+      .mockResolvedValueOnce(answer({ detail: "Freeze a new version." }, 409)));
+    render(<LanguageProvider><VersionsPanel scenarioId={SID} /></LanguageProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: AL.versionCompare }));
+    expect(await screen.findByText(/Freeze a new version/)).toBeInTheDocument();
+  });
+
   it("lets the owner freeze one, and puts it first", async () => {
     localStorage.setItem("literev-lang", "en");
     primeKeyAccess("user");

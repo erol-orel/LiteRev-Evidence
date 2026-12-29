@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -1646,11 +1647,18 @@ def export_user_scenario_prisma(
     the picture and the table of its figures). Drawn from this scenario's
     `GET /user-scenarios/{id}/prisma` answer, at the same threshold, so the file and the card
     show the same numbers. `lang`: en or fr."""
+    return prisma_file(lambda: prisma_flow(get_user_scenario_prisma(scenario_id, threshold),
+                                           "fr" if str(lang or "").lower().startswith("fr") else "en"),
+                       format, f"prisma_{scenario_id}")
+
+
+def prisma_file(read_flow: Callable[[], dict[str, Any]], format: str, name: str) -> Response:
+    """A flow (`prisma_flow`, `prisma_update.prisma_update_flow`) as the file `name`, in one of
+    PRISMA_EXPORT_FORMATS, checked before the flow is read."""
     fmt = (format or "svg").lower()
     if fmt not in PRISMA_EXPORT_FORMATS:
         raise HTTPException(status_code=422, detail=f"format must be one of {', '.join(PRISMA_EXPORT_FORMATS)}")
-    flow = prisma_flow(get_user_scenario_prisma(scenario_id, threshold),
-                       "fr" if str(lang or "").lower().startswith("fr") else "en")
+    flow = read_flow()
     if fmt == "svg":
         data = prisma_svg(flow).encode("utf-8")
     elif fmt == "png":
@@ -1661,7 +1669,7 @@ def export_user_scenario_prisma(
         data = png
     else:
         data = prisma_docx(flow, prisma_png(flow))
-    name = f"prisma_{re.sub(r'[^A-Za-z0-9_-]', '_', scenario_id)}.{fmt}"
+    name = f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)}.{fmt}"
     return Response(content=data, media_type=_PRISMA_MEDIA[fmt],
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
 

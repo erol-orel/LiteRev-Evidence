@@ -67,6 +67,8 @@ MODULES = (
     # The frozen versions of a living review (date, who, PRISMA answer, ids, brief, threshold):
     # reads review and evidence lazily.
     "review_versions",
+    # The PRISMA diagram of an updated review: a frozen version against the review of now.
+    "prisma_update",
     # The corpus filters on a record's properties and the bulk exclusion by a rule, undoable.
     "bulk_screening",
     "screening_stop",

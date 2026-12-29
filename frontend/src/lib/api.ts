@@ -4916,6 +4916,26 @@ export async function listReviewVersions(scenarioId: string): Promise<ReviewVers
   return Array.isArray(body?.versions) ? body.versions : [];
 }
 
+/** One line of a box of the update's diagram, as the exported file draws it. */
+export interface PrismaFlowLine { text: string; n: number | null; level: number; bold: boolean }
+
+/** The PRISMA 2020 flow of the review's update since a frozen version (api/prisma_update.py). */
+export interface PrismaUpdate {
+  flow: { title: string; stages: Array<{ label: string; main: PrismaFlowLine[]; side: PrismaFlowLine[] }>; notes: string[] };
+}
+
+const prismaUpdateUrl = (scenarioId: string, versionId: number) =>
+  `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/versions/${versionId}/prisma-update`;
+
+export async function fetchPrismaUpdate(scenarioId: string, versionId: number, lang: string): Promise<PrismaUpdate> {
+  const r = await safeFetch(`${prismaUpdateUrl(scenarioId, versionId)}?lang=${lang}`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export const prismaUpdateExportUrl = (scenarioId: string, versionId: number, format: "svg" | "png" | "docx", lang: string) =>
+  `${prismaUpdateUrl(scenarioId, versionId)}/export?format=${format}&lang=${lang}`;
+
 /** The owner freezes the review as it is now (its PRISMA answer, its ids, its brief, its threshold). */
 export async function freezeReviewVersion(scenarioId: string, label?: string): Promise<ReviewVersion> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/versions`, {

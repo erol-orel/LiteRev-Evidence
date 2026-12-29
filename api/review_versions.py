@@ -14,8 +14,8 @@ hand, never the excluded: the relevance gate), the written brief as it stood, an
 threshold. Freezing is the owner's (the access gate: every write of a review that is not a
 reviewer's is the owner's); reading is any member's.
 
-The PRISMA-for-updates diagram that compares the current state with a frozen version reads
-these rows and is to come.
+The PRISMA diagram of an update (api/prisma_update.py) compares the review with one of these
+versions: it reads the ids of every record the version held and of its studies.
 """
 from __future__ import annotations
 
@@ -49,6 +49,11 @@ def _ensure_review_versions_table() -> None:
                relevant_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
                brief        JSONB
            )""",
+        # Lot 8c: every record the version held, and the studies its PRISMA answer counts as
+        # included, which the diagram of an update compares (api/prisma_update.py). NULL for a
+        # version frozen before.
+        "ALTER TABLE review_version ADD COLUMN IF NOT EXISTS corpus_ids JSONB",
+        "ALTER TABLE review_version ADD COLUMN IF NOT EXISTS study_ids JSONB",
         "CREATE INDEX IF NOT EXISTS ix_review_version_scenario ON review_version (scenario_id, id DESC)",
     ], "_ensure_review_versions_table")
 
@@ -71,7 +76,8 @@ def review_snapshot(scenario_id: str) -> dict[str, Any]:
     """What a frozen version holds, read now: the threshold in force, the PRISMA answer of
     the card at that threshold, the included and the relevant ids, the written brief."""
     from .evidence import stored_llm_brief          # lazy: evidence loads after this module
-    from .review import get_user_scenario_prisma    # lazy: review loads after this module
+    from .prisma_update import corpus_and_studies    # lazy: loads after this module
+    from .review import get_user_scenario_prisma
     thr = float(_get_scenario_threshold(scenario_id))
     # The route's own function, its threshold given: called as Python, a Query() default would
     # be passed as the threshold itself.
@@ -88,7 +94,8 @@ def review_snapshot(scenario_id: str) -> dict[str, Any]:
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars', ':thr')}
             ORDER BY ars.document_id""", {"sid": scenario_id, "thr": thr})
-    return {"threshold": thr, "prisma": prisma, "included_ids": included,
+        corpus, studies = corpus_and_studies(conn, scenario_id, thr, prisma)
+    return {"corpus_ids": corpus, "study_ids": studies, "threshold": thr, "prisma": prisma, "included_ids": included,
             "relevant_ids": relevant, "brief": stored_llm_brief(scenario_id)}
 
 
@@ -136,13 +143,14 @@ def freeze_review_version(scenario_id: str, payload: FreezeIn | None = None, req
     with engine.begin() as conn:
         vid = conn.execute(text("""
             INSERT INTO review_version (scenario_id, created_by, label, threshold, prisma,
-                                        included_ids, relevant_ids, brief)
+                                        included_ids, relevant_ids, corpus_ids, study_ids, brief)
             VALUES (:sid, :by, :label, :thr, CAST(:prisma AS jsonb), CAST(:inc AS jsonb),
-                    CAST(:rel AS jsonb), CAST(:brief AS jsonb))
+                    CAST(:rel AS jsonb), CAST(:corpus AS jsonb), CAST(:studies AS jsonb), CAST(:brief AS jsonb))
             RETURNING id
         """), {"sid": scenario_id, "by": actor_of(request), "label": label, "thr": snap["threshold"],
                "prisma": json.dumps(snap["prisma"], default=str),
                "inc": json.dumps(snap["included_ids"]), "rel": json.dumps(snap["relevant_ids"]),
+               "corpus": json.dumps(snap["corpus_ids"]), "studies": json.dumps(snap["study_ids"]),
                "brief": json.dumps(snap["brief"], default=str) if snap["brief"] else None}).scalar()
         row = conn.execute(text(_SELECT + ", prisma, included_ids, relevant_ids, brief "
                                 "FROM review_version WHERE id = :id"), {"id": vid}).mappings().first()
