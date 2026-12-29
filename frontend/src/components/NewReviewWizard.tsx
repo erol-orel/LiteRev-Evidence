@@ -35,6 +35,10 @@ export interface NewReviewDraft {
   epmcFullText: boolean;
 }
 
+/** PubMed's variant when it says something else than the strategy, "" when it is the same text. */
+const variantOf = (s: SearchStrategy | null): string =>
+  s && !s.degraded && s.pubmed.trim() !== s.general.trim() ? s.pubmed.trim() : "";
+
 export function NewReviewWizard({ onClose, onLaunch }: {
   onClose: () => void;
   onLaunch: (draft: NewReviewDraft) => Promise<unknown>;
@@ -52,6 +56,8 @@ export function NewReviewWizard({ onClose, onLaunch }: {
   const [tooShort, setTooShort] = useState(false);
   const [strategy, setStrategy] = useState<SearchStrategy | null>(null);
   const [strategyText, setStrategyText] = useState("");
+  // PubMed's own variant, shown when it differs; empty, PubMed reads the strategy above.
+  const [pubmedText, setPubmedText] = useState("");
   const [strategyError, setStrategyError] = useState<string | null>(null);
   const [proposedFor, setProposedFor] = useState<string | null>(null);
   const [proposing, setProposing] = useState(false);
@@ -94,14 +100,23 @@ export function NewReviewWizard({ onClose, onLaunch }: {
       const s = await fetchSearchStrategy(q);
       setStrategy(s);
       setStrategyText(s.degraded ? q : s.general);
+      setPubmedText(variantOf(s));
     } catch (e) {
       setStrategy(null);
       setStrategyText(q);
+      setPubmedText("");
       setStrategyError(errorText(e));
     } finally {
       setProposedFor(q);
       setProposing(false);
     }
+  };
+
+  /** `s` with the PubMed variant of the screen: written or changed here, it is the reviewer's. */
+  const withPubmed = (s: SearchStrategy): SearchStrategy => {
+    const own = pubmedText.trim();
+    if (!own) return { ...s, pubmed: s.general };
+    return own === s.pubmed.trim() ? s : { ...s, pubmed: own, pubmed_by: "reviewer" };
   };
 
   // The strategy the search will run: the one proposed, or the text as the user edited it,
@@ -110,6 +125,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
     const edited = strategyText.trim();
     if (!edited) return;
     if (strategy && !strategy.degraded && edited === strategy.general.trim()) {
+      setStrategy(withPubmed(strategy));
       setStep(2);
       return;
     }
@@ -130,13 +146,14 @@ export function NewReviewWizard({ onClose, onLaunch }: {
         // before going on.
         setStrategy(s);
         setStrategyText(s.general);
+        setPubmedText(variantOf(s));
         return;
       }
-      setStrategy(s.degraded ? null : s);
+      setStrategy(s.degraded ? null : withPubmed(s));
       setStep(2);
     } catch {
       // The check could not run: the text is used as typed, as the search screen does.
-      setStrategy({ general: edited, pubmed: edited, explanation: "", synonyms: [], input_kind: "boolean", entered_query: edited });
+      setStrategy(withPubmed({ general: edited, pubmed: edited, explanation: "", synonyms: [], input_kind: "boolean", entered_query: edited }));
       setStep(2);
     } finally {
       setChecking(false);
@@ -146,7 +163,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
   const choose = (accept: boolean) => {
     if (!proposal) return;
     const s = accept ? acceptProposal(proposal) : keepEnteredQuery(proposal);
-    setStrategy(s);
+    setStrategy(withPubmed(s));
     setStrategyText(s.general);
     setProposal(null);
     setStep(2);
@@ -163,6 +180,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
       general,
       pubmed: strategy?.pubmed ?? null,
       input_kind: strategy?.input_kind ?? null,
+      ...(strategy?.pubmed_by ? { pubmed_by: strategy.pubmed_by } : {}),
       year_min: eligibility.year_min,
       year_max: eligibility.year_max,
       exclude_preprints: excludePreprints,
@@ -171,7 +189,7 @@ export function NewReviewWizard({ onClose, onLaunch }: {
       .then((e) => { if (!ctrl.signal.aborted) setEstimate(e); })
       .catch((e) => { if (!ctrl.signal.aborted) setEstimateError(errorText(e)); });
     return () => ctrl.abort();
-  }, [step, general, strategy?.pubmed, strategy?.input_kind, eligibility.year_min, eligibility.year_max, excludePreprints, epmcFullText]);
+  }, [step, general, strategy?.pubmed, strategy?.input_kind, strategy?.pubmed_by, eligibility.year_min, eligibility.year_max, excludePreprints, epmcFullText]);
 
   // What widens the strategy, asked only when a database announces a lot. Never blocking: the
   // counts above stand without it.
@@ -273,8 +291,21 @@ export function NewReviewWizard({ onClose, onLaunch }: {
                   <label htmlFor={strategyId} className="block text-xs font-medium text-white/80">{t("newReview.strategyLabel")}</label>
                   <p className="text-[11px] text-white/60">{t("newReview.strategyHint")}</p>
                   <textarea id={strategyId} value={strategyText} rows={5} disabled={busy}
-                    onChange={(e) => { setStrategyText(e.target.value); setProposal(null); }}
+                    onChange={(e) => {
+                      const next = e.target.value, variant = variantOf(strategy);
+                      setStrategyText(next);
+                      setProposal(null);
+                      // The proposed PubMed variant says the proposed strategy, not an edited one.
+                      if (next.trim() === strategy?.general.trim()) setPubmedText((p) => p || variant);
+                      else setPubmedText((p) => (p === variant ? "" : p));
+                    }}
                     className={`${box} font-mono`} />
+                  <details className="text-[11px] text-white/60" open={pubmedText.trim() !== "" || undefined}>
+                    <summary className="cursor-pointer text-white/70">{t("newReview.pubmedLabel")}</summary>
+                    <p className="my-1">{t("newReview.pubmedHint")}</p>
+                    <textarea aria-label={t("newReview.pubmedLabel")} value={pubmedText} rows={4} disabled={busy}
+                      onChange={(e) => setPubmedText(e.target.value)} className={`${box} font-mono`} />
+                  </details>
                   {strategy?.explanation && !strategy.degraded && (
                     <details className="text-[11px] text-white/60">
                       <summary className="cursor-pointer text-white/70">{t("newReview.strategyExplanation")}</summary>

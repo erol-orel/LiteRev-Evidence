@@ -125,7 +125,8 @@ def test_the_populate_fetchers_both_go_through_the_helper():
     assert 'list(q.epmc_parts or [q.epmc_base])' in inspect.getsource(P._fetch_preprints)
     assert "preprints=True" in inspect.getsource(P._fetch_preprints), "les préprints sans SRC:PPR"
     reader = inspect.getsource(P._read_europepmc)
-    assert "fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints," in reader
+    assert "_wrapped = epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints," in reader
+    assert "_asked = run.asked(source, _wrapped)" in reader and "fetch_europepmc(_asked," in reader
     assert "full_text=run.epmc_full_text)" in reader
     assert '"query": _boolean' not in src and "epmc_base=_epmc_base" in src, (
         "un appel Europe PMC envoie encore la requête taguée")

@@ -133,7 +133,7 @@ def test_the_other_databases_are_counted_with_the_query_they_receive(client, mon
     epmc = [q for q in seen if q != "openalex"]
     assert all("TITLE_ABS:(" in q and "PUB_YEAR:[2020 TO " in q for q in epmc)
     assert sum("SRC:PPR" in q for q in epmc) == 1
-    assert seen["openalex"][1]["filters"] == ["from_publication_date:2020-01-01"]
+    assert seen["openalex"][1]["filters"] == ["publication_year:2020-"]
 
 
 def test_a_database_that_does_not_answer_is_said_never_zero(monkeypatch):

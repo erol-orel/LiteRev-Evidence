@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 import lexical_search as _lex
 
-from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
+from .core import (_norm_lang, actor_of, app, engine, key_is_valid, logger, require_api_key,
                    require_scenario_access, say)
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors, title_key
 from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move, decision_origin,
@@ -2096,6 +2096,12 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
             """), {"sid": scenario_id}).mappings().all()
         _survivor = same_work_survivors(
             [{**r, "title_norm": title_key(r["title"], r["title_norm"])} for r in _rows])
+        from .search_history import distinct_pairs, log_removed_duplicates       # lazy: a later module
+        if _survivor:
+            # Two articles for good once a reviewer said so of the pair.
+            with engine.connect() as _r:
+                _distinct = distinct_pairs(_r, scenario_id)
+            _survivor = {d: k for d, k in _survivor.items() if (min(d, k), max(d, k)) not in _distinct}
         if not _survivor:
             return 0
         _p = {"sid": scenario_id, "pairs": json.dumps(
@@ -2184,6 +2190,7 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
                   AND a.document_id = r.document_id
                   AND r.document_id <> r.keep_id
             """), _p).rowcount
+            log_removed_duplicates(_c, scenario_id, _survivor, {r["id"]: r for r in _rows})
             _now = relevant_ids_among(_c, scenario_id, _touched, quiet=True)
             # None : la porte n'a pas pu être lue, et l'on date faute de savoir.
             date_own_move(_c, scenario_id, _was is None or _now is None or _was != _now, undated)
@@ -2261,6 +2268,7 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
                                    federation_incomplete: bool = False,
                                    removed_no_abstract: int = 0,
                                    removed_not_matching: int = 0,
+                                   removed_out_of_period: int | None = None,
                                    source_outcomes: dict | None = None,
                                    per_source_cap: int | None = None,
                                    records_from_library: int = 0,
@@ -2467,8 +2475,12 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
     # `kept_no_abstract`) ; le paramètre reste pour un appelant qui en retire encore.
     no_abstract = min(to_explain, max(0, int(removed_no_abstract or 0)))
     preprints = min(to_explain - no_abstract, max(0, int(removed_preprints or 0)))
-    not_matching = min(to_explain - no_abstract - preprints, max(0, int(removed_not_matching or 0)))
-    other = to_explain - no_abstract - preprints - not_matching
+    # Outside the period asked for, apart from what does not match the strategy. None: a caller
+    # (or a stored search) that did not tell the two apart.
+    out_of_period = min(to_explain - no_abstract - preprints, max(0, int(removed_out_of_period or 0)))
+    not_matching = min(to_explain - no_abstract - preprints - out_of_period,
+                       max(0, int(removed_not_matching or 0)))
+    other = to_explain - no_abstract - preprints - out_of_period - not_matching
     # La requête RÉELLEMENT soumise à chaque source en repli. Elles ne reçoivent pas toutes
     # la même : les sources à la limite d'URL partagent une réduction, arXiv a la sienne
     # (syntaxe `all:`), OpenAIRE la sienne (quatre opérateurs au plus). La chaîne unique
@@ -2545,6 +2557,7 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
         "unique_records": unique_after,
         "removed_no_abstract": no_abstract,
         "removed_not_matching": not_matching,
+        **({"removed_out_of_period": out_of_period} if removed_out_of_period is not None else {}),
         "removed_other_reasons": other,
         "removed_before_screening": to_explain,
         "records_screened": corpus,
@@ -2597,6 +2610,7 @@ def _reconcile_prisma_identification(figures: dict, corpus_now: int) -> dict[str
     preprints = int(figures.get("removed_preprints") or 0)
     not_matching = int(figures.get("removed_not_matching") or 0)
     other = int(figures.get("removed_other_reasons") or 0)
+    out_of_period = int(figures.get("removed_out_of_period") or 0)
     screened_then = max(0, int(figures.get("records_screened") or 0))
     corpus_now = max(0, int(corpus_now or 0))
     out = dict(figures)
@@ -2611,7 +2625,7 @@ def _reconcile_prisma_identification(figures: dict, corpus_now: int) -> dict[str
         "kept_previous_links": int(figures.get("kept_previous_links") or 0),
         "kept_reviewed_links": int(figures.get("kept_reviewed_links") or 0),
         "kept_added_links": int(figures.get("kept_added_links") or 0),
-        "removed_before_screening": no_abstract + preprints + not_matching + other,
+        "removed_before_screening": no_abstract + preprints + out_of_period + not_matching + other,
         "records_screened_at_search": screened_then,
         "added_after_search": max(0, corpus_now - screened_then),
         "removed_after_search": max(0, screened_then - corpus_now),
@@ -3002,13 +3016,27 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
     return out
 
 
+def _plan_years(row: dict) -> tuple[int | None, int | None]:
+    from .sources import pubmed_year_bounds                  # lazy: a later module
+    return pubmed_year_bounds(row.get("filters"))
+
+
 def _source_plan_payload(query: str, pubmed: str | None = None,
-                         widen: bool | None = None, epmc_full_text: bool = False) -> dict[str, Any]:
+                         widen: bool | None = None, epmc_full_text: bool = False,
+                         years: tuple[int | None, int | None] = (None, None)) -> dict[str, Any]:
     """The plan of a query, with the shortcuts a screen reads at a glance.
 
     One shape for both callers: the search page, which has a query and no scenario yet,
     and the scenario's strategy tab, which has a scenario."""
     plan = source_query_plan(query, pubmed=pubmed, widen=widen, epmc_full_text=epmc_full_text)
+    if years != (None, None):
+        from .sources import period_params, period_query, pubmed_years_term      # lazy: a later module
+        for r in plan:
+            r["sent"] = [pubmed_years_term(q, *years) if r["source"] == "pubmed"
+                         else period_query(r["source"], q, *years) for q in r["sent"]]
+            limits = period_params(r["source"], *years)
+            if limits:
+                r["limits"] = ", ".join(f"{k}={v}" for k, v in limits.items())
     return {
         "query_chars": len(query),
         "query": query,
@@ -3075,6 +3103,7 @@ def _federated_queries(row: dict, general: str | None = None, pubmed: str | None
     # natural facet widens its own part (`_fold_facets_for_federation`).
     _strategy = row.get("search_strategy") if isinstance(row.get("search_strategy"), dict) else {}
     pubmed_widen = (str(_strategy.get("input_kind") or "").strip().lower() != "boolean"
+                    and _strategy.get("pubmed_by") != "reviewer"
                     and " ".join(pubmed.split()) != " ".join(general.split()))
     combinator = row.get("combinator") if row.get("combinator") in ("union", "intersection") else "union"
     skipped: list[str] = []
@@ -3143,7 +3172,8 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     general, pubmed, source = _federated_boolean(row)
     fed = _federated_queries(row, general, pubmed)
     out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"],
-                               epmc_full_text=searches_epmc_full_text(row.get("filters")))
+                               epmc_full_text=searches_epmc_full_text(row.get("filters")),
+                               years=_plan_years(row))
     _note_or_facets(out, fed)
     out["scenario_id"] = scenario_id
     # Which text was planned, so a screen never implies the typed question was federated.
@@ -4055,7 +4085,7 @@ class StrategyEditIn(BaseModel):
 
 
 @app.put("/user-scenarios/{scenario_id}/search-strategy")
-def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
+def put_search_strategy(scenario_id: str, payload: StrategyEditIn, request: Request = None,
                         _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Replace this scenario's search strategy with the one a reviewer wrote.
 
@@ -4084,7 +4114,13 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     stored = {k: v for k, v in previous.items() if k in ("explanation", "synonyms")}
     from datetime import datetime as _datetime
     stored.update(general=general, pubmed=pubmed,
-                  edited_at=_datetime.utcnow().isoformat(timespec="seconds"))
+                  edited_at=_datetime.utcnow().isoformat(timespec="seconds"), edited_by=actor_of(request))
+    # PubMed's variant written by hand is sent as it is, never widened nor replaced as the
+    # model's is; left as it was, it keeps its author.
+    if pubmed != general:
+        by_hand = bool(payload.pubmed) and pubmed != str(previous.get("pubmed") or "").strip()
+        if by_hand or previous.get("pubmed_by") == "reviewer":
+            stored["pubmed_by"] = "reviewer"
     with engine.begin() as conn:
         conn.execute(text("UPDATE user_scenarios SET search_strategy = CAST(:s AS jsonb), "
                           "updated_at = NOW() WHERE id = :id"),
@@ -4105,7 +4141,8 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     # reads afterwards (`get_source_query_plan`).
     fed = _federated_queries(row, general, pubmed)
     out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"],
-                               epmc_full_text=searches_epmc_full_text(row.get("filters")))
+                               epmc_full_text=searches_epmc_full_text(row.get("filters")),
+                               years=_plan_years(row))
     _note_or_facets(out, fed)
     # A question written from the PREVIOUS strategy still answers that one. The screen says
     # so and offers to write another: regenerating here would overwrite a sentence the
@@ -4658,7 +4695,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     preview sends the reduced form under that cap through the same parameter, and `note`
     says so. Crossref reads free text only: the keyword bag. The preprint facet is not
     searched at all when the filters exclude preprints."""
-    from .sources import pubmed_year_bounds  # lazy: sources is loaded after this module
+    from .sources import period_query, pubmed_year_bounds  # lazy: sources is loaded after this module
     boolean = (boolean or "").strip()
     pubmed = (pubmed or "").strip() or boolean
     portable = _portable_boolean(boolean)
@@ -4699,14 +4736,16 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
         epmc, epmc_how = short or plain, "parts"
         epmc_note = (f"the search sends the whole boolean in {len(epmc_parts)} parts; a preview runs "
                      f"one query, so it sends " + ("this reduced form" if short else "the keywords"))
-    out["EuropePMC"] = {"query": (epmc_wrap(epmc, no_preprints=no_preprints, full_text=full_text)
+    out["EuropePMC"] = {"query": (period_query("europepmc", epmc_wrap(epmc, no_preprints=no_preprints,
+                                                                        full_text=full_text), lo, hi)
                                   if boolean else plain), "how": epmc_how,
                         "preprints_excluded": no_preprints, **({"note": epmc_note} if epmc_note else {})}
     if no_preprints:
         out["Preprints"] = {"query": "", "how": "skipped", "note": "the filters exclude preprints"}
     else:
         # The facet of the search: Europe PMC's query, restricted to its preprint collection.
-        out["Preprints"] = {"query": epmc_wrap(epmc, preprints=True, full_text=full_text), "how": epmc_how,
+        out["Preprints"] = {"query": period_query("preprints", epmc_wrap(epmc, preprints=True, full_text=full_text),
+                                                  lo, hi), "how": epmc_how,
                             **({"note": epmc_note} if epmc_note else {})}
     return out
 

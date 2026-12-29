@@ -45,7 +45,7 @@ def test_the_populate_endpoint_launches_an_exhaustive_search_whatever_it_is_sent
     seen: list[dict] = []
 
     def _launch(scenario_id, query, filters, max_results, include_live=True, lang=None,
-                force_live=False, auto_pipeline=True):
+                force_live=False, auto_pipeline=True, by=None):
         seen.append({"max_results": max_results, "include_live": include_live})
         return "started"
 

@@ -57,6 +57,7 @@ from .search import (
     _boolean_to_epmc,
     _boolean_to_s2,
     _count_operators,
+    _build_where,
     _clean_boolean,
     _combined_query_text,
     _dedup_scenario_links,
@@ -116,6 +117,8 @@ from .sources import (
     s2_headers_paced,
     s2_key,
     pubmed_year_bounds,
+    period_params,
+    period_query,
     _parse_arxiv,
     _parse_arxiv_total,
     _parse_clinicaltrials,
@@ -2075,8 +2078,18 @@ def openalex_resume_within(skip: dict | None, passes) -> dict | None:
     return dict(skip) if (skip.get("kind"), skip.get("q")) in _names else None
 
 
-def _load_fetch_cursors(scenario_id: str, query_hash: str) -> dict[str, dict]:
+def _period_text(years) -> str | None:
+    """A period as the cursors keep it ("2015-2018", "2015-"), None without one. PURE."""
+    lo, hi = years or (None, None)
+    return f"{lo or ''}-{hi or ''}" if lo or hi else None
+
+
+def _load_fetch_cursors(scenario_id: str, query_hash: str, period: Any = ...) -> dict[str, dict]:
     """{fetcher: {position, fetched, rounds}} pour CETTE requête et CE scénario.
+
+    `period` : la période demandée aux bases (`_period_text`). Une position prise avant
+    qu'elles la reçoivent ne vaut rien pour la requête bornée : elle est ignorée, et la source
+    repart du début. Omise, toutes les positions.
 
     La clé porte le hash de la requête : changer la requête invalide la position, puisque
     le curseur d'une base ne veut rien dire pour une autre question."""
@@ -2084,10 +2097,12 @@ def _load_fetch_cursors(scenario_id: str, query_hash: str) -> dict[str, dict]:
     try:
         with engine.connect() as _c:
             rows = _c.execute(text(
-                "SELECT fetcher, position, fetched, rounds FROM source_fetch_cursor "
+                "SELECT fetcher, position, fetched, rounds, period FROM source_fetch_cursor "
                 "WHERE scenario_id = :s AND query_hash = :h"
             ), {"s": scenario_id, "h": query_hash}).mappings().all()
         for r in rows:
+            if period is not ... and (r["period"] or None) != (period or None):
+                continue
             out[r["fetcher"]] = {"position": r["position"], "fetched": int(r["fetched"] or 0),
                                  "rounds": int(r["rounds"] or 0)}
     except Exception as _e:                                  # noqa: BLE001
@@ -2096,16 +2111,16 @@ def _load_fetch_cursors(scenario_id: str, query_hash: str) -> dict[str, dict]:
 
 
 def _save_fetch_cursor(scenario_id: str, fetcher: str, query_hash: str,
-                       position: Any, fetched: int, rounds: int) -> None:
+                       position: Any, fetched: int, rounds: int, period: str | None = None) -> None:
     try:
         with engine.begin() as _c:
             _c.execute(text("""
                 INSERT INTO source_fetch_cursor (scenario_id, fetcher, query_hash, position,
-                                                 fetched, rounds, updated_at)
-                VALUES (:s, :f, :h, :p, :n, :r, NOW())
+                                                 fetched, rounds, period, updated_at)
+                VALUES (:s, :f, :h, :p, :n, :r, :y, NOW())
                 ON CONFLICT (scenario_id, fetcher, query_hash) DO UPDATE
-                SET position = :p, fetched = :n, rounds = :r, updated_at = NOW()
-            """), {"s": scenario_id, "f": fetcher, "h": query_hash,
+                SET position = :p, fetched = :n, rounds = :r, period = :y, updated_at = NOW()
+            """), {"y": period, "s": scenario_id, "f": fetcher, "h": query_hash,
                    "p": None if position is None else str(position)[:2000],
                    "n": int(fetched or 0), "r": int(rounds or 0)})
     except Exception as _e:                                  # noqa: BLE001
@@ -2113,7 +2128,7 @@ def _save_fetch_cursor(scenario_id: str, fetcher: str, query_hash: str,
 
 
 def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, native: set,
-                           fresh: bool) -> tuple[set, set, set]:
+                           fresh: bool, links: dict[str, list] | None = None) -> tuple[set, set, set]:
     """(every record the databases returned for this scenario's search, those of them
     returned by a source that applied the real boolean, those the databases had returned
     to the same query before this run), over every round of the SAME query: a search cut
@@ -2125,7 +2140,14 @@ def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, nat
     earlier rounds; a changed query forgets the rows of the old one. The third set is read
     before either: when a source fails this run, the review keeps what a database returned
     to this query before, and only that (never the library's own matches). On any database
-    error, this run's own sets: never fewer records than the run itself saw."""
+    error, this run's own sets: never fewer records than the run itself saw.
+
+    `links` ({fetcher: [(document, source, native)]}, `FederationRun.run_links`): the databases
+    that returned each record are kept with it, for the exports' source column."""
+    of: dict[int, set] = {}
+    for rows_ in (links or {}).values():
+        for doc_id, source, _native in rows_:
+            of.setdefault(int(doc_id), set()).add(str(source))
     returned = {int(x) for x in (returned or ())}
     native = {int(x) for x in (native or ())}
     try:
@@ -2144,12 +2166,15 @@ def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, nat
             if returned:
                 _ids = sorted(returned)
                 _c.execute(text("""
-                    INSERT INTO search_returned_docs (scenario_id, query_hash, document_id, native)
-                    SELECT :s, :h, d, d = ANY(CAST(:nat AS bigint[]))
-                    FROM unnest(CAST(:ids AS bigint[])) AS d
+                    INSERT INTO search_returned_docs (scenario_id, query_hash, document_id, native, sources)
+                    SELECT :s, :h, d, d = ANY(CAST(:nat AS bigint[])), NULLIF(src, '')
+                    FROM unnest(CAST(:ids AS bigint[]), CAST(:src AS text[])) AS t(d, src)
                     ON CONFLICT (scenario_id, query_hash, document_id)
-                    DO UPDATE SET native = search_returned_docs.native OR EXCLUDED.native
-                """), {"s": scenario_id, "h": query_hash, "ids": _ids, "nat": sorted(native)})
+                    DO UPDATE SET native = search_returned_docs.native OR EXCLUDED.native,
+                        sources = (SELECT string_agg(DISTINCT x, ' ' ORDER BY x) FROM unnest(string_to_array(
+                            CONCAT_WS(' ', search_returned_docs.sources, EXCLUDED.sources), ' ')) x)
+                """), {"s": scenario_id, "h": query_hash, "ids": _ids, "nat": sorted(native),
+                       "src": [" ".join(sorted(of.get(i, ()))) for i in _ids]})
             rows = _c.execute(text("SELECT document_id, native FROM search_returned_docs "
                                    "WHERE scenario_id = :s AND query_hash = :h"),
                               {"s": scenario_id, "h": query_hash}).all()
@@ -2385,7 +2410,8 @@ class FederationRun:
 
     def __init__(self, scenario_id: str, *, max_results: int, cap_strategy: int, cap_ranked: int,
                  no_preprints: bool = False, epmc_full_text: bool = False, pipeline_callback=None,
-                 queries: SourceQueries | None = None) -> None:
+                 queries: SourceQueries | None = None,
+                 years: tuple[int | None, int | None] = (None, None)) -> None:
         self.scenario_id = scenario_id
         self.max_results = max_results
         self.cap_strategy = cap_strategy
@@ -2393,6 +2419,11 @@ class FederationRun:
         self.no_preprints = no_preprints
         #: Europe PMC reads the full texts too (`europepmc_full_text`), not its default scope.
         self.epmc_full_text = epmc_full_text
+        #: The publication period, asked of every database that can filter on it (`asked`).
+        self.years = years
+        #: What each source was really asked, {source: [{"q", "in", "limits"}]}, in order: the
+        #: search history keeps it (api/search_history.py).
+        self.sent: dict[str, list[dict]] = {}
         # Sous un pipeline complet, la recherche n'a pas de job à elle : le pipeline reçoit ses
         # signes de vie par ce rappel.
         self.pipeline_callback = pipeline_callback
@@ -2489,6 +2520,26 @@ class FederationRun:
         scénario), l'exclusion des préprints en dernier sur CHAQUE tranche. Écrite par
         `pubmed_source_term`, que le panneau en direct lit aussi."""
         return pubmed_source_term(self.queries.pubmed_base, lo, hi, self.no_preprints)
+
+    # ── Ce que chaque source reçoit ─────────────────────────────────────────────────
+    def asked(self, source: str, query: str, where: str | None = None) -> str:
+        """`query` as `source` receives it, the period included (`period_query`), noted for the
+        search history with the field it is searched in (`where`) and the period sent as a
+        parameter (`period_params`)."""
+        text_ = period_query(source, query, *self.years)
+        limits = ", ".join(f"{k}={v}" for k, v in period_params(source, *self.years).items())
+        entry = {"q": text_, **({"in": where} if where else {}), **({"limits": limits} if limits else {})}
+        with self.lock:
+            rows = self.sent.setdefault(source, [])
+            if entry not in rows:
+                rows.append(entry)
+        return text_
+
+    def not_asked(self, source: str, query: str) -> None:
+        """A query the source refused, sent again in two halves: it brought nothing."""
+        text_ = period_query(source, query, *self.years)
+        with self.lock:
+            self.sent[source] = [r for r in self.sent.get(source) or [] if r["q"] != text_]
 
     # ── Ce que chaque source dit d'elle-même ────────────────────────────────────────
     def note_total(self, source: str, total) -> None:
@@ -2796,6 +2847,7 @@ def _fetch_pubmed(run: FederationRun) -> tuple[str, int]:
         # entière d'abord, qui donne son vrai total et, sous 10 000, toute sa réponse.
         _ceiling = int(NCBI_ESEARCH_CEILING)
         _first_n = max(0, min(run.cap_strategy, _ceiling))
+        run.asked("pubmed", q.pubmed_q)
         search_result = _esearch(q.pubmed_q, 0, _first_n)
         total_found = int(search_result.get("count", 0))
         # La variante PubMed que le MODÈLE a écrite (une question traduite) est réunie à la
@@ -2823,6 +2875,8 @@ def _fetch_pubmed(run: FederationRun) -> tuple[str, int]:
                                + (f" ({_said})" if _said else "")
                                + f", la stratégie générale seule {_fb_found} : c'est elle qui est lue")
                 search_result, total_found = _fb_result, _fb_found
+                run.not_asked("pubmed", q.pubmed_q)
+                run.asked("pubmed", _fb["term"])
                 q.pubmed_q, q.pubmed_base = _fb["term"], _fb["base"]
         run.note_total("pubmed", total_found)
         if run.pipeline_callback:
@@ -3011,6 +3065,7 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
     # source (le 400 levait), et les morceaux suivants n'étaient jamais demandés.
     _oa_depth: dict[str, int] = {}
     _oa_bisected = [False]
+    _oa_filters = [v for v in [period_params("openalex", *run.years).get("filter")] if v]
     try:
         while _passes:
             _pass, _ox_q, _ox_native, _oa_limit = _passes.pop(0)
@@ -3023,6 +3078,10 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
                 _oa_page = int(_oa_skip.get("page") or 1)
                 _oa_fetched = int(_oa_skip.get("fetched_pass") or 0)
                 _oa_skip = None
+            run.asked("openalex", _ox_q, {
+                "scoped": "title_and_abstract.search",
+                "fulltext_top": f"search (title, abstract, full text), first {_oa_limit} by relevance",
+            }.get(_pass, "search (title, abstract, full text)"))
             while _oa_fetched < _oa_limit:
                 if run.budget_exhausted():
                     break  # budget fédération dépassé - on arrête de paginer
@@ -3049,13 +3108,14 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
                     _oa_got = fetch_openalex(
                         _ox_q, _oa_page if _pass == "fulltext_top" else _oa_cursor, _oa_batch,
                         mode={"fulltext_top": "relevance", "scoped": "title_and_abstract"}.get(_pass, "search"),
-                        send=_oa_send)
+                        send=_oa_send, **({"filters": _oa_filters} if _oa_filters else {}))
                 except RefusedPage as _refused:
                     oa_resp = _refused.response
                     if (oa_resp.status_code != 429
                             and _oa_depth.get(_ox_q, 0) < OPENALEX_BISECT_DEPTH):
                         _halves = _bisect_boolean(_ox_q)
                         if len(_halves) == 2:
+                            run.not_asked("openalex", _ox_q)
                             for _h in _halves:
                                 _oa_depth[_h] = _oa_depth.get(_ox_q, 0) + 1
                             _share = max(1, math.ceil(_oa_limit / 2)) if _pass == "fulltext_top" else _oa_limit
@@ -3087,6 +3147,7 @@ def _fetch_openalex(run: FederationRun) -> tuple[str, int]:
                         with run.lock:
                             run.title_abstract_sources.discard("openalex")
                             run.no_cache.add("_fetch_openalex")
+                        run.not_asked("openalex", _ox_q)
                         _passes = [("fulltext_all", q, n, run.cap_strategy)
                                    for (k, q, n, _l) in [(_pass, _ox_q, _ox_native, _oa_limit)] + _passes
                                    if k == "scoped"]
@@ -3140,6 +3201,8 @@ def _fetch_crossref(run: FederationRun) -> tuple[str, int]:
         _cr_fetched = run.resume_fetched()
         _cr_limit = run.cap_ranked
         _cr_rows = min(1000, _cr_limit)   # max Crossref : 10× moins d'allers-retours
+        _cr_filter = period_params("crossref", *run.years).get("filter")
+        run.asked("crossref", q.plain_q, f"query (free text), first {_cr_limit} by relevance")
         while _cr_fetched < _cr_limit:
             if run.budget_exhausted():
                 break  # budget fédération dépassé - on arrête de paginer
@@ -3147,7 +3210,8 @@ def _fetch_crossref(run: FederationRun) -> tuple[str, int]:
             # (`fetch_crossref`, api/sources.py) : mots-clés, par PERTINENCE (le défaut ;
             # les dates de Crossref ne sont pas fiables, un tri par date remonte des
             # notices datées « 2121 »).
-            _cr_got = fetch_crossref(q.plain_q, _cr_offset, _cr_rows, send=run.with_retries)
+            _cr_got = fetch_crossref(q.plain_q, _cr_offset, _cr_rows, send=run.with_retries,
+                                     **({"filters": _cr_filter} if _cr_filter else {}))
             run.note_total("crossref", _cr_got.total)
             if not _cr_got.raw_count:
                 break
@@ -3207,14 +3271,15 @@ def _read_europepmc(run: FederationRun, source: str, queries: list[str], page_si
                 continue                       # requête déjà lue lors d'un tour précédent
             cursor, fetched = skip.get("pos") or "*", int(skip.get("fetched_part") or 0)
             skip = {}
+        _wrapped = epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints,
+                             full_text=run.epmc_full_text)
+        _asked = run.asked(source, _wrapped)
         while total < run.cap_strategy:
             if run.budget_exhausted():
                 todo.clear()                  # coupée : ce qui a échoué reste dit
                 break
             try:
-                got = fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints,
-                                                full_text=run.epmc_full_text),
-                                      cursor, page_size, preprints=preprints, send=send)
+                got = fetch_europepmc(_asked, cursor, page_size, preprints=preprints, send=send)
             except _requests.RequestException as _e:
                 _code = int(getattr(getattr(_e, "response", None), "status_code", 0) or 0)
                 _unfinished = _code >= 500 or isinstance(_e, (_requests.Timeout, _requests.ConnectionError))
@@ -3224,6 +3289,7 @@ def _read_europepmc(run: FederationRun, source: str, queries: list[str], page_si
                           and in_a_row < EPMC_FAILURES_IN_A_ROW else [])
                 if len(halves) == 2:
                     todo[:0] = [(h, depth + 1) for h in halves]
+                    run.not_asked(source, _wrapped)
                     bisected = True
                     # The card shows what is sent: each query with its scope (`epmc_wrap`).
                     _shown, *_shown_halves = [epmc_wrap(x, full_text=run.epmc_full_text)
@@ -3322,6 +3388,7 @@ def _fetch_semantic_scholar(run: FederationRun) -> tuple[str, int]:
     # le `else` plus bas. `for ... else` ne dirait PAS cela : son else s'exécute quand
     # la boucle finit sans break, donc après un passage réussi.
     _s2_queries = list(q.s2_parts) or ([_s2_bool] if _s2_bool else [])
+    _s2_years = period_params("semantic_scholar", *run.years)
     try:
         # Une position qui ne nomme plus aucune requête de ce tour est oubliée
         # (`resume_within`, audit A1-02) : la source repart du début au lieu de tout
@@ -3335,10 +3402,11 @@ def _fetch_semantic_scholar(run: FederationRun) -> tuple[str, int]:
                     continue
                 _tok, _fetched = _skip.get("pos"), int(_skip.get("fetched_part") or 0)
                 _skip = {}
+            run.asked("semantic_scholar", _s2_bool)
             while _fetched < run.cap_strategy:
                 if run.budget_exhausted():
                     break
-                _p = {"query": _s2_bool, "fields": _fields}
+                _p = {"query": _s2_bool, "fields": _fields, **_s2_years}
                 if _tok:
                     _p["token"] = _tok
                 _r = run.with_retries(lambda _p=_p: _requests.get(
@@ -3365,13 +3433,14 @@ def _fetch_semantic_scholar(run: FederationRun) -> tuple[str, int]:
                 _time.sleep(0.3)
         if not _s2_queries:
             _off, _cap, _429 = 0, min(run.max_results, 1000), 0   # search classique : offset+limit ≤ 1000
+            run.asked("semantic_scholar", q.plain_q, f"paper/search (keywords), first {_cap} by relevance")
             while _off < _cap:
                 if run.budget_exhausted():
                     break
                 _bulk = min(100, _cap - _off)
                 _r = run.with_retries(lambda _off=_off, _bulk=_bulk: _requests.get(
                     "https://api.semanticscholar.org/graph/v1/paper/search",
-                    params={"query": q.plain_q, "offset": _off, "limit": _bulk, "fields": _fields},
+                    params={"query": q.plain_q, "offset": _off, "limit": _bulk, "fields": _fields, **_s2_years},
                     headers=s2_headers_paced(), timeout=20,
                 ), "Semantic Scholar", retry_429=False)
                 if _r.status_code == 429:
@@ -3412,11 +3481,12 @@ def _fetch_doaj(run: FederationRun) -> tuple[str, int]:
                     continue              # morceau déjà lu lors d'un tour précédent
                 _page, _fetched = int(_skip.get("pos") or 1), int(_skip.get("fetched_part") or 0)
                 _skip = {}
+            _asked = run.asked("doaj", _dq)
             while _fetched < run.cap_strategy:
                 if run.budget_exhausted():
                     break
-                _r = run.with_retries(lambda _dq=_dq, _page=_page: _requests.get(
-                    f"https://doaj.org/api/search/articles/{_ulib.quote(_dq, safe='')}",
+                _r = run.with_retries(lambda _asked=_asked, _page=_page: _requests.get(
+                    f"https://doaj.org/api/search/articles/{_ulib.quote(_asked, safe='')}",
                     params={"pageSize": 100, "page": _page}, timeout=20,
                 ), "DOAJ")
                 # DOAJ sert la première page d'un booléen long et répond 502 à toutes les
@@ -3477,6 +3547,7 @@ def _fetch_clinicaltrials(run: FederationRun) -> tuple[str, int]:
                 _ct_token = _skip.get("pos") or None
                 _ct_fetched = int(_skip.get("fetched_part") or 0)
                 _skip = {}
+            run.asked("clinicaltrials", _ctq, "query.term")
             while _ct_fetched < run.cap_strategy:
                 if run.budget_exhausted():
                     break
@@ -3538,6 +3609,7 @@ def _fetch_core(run: FederationRun) -> tuple[str, int]:
                     continue                  # morceau déjà lu lors d'un tour précédent
                 _core_offset = int(_skip.get("pos") or 0)
                 _skip = {}
+            _asked = run.asked("core", _cq)
             # Le plafond par source vaut pour TOUS les morceaux ensemble, partagé entre ceux
             # qui restent : CORE cherche aussi le texte intégral, et un morceau en annonce
             # des centaines de milliers (« workplace » ET « influenza », 478 986, mesuré le
@@ -3555,10 +3627,10 @@ def _fetch_core(run: FederationRun) -> tuple[str, int]:
                 # Dans le corps JSON d'un POST, qu'aucune limite d'URL ne concerne.
                 # CORE known to be down (the full-text step's breaker, `core_paused`): one try,
                 # not a minute of retries that hold the whole search behind the slowest source.
-                _r = run.with_retries(lambda _cq=_cq, _bulk=_bulk, _core_offset=_core_offset: _requests.post(
+                _r = run.with_retries(lambda _asked=_asked, _bulk=_bulk, _core_offset=_core_offset: _requests.post(
                     "https://api.core.ac.uk/v3/search/works",
                     headers={"Authorization": f"Bearer {_core_key}"},
-                    json={"q": _cq, "limit": _bulk, "offset": _core_offset},
+                    json={"q": _asked, "limit": _bulk, "offset": _core_offset},
                     timeout=25,
                 ), "CORE", retry_429=False, attempts=1 if core_paused() else None)
                 _core_note(not _ft_unanswered(_r))
@@ -3610,13 +3682,14 @@ def _fetch_arxiv(run: FederationRun) -> tuple[str, int]:
                     continue
                 _ax_start = int(_skip.get("pos") or 0)
                 _skip = {}
+            _asked = run.asked("arxiv", _axq)
             while _ax_start < run.cap_strategy:
                 if run.budget_exhausted():
                     break
                 _bulk = min(100, run.cap_strategy - _ax_start)
-                _r = run.with_retries(lambda _axq=_axq, _ax_start=_ax_start, _bulk=_bulk: _requests.get(
+                _r = run.with_retries(lambda _asked=_asked, _ax_start=_ax_start, _bulk=_bulk: _requests.get(
                     "http://export.arxiv.org/api/query",
-                    params={"search_query": _axq, "start": _ax_start, "max_results": _bulk},
+                    params={"search_query": _asked, "start": _ax_start, "max_results": _bulk},
                     timeout=25,
                 ), "arXiv", min_wait=3.0)   # arXiv demande ≥3 s entre requêtes, retries compris
                 _r.raise_for_status()
@@ -3658,6 +3731,7 @@ def _fetch_openaire(run: FederationRun) -> tuple[str, int]:
         _oa_native = True
     try:
         _oa_seen: set = set()
+        _oa_years = period_params("openaire", *run.years)
         _openaire_queries = list(q.openaire_parts or [_oa_q])
         _skip = resume_within(run.part_resume(), _openaire_queries)  # cf. audit A1-02
         _total = [run.resume_fetched() if _skip else 0]
@@ -3669,12 +3743,13 @@ def _fetch_openaire(run: FederationRun) -> tuple[str, int]:
                 _cursor = _skip.get("pos") or "*"
                 _fetched = int(_skip.get("fetched_part") or 0)
                 _skip = {}
+            run.asked("openaire", _oaq, "search")
             while _fetched < run.cap_strategy:
                 if run.budget_exhausted():
                     break
                 _r = run.with_retries(lambda _oaq=_oaq, _cursor=_cursor: _requests.get(
                     "https://api.openaire.eu/graph/v2/researchProducts",
-                    params={"search": _oaq, "pageSize": 50, "cursor": _cursor},
+                    params={"search": _oaq, "pageSize": 50, "cursor": _cursor, **_oa_years},
                     headers={"Accept": "application/json"}, timeout=25,
                 ), "OpenAIRE")
                 _r.raise_for_status()
@@ -3720,6 +3795,8 @@ def _pubmed_written_by_model(strategy: object) -> bool:
         return False
     if str(strategy.get("input_kind") or "").strip().lower() == "boolean":
         return False
+    if strategy.get("pubmed_by") == "reviewer":        # written, or read again and kept, by a person
+        return False
     pubmed = str(strategy.get("pubmed") or "").strip()
     return bool(pubmed) and pubmed != str(strategy.get("general") or "").strip()
 
@@ -3738,6 +3815,7 @@ def _run_user_scenario_populate(
     force_live: bool = False,
     auto_pipeline: bool = True,
     watch: bool = False,
+    by: str | None = None,
 ) -> int:
     """
     Construit le corpus d'un scénario = résultat de la REQUÊTE BOOLÉENNE sur
@@ -3799,7 +3877,7 @@ def _run_user_scenario_populate(
     fed = FederationRun(scenario_id, max_results=max_results, cap_strategy=_cap_strategy,
                         cap_ranked=_cap_ranked, no_preprints=_no_preprints,
                         epmc_full_text=searches_epmc_full_text(filters),
-                        pipeline_callback=_pipeline_callback)
+                        pipeline_callback=_pipeline_callback, years=pubmed_year_bounds(filters))
     # Ce que la carte PRISMA doit dire de ce run, source par source : interrogée sur titre
     # et résumé seulement, gardée dans un ordre qui n'est pas la pertinence, ou interrogée
     # avec le booléen découpé.
@@ -3996,12 +4074,15 @@ def _run_user_scenario_populate(
         # l'appartenance est recalculée après.
         _sub_queries: list[dict] = []
         _combinator = "union"
+        _strat_kept: dict = {}
         try:
             with engine.connect() as _sc:
                 _srow = _sc.execute(text(
                     "SELECT search_strategy, sub_queries, combinator FROM user_scenarios WHERE id = :sid"),
                     {"sid": scenario_id}).mappings().first()
             _strat = _srow["search_strategy"] if _srow else None
+            if isinstance(_strat, dict):
+                _strat_kept = {k: _strat.get(k) for k in ("input_kind", "pubmed_by", "edited_at", "edited_by")}
             _sub_queries = _normalize_sub_queries(_srow["sub_queries"]) if _srow else []
             if _srow and _srow["combinator"] in ("union", "intersection"):
                 _combinator = _srow["combinator"]
@@ -4418,6 +4499,7 @@ def _run_user_scenario_populate(
     # incluait les échecs.
     _returned: dict[str, int] = {}
     _fetcher_outcome: dict[str, str] = {}
+    _replayed_at: dict[str, float] = {}       # a replayed answer: when the database gave it
     # Le booléen fédéré entre dans la clé : c'est lui que les bases ont reçu, pas la
     # question saisie (cf. `_source_query_hash`). `_boolean` est ici celui d'après
     # le pli des facettes (OU et ET), donc exactement ce qui part. Lu comme la recherche
@@ -4452,7 +4534,7 @@ def _run_user_scenario_populate(
         if force_live:
             _clear_fetch_cursor(scenario_id, query_hash=_qhash)
         else:
-            _resume_state.update(_load_fetch_cursors(scenario_id, _qhash))
+            _resume_state.update(_load_fetch_cursors(scenario_id, _qhash, _period_text(fed.years)))
             if _resume_state:
                 logger.info(f"Populate {scenario_id}: reprise de "
                             + ", ".join(f"{k} (après {v.get('fetched')} notices, "
@@ -4485,6 +4567,8 @@ def _run_user_scenario_populate(
                     if _job is not None:
                         _job.setdefault("cached_sources", []).append(_fname.replace("_fetch_", ""))
             _queried.add(_fname)                     # servie, sans appel réseau
+            fed.sent[_source_label(_fname)] = list(_meta.get("sent") or [])
+            _replayed_at[_source_label(_fname)] = _time.time() - float(_entry.get("age_s") or 0)
             logger.info(f"Populate {scenario_id} [{_fname}]: {len(_entry['links'])} liens rejoués depuis le "
                         f"cache des sources ({_entry['age_s'] / 60:.0f} min)")
         _to_run = [fn for fn in source_funcs if fn.__name__ not in _cached]
@@ -4550,6 +4634,7 @@ def _run_user_scenario_populate(
                     _meta_now["core_form"] = CORE_QUERY_FORM
                 if _fname == "_fetch_openalex":
                     _meta_now["oa_form"] = OPENALEX_QUERY_FORM
+                _meta_now["sent"] = list(fed.sent.get(_source_label(_fname)) or [])
             _save_source_cache(_fname, _qhash, query, _links_now, totals=_totals_now, meta=_meta_now)
         # ── L'issue de CHAQUE source, nommée ─────────────────────────────────
         # `_queried` ne distinguait pas « a répondu » de « a échoué » : un fetcher qui
@@ -4597,7 +4682,7 @@ def _run_user_scenario_populate(
             _act = cursor_action(_outcome, _pos is not None, bool(_prev))
             if _act == "save":
                 _save_fetch_cursor(scenario_id, _n, _qhash, _pos[0], _pos[1],
-                                   int(_prev.get("rounds") or 0) + 1)
+                                   int(_prev.get("rounds") or 0) + 1, _period_text(fed.years))
             elif _act == "clear":
                 _clear_fetch_cursor(scenario_id, _n, _qhash)
         t_elapsed = _time.time() - t_start
@@ -4662,7 +4747,8 @@ def _run_user_scenario_populate(
         _db_earlier: set = set()
         if _db_only:
             _db_returned, _native_union, _db_earlier = _returned_by_databases(
-                scenario_id, _qhash, fed.returned_ids, _bool_native_ids, fresh=force_live)
+                scenario_id, _qhash, fed.returned_ids, _bool_native_ids, fresh=force_live,
+                links=fed.run_links)
             _final_ids = [d for d in _final_ids if int(d) in _db_returned]
             logger.info(f"Populate {scenario_id}: databases only, {len(_db_returned)} records "
                         f"returned by the databases, {len(_final_ids)} of them matched")
@@ -4816,8 +4902,11 @@ def _run_user_scenario_populate(
             _kept = {"reviewed": 0, "added": 0, "previous": 0}
             if _matched is not None:
                 _kept = _kept_link_counts(scenario_id, _matched)
-            _kept_no_abs, _not_linked, _pp_out = 0, 0, 0
+            _kept_no_abs, _not_linked, _pp_out, _out_of_period = 0, 0, 0, 0
             if _ids_snapshot:
+                _yw, _yp = _build_where({k: filters.get(k) for k in ("year_min", "year_max")
+                                         if (filters or {}).get(k) not in (None, "")} if filters else {})
+                _in_period = f"((TRUE {_yw}) IS TRUE)"
                 _is_pp = preprint_sql("d") if _no_preprints else "FALSE"
                 _here = ("(EXISTS (SELECT 1 FROM article_scenarios a"
                          " WHERE a.scenario_id = :sid AND a.document_id = d.id)"
@@ -4825,13 +4914,16 @@ def _run_user_scenario_populate(
                 with engine.connect() as _bc:
                     _br = _bc.execute(text(f"""
                         SELECT COUNT(*) FILTER (WHERE {_is_pp} AND NOT {_here})     AS preprints,
-                               COUNT(*) FILTER (WHERE NOT {_is_pp} AND NOT {_here}) AS not_linked
+                               COUNT(*) FILTER (WHERE NOT {_is_pp} AND NOT {_here} AND {_in_period}) AS not_linked,
+                               COUNT(*) FILTER (WHERE NOT {_is_pp} AND NOT {_here}
+                                                  AND NOT {_in_period}) AS out_of_period
                         FROM literature_document d
                         WHERE d.id = ANY(CAST(:ids AS bigint[]))
-                    """), {"sid": scenario_id, "ids": _ids_snapshot,
+                    """), {**_yp, "sid": scenario_id, "ids": _ids_snapshot,
                            **({"matched": list(_matched)} if _matched is not None else {})}).mappings().first()
                 _pp_out = int(_br["preprints"] or 0)
                 _not_linked = int(_br["not_linked"] or 0)
+                _out_of_period = int(_br["out_of_period"] or 0)
             with engine.connect() as _kc2:
                 _kept_no_abs = int(_kc2.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
@@ -4844,6 +4936,7 @@ def _run_user_scenario_populate(
                 method="populate", federation_incomplete=bool(fed.incomplete),
                 kept_no_abstract=_kept_no_abs,
                 removed_not_matching=max(0, _not_linked - int(_n_dup_rows or 0)),
+                removed_out_of_period=_out_of_period,
                 # L'issue de chaque source lancée, et le plafond qui a servi : sans eux,
                 # le tableau d'identification taisait les sources en échec ou coupées et
                 # annonçait quand même un nombre de sources interrogées.
@@ -4903,6 +4996,13 @@ def _run_user_scenario_populate(
             if watch:
                 _figures["living_watch"] = True
             _store_prisma_identification(scenario_id, _figures)
+            from .search_history import record_search            # lazy: a later module
+            record_search(
+                scenario_id, kind="weekly" if watch else "search" if include_live else "library", by=by,
+                strategy={"question": query, "general": _boolean, "pubmed": _pubmed_base,
+                          **{k: v for k, v in _strat_kept.items() if v}},
+                filters=filters, figures=_figures, sent=fed.sent, replayed_at=_replayed_at,
+                resumed=[_source_label(k) for k in _resume_state], started_at=t_start)
             # Le même total pour tout le monde : le statut du job expose le corpus
             # RETENU (= article_count = « passés au screening » du PRISMA), et non le
             # seul compteur d'ingestion (local + nouveaux documents), qui n'est pas un

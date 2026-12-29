@@ -247,6 +247,30 @@ describe("NewReviewWizard", () => {
     }), expect.anything()));
   });
 
+  it("sends the PubMed variant the reviewer wrote, and says it is theirs", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    estimateSearch.mockResolvedValue(ESTIMATE);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    expect((screen.getByLabelText(N.pubmedLabel) as HTMLTextAreaElement).value).toBe(STRATEGY.pubmed);
+    fireEvent.change(screen.getByLabelText(N.pubmedLabel), { target: { value: "measles[mh]" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: N.next })); });
+    await waitFor(() => expect(estimateSearch).toHaveBeenCalledWith(expect.objectContaining({
+      general: STRATEGY.general, pubmed: "measles[mh]", pubmed_by: "reviewer",
+    }), expect.anything()));
+  });
+
+  it("drops the proposed PubMed variant when the strategy it said is changed", async () => {
+    fetchSearchStrategy.mockResolvedValue(STRATEGY);
+    wrap(<NewReviewWizard onClose={() => {}} onLaunch={async () => {}} />);
+    await toStrategy();
+    fireEvent.change(screen.getByLabelText(N.strategyLabel), { target: { value: "rubella AND child*" } });
+    expect((screen.getByLabelText(N.pubmedLabel) as HTMLTextAreaElement).value).toBe("");
+    fireEvent.change(screen.getByLabelText(N.strategyLabel), { target: { value: STRATEGY.general } });
+    expect((screen.getByLabelText(N.pubmedLabel) as HTMLTextAreaElement).value).toBe(STRATEGY.pubmed);
+  });
+
   it("says a question is too large, or finds nothing, before launching", async () => {
     fetchSearchStrategy.mockResolvedValue(STRATEGY);
     estimateSearch.mockResolvedValueOnce({

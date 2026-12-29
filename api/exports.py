@@ -760,13 +760,20 @@ _EXPORT_FROM = """
     JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid"""
 
 
+#: The databases that returned the record to THIS review's search, when it kept them; else the
+#: one that first brought it to the library, whichever review that was for.
+_FOUND_IN = """COALESCE((SELECT replace(srd.sources, ' ', '; ') FROM search_returned_docs srd
+                         WHERE srd.scenario_id = ars.scenario_id AND srd.document_id = d.id
+                           AND srd.sources IS NOT NULL LIMIT 1), d.source)"""
+
+
 def _export_columns_sql(design: str = "d.study_design", include_abstract: bool = True) -> str:
     abstract = "d.abstract" if include_abstract else "CAST(NULL AS TEXT) AS abstract"
     return (f"d.id, d.title, d.year, d.journal, d.authors, d.doi, {design} AS study_design,"
             f" d.citation_count, d.quality_score, {abstract}, d.pico_json,"
             f" {screening_status_sql('d', 'ars')} AS screening_status,"
             f" ars.similarity_score, ars.rerank_score,"
-            f" d.pmid, d.source, d.url, d.keywords, d.language, {notice_sql('d')} AS notice")
+            f" d.pmid, {_FOUND_IN} AS source, d.url, d.keywords, d.language, {notice_sql('d')} AS notice")
 
 
 def open_snapshot():

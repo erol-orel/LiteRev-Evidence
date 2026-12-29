@@ -88,7 +88,7 @@ def seeded(db_conn, monkeypatch, engine):
     launched: list[dict] = []
     patch_app(monkeypatch, "_launch_populate_job",
               lambda sid, query, filters, max_results, include_live=True, lang=None,
-              force_live=False, auto_pipeline=True: launched.append(
+              force_live=False, auto_pipeline=True, by=None: launched.append(
                   {"sid": sid, "include_live": include_live, "force_live": force_live,
                    "auto_pipeline": auto_pipeline}) or "started")
     with db_conn.cursor() as cur:

@@ -1850,6 +1850,10 @@ SCENARIO_CHILD_TABLES = (
     "scenario_score_pass",
     "source_fetch_cursor",
     "search_returned_docs",
+    # The searches, the duplicates removed and the files imported (api/search_history.py).
+    "search_run_log",
+    "scenario_dedup_log",
+    "scenario_import",
     "scenario_additions",
     "scenario_decision_import",
     "scenario_learning",
@@ -1942,6 +1946,10 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "search_returned_docs": "always",
     # The articles added by hand belong to the article set (and no search removes them).
     "scenario_additions": "always",
+    # How that article set was found: the searches, the duplicates removed, the files imported.
+    "search_run_log": "always",
+    "scenario_dedup_log": "always",
+    "scenario_import": "always",
     # The field reports linked to the scenario, like its articles.
     "situation_report_scenarios": "always",
     # The double-blind reviewers, their audit sample and suggestions, the screening model

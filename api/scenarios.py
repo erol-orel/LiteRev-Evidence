@@ -2334,7 +2334,7 @@ def _clear_populate_interrupted(scenario_id: str) -> None:
 def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_results: int,
                          include_live: bool = True, lang: str | None = None,
                          force_live: bool = False, auto_pipeline: bool = True,
-                         watch: bool = False) -> str:
+                         watch: bool = False, by: str | None = None) -> str:
     """
     Démarre un job d'ingestion en arrière-plan pour un scénario, en garantissant
     qu'un seul job tourne à la fois (verrou partagé). Renvoie l'état : "started"
@@ -2378,7 +2378,7 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
         try:
             _run_user_scenario_populate(scenario_id, query, filters or {}, max_results, None, include_live,
                                         _norm_lang(lang) or "fr", force_live=force_live,
-                                        auto_pipeline=auto_pipeline, watch=watch)
+                                        auto_pipeline=auto_pipeline, watch=watch, by=by)
         except BaseException as _e:                          # noqa: BLE001
             logger.error(f"Populate {scenario_id} crashed before its own error handling: {_e}", exc_info=True)
             _job = _user_scenario_populate_jobs.get(scenario_id)
@@ -2414,6 +2414,7 @@ def populate_user_scenario(
     exclude_preprints: bool | None = None,
     include_library: bool | None = None,
     europepmc_full_text: bool | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
@@ -2449,7 +2450,7 @@ def populate_user_scenario(
     # précalculés à la fin le sont dans cette langue (plus de première ouverture qui attend).
     if _launch_populate_job(scenario_id, query, row.get("filters") or {}, max_results, include_live,
                             _norm_lang(lang), force_live=force_live,
-                            auto_pipeline=auto_pipeline) == "already_running":
+                            auto_pipeline=auto_pipeline, by=actor_of(request)) == "already_running":
         job = _user_scenario_populate_jobs.get(scenario_id) or {}
         return {
             "scenario_id": scenario_id,
@@ -2553,6 +2554,7 @@ def retry_user_scenario_failed_sources(
     scenario_id: str,
     lang: str | None = Query(None),
     auto_pipeline: bool = False,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Query again the sources that failed in the last search, and only those.
@@ -2576,7 +2578,7 @@ def retry_user_scenario_failed_sources(
                                        "Aucune source en échec dans la dernière recherche de ce scénario."))
     status = _launch_populate_job(scenario_id, row["query"], row.get("filters") or {}, LIVE_MAX_PER_SOURCE,
                                   include_live=True, lang=_norm_lang(lang), force_live=False,
-                                  auto_pipeline=auto_pipeline)
+                                  auto_pipeline=auto_pipeline, by=actor_of(request))
     if status == "already_running":
         raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
                                                         "Une recherche est déjà en cours pour ce scénario."))
@@ -2599,6 +2601,7 @@ def rerun_user_scenario_source(
     lang: str | None = Query(None),
     resume: bool = True,
     auto_pipeline: bool = False,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Query ONE database again, and only that one.
@@ -2642,7 +2645,7 @@ def rerun_user_scenario_source(
     replayed = sorted({_source_label(f) for f in _load_source_cache(_hash)})
     status = _launch_populate_job(scenario_id, row["query"], row.get("filters") or {}, LIVE_MAX_PER_SOURCE,
                                   include_live=True, lang=_norm_lang(lang), force_live=False,
-                                  auto_pipeline=auto_pipeline)
+                                  auto_pipeline=auto_pipeline, by=actor_of(request))
     if status == "already_running":
         raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
                                                         "Une recherche est déjà en cours pour ce scénario."))
