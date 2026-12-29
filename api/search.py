@@ -19,7 +19,7 @@ import lexical_search as _lex
 
 from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
                    require_scenario_access, say)
-from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
+from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors, title_key
 from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
                              gate_rows_written, has_abstract_sql, relevant_ids_among,
                              reviewer_decision_sql)
@@ -1997,12 +1997,15 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
     try:
         with engine.connect() as _r:
             _rows = _r.execute(text("""
-                SELECT a.document_id AS id, d.doi, d.title_norm, d.external_id
+                SELECT a.document_id AS id, d.doi, d.title, d.title_norm, d.external_id,
+                       CASE WHEN btrim(COALESCE(d.doi, '')) = '' AND length(d.abstract) >= 200
+                            THEN md5(lower(regexp_replace(d.abstract, '\\s+', ' ', 'g'))) END AS abstract_key
                 FROM article_scenarios a
                 JOIN literature_document d ON d.id = a.document_id
                 WHERE a.scenario_id = :sid
             """), {"sid": scenario_id}).mappings().all()
-        _survivor = same_work_survivors(_rows)
+        _survivor = same_work_survivors(
+            [{**r, "title_norm": title_key(r["title"], r["title_norm"])} for r in _rows])
         if not _survivor:
             return 0
         _p = {"sid": scenario_id, "pairs": json.dumps(

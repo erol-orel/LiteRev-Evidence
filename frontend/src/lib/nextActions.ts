@@ -44,12 +44,14 @@ export function reviewTodos(input: {
   inProgress?: boolean;
   /** Whether a person set the threshold; null while it is not known. */
   thresholdChosen?: boolean | null;
+  /** The threshold in force, said while nobody chose it. */
+  threshold?: number | null;
   /** A reviewer declared that the threshold IS the screening: nothing is left to screen. */
   screeningByThreshold?: boolean;
   /** The records retained at title and abstract still without a full-text decision. */
   fullTextLeft?: number | null;
 }): ReviewTodo[] {
-  const { states, counts, inProgress = false, thresholdChosen = null, screeningByThreshold = false,
+  const { states, counts, inProgress = false, thresholdChosen = null, threshold = null, screeningByThreshold = false,
           fullTextLeft = null } = input;
   const out: ReviewTodo[] = [];
   const st = (k: string) => states[k];
@@ -75,7 +77,9 @@ export function reviewTodos(input: {
   const scr = counts ? screeningState(counts, screeningByThreshold) : null;
   const decided = scr?.n ?? 0;
   if (thresholdChosen === false && decided === 0) {
-    out.push({ key: "threshold", place: "records", go: "threshold" });
+    // The work has begun over the starting threshold: said so, and it can be kept as it is.
+    out.push(threshold == null ? { key: "threshold", place: "records", go: "threshold" }
+      : { key: "thresholdStart", vars: { threshold }, place: "records", go: "threshold" });
   }
 
   // 4. The screening of the records above the threshold, unless the threshold was declared

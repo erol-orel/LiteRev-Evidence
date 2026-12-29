@@ -50,6 +50,11 @@ describe("the next action of a review", () => {
     expect(todos[0]).toMatchObject({ place: "records", go: "threshold" });
   });
 
+  it("says the starting threshold the work began with, when it is known", () => {
+    const todos = reviewTodos({ states: {}, counts: counts(), thresholdChosen: false, threshold: 0.45 });
+    expect(todos[0]).toMatchObject({ key: "thresholdStart", vars: { threshold: 0.45 }, go: "threshold" });
+  });
+
   it("no longer asks for the threshold once the screening has begun, nor while it is not known", () => {
     expect(keys(reviewTodos({ states: {}, counts: counts({ above_excluded: 3 }), thresholdChosen: false })))
       .toEqual(["screen"]);

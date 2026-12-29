@@ -62,6 +62,7 @@ from .core import (_env_int, actor_of, app, engine, logger, register_job_registr
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, not_duplicate_sql,
                              relevance_order_sql, relevant_gate_sql, scenario_deleted,
                              scenario_row_exists, screening_status_sql)
+from .documents import title_key
 from .double_blind import _write_ars_screening
 from .exports import _formula_safe, _slug, article_ref
 
@@ -378,6 +379,46 @@ def _articles(conn, scenario_id: str, ids, thr: float) -> dict[int, dict[str, An
 
 def _round(x: Any) -> float | None:
     return round(float(x), 4) if x is not None else None
+
+
+# ── 0. The same title, for the screening queue ───────────────────────────────────────
+#: The records one answer lists; the count is of all of them.
+SAME_TITLE_LIMIT = 5
+
+
+@app.get("/user-scenarios/{scenario_id}/articles/{article_id}/same-title")
+def get_same_title(scenario_id: str, article_id: int) -> dict[str, Any]:
+    """The other records of the review that carry this one's title, for whoever screens it.
+
+    One work with one DOI, a preprint, a deposited copy are joined by the search
+    (`documents.same_work_survivors`). What is left is a judgement: a congress abstract and the
+    article that followed, two versions of a Cochrane review, or two texts called "Hemophilia".
+    So nothing is merged here: the reviewer sees them, with their decisions."""
+    _get_user_scenario_or_404(scenario_id)
+    with engine.connect() as conn:
+        me = conn.execute(text("""
+            SELECT d.title, d.title_norm FROM article_scenarios ars JOIN literature_document d ON d.id = ars.document_id
+            WHERE ars.scenario_id = :sid AND d.id = :id
+        """), {"sid": scenario_id, "id": article_id}).mappings().first()
+        if me is None:
+            raise HTTPException(status_code=404, detail=say("This article is not in this scenario",
+                                                            "Cet article n'est pas dans ce scénario"))
+        key = title_key(me["title"], me["title_norm"])
+        ids: list[int] = []
+        if key:
+            # The stored form or the title itself in SQL, then the key: a title in another script
+            # has an empty or a one-letter `title_norm`, which many share.
+            rows = conn.execute(text(f"""
+                SELECT d.id, d.title, d.title_norm FROM article_scenarios ars
+                JOIN literature_document d ON d.id = ars.document_id
+                WHERE ars.scenario_id = :sid AND d.id <> :id AND {not_duplicate_sql('d')}
+                  AND (d.title_norm = :tn OR lower(btrim(d.title)) = lower(btrim(:title)))
+                ORDER BY d.id
+            """), {"sid": scenario_id, "id": article_id, "tn": me["title_norm"], "title": me["title"]}).mappings().all()
+            ids = [int(r["id"]) for r in rows if title_key(r["title"], r["title_norm"]) == key]
+        found = _articles(conn, scenario_id, ids[:SAME_TITLE_LIMIT], _get_scenario_threshold(scenario_id))
+    return {"scenario_id": scenario_id, "article_id": article_id, "total": len(ids),
+            "records": [{**found[i], "ref": article_ref(i)} for i in ids[:SAME_TITLE_LIMIT] if i in found]}
 
 
 # ── 1. Near-duplicates and companion reports ─────────────────────────────────────────

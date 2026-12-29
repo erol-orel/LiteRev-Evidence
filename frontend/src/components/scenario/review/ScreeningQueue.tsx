@@ -15,6 +15,7 @@ import { useI18n } from "../../../i18n/LanguageProvider";
 import {
   errorText, fetchScenarioCorpus, fetchScreeningStop, screenArticle, stopScreening, undoBulkExclusion,
   type CorpusArticle, type ScreeningStop,
+  fetchSameTitle, type NeighbourArticle,
 } from "../../../lib/api";
 import { ErrorBox, LoadingSpinner } from "../shared";
 import { EligibilityBadge } from "./Eligibility";
@@ -176,6 +177,35 @@ export function ScreeningQueue({ scenarioId, onDecided }: {
       )}
       {error && <ErrorBox message={error} />}
       <Queue key={`${titles}:${round}`} scenarioId={scenarioId} titles={titles} onDecided={onDecided} onRead={readCue} />
+    </div>
+  );
+}
+
+/** The other records of the review with this title: a congress abstract and its article, two
+ *  versions of a review, or the same record twice. Said, never decided for the reviewer. */
+function SameTitle({ scenarioId, articleId }: { scenarioId: string; articleId: number }) {
+  const { t } = useI18n();
+  const q = (k: string) => t(`scenarioDetail.queue.${k}`);
+  const [found, setFound] = useState<{ total: number; records: Array<NeighbourArticle & { ref: string }> } | null>(null);
+  useEffect(() => {
+    let live = true;
+    // An aid beside the record: when it cannot be read, the screening goes on without it.
+    fetchSameTitle(scenarioId, articleId).then((d) => { if (live) setFound(d); }).catch(() => {});
+    return () => { live = false; };
+  }, [scenarioId, articleId]);
+  if (!found?.records?.length) return null;
+  return (
+    <div className="rounded-xl border border-gold-500/25 bg-gold-500/5 px-3 py-2 text-xs text-white/85 space-y-1" data-testid="queue-same-title">
+      <p className="font-medium">{found.total === 1 ? q("sameTitleOne") : q("sameTitleMany").replace("{n}", String(found.total))}</p>
+      <ul className="space-y-0.5">
+        {found.records.map((r) => (
+          <li key={r.id}>
+            {[r.ref, r.year, r.journal, r.doi].filter(Boolean).join(" · ")}
+            <span className="text-muted"> ({q(r.status === "included" ? "sameTitleIncluded" : r.status === "excluded" ? "sameTitleExcluded" : "sameTitlePending")})</span>
+          </li>
+        ))}
+      </ul>
+      <p className="text-[11px] text-muted">{q("sameTitleHint")}</p>
     </div>
   );
 }
@@ -344,6 +374,7 @@ function Queue({ scenarioId, titles, onDecided, onRead }: {
             {[current.year, current.journal, authors].filter(Boolean).join(" · ")}
           </p>
           <EligibilityBadge article={current} />
+          <SameTitle key={current.id} scenarioId={scenarioId} articleId={current.id} />
           {source && (
             <a href={source} target="_blank" rel="noreferrer noopener"
               className="inline-flex items-center gap-1 text-xs text-brand-300 underline underline-offset-2 hover:text-brand-200">

@@ -501,9 +501,11 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     # article de côté comprise) ou le seuil a été réglé. Le dernier lien arrivé et la
     # dernière décision en faisaient partie : un article hors de la porte, ou une décision
     # réenregistrée telle quelle, datait « périmé » chaque résultat payé (audit A3-18).
-    touched = max([t for t in (_naive(settings.get("corpus_moved_at")),
-                               _naive(settings.get("similarity_threshold_set_at"))) if t],
-                  default=None)
+    # A threshold that moves the subset dates it too (`update_scenario_settings`): its own date
+    # speaks only for a row no move was ever dated on, or keeping the starting threshold would
+    # call every paid result out of date.
+    touched = (_naive(settings.get("corpus_moved_at"))
+               or _naive(settings.get("similarity_threshold_set_at")))
     # L'état de la lecture, une requête de plus, seulement quand un artefact en a rangé un.
     map_now = None
     if any(o.get("map_path") and settings.get(f"map_{o['key']}") for o in OUTPUTS):

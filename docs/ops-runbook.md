@@ -1190,7 +1190,10 @@ which writes nothing. That probe is how this was decided, and it is how it would
 extraction, concepts, brief, variables, actions) run on the relevant subset. Since
 30 October 2026 (the owner's decision) they run on the default threshold, nobody having
 chosen one, when it keeps at most `PIPELINE_AUTO_ENRICH_MAX_ARTICLES` articles (1,500); above
-that they wait for a chosen threshold and the card says how many the default would keep. A
+that they wait for a chosen threshold and the card says how many the default would keep.
+Keeping the starting value ("Keep 0.45" in the next action, or applying the bar as it stands)
+is a choice and not a move: no cached result is dropped nor called out of date, and a pipeline
+is launched only if the reading waited for that choice or something else changed. A
 scenario with not one score (the embeddings refused: OpenAI's credit spent) is "not ranked
 yet": no threshold can help, the card says so, and the background worker relaunches a new
 scenario's pipeline once the embeddings work again (`relaunch_unranked_pipelines`, the first
