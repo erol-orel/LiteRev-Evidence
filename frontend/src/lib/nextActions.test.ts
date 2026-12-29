@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CorpusCounts } from "./api";
 import { MAX_TODOS, reviewTodos } from "./nextActions";
+import { extractionState } from "./stepStates";
 
 // What a reviewer has to do next, in plain words (Lot C): the first thing with its button,
 // at most three in all, in the order of a review.
@@ -36,6 +37,24 @@ describe("the next action of a review", () => {
     expect(keys(reviewTodos({ states: {}, counts: screened, thresholdChosen: true, fullTextLeft: 0 }))).toEqual([]);
     // Not while records are left to screen.
     expect(keys(reviewTodos({ states: {}, counts: counts(), thresholdChosen: true, fullTextLeft: 3 }))).toEqual(["screen"]);
+  });
+
+  it("says what only a person can do: the disagreements to settle, the values to check", () => {
+    const human = { open_conflicts: 2, observations: 41, checked: 1 };
+    const read = extractionState(human);
+    const settle = (arbitrates: boolean) =>
+      reviewTodos({ states: { extraction: read }, counts: counts({ above_excluded: 40 }), thresholdChosen: true, human, arbitrates });
+    expect(settle(true)[0]).toMatchObject({ key: "conflicts", vars: { n: 2 }, place: "screening", go: "doubleBlind" });
+    expect(settle(true).at(-1)).toMatchObject({ key: "check", vars: { n: 40 }, place: "extraction", go: "check" });
+    // The disagreements are the owner's to settle.
+    expect(keys(settle(false))).not.toContain("conflicts");
+  });
+
+  it("does not propose the brief while records are left to screen", () => {
+    const states = { synthesis: { state: "todo" as const } };
+    expect(keys(reviewTodos({ states, counts: counts(), thresholdChosen: true }))).toEqual(["screen"]);
+    expect(keys(reviewTodos({ states, counts: counts({ above_excluded: 48 }), thresholdChosen: true }))).toEqual(["brief"]);
+    expect(keys(reviewTodos({ states, counts: counts(), thresholdChosen: true, screeningByThreshold: true }))).toEqual(["brief"]);
   });
 
   it("asks for no screening once the threshold was declared the screening", () => {

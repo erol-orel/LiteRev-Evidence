@@ -113,6 +113,17 @@ def normalise_eligibility(raw: Any) -> dict[str, Any] | None:
     return out
 
 
+def eligibility_text(e: dict[str, Any] | None) -> str | None:
+    """The criteria on one line, for the review's journal: "2010 to 2020 · en, fr · cohort".
+    None without criteria. PURE."""
+    if not e:
+        return None
+    lo, hi = e.get("year_min"), e.get("year_max")
+    parts = [f"{lo or '...'} to {hi or '...'}"] if lo or hi else []
+    parts += [", ".join(e[k]) for k in ("languages", "study_designs") if e.get(k)]
+    return " · ".join(parts) or None
+
+
 class SearchEstimateIn(BaseModel):
     """`POST /search/estimate`: the strategy the wizard shows (`/search-strategy`'s answer,
     as the reviewer left it) and the period."""

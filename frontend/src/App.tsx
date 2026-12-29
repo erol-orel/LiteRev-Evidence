@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useAction } from "./lib/useAction";
+import { pipelineStepLabel } from "./lib/pipelineStep";
 import { fetchActivity } from "./lib/api";
 import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
@@ -1412,7 +1413,7 @@ export default function App() {
                   <RotateCcw size={12} className="animate-spin text-amber-300 shrink-0" />
                   <span className="font-medium">{a.kind === "pipeline" ? t("activity.pipelineRunning") : t("activity.searchRunning")}</span>
                   <span className="truncate max-w-[28rem] text-white/80">«{a.query}»</span>
-                  {a.step && <span className="text-muted">· {t("activity.step")} {a.step}</span>}
+                  {a.step && <span className="text-muted">· {t("activity.step")} {pipelineStepLabel(t, a.step)}</span>}
                   <span className="text-muted">· {t("activity.provisional")}</span>
                   <button type="button" onClick={() => openActivity(a)} className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10">
                     {a.scenario_id === currentSearchSid ? t("activity.viewResults") : t("activity.openScenario")}

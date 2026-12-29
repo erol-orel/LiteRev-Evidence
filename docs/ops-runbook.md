@@ -981,6 +981,12 @@ must be rebuilt on the new boolean and the old answers belong to the old one).
 
 ## 13. Reading the completeness panel when the figure and the state disagree
 
+**What only a person can do** (29 December 2026) comes beside it, under `human`: the double-blind
+disagreements to settle, and the observations of the relevant papers a reviewer checked over all
+of them. The review page reads it: the extraction step is done once every observation is checked,
+the screening step once no full text waits, and the brief is proposed only once the records above
+the threshold are screened. `human` is `null` when it could not be read.
+
 `GET /user-scenarios/{id}/outputs` answers, line by line, what a finished scenario should
 hold. Two kinds of line:
 

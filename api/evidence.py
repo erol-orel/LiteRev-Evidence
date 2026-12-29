@@ -1536,7 +1536,7 @@ def get_llm_evidence_brief(scenario_id: str, lang: str | None = Query(None)) -> 
                                 "Generating, try again in 30 seconds.")}
     return {"status": "not_generated",
             "message": _msg(lang,
-                            "Aucun Evidence Brief à jour pour ce corpus et cette langue. "
+                            "Aucune note de synthèse à jour pour ce corpus et cette langue. "
                             "Lancez la génération depuis le bouton dédié.",
                             "No up-to-date evidence brief for this corpus and language. "
                             "Start the generation from its own button.")}

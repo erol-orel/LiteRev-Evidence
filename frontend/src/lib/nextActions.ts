@@ -1,4 +1,4 @@
-import type { CorpusCounts } from "./api";
+import type { CorpusCounts, HumanWork } from "./api";
 import { screeningState, type PlaceState } from "./stepStates";
 
 // What a reviewer has to do next on a review, in plain words (Lot C, 10 December 2026). The
@@ -13,7 +13,8 @@ import { screeningState, type PlaceState } from "./stepStates";
 //
 // The order is the order of a review: the search, the ranking of the records, the threshold,
 // the screening (titles and abstracts, then full texts), the reading of the papers, the analysis (the parameters), the brief, written
-// last over them. Not a to-do:
+// last over them. What only a person can do is said beside what the machine produces: the
+// disagreements to settle, the full texts to assess, the extracted values to check. Not a to-do:
 //   - a step done, or whose state could not be measured;
 //   - the parameters never asked for: an extraction on demand, not a step every review takes;
 //   - the living updates while they run, or while they cannot run for a reason the reviewer
@@ -50,9 +51,13 @@ export function reviewTodos(input: {
   screeningByThreshold?: boolean;
   /** The records retained at title and abstract still without a full-text decision. */
   fullTextLeft?: number | null;
+  /** The reviewer's own tasks (`human`, GET /user-scenarios/{id}/outputs). */
+  human?: HumanWork | null;
+  /** Whether this key arbitrates the double blind: the owner's. */
+  arbitrates?: boolean;
 }): ReviewTodo[] {
   const { states, counts, inProgress = false, thresholdChosen = null, threshold = null, screeningByThreshold = false,
-          fullTextLeft = null } = input;
+          fullTextLeft = null, human = null, arbitrates = false } = input;
   const out: ReviewTodo[] = [];
   const st = (k: string) => states[k];
 
@@ -82,6 +87,12 @@ export function reviewTodos(input: {
       : { key: "thresholdStart", vars: { threshold }, place: "records", go: "threshold" });
   }
 
+  // 3 bis. The disagreements of the double blind: the votes are cast, one decision is missing.
+  const conflicts = arbitrates ? human?.open_conflicts ?? 0 : 0;
+  if (conflicts > 0) {
+    out.push({ key: conflicts === 1 ? "conflictOne" : "conflicts", vars: { n: conflicts }, place: "screening", go: "doubleBlind" });
+  }
+
   // 4. The screening of the records above the threshold, unless the threshold was declared
   //    the screening (then `scr` is done).
   if (scr && (scr.state === "todo" || scr.state === "partial")) {
@@ -97,8 +108,14 @@ export function reviewTodos(input: {
 
   // 5. The reading of the relevant papers (full texts, reading cards, extraction).
   const ext = st("extraction");
+  const toCheck = Math.max(0, (human?.observations ?? 0) - (human?.checked ?? 0));
   if (ext) {
-    if (ext.state === "partial" && ext.of) {
+    if (ext.words?.key === "readByAiChecked") {
+      // 5 bis. Read by the AI: the values it took are the reviewer's to accept or correct.
+      if (toCheck > 0) {
+        out.push({ key: toCheck === 1 ? "checkOne" : "check", vars: { n: toCheck }, place: "extraction", go: "check" });
+      }
+    } else if (ext.state === "partial" && ext.of) {
       out.push({ key: "read", vars: { n: ext.n ?? 0, of: ext.of }, place: "extraction", go: "extraction",
                  waiting: inProgress });
     } else if (ext.state === "todo") {
@@ -119,8 +136,10 @@ export function reviewTodos(input: {
   }
 
   // 7. The brief, written last, over the reading and the analysis.
+  //    Not while records are left to screen: they count as relevant until they are decided,
+  //    and the brief would be written on them.
   const syn = st("synthesis");
-  if (syn) {
+  if (syn && (!scr || scr.state === "done")) {
     if (syn.state === "todo") out.push({ key: "brief", place: "synthesis", go: "synthesis" });
     else if (syn.state === "stale" || syn.state === "partial") {
       out.push({ key: "briefStale", place: "synthesis", go: "synthesis" });

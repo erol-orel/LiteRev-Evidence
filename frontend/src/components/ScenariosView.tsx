@@ -3,6 +3,7 @@
 import { Suspense, lazy, useEffect, useState } from "react";
 import { RecommendedActions } from "./RecommendedActions";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
+import { pipelineStepLabel } from "../lib/pipelineStep";
 import { ActionError } from "./ActionError";
 import { useAction } from "../lib/useAction";
 import { useI18n } from "../i18n/LanguageProvider";
@@ -346,7 +347,10 @@ export function ScenariosView({
               // Busy until the server has answered the launch: the spinner came back
               // at once, before the request had even left, and a refused launch said
               // nothing.
-              <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onPopulateUserScenario(scenario.id)); }}
+              <button type="button" onClick={(e) => {
+                e.stopPropagation();
+                if (window.confirm(t("scenarios.ingestArticlesConfirm"))) void cardAction.runOn(scenario.id, () => onPopulateUserScenario(scenario.id));
+              }}
                 disabled={cardAction.busyOn(scenario.id)}
                 className="rounded-xl border border-forest-500/30 px-2 py-1 text-[10px] text-forest-300 hover:bg-forest-500/10 transition disabled:opacity-50"
                 title={t("scenarios.ingestArticlesTooltip")} aria-label={t("scenarios.ingestArticlesTooltip")}>
@@ -431,10 +435,20 @@ export function ScenariosView({
         {pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done'
           && !pipelineStatuses[scenario.id].interrupted && (
           <div className="mt-2 flex items-center gap-2 pl-12">
-            <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
-            <span className="text-xs text-brand-300">
-              {pipelineStatuses[scenario.id].overall_status === 'error' ? t("scenarios.pipelineError") : `${t("scenarios.pipelinePrefix")} ${pipelineStatuses[scenario.id].current_step ?? t("scenarios.pipelineInProgress")}…`}
-            </span>
+            {pipelineStatuses[scenario.id].overall_status === 'error' ? (
+              <span role="alert" className="text-xs text-rose-300">
+                {t("scenarios.pipelineError")}
+                {(pipelineStatuses[scenario.id].error || pipelineStatuses[scenario.id].message)
+                  && ` : ${pipelineStatuses[scenario.id].error || pipelineStatuses[scenario.id].message}`}
+              </span>
+            ) : (
+              <>
+                <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
+                <span className="text-xs text-brand-300">
+                  {t("scenarios.pipelinePrefix")} {pipelineStepLabel(t, pipelineStatuses[scenario.id].current_step)}
+                </span>
+              </>
+            )}
             {pipelineStatuses[scenario.id].overall_status !== 'error' && (
               // Le nombre d'articles de la carte est une copie mise à jour par étapes
               // pendant la recherche : le dire, plutôt que laisser lire un total.

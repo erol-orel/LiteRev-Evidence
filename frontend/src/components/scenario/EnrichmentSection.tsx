@@ -120,14 +120,17 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
   };
 
   const anyRunning = ENRICHMENT_KINDS.some(k => jobs[k]?.status === "running");
+  const cardsRead = status ? Math.min(status.total, status.pico.count + (status.pico.rewrite ?? 0)) : 0;
+  const cardsPct = status?.total ? Math.floor((1000 * cardsRead) / status.total) / 10 : 0;
   const JOBS = [
     {
       key: "pico" as const,
       label: t("scenarioDetail.enrichment.picoLabel"),
       desc: t("scenarioDetail.enrichment.picoDesc"),
       icon: <Microscope size={15} className="text-brand-400" />,
-      stat: status ? `${status.pico.count} / ${status.total} (${status.pico.pct}%)` : "-",
-      pct: status ? status.pico.pct : 0,
+      // A card to improve is a card: the same count as the reading cards beside it.
+      stat: status ? `${cardsRead} / ${status.total} (${cardsPct}%)` : "-",
+      pct: cardsPct,
       todo: status ? status.pico.todo : null,
       rewrite: status?.pico.rewrite ?? 0,
       cap: limit ?? Infinity,

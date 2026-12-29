@@ -38,6 +38,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query
+from sqlalchemy import text
 
 from .core import (_norm_lang, app, both, engine, logger, pick, require_api_key,
                    register_job_registry, say)
@@ -449,6 +450,40 @@ def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int
             "generated_at": None, "why": None}
 
 
+def human_work(scenario_id: str, thr: float, one_health: bool) -> dict[str, Any]:
+    """What only a person can do, beside what the machine produced: the pairs of the double blind
+    left to arbitrate, and the observations of the relevant articles a reviewer accepted,
+    corrected or rejected over all of them. A decision left on an observation the last extraction
+    no longer holds is not one of them, so `checked` never passes `observations`. Outside a One
+    Health review there are no observations: both are 0."""
+    from .double_blind import OPEN_PAIR_SQL                  # lazy: loaded after this module
+    from .extraction_review import observation_keys
+    with engine.connect() as conn:
+        conflicts = int(conn.execute(text(f"SELECT COUNT(*) FROM article_scenarios ars "
+                                          f"WHERE ars.scenario_id = :sid AND {OPEN_PAIR_SQL}"),
+                                     {"sid": scenario_id}).scalar() or 0)
+        if not one_health:
+            return {"open_conflicts": conflicts, "observations": 0, "checked": 0}
+        gate = relevant_gate_sql("d", "ars", ":thr")
+        params = {"sid": scenario_id, "thr": thr}
+        total = int(conn.execute(text(f"""
+            SELECT COALESCE(SUM(jsonb_array_length(CASE WHEN jsonb_typeof(d.extraction_json->'observations') = 'array'
+                                                        THEN d.extraction_json->'observations' ELSE '[]' END)), 0)
+            FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid AND {gate}"""), params).scalar() or 0)
+        # Only the articles somebody reviewed are read: none on most reviews, a few on the others.
+        rows = conn.execute(text(f"""
+            SELECT d.extraction_json->'observations' AS obs, r.keys
+            FROM (SELECT document_id, array_agg(DISTINCT obs_key) AS keys FROM extraction_review
+                  WHERE scenario_id = :sid GROUP BY document_id) r
+            JOIN literature_document d ON d.id = r.document_id
+            JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+            WHERE {gate} AND jsonb_typeof(d.extraction_json->'observations') = 'array'"""), params).mappings().all()
+    checked = sum(len(set(observation_keys([o for o in r["obs"] if isinstance(o, dict)])) & set(r["keys"]))
+                  for r in rows)
+    return {"open_conflicts": conflicts, "observations": total, "checked": checked}
+
+
 def scenario_outputs(scenario_id: str, lang: str = "en",
                      threshold: float | None = None) -> dict[str, Any]:
     """Every output this scenario should hold, and whether it does.
@@ -506,6 +541,13 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     # call every paid result out of date.
     touched = (_naive(settings.get("corpus_moved_at"))
                or _naive(settings.get("similarity_threshold_set_at")))
+    # The reviewer's own tasks, never an output: unread, they are said unknown (None) and cost the
+    # outputs nothing.
+    human = None
+    try:
+        human = human_work(scenario_id, thr, CAP_ONE_HEALTH in caps)
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"scenario_outputs human {scenario_id}: {e}")
     # L'état de la lecture, une requête de plus, seulement quand un artefact en a rangé un.
     map_now = None
     if any(o.get("map_path") and settings.get(f"map_{o['key']}") for o in OUTPUTS):
@@ -532,7 +574,7 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
             "n_corpus": int(counts.get("n_corpus") or 0),
             "n_relevant": int(counts.get("n_relevant") or 0),
             "corpus_touched_at": touched.isoformat() if touched else None,
-            "outputs": rows, "tally": tally, "todo": todo,
+            "outputs": rows, "tally": tally, "todo": todo, "human": human,
             # `complete` ne peut pas être vrai quand une mesure a échoué : on ne sait pas.
             "complete": not todo and not errors,
             "errors": errors,

@@ -142,12 +142,18 @@ describe("the scenario list", () => {
     fireEvent.click(tab(en.nav.scenarios));
     await screen.findByText(SCENARIO.name);
     const rebuild = screen.getByTitle(en.scenarios.ingestArticlesTooltip);
+    // It searches again and pays for every step: asked first, and nothing leaves on a "no".
+    const ask = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(rebuild);
+    expect(ask).toHaveBeenCalledWith(en.scenarios.ingestArticlesConfirm);
+    expect(rebuild).toBeEnabled();
     fireEvent.click(rebuild);
     // Busy until the server answers, not for the instant before the request left.
     await waitFor(() => expect(rebuild).toBeDisabled());
     await act(async () => { release(answer({ detail: "Budget LLM du jour épuisé" }, 409)); });
     expect(await screen.findByRole("alert")).toHaveTextContent("Budget LLM du jour épuisé");
     expect(rebuild).toBeEnabled();
+    ask.mockRestore();
   });
 });
 

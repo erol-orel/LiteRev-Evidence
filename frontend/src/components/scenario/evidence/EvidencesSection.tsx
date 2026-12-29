@@ -258,7 +258,11 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
 }
 
 /** EvidencesSection : Stats corpus + 5 articles PICO + Brief narratif LLM fusionnés */
-export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
+export function EvidencesSection({ scenarioId, detail, unscreened = 0 }: {
+  scenarioId: string; detail: ScenarioDetail;
+  /** The records above the threshold nobody decided on yet: the brief counts them as relevant. */
+  unscreened?: number;
+}) {
   const { t, lang } = useI18n();
   const mayWrite = useCanWrite();
   // ── Evidence Brief data ──────────────────────────────────────────────────────
@@ -376,6 +380,8 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
   }, [current, followBrief, t]);
 
   const handleRegenerate = async () => {
+    // Records left to screen count as relevant: the brief would be written on them.
+    if (unscreened > 0 && !window.confirm(t("scenarioDetail.evidences.unscreenedConfirm").replace("{n}", unscreened.toLocaleString(lang)))) return;
     setRegenerating(true);
     setGenStatus(t("scenarioDetail.evidences.regenLaunched"));
     try {
@@ -562,6 +568,13 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
       {/* Un GET ne dépense plus : il répond « pas encore généré » au lieu de lancer une
           génération LLM complète, non authentifiée, qui écrasait le brief en cache. Le
           bouton « régénérer » juste au-dessus est la voie, et il porte la clé. */}
+      {unscreened > 0 && briefData?.corpus_stats.relevant !== undefined && (
+        <p role="note" data-testid="brief-unscreened"
+          className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-xs leading-5 text-amber-200">
+          {t("scenarioDetail.evidences.unscreened").replace("{m}", unscreened.toLocaleString(lang))
+            .replace("{n}", briefData.corpus_stats.relevant.toLocaleString(lang))}
+        </p>
+      )}
       {llmData && llmData.status === 'not_generated' && (
         <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 px-5 py-4 flex items-start gap-3">
           <Sparkles size={14} className="text-brand-300 shrink-0 mt-0.5" />
