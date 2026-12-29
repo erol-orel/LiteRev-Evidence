@@ -32,7 +32,7 @@ from env_files import load_env  # noqa: E402
 
 load_env()
 
-UA = {"User-Agent": "LiteRev-smoke/1.0 (mailto:literev@gesica.ch)"}
+UA = {"User-Agent": "LiteRev-smoke/1.0 (mailto:info@literev.com)"}
 TIMEOUT = 30
 
 # Your reported query (PubMed syntax) + a plain-text version for the keyword APIs.
@@ -72,7 +72,7 @@ def src_pubmed():
 
 def src_openalex():
     r = requests.get("https://api.openalex.org/works",
-                     params={"search": PLAIN_Q, "per_page": 1, "mailto": "literev@gesica.ch"},
+                     params={"search": PLAIN_Q, "per_page": 1, "mailto": "info@literev.com"},
                      headers=UA, timeout=TIMEOUT)
     j = r.json()
     line("OpenAlex", r.ok, j.get("meta", {}).get("count"), (j.get("results") or [{}])[0].get("title"))
@@ -80,7 +80,7 @@ def src_openalex():
 
 def src_crossref():
     r = requests.get("https://api.crossref.org/works",
-                     params={"query": PLAIN_Q, "rows": 1, "mailto": "literev@gesica.ch"},
+                     params={"query": PLAIN_Q, "rows": 1, "mailto": "info@literev.com"},
                      headers=UA, timeout=TIMEOUT)
     m = r.json().get("message", {})
     t = (m.get("items") or [{}])[0].get("title", [""])

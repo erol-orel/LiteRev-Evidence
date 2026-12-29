@@ -43,7 +43,7 @@ from fastapi import Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key, register_job_registry, say
+from .core import CONTACT_EMAIL, actor_of, app, engine, logger, require_api_key, register_job_registry, say
 from .documents import _normalize_doi, sanitize_db_text
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
@@ -73,7 +73,7 @@ PDF_TIMEOUT_S = 90
 PDF_METADATA_PAGES = 2
 #: Crossref, when a PDF carries a DOI: one short call, never a reason to fail the upload.
 CROSSREF_TIMEOUT_S = 8
-USER_AGENT = "LiteRev/1.0 (mailto:api@literev.app)"
+USER_AGENT = f"LiteRev/1.0 (mailto:{CONTACT_EMAIL})"
 
 KINDS = ("pdf", "ris", "bibtex", "nbib", "csv", "xlsx")
 #: What the screen offers; `.txt` is sniffed (an nbib, a RIS or a BibTeX file saved as text).

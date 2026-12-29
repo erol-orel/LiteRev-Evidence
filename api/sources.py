@@ -14,8 +14,8 @@ from fastapi import Depends, Query, Request
 from requests import HTTPError as _HTTPError
 from sqlalchemy import text
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, actor_of,
-                   app, engine, logger, redact_keys, require_api_key)
+from .core import (CONTACT_EMAIL, EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME,
+                   actor_of, app, engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
 from .languages import SOURCE_GIVEN, classify_language, source_language_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
@@ -663,7 +663,7 @@ PUBMED_EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
 def pubmed_email() -> str:
     """The address sent to eutils with each call (NCBI asks for one)."""
-    return os.getenv("PUBMED_EMAIL", "literev@example.com")
+    return os.getenv("PUBMED_EMAIL", CONTACT_EMAIL)
 
 
 def pubmed_esearch(term: str, retstart: int = 0, retmax: int = 20, *, send=None, ncbi_get=None,
@@ -935,7 +935,7 @@ def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int | 
 
 
 #: L'adresse donnée à OpenAlex avec chaque appel, celle que la recherche donnait déjà.
-OPENALEX_MAILTO = "literev@gesica.ch"
+OPENALEX_MAILTO = CONTACT_EMAIL
 
 
 def openalex_params(params: dict | None = None) -> dict:
@@ -1130,7 +1130,7 @@ def fetch_crossref(query: str, cursor: int = 0, size: int = 20, *, send=None, ti
     brings works dated "2121" first; its default is relevance. `next_cursor` is the next
     offset while a page comes back full. Raises for an HTTP error."""
     import requests as _req
-    params = {"query": query, "rows": size, "offset": cursor, "mailto": "literev@gesica.ch"}
+    params = {"query": query, "rows": size, "offset": cursor, "mailto": CONTACT_EMAIL}
     resp = _send(send, lambda: _req.get("https://api.crossref.org/works", params=params, timeout=timeout),
                  "Crossref")
     resp.raise_for_status()
@@ -2144,11 +2144,11 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
     from datetime import datetime as _dtm, timezone as _tz
     import requests as _req
 
-    ua = {"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}
+    ua = {"User-Agent": f"LiteRev/1.0 (mailto:{CONTACT_EMAIL})"}
     # La clé NCBI n'est plus posée ici : la sonde PubMed passe par `_ncbi_get`, qui la
     # porte et espace les départs comme le reste du trafic NCBI.
     eutils_params = {"db": "pubmed", "term": query, "retmax": 1, "retmode": "json",
-                     "tool": "literev", "email": "api@literev.app"}
+                     "tool": "literev", "email": CONTACT_EMAIL}
 
     # (nom, url, params, headers, extracteur de compteur depuis le JSON)
     probes = [

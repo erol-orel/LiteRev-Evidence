@@ -36,7 +36,7 @@ load_env()
 logging.disable(logging.INFO)   # hush main.py's import-time DDL "vérifiées/créées" chatter
 import main  # noqa: E402 - reuse the app's OWN translators so we send what the app sends
 
-UA = {"User-Agent": "LiteRev-boolcount/1.0 (mailto:literev@gesica.ch)"}
+UA = {"User-Agent": "LiteRev-boolcount/1.0 (mailto:info@literev.com)"}
 TIMEOUT = 30
 
 QUERY = " ".join(sys.argv[1:]).strip() or (
@@ -109,7 +109,7 @@ def c_preprints():
 
 def c_openalex():
     n = requests.get("https://api.openalex.org/works",
-                     params={"search": _bool_query, "per_page": 1, "mailto": "literev@gesica.ch"},
+                     params={"search": _bool_query, "per_page": 1, "mailto": "info@literev.com"},
                      headers=UA, timeout=TIMEOUT).json().get("meta", {}).get("count")
     line("OpenAlex", "portable-bool" if _send_bool else "plain", True, n, _bool_query)
 
@@ -173,7 +173,7 @@ def c_openaire():
 def c_crossref():
     # Crossref has NO boolean - relevance-only. Shown for contrast; app sends plain keywords.
     n = requests.get("https://api.crossref.org/works",
-                     params={"query": _plain_q, "rows": 0, "mailto": "literev@gesica.ch"},
+                     params={"query": _plain_q, "rows": 0, "mailto": "info@literev.com"},
                      headers=UA, timeout=TIMEOUT).json().get("message", {}).get("total-results")
     line("Crossref", "plain (n/a)", True, n, _plain_q)
 
