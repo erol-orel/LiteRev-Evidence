@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-334 routes (one per method and path), in the modules of the `api` package
+336 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -192,6 +192,8 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/user-scenarios/{id}/versions` | ✅ | the owner freezes the review as it is now: date, who, the PRISMA card's answer, the included and relevant ids, the written brief, the threshold; body `{label?}`; never rewritten (`api/review_versions.py`) |
 | GET | `/user-scenarios/{id}/versions` | ✅ | the frozen versions, newest first: date, who, label, threshold, how many included and relevant, whether a brief was kept |
 | GET | `/user-scenarios/{id}/versions/{version_id}` | ✅ | one frozen version whole: `prisma`, `included_ids`, `relevant_ids`, `brief` |
+| GET | `/user-scenarios/{id}/versions/{version_id}/prisma-update` | ✅ | the PRISMA 2020 flow of the update since that version: `previous`, `new_records`, `included`, and the diagram's boxes (`flow`, in `lang`). 409 for a version frozen before its studies were kept, when they cannot be told |
+| GET | `/user-scenarios/{id}/versions/{version_id}/prisma-update/export` | open | the same diagram as a file: `format` `svg`, `png` or `docx`, `lang` |
 | GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
 | DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab); the review's owner only, 403 for a reviewer or a viewer |
 | GET | `/alerts/unsubscribe?token=` | open (signed token) | the digest's unsubscribe link: a page (or JSON) that asks; 400 for a token that does not verify, 404 without `ALERT_UNSUBSCRIBE_SECRET` |

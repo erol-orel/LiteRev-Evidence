@@ -9,6 +9,7 @@ import {
   subscribeAlerts, triggerLivingReview, unsubscribeAlerts,
   type LivingReviewStatus, type ReviewVersion, type ScheduledRun,
 } from "../../lib/api";
+import { PrismaUpdate } from "./PrismaUpdate";
 import { useCanWrite, useIsMaster, useIsReadOnly, useIsScenarioOwner } from "../../lib/access";
 import { DATE_TIME, formatDate } from "../../lib/formatDate";
 import { SectionHeader } from "./shared";
@@ -217,7 +218,7 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
 // ─── The frozen versions of the review ──────────────────────────────────────
 // A living review changes every night; an update is reported against the version published
 // before it. The owner freezes the review as it is (api/review_versions.py); any member reads
-// the list. The diagram that compares two versions is to come.
+// the list, and compares a version with the review of now (PrismaUpdate).
 
 export function VersionsPanel({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
@@ -229,6 +230,7 @@ export function VersionsPanel({ scenarioId }: { scenarioId: string }) {
   const [error, setError] = React.useState<string | null>(null);
   const [label, setLabel] = React.useState("");
   const [freezing, setFreezing] = React.useState(false);
+  const [compared, setCompared] = React.useState<number | null>(null);
   const [freezeError, setFreezeError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
@@ -305,6 +307,12 @@ export function VersionsPanel({ scenarioId }: { scenarioId: string }) {
                   .replace("{threshold}", v.threshold != null ? v.threshold.toFixed(2) : "-")}
                 {v.has_brief && ` · ${t("scenarioDetail.alerts.versionBrief")}`}
               </div>
+              <button type="button" aria-expanded={compared === v.id}
+                onClick={() => setCompared((c) => (c === v.id ? null : v.id))}
+                className="mt-1 font-semibold text-brand-300 underline hover:text-brand-200">
+                {t(compared === v.id ? "scenarioDetail.alerts.versionCompareHide" : "scenarioDetail.alerts.versionCompare")}
+              </button>
+              {compared === v.id && <PrismaUpdate scenarioId={scenarioId} versionId={v.id} />}
             </li>
           ))}
         </ul>

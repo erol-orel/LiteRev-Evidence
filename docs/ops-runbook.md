@@ -2617,6 +2617,10 @@ no longer counted under the threshold. The digest is written in the subscriber's
 (`alert_subscriptions.lang`, sent by the Alerts tab), else the review's (`pipeline_lang`), else
 English. The owner can freeze a version of the review in the same tab (`review_version`:
 the PRISMA answer, the included and relevant ids, the brief, the threshold).
+"Show the update since this version" compares it with the review of now, as the PRISMA 2020
+diagram of an update (`api/prisma_update.py`, lot 8c): new records are those the version did not
+hold (`corpus_ids`; a version frozen before that column is compared by the date of the links), and
+the total is the PRISMA card's. A version whose studies cannot be told answers 409: freeze a new one.
 
 **The weekly full search (lot 8b, 25 December 2026).** Once a week the same run sends each watched
 review its FULL federated search instead of the PubMed pass: the job a relaunch of that review's
