@@ -51,7 +51,7 @@ import { SituationReportsSection } from "../SituationReportsSection";
 import { CorpusSection } from "../review/CorpusSection";
 import { ScreeningQueue } from "../review/ScreeningQueue";
 import { ThresholdScreening } from "../review/ThresholdScreening";
-import { useCanWrite, useIsMaster } from "../../../lib/access";
+import { useCanWrite, useIsMaster, useIsScenarioOwner } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
 import { FullTextStage } from "../review/FullTextStage";
 import { readReviewerIdentity } from "../../../lib/reviewerIdentity";
@@ -92,7 +92,13 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
   // reads the list.
   const mayDecide = useCanWrite();
   const [view, setView] = useState<"queue" | "list">("queue");
-  const queue = mayDecide && view === "queue";
+  // Two reviewers screen: they vote in the double blind, each blind to the other. One person's
+  // decision here would go around it, and the server refuses a reviewer's; the owner keeps the
+  // list, to correct what a settled pair decided.
+  const twoSeats = page.counts?.fulltext_stage?.one_reviewer === false;
+  const owner = useIsScenarioOwner();
+  const votesOnly = mayDecide && twoSeats && !owner;
+  const queue = mayDecide && !votesOnly && view === "queue";
   // "Screen" pressed while on this step: the records to decide, one at a time. It did nothing,
   // since the step was already open.
   useEffect(() => {
@@ -114,7 +120,17 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
       ]} />
       {sub === "decide" ? (
         <ErrorBoundary resetKey={`${sub}:${view}`} label="scenarioDetail.page.errorBoundaryLabel">
-          {mayDecide && (
+          {mayDecide && twoSeats && (
+            <p className="flex flex-wrap items-center gap-2 rounded-2xl border border-gold-500/30 bg-gold-500/5 px-3 py-2 text-xs leading-5 text-white/85"
+              data-testid="two-seats">
+              <span>{t(owner ? "scenarioDetail.queue.twoSeatsOwner" : "scenarioDetail.queue.twoSeats")}</span>
+              <button type="button" onClick={() => setSub("screening")}
+                className="font-semibold text-brand-300 underline underline-offset-2 hover:text-brand-200">
+                {t("scenarioDetail.queue.openDoubleBlind")}
+              </button>
+            </p>
+          )}
+          {mayDecide && !votesOnly && (
             <div role="group" aria-label={t("scenarioDetail.queue.viewLabel")}
               className="flex w-fit items-center gap-1 rounded-xl border border-white/8 bg-white/3 p-0.5">
               {(["queue", "list"] as const).map((v) => (
@@ -128,7 +144,7 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
           )}
           {queue ? (
             <ScreeningQueue scenarioId={scenarioId} onDecided={page.refresh} />
-          ) : (
+          ) : !votesOnly && (
             <ScreeningModeContext.Provider value={DECIDING}>
               <CorpusSection scenarioId={scenarioId} counts={page.counts?.counts} onCorpusChanged={page.refresh} />
             </ScreeningModeContext.Provider>

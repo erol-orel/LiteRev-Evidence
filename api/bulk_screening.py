@@ -63,7 +63,7 @@ from .core import actor_name_sql, actor_of, app, coded, engine, logger, may_spen
 from .eligibility import ELIGIBILITY_CHECKS, eligibility_filter_sql, eligibility_phrase
 from .languages import classify_language
 from .scenario_store import (CORPUS_LANGUAGE_FILTERS, _get_user_scenario_or_404, corpus_change,
-                             corpus_facets, corpus_filter_conditions, in_gate_sql,
+                             corpus_facets, corpus_filter_conditions, decision_origin, in_gate_sql,
                              mark_corpus_change, not_duplicate_sql, relevant_gate_sql,
                              reviewer_decision_sql, scenario_deleted, scenario_threshold_sql,
                              screening_status_sql)
@@ -462,10 +462,11 @@ class BulkExclusionIn(BaseModel):
 
 
 def exclude_batch(conn, scenario_id: str, batch_id: int, ids: list[int], reason: str,
-                  by: str | None) -> tuple[int, int]:
+                  by: str | None, via: str = "bulk") -> tuple[int, int]:
     """Exclude these records as one batch, their state before it kept for the undo: how many
     were written, and how many of them the analyses read. Shared by the bulk exclusion and by
     the end of a screening (api/screening_stop.py)."""
+    decision_origin(conn, via)
     # ONE statement on those links alone: locked, their state kept, excluded. The
     # decision predicate is read again on the locked rows (READ COMMITTED re-checks a
     # row a concurrent decision changed), so a decision made meanwhile is never
@@ -632,6 +633,7 @@ def undo_bulk_exclusion(scenario_id: str, batch_id: int, request: Request = None
         if batch["undone_at"] is not None:
             raise HTTPException(status_code=409, detail=coded(
                 "bulk_already_undone", "This bulk exclusion has already been undone."))
+        decision_origin(conn, "bulk_undo", by)
         row = conn.execute(text(f"""
             WITH back AS (
                 UPDATE article_scenarios ars

@@ -135,8 +135,9 @@ def test_the_other_reviewers_code_is_shown_to_the_owner_only(seeded):
     _vote(DOCS[0], "excluded", "R-2222", BOB)
     reg = DB.register_user_scenario_reviewer(SID, "R-1111", request=_as(ALICE))
     assert reg["registered"] == {1: "R-1111"}, "Bob's code was disclosed to Alice"
-    rows = DB.get_user_scenario_conflicts(SID, request=_as(ALICE))
-    assert [(r["reviewer_1_code"], r["reviewer_2_code"]) for r in rows] == [("R-1111", None)]
+    # Since 29 December 2026 the disagreements are the owner's alone, who arbitrates them.
+    assert pytest.raises(HTTPException, DB.get_user_scenario_conflicts, SID,
+                         request=_as(ALICE)).value.status_code == 403
     rows = DB.get_user_scenario_conflicts(SID, request=_as(OWNER))
     assert [(r["reviewer_1_code"], r["reviewer_2_code"]) for r in rows] == [("R-1111", "R-2222")]
     # A third code is refused without naming the two seated ones to a member.

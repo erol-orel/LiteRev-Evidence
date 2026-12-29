@@ -14,7 +14,7 @@ from sqlalchemy import text
 from .core import (MASTER_ACTOR, actor_name_sql, actor_of, app, caller_may_review, caller_of, caller_owns,
                    engine, require_api_key, say)
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
-                             corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
+                             corpus_change, decision_origin, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 def _learning():
@@ -65,6 +65,9 @@ def _ensure_reviewer_registry() -> None:
         # clé maîtresse a prise (elle agit pour qui elle veut et ne tient aucune place), ou
         # d'avant cette colonne ; la première clé d'utilisateur qui y vote la prend.
         conn.execute(text("ALTER TABLE scenario_reviewer ADD COLUMN IF NOT EXISTS registered_by VARCHAR(40)"))
+        # A seat its reviewer left (`release_seat`): the row stays, so that the review keeps its
+        # two seats and never falls back to one reviewer by itself, and the next new code takes it.
+        conn.execute(text("ALTER TABLE scenario_reviewer ADD COLUMN IF NOT EXISTS released_at TIMESTAMP"))
         # Les articles servis comme ÉCHANTILLON D'AUDIT (sous le seuil), notés quand la
         # file les sert. C'est ce qui permet au kappa de séparer les populations même après
         # coup : un article de l'échantillon que les deux relecteurs incluent passe dans
@@ -105,11 +108,12 @@ def _bind_registered_seats() -> None:
                       FROM article_scenarios ars
                       WHERE ars.reviewer_{idx}_by IS NOT NULL
                         AND ars.scenario_id IN (SELECT scenario_id FROM scenario_reviewer
-                                                WHERE registered_by IS NULL AND reviewer_index = {idx})
+                                                WHERE registered_by IS NULL AND released_at IS NULL
+                                                  AND reviewer_index = {idx})
                       GROUP BY ars.scenario_id
                       HAVING COUNT(DISTINCT ars.reviewer_{idx}_by) = 1
                          AND MIN(ars.reviewer_{idx}_by) <> '{MASTER_ACTOR}') v
-                WHERE sr.registered_by IS NULL AND sr.reviewer_index = {idx}
+                WHERE sr.registered_by IS NULL AND sr.released_at IS NULL AND sr.reviewer_index = {idx}
                   AND sr.scenario_id = v.scenario_id
             """))
 
@@ -188,7 +192,7 @@ def _reviewer_index_for_code(conn, scenario_id: str, code: str, actor: str = MAS
     conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('scenario_reviewer:' || :sid))"),
                  {"sid": scenario_id})
     existing = conn.execute(text("""
-        SELECT reviewer_code, reviewer_index, registered_by FROM scenario_reviewer
+        SELECT reviewer_code, reviewer_index, registered_by, released_at FROM scenario_reviewer
         WHERE scenario_id = :sid ORDER BY reviewer_index
     """), {"sid": scenario_id}).mappings().all()
     for row in existing:
@@ -207,7 +211,8 @@ def _reviewer_index_for_code(conn, scenario_id: str, code: str, actor: str = MAS
                           "WHERE scenario_id = :sid AND reviewer_code = :code AND registered_by IS NULL"),
                      {"by": actor, "sid": scenario_id, "code": code})
         return index
-    if len(existing) >= 2:
+    released = next((int(r["reviewer_index"]) for r in existing if r["released_at"] is not None), None)
+    if len(existing) >= 2 and released is None:
         # Les codes des autres ne sont dits qu'à la clé maîtresse.
         codes = f" ({', '.join(r['reviewer_code'] for r in existing)})" if master else ""
         raise HTTPException(
@@ -220,13 +225,56 @@ def _reviewer_index_for_code(conn, scenario_id: str, code: str, actor: str = MAS
         for r in existing:
             if r["registered_by"] == actor:
                 raise _one_seat_per_key(int(r["reviewer_index"]))
+    from .decision_log import log_seat
+    if released is not None:
+        # The seat its reviewer left, taken by the next one: the votes already cast in it keep
+        # their author (`reviewer_N_by`), and the queue serves what is left to vote on.
+        conn.execute(text("""
+            UPDATE scenario_reviewer SET reviewer_code = :code, registered_by = :by, registered_at = NOW(),
+                   released_at = NULL
+            WHERE scenario_id = :sid AND reviewer_index = :idx
+        """), {"sid": scenario_id, "code": code, "idx": released, "by": None if master else actor})
+        log_seat(conn, scenario_id, released, None, code, actor)
+        return released
     index = 2 if existing else 1
+    log_seat(conn, scenario_id, index, None, code, actor)
     conn.execute(text("""
         INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index, registered_by)
         VALUES (:sid, :code, :idx, :by)
         ON CONFLICT (scenario_id, reviewer_code) DO NOTHING
     """), {"sid": scenario_id, "code": code, "idx": index, "by": None if master else actor})
     return index
+
+
+#: The code of a seat its reviewer left: no code a person types reads like it
+#: (`_normalise_reviewer_code` puts R- in front).
+def _released_code(index: int) -> str:
+    return f"free:{index}"
+
+
+def release_seat(conn, scenario_id: str, index: int, by: str | None) -> bool:
+    """Frees the seat of a reviewer who left, in the caller's transaction; False when there was
+    none to free. Their votes stay, under their name; the next new code takes the seat."""
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('scenario_reviewer:' || :sid))"), {"sid": scenario_id})
+    was = conn.execute(text("SELECT reviewer_code FROM scenario_reviewer WHERE scenario_id = :sid "
+                            "AND reviewer_index = :idx AND released_at IS NULL FOR UPDATE"),
+                       {"sid": scenario_id, "idx": index}).scalar()
+    if was is None:
+        return False
+    conn.execute(text("UPDATE scenario_reviewer SET reviewer_code = :free, registered_by = NULL, released_at = NOW() "
+                      "WHERE scenario_id = :sid AND reviewer_index = :idx"),
+                 {"sid": scenario_id, "idx": index, "free": _released_code(index)})
+    from .decision_log import log_seat
+    log_seat(conn, scenario_id, index, was, None, by)
+    return True
+
+
+def release_seats_of(conn, scenario_id: str, user_id: str, by: str | None) -> list[int]:
+    """The seats this user key held in the review, freed as it leaves it (api/members.py)."""
+    held = conn.execute(text("SELECT reviewer_index FROM scenario_reviewer "
+                             "WHERE scenario_id = :sid AND registered_by = :uid"),
+                        {"sid": scenario_id, "uid": user_id}).scalars().all()
+    return [int(i) for i in held if release_seat(conn, scenario_id, int(i), by)]
 
 
 def _reviewer_index_lookup(conn, scenario_id: str, code: str, actor: str = MASTER_ACTOR) -> int:
@@ -262,7 +310,7 @@ def visible_reviewer_codes(conn, scenario_id: str, request: Request | None) -> d
     owner = caller_owns(caller, scenario_id)
     actor = actor_of(request)
     seats = conn.execute(text("SELECT reviewer_index, reviewer_code, registered_by FROM scenario_reviewer "
-                              "WHERE scenario_id = :sid"), {"sid": scenario_id}).mappings().all()
+                              "WHERE scenario_id = :sid AND released_at IS NULL"), {"sid": scenario_id}).mappings().all()
     return {int(s["reviewer_index"]): (s["reviewer_code"] if owner or s["registered_by"] == actor else None)
             for s in seats}
 
@@ -350,6 +398,20 @@ def _write_ars_screening(
     return change
 
 
+def _keep_first_votes(conn, scenario_id: str, article_id: int) -> None:
+    """The pair as it stands, kept as the reviewers' independent judgement when both have voted
+    and none is kept yet. Called when a vote completes a pair, and before a vote of a pair is
+    corrected: a correction made once the disagreement is known is no longer independent, and
+    the kappa keeps reading the first pair (`kappa_pairs`)."""
+    conn.execute(text("""
+        UPDATE article_scenarios
+        SET reviewer_1_first_status = reviewer_1_status, reviewer_2_first_status = reviewer_2_status
+        WHERE scenario_id = :sid AND document_id = :article_id
+          AND reviewer_1_status IS NOT NULL AND reviewer_2_status IS NOT NULL
+          AND reviewer_1_first_status IS NULL
+    """), {"sid": scenario_id, "article_id": article_id})
+
+
 def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: str | None,
                  was_settled: bool = False, by: str | None = None) -> tuple[bool | None, str | None]:
     """Ce que les deux votes d'un article décident, écrit dans la transaction de l'appelant.
@@ -365,8 +427,11 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
     relecteur dont le vote règle (ou dérègle) la paire, auteur du statut de la revue."""
     params = {"sid": scenario_id, "article_id": article_id}
     if r1 and r2:
-        agreement = r1 == r2
+        # Two « maybe » agree on nothing: the record left both queues and the conflicts, still
+        # pending, and nobody was ever asked to decide it.
+        agreement = r1 == r2 and r1 != "pending"
         final_status = r1 if agreement else "conflict"
+        _keep_first_votes(conn, scenario_id, article_id)
         conn.execute(text("""
             UPDATE article_scenarios
             SET kappa_resolved = :resolved,
@@ -375,8 +440,11 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
         """), {**params, "resolved": agreement, "final": final_status})
         # Le statut final d'un désaccord arbitré dans CETTE revue n'a pas à décider du sort
         # de l'article dans les autres : il s'écrit sur le lien, par scénario.
+        # An agreed exclusion keeps the reviewers' reason: PRISMA counts the exclusions by it.
+        reason = _pair_reason(conn, scenario_id, article_id) if final_status == "excluded" else None
+        decision_origin(conn, "agreement" if agreement else "conflict")
         _write_ars_screening(conn, scenario_id, article_id, final_status if agreement else "pending",
-                             by=by)
+                             reason, by=by)
         return agreement, final_status
     conn.execute(text("""
         UPDATE article_scenarios
@@ -384,8 +452,56 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
         WHERE scenario_id = :sid AND document_id = :article_id
     """), params)
     if was_settled:
+        decision_origin(conn, "vote_changed")
         _write_ars_screening(conn, scenario_id, article_id, "pending", by=by)
     return None, None
+
+
+def _pair_reason(conn, scenario_id: str, article_id: int) -> str | None:
+    """The reason of an excluded record, from the votes that excluded it: reviewer 1's, else
+    reviewer 2's. None when no vote excludes, or none gave a reason."""
+    return conn.execute(text("""
+        SELECT COALESCE(CASE WHEN reviewer_1_status = 'excluded' THEN NULLIF(btrim(reviewer_1_reason), '') END,
+                        CASE WHEN reviewer_2_status = 'excluded' THEN NULLIF(btrim(reviewer_2_reason), '') END)
+        FROM article_scenarios WHERE scenario_id = :sid AND document_id = :article_id
+    """), {"sid": scenario_id, "article_id": article_id}).scalar()
+
+
+#: The pairs waiting for an arbitration: two votes that differ or that a « maybe » leaves open,
+#: not settled yet. The pairs two « maybe » settled as pending before 29 December 2026 are open too.
+OPEN_PAIR_SQL = ("(ars.reviewer_1_status IS NOT NULL AND ars.reviewer_2_status IS NOT NULL"
+                 " AND ((ars.reviewer_1_status <> ars.reviewer_2_status AND ars.kappa_resolved IS NOT TRUE)"
+                 " OR ('pending' IN (ars.reviewer_1_status, ars.reviewer_2_status)"
+                 " AND ars.kappa_final_status IS DISTINCT FROM 'included'"
+                 " AND ars.kappa_final_status IS DISTINCT FROM 'excluded')))")
+
+
+def refuse_a_single_decision(conn, scenario_id: str, article_id: int, owner: bool) -> None:
+    """409 when one person's decision on a title and abstract would go around the review's own
+    rules: a record already read in full is decided at that stage; with two reviewers seated, a
+    reviewer votes, and the owner decides alone neither a record that waits for a vote nor one
+    whose votes are to be arbitrated. The owner may still correct what a settled pair decided."""
+    from .fulltext_stage import has_fulltext_votes, one_reviewer
+    if has_fulltext_votes(conn, scenario_id, article_id):
+        raise HTTPException(status_code=409, detail=say(
+            "This record has been read in full: correct its decision at the full-text stage.",
+            "Cet article a été lu en texte intégral : corrigez sa décision à l'étape du texte intégral."))
+    if one_reviewer(conn, scenario_id):
+        return
+    if not owner:
+        raise HTTPException(status_code=409, detail=say(
+            "Two reviewers screen this review: vote in Double-blind screening, each record takes two votes.",
+            "Deux relecteurs trient cette revue : votez dans le screening double-aveugle, chaque article "
+            "prend deux votes."))
+    pair = conn.execute(text("SELECT reviewer_1_status, reviewer_2_status, kappa_final_status FROM article_scenarios "
+                             "WHERE scenario_id = :sid AND document_id = :doc"),
+                        {"sid": scenario_id, "doc": article_id}).first()
+    if pair and (pair[0] or pair[1]) and pair[2] not in ("included", "excluded"):
+        raise HTTPException(status_code=409, detail=say(
+            "This record already carries a reviewer's vote: it waits for the other vote, or for your "
+            "arbitration in Double-blind screening.",
+            "Cet article porte déjà le vote d'un relecteur : il attend l'autre vote, ou votre arbitrage "
+            "dans le screening double-aveugle."))
 
 
 # ── L'échantillon d'audit : ce que la machine a écarté, jugé lui aussi ───────
@@ -508,6 +624,7 @@ def submit_double_blind_decision(
             raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
                                                             "Article non trouvé dans ce scénario"))
 
+        decision_origin(conn, "vote")
         # Le rôle vient du REGISTRE du serveur, jamais du client. Un client qui se donne
         # son propre rôle finit par se le donner deux fois, et le deuxième relecteur
         # écrase le premier. Et la place est à la clé qui l'a prise.
@@ -598,9 +715,11 @@ def resolve_conflict(
     arbitrator_notes: str | None = None,
     request: Request = None,
     _: None = Depends(require_api_key),
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """Résout un conflit entre reviewers (arbitrage par un tiers). L'arbitre est l'auteur du
-    statut de la revue (`screened_by`, WP-39)."""
+    statut de la revue (`screened_by`, WP-39). Une exclusion garde le motif du relecteur qui
+    excluait, sauf si l'arbitre donne le sien (`reason`)."""
     if final_status not in ("included", "excluded"):
         raise HTTPException(status_code=422, detail=say("final_status must be 'included' or 'excluded'",
                                                         "final_status doit être 'included' ou 'excluded'"))
@@ -618,11 +737,12 @@ def resolve_conflict(
         """), {"scenario_id": scenario_id, "article_id": article_id}).first()
         if not pair:
             raise HTTPException(status_code=404, detail=say("Article not found", "Article non trouvé"))
-        if not (pair[0] and pair[1] and pair[0] != pair[1]):
+        if not (pair[0] and pair[1] and (pair[0] != pair[1] or "pending" in pair)):
             raise HTTPException(status_code=409, detail=say(
-                "No disagreement to arbitrate on this article: both reviewers must have voted, differently.",
+                "No disagreement to arbitrate on this article: both reviewers must have voted, differently "
+                "or with a maybe.",
                 "Aucun désaccord à arbitrer sur cet article : les deux relecteurs doivent avoir voté, "
-                "différemment."))
+                "différemment ou avec un « peut-être »."))
         from .fulltext_stage import has_fulltext_votes
         if has_fulltext_votes(conn, scenario_id, article_id):
             raise HTTPException(status_code=409, detail=say(
@@ -642,14 +762,17 @@ def resolve_conflict(
         # Le dual-write global a été retiré ici aussi : un arbitrage rendu dans CETTE
         # revue décidait du sort de l'article dans toutes les autres.
         # Statut de screening de cette revue
-        _write_ars_screening(conn, scenario_id, article_id, final_status, notes=arbitrator_notes,
-                             by=actor_of(request))
+        said = ((reason or "").strip() or _pair_reason(conn, scenario_id, article_id)
+                if final_status == "excluded" else None)
+        decision_origin(conn, "arbitration")
+        _write_ars_screening(conn, scenario_id, article_id, final_status, said,
+                             (arbitrator_notes or "").strip() or None, by=actor_of(request))
     _learning().schedule_retrain(scenario_id)
     return {"id": article_id, "final_status": final_status, "resolved": True}
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/kappa")
-def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
+def get_user_scenario_kappa(scenario_id: str, request: Request = None) -> dict[str, Any]:
     """Kappa de Cohen pour un scénario utilisateur, PAR STRATE.
 
     Des populations que les relecteurs jugent pour des raisons différentes, et qu'un seul
@@ -658,23 +781,55 @@ def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
     d'audit tiré au hasard sous le seuil. Chaque paire va à la strate sous laquelle la file
     l'a servie (`double_blind_audit`, puis `double_blind_suggested`, sinon pertinent). Les
     champs de tête restent ceux du sous-ensemble pertinent, la seule strate qui existait ;
-    `strata` les porte toutes, chacune avec ce qu'elle couvre (`covers`)."""
+    `strata` les porte toutes, chacune avec ce qu'elle couvre (`covers`).
+
+    `open_conflicts` : ce qui reste à arbitrer, toutes strates confondues. `arbitrated` et
+    `arbitrated_by_a_voter` : les arbitrages rendus, et ceux qu'a rendus l'un des deux
+    relecteurs de la paire, ce qu'une équipe de deux ne peut éviter et que la méthode doit dire.
+    `seats` : les deux places, pour le propriétaire (`release` en libère une)."""
     _get_user_scenario_or_404(scenario_id)
+    owner = caller_owns(caller_of(request), scenario_id)
     with engine.connect() as conn:
         rows = kappa_pairs(conn, scenario_id)
+        told = conn.execute(text(f"""
+            SELECT COUNT(*) FILTER (WHERE {OPEN_PAIR_SQL}) AS open_conflicts,
+                   COUNT(*) FILTER (WHERE {_ARBITRATED_SQL}) AS arbitrated,
+                   COUNT(*) FILTER (WHERE {_ARBITRATED_SQL} AND ars.screened_by <> '{MASTER_ACTOR}'
+                                      AND ars.screened_by IN (ars.reviewer_1_by, ars.reviewer_2_by))
+                       AS arbitrated_by_a_voter
+            FROM article_scenarios ars
+            WHERE ars.scenario_id = :sid AND ars.reviewer_1_status IS NOT NULL
+              AND ars.reviewer_2_status IS NOT NULL
+        """), {"sid": scenario_id}).mappings().one()
+        seats = [dict(r) for r in conn.execute(text(f"""
+            SELECT reviewer_index AS reviewer, CASE WHEN released_at IS NULL THEN reviewer_code END AS reviewer_code,
+                   released_at IS NOT NULL AS released, {actor_name_sql('registered_by')} AS held_by_name
+            FROM scenario_reviewer WHERE scenario_id = :sid ORDER BY reviewer_index
+        """), {"sid": scenario_id}).mappings()] if owner else []
     size = _audit_sample_size(scenario_id)
     strata = kappa_strata(rows, size)
     return {"scenario_id": scenario_id, **strata["relevant"], "stratum": "relevant",
-            "strata": strata, "audit_sample_size": size}
+            "strata": strata, "audit_sample_size": size, "seats": seats,
+            **{k: int(v or 0) for k, v in told.items()}}
+
+
+#: A pair an arbitration settled, and the review's decision still that arbitration's.
+_ARBITRATED_SQL = ("(ars.kappa_resolved IS TRUE AND ars.kappa_final_status IN ('included', 'excluded')"
+                   " AND ars.screening_status = ars.kappa_final_status"
+                   " AND (ars.reviewer_1_status <> ars.reviewer_2_status OR ars.reviewer_1_status = 'pending'))")
 
 
 def kappa_pairs(conn, scenario_id: str) -> list:
-    """Every pair of votes of the scenario (both reviewers voted), with the two flags that
-    place it in a stratum (`kappa_stratum`). Read on the caller's connection: the export of
+    """Every pair of votes of the scenario (both reviewers voted), as first cast, with the two
+    flags that place it in a stratum (`kappa_stratum`). First cast: a vote corrected once both
+    were in is no longer an independent judgement, and correcting it raised the kappa up to a
+    perfect agreement nobody had reached. A pair corrected before the first votes were kept
+    counts as it stands. Read on the caller's connection: the export of
     the reviewers' decisions (api/screening_export.py) reads it in its own snapshot, so that
     its agreement sheet counts the pairs its other sheets list."""
     return conn.execute(text(f"""
-        SELECT ars.reviewer_1_status, ars.reviewer_2_status,
+        SELECT COALESCE(ars.reviewer_1_first_status, ars.reviewer_1_status) AS reviewer_1_status,
+               COALESCE(ars.reviewer_2_first_status, ars.reviewer_2_status) AS reviewer_2_status,
                {_audit_recorded_sql('ars')} AS audit,
                {_suggested_recorded_sql('ars')} AS suggested
         FROM article_scenarios ars
@@ -722,34 +877,51 @@ def kappa_band(kappa: float) -> tuple[str, str]:
     return "slight", "Médiocre (< 0.21)"
 
 
+def _both_decided(r) -> bool:
+    return all(r[f"reviewer_{k}_status"] in ("included", "excluded") for k in (1, 2))
+
+
 def _kappa_stats(rows) -> dict[str, Any]:
-    """Accord observé, accord attendu et kappa de Cohen sur des paires de votes. PUR."""
+    """Accord observé, accord attendu et kappa de Cohen sur des paires de votes. PUR.
+
+    Two categories, included and excluded. A pair with a « maybe » is left out and counted
+    apart (`maybes`): a maybe is no judgement, two of them counted as an agreement, and the
+    record goes to the arbitration either way."""
+    maybes = sum(1 for r in rows if not _both_decided(r))
+    rows = [r for r in rows if _both_decided(r)]
     if not rows:
         return {
-            "n_evaluated": 0, "kappa": None,
+            "n_evaluated": 0, "kappa": None, "maybes": maybes,
             "interpretation_code": "none",
             "interpretation": "Aucune évaluation double-aveugle disponible",
             "agreements": {}, "conflicts": 0,
         }
     n = len(rows)
-    categories = ["included", "excluded", "pending"]
+    categories = ["included", "excluded"]
     matrix = {c1: {c2: 0 for c2 in categories} for c1 in categories}
     for r in rows:
-        r1 = r["reviewer_1_status"] if r["reviewer_1_status"] in categories else "pending"
-        r2 = r["reviewer_2_status"] if r["reviewer_2_status"] in categories else "pending"
-        matrix[r1][r2] += 1
+        matrix[r["reviewer_1_status"]][r["reviewer_2_status"]] += 1
     po = sum(matrix[c][c] for c in categories) / n
     pe = sum((sum(matrix[c][c2] for c2 in categories) / n) * (sum(matrix[c1][c] for c1 in categories) / n) for c in categories)
     kappa = (po - pe) / (1 - pe) if pe < 1.0 else 1.0
     band, interpretation = kappa_band(kappa)
     conflicts = sum(matrix[r1][r2] for r1 in categories for r2 in categories if r1 != r2)
     return {
-        "n_evaluated": n, "kappa": round(kappa, 4),
+        "n_evaluated": n, "maybes": maybes, "kappa": round(kappa, 4),
         "po_observed": round(po, 4), "pe_expected": round(pe, 4),
         "interpretation_code": band,
         "interpretation": interpretation, "conflicts": conflicts,
         "agreements": {c: matrix[c][c] for c in categories}, "matrix": matrix,
     }
+
+
+def _owner_reads_conflicts(request: Request | None, scenario_id: str) -> None:
+    if not caller_owns(caller_of(request), scenario_id):
+        raise HTTPException(status_code=403, detail=say(
+            "The disagreements are for the review's owner, who arbitrates: a reviewer does not read the "
+            "other's vote.",
+            "Les désaccords sont pour le propriétaire de la revue, qui arbitre : un relecteur ne lit pas "
+            "le vote de l'autre."))
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/conflicts")
@@ -759,9 +931,12 @@ def get_user_scenario_conflicts(scenario_id: str, request: Request = None) -> li
 
     Un désaccord arbitré (`kappa_resolved`) n'y est plus : la liste les gardait tous, le
     compte « à résoudre » ne tombait jamais à zéro, et un conflit réglé se faisait arbitrer
-    de nouveau. Les codes des relecteurs ne sont montrés qu'au propriétaire de la revue ;
-    un autre membre ne voit que le sien (`visible_reviewer_codes`)."""
+    de nouveau. Une paire dont un vote est « peut-être » y est aussi (`OPEN_PAIR_SQL`).
+
+    Réservée au propriétaire de la revue, qui arbitre : un relecteur y lisait le vote de l'autre,
+    pouvait corriger le sien, et l'accord remplaçait l'arbitrage."""
     _get_user_scenario_or_404(scenario_id)
+    _owner_reads_conflicts(request, scenario_id)
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT d.id, d.title, d.abstract, d.year, d.journal,
@@ -776,10 +951,7 @@ def get_user_scenario_conflicts(scenario_id: str, request: Request = None) -> li
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
-              AND ars.reviewer_1_status IS NOT NULL
-              AND ars.reviewer_2_status IS NOT NULL
-              AND ars.reviewer_1_status != ars.reviewer_2_status
-              AND ars.kappa_resolved IS NOT TRUE
+              AND {OPEN_PAIR_SQL}
             ORDER BY d.id
         """), {"sid": scenario_id}).mappings().all()
         codes = visible_reviewer_codes(conn, scenario_id, request)
@@ -973,6 +1145,21 @@ def register_user_scenario_reviewer(
     }
 
 
+@app.post("/user-scenarios/{scenario_id}/double-blind/seats/{reviewer}/release")
+def release_user_scenario_seat(scenario_id: str, reviewer: int, request: Request = None,
+                               _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """The owner frees the seat of a reviewer who no longer screens: the votes stay, under their
+    author, and the next reviewer who registers a code takes the seat and votes on what is left.
+    The review keeps its two seats. Done by itself when the member leaves or is removed."""
+    _get_user_scenario_or_404(scenario_id)
+    with engine.begin() as conn:
+        if not release_seat(conn, scenario_id, reviewer, actor_of(request)):
+            raise HTTPException(status_code=404, detail=say(
+                f"Nobody holds reviewer {reviewer}'s seat on this review.",
+                f"Personne ne tient la place du relecteur {reviewer} sur cette revue."))
+    return {"scenario_id": scenario_id, "reviewer": reviewer, "released": True}
+
+
 @app.post("/user-scenarios/{scenario_id}/double-blind/decision/change")
 def change_user_scenario_double_blind_decision(
     scenario_id: str,
@@ -1006,9 +1193,10 @@ def change_user_scenario_double_blind_decision(
         reviewer = _reviewer_index_for_code(conn, scenario_id, code, by)
         col = f"reviewer_{reviewer}"
         before = conn.execute(text(f"""
-            SELECT {col}_status AS my_status, kappa_final_status, kappa_resolved
+            SELECT {col}_status AS my_status, {col}_by AS cast_by, kappa_final_status, kappa_resolved
             FROM article_scenarios
             WHERE scenario_id = :sid AND document_id = :article_id
+            FOR UPDATE
         """), {"sid": scenario_id, "article_id": payload.article_id}).mappings().first()
         if before is None:
             raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
@@ -1017,6 +1205,11 @@ def change_user_scenario_double_blind_decision(
             raise HTTPException(status_code=409,
                                 detail=say("No decision of this reviewer on this article: vote first.",
                                            "Aucune décision de ce relecteur sur cet article : votez d'abord."))
+        # A seat passes from a reviewer who left to the next (`release_seat`); the votes do not.
+        if by != MASTER_ACTOR and before["cast_by"] not in (None, by, MASTER_ACTOR):
+            raise HTTPException(status_code=409, detail=say(
+                "This vote is the reviewer's who held this seat before you: it stays theirs.",
+                "Ce vote est celui du relecteur qui tenait cette place avant vous : il reste le sien."))
         # Read in full since (api/fulltext_stage.py): the title-and-abstract pair it was
         # retained on can no longer be settled again, or it would write over the full-text
         # decision on the link.
@@ -1030,6 +1223,8 @@ def change_user_scenario_double_blind_decision(
         # `pending` est un vote à part entière (le « peut-être » d'un screening), qui sort
         # l'article de la file sans le trancher.
         new_status = None if payload.status == "undecided" else payload.status
+        _keep_first_votes(conn, scenario_id, payload.article_id)
+        decision_origin(conn, "vote_changed", by)
         row = conn.execute(text(f"""
             UPDATE article_scenarios
             SET {col}_status = :status,
@@ -1091,6 +1286,10 @@ def get_user_scenario_my_decisions(
         reviewer = _reviewer_index_lookup(conn, scenario_id, code, actor_of(request))
         col, col_reason = f"reviewer_{reviewer}_status", f"reviewer_{reviewer}_reason"
         col_prefix = f"reviewer_{reviewer}"
+        # Not those of a reviewer who left this seat: they stay theirs. The master key reads all.
+        by = actor_of(request)
+        mine = (f"(:by = '{MASTER_ACTOR}' OR ars.{col_prefix}_by IS NULL"
+                f" OR ars.{col_prefix}_by IN (:by, '{MASTER_ACTOR}'))")
         rows = conn.execute(text(f"""
             SELECT ars.document_id AS id, d.title, d.year, d.journal, d.doi,
                    ars.similarity_score, ars.rerank_score, ars.learned_score,
@@ -1101,17 +1300,17 @@ def get_user_scenario_my_decisions(
                    ({gate}) AS above_threshold
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
-            WHERE ars.scenario_id = :sid AND ars.{col} IS NOT NULL
+            WHERE ars.scenario_id = :sid AND ars.{col} IS NOT NULL AND {mine}
             ORDER BY ars.{col_prefix}_decided_at DESC NULLS LAST, ars.document_id DESC
             LIMIT :lim OFFSET :off
-        """), {"sid": scenario_id, "thr": thr,
+        """), {"sid": scenario_id, "thr": thr, "by": by,
                "lim": max(1, min(int(limit), 500)), "off": max(0, int(offset))}).mappings().all()
         counts = conn.execute(text(f"""
             SELECT COUNT(*) FILTER (WHERE ars.{col} = 'included')  AS included,
                    COUNT(*) FILTER (WHERE ars.{col} = 'excluded')  AS excluded,
                    COUNT(*) FILTER (WHERE ars.{col} IS NOT NULL)   AS total
-            FROM article_scenarios ars WHERE ars.scenario_id = :sid
-        """), {"sid": scenario_id}).mappings().first() or {}
+            FROM article_scenarios ars WHERE ars.scenario_id = :sid AND {mine}
+        """), {"sid": scenario_id, "by": by}).mappings().first() or {}
     return {
         "scenario_id": scenario_id, "reviewer": reviewer, "reviewer_code": code,
         "included": int(counts.get("included") or 0),
@@ -1127,10 +1326,12 @@ def resolve_user_scenario_conflict(
     article_id: int,
     final_status: str,
     arbitrator_notes: str | None = None,
+    reason: str | None = None,
     request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
-    """Arbitrage d'un désaccord, pour un scénario utilisateur.
+    """Arbitrage d'un désaccord, pour un scénario utilisateur. `reason` : le motif d'une
+    exclusion, celui du relecteur qui excluait à défaut.
 
     La route n'existait que sous l'ancien préfixe des scénarios intégrés, donc inatteignable
     pour tout scénario réel. Les boutons d'arbitrage du panneau appelaient faute de mieux
@@ -1138,7 +1339,7 @@ def resolve_user_scenario_conflict(
     alors vrai, `kappa_resolved` passait à vrai, et le kappa comptait une concordance
     que personne n'avait exprimée."""
     _get_user_scenario_or_404(scenario_id)
-    return resolve_conflict(scenario_id, article_id, final_status, arbitrator_notes, request)
+    return resolve_conflict(scenario_id, article_id, final_status, arbitrator_notes, reason=reason, request=request)
 
 
 @app.post("/user-scenarios/{scenario_id}/double-blind/decision")

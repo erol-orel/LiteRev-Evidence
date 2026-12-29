@@ -259,7 +259,13 @@ _DECISION_COLUMNS = ("screening_status", "screening_reason", "screening_notes", 
                      "reviewer_1_status", "reviewer_1_reason", "reviewer_2_status",
                      "reviewer_2_reason", "kappa_resolved", "kappa_final_status",
                      # Qui a décidé suit la décision (WP-39).
-                     "screened_by", "reviewer_1_by", "reviewer_2_by")
+                     "screened_by", "reviewer_1_by", "reviewer_2_by",
+                     # With their date, their corrections and the first pair of votes, which the
+                     # kappa reads.
+                     "reviewer_1_decided_at", "reviewer_2_decided_at", "reviewer_1_changes",
+                     "reviewer_2_changes", "reviewer_1_first_status", "reviewer_2_first_status",
+                     # The rule that excluded it, if a rule did: PRISMA counts it apart.
+                     "screening_batch_id")
 
 #: Le journal de chaque fusion : la notice marquée et celle qu'elle rejoint, puis chaque lien
 #: déplacé et chaque décision recopiée. Assez pour tout défaire, dans l'ordre inverse.
@@ -675,6 +681,8 @@ def _merge_external_source_batch(conn, keys, rule: str, doc_cols: set[str],
         out["links_moved"] += len(moves)
         _log_links(conn, rule, "moved", moves)
     decisions = [c for c in _DECISION_COLUMNS if c in link_cols]
+    from .scenario_store import decision_origin
+    decision_origin(conn, "merge")
     if "screening_status" in decisions:
         newest = "a.screened_at DESC NULLS LAST, " if "screened_at" in link_cols else ""
         copies = [tuple(r) for r in conn.execute(text(f"""
@@ -694,6 +702,12 @@ def _merge_external_source_batch(conn, keys, rule: str, doc_cols: set[str],
                 [{"s": s, "d": d, "k": k} for s, d, k in copies])
             out["decisions_copied"] += len(copies)
             _log_links(conn, rule, "decision_copied", copies)
+    else:
+        copies = []
+    # Their history follows (api/decision_log.py): the record kept shows how it was decided.
+    if (moves or copies) and conn.execute(text("SELECT to_regclass('screening_event') IS NOT NULL")).scalar():
+        conn.execute(text("UPDATE screening_event SET document_id = :k WHERE scenario_id = :s AND document_id = :d"),
+                     [{"s": s, "d": d, "k": k} for s, d, k in moves + copies])
 
     # 2. Les autres gestes d'un scénario sur une notice : l'ajout à la main, l'échantillon
     #    d'audit, la suggestion. Celui d'un doublon passe sur la notice gardée qui n'en a pas.
@@ -2936,7 +2950,11 @@ def _ensure_double_blind_columns():
             -- l'ajout ne réécrit aucune ligne.
             ADD COLUMN IF NOT EXISTS screened_by   VARCHAR(40),
             ADD COLUMN IF NOT EXISTS reviewer_1_by VARCHAR(40),
-            ADD COLUMN IF NOT EXISTS reviewer_2_by VARCHAR(40)
+            ADD COLUMN IF NOT EXISTS reviewer_2_by VARCHAR(40),
+            -- The two votes as they stood when both were first in: the independent judgement
+            -- the kappa measures, whatever is corrected once the disagreement is known.
+            ADD COLUMN IF NOT EXISTS reviewer_1_first_status VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS reviewer_2_first_status VARCHAR(20)
         """,
     ], "_ensure_double_blind_columns")
     logger.info("Colonnes double-aveugle (global + par scénario) vérifiées/créées.")

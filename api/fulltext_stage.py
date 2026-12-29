@@ -41,10 +41,10 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from .core import MASTER_ACTOR, actor_name_sql, actor_of, app, engine, logger, require_api_key, say
-from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code,
+from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code, _owner_reads_conflicts,
                            _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening,
                            visible_reviewer_codes)
-from .scenario_store import (_get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
+from .scenario_store import (_get_user_scenario_or_404, decision_origin, has_abstract_sql, has_fulltext_chunk_sql,
                              relevance_order_sql)
 
 #: The two stages, as the exports and the interface name them.
@@ -328,7 +328,8 @@ def submit_fulltext_vote(
     With two seats: a reviewer's vote, once (a vote is not rewritten, a disagreement is
     arbitrated), its role read from the reviewer's code; two votes that agree decide. While the
     review has no second seat: the decision itself, with its note, no code needed; sent again
-    it corrects the first one, and `undecided` withdraws it."""
+    it corrects the first one, and `undecided` withdraws it. With two seats, what the pair
+    decided is corrected by the owner (`.../fulltext/resolve`), the votes untouched."""
     _get_user_scenario_or_404(scenario_id)
     if payload.status not in ("included", "excluded", "undecided"):
         raise HTTPException(status_code=422, detail=say("status must be included or excluded",
@@ -369,6 +370,7 @@ def submit_fulltext_vote(
             reviewer = _lone_seat(conn, scenario_id, by)
         conn.execute(text("INSERT INTO fulltext_screening (scenario_id, document_id) VALUES (:sid, :doc)"
                           " ON CONFLICT DO NOTHING"), params)
+        decision_origin(conn, "full_text")
         if alone:
             retrain = _decide_alone(conn, scenario_id, payload.article_id, reviewer, payload.status,
                                     reason, notes, by)
@@ -426,8 +428,11 @@ def resolve_fulltext_conflict(
     request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
-    """The arbitration of a full-text disagreement: the arbitrator's decision, with its reason
-    for an exclusion. Only a conflict is arbitrated (two votes that differ)."""
+    """The owner's word on a record both reviewers voted on at full text, with its reason for an
+    exclusion: the arbitration of a disagreement, or the correction of what an agreement or a
+    former arbitration decided. Both were final, and a mistake seen at the extraction had no
+    way back. The votes and the kappa stay as they are; the journal keeps what was decided
+    before (api/decision_log.py)."""
     _get_user_scenario_or_404(scenario_id)
     if final_status not in ("included", "excluded"):
         raise HTTPException(status_code=422, detail=say("final_status must be included or excluded",
@@ -438,19 +443,20 @@ def resolve_fulltext_conflict(
             SELECT reviewer_1_status, reviewer_2_status, final_status FROM fulltext_screening
             WHERE scenario_id = :sid AND document_id = :doc FOR UPDATE
         """), {"sid": scenario_id, "doc": article_id}).first()
-        if row is None or not (row[0] and row[1]) or row[0] == row[1]:
+        if row is None or not (row[0] and row[1]):
             raise HTTPException(status_code=409, detail=say(
-                "No full-text conflict on this record: an arbitration settles two votes that differ.",
-                "Pas de conflit en texte intégral sur cet article : un arbitrage tranche deux "
-                "votes qui diffèrent."))
+                "Both reviewers have not voted on this record at full text yet: there is nothing to settle.",
+                "Les deux relecteurs n'ont pas encore voté sur cet article en texte intégral : il n'y a "
+                "rien à trancher."))
+        decision_origin(conn, "arbitration" if row[2] is None else "correction")
+        lifted = False
         if row[2] is not None:
-            # Arbitrated once: a second arbitration would have to put back what the first
-            # one's exclusion replaced on the link. It is refused instead.
-            raise HTTPException(status_code=409, detail=say("This full-text conflict is already arbitrated.",
-                                                            "Ce conflit en texte intégral est déjà arbitré."))
+            # The title-and-abstract inclusion its exclusion replaced comes back first, so that
+            # the new decision keeps it in turn.
+            lifted = _clear_final(conn, scenario_id, article_id)
         _decide(conn, scenario_id, article_id, final_status, stored, arbitrator_notes,
                 actor_of(request), resolved=True)
-    if final_status == "excluded":
+    if final_status == "excluded" or lifted:
         _learning().schedule_retrain(scenario_id)
     return {"id": article_id, "stage": STAGE_FULL_TEXT, "final_status": final_status,
             "reason": stored, "resolved": True}
@@ -574,25 +580,28 @@ def get_fulltext_kappa(scenario_id: str) -> dict[str, Any]:
 
 
 @app.get("/user-scenarios/{scenario_id}/double-blind/fulltext/conflicts")
-def get_fulltext_conflicts(scenario_id: str, request: Request = None) -> list[dict[str, Any]]:
+def get_fulltext_conflicts(scenario_id: str, agreed: bool = False, request: Request = None) -> list[dict[str, Any]]:
     """The full-text disagreements, arbitrated or not (`final_status`), with each vote's reason
-    and the codes and names behind them, as the first stage's conflicts panel shows them."""
+    and the codes and names behind them, as the first stage's conflicts panel shows them; with
+    `agreed`, the records both reviewers decided alike too, which the owner may correct. For the
+    review's owner, who arbitrates."""
     _get_user_scenario_or_404(scenario_id)
+    _owner_reads_conflicts(request, scenario_id)
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT d.id, d.title, d.year, d.journal, d.doi,
                    ft.reviewer_1_status, ft.reviewer_1_reason,
                    ft.reviewer_2_status, ft.reviewer_2_reason,
-                   ft.final_status, ft.final_reason, ft.resolved,
+                   ft.final_status, ft.final_reason, ft.final_notes, ft.resolved,
                    {actor_name_sql('ft.reviewer_1_by')} AS reviewer_1_by_name,
                    {actor_name_sql('ft.reviewer_2_by')} AS reviewer_2_by_name
             FROM fulltext_screening ft
             JOIN literature_document d ON d.id = ft.document_id
             WHERE ft.scenario_id = :sid
               AND ft.reviewer_1_status IS NOT NULL AND ft.reviewer_2_status IS NOT NULL
-              AND ft.reviewer_1_status <> ft.reviewer_2_status
+              AND (:agreed OR ft.reviewer_1_status <> ft.reviewer_2_status)
             ORDER BY ft.final_status IS NOT NULL, d.id
-        """), {"sid": scenario_id}).mappings().all()
+        """), {"sid": scenario_id, "agreed": agreed is True}).mappings().all()
         # The other reviewer's code is shown to the review's owner only.
         codes = visible_reviewer_codes(conn, scenario_id, request)
     return [{**dict(r), "reviewer_1_code": codes.get(1), "reviewer_2_code": codes.get(2)} for r in rows]

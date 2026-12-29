@@ -26,18 +26,25 @@ let storedAuthors: string | null = null;
 let decisions: Array<{ id: number; status: string; reason: string | null }>;
 let cue: Record<string, unknown> | null = null;
 let batches: string[] = [];
+/** The records the server refuses to let this reviewer decide (409). */
+let refused: number[] = [];
+let expected: Array<string | null> = [];
 
 const CUE = { ordering: "learned", min_per_class: 3, decided: 260, included: 12, excluded: 248, left: 3, titles_left: 0,
               since_last_inclusion: 210, expected_left: 0.4, recall_target: 0.95, confidence: 0.95,
               level: "run", one_reviewer: true };
 
 function stubServer() {
+  refused = [];
+  expected = [];
   decisions = [];
   const queue = [article(1, "First paper"), article(2, "Second paper"), article(3, "Third paper")];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://x");
     const screened = url.pathname.match(/\/articles\/(\d+)\/screen$/);
     if (screened) {
+      expected.push(url.searchParams.get("expected"));
+      if (refused.includes(Number(screened[1]))) return answer({ detail: "Another decision was written" }, 409);
       decisions.push({ id: Number(screened[1]), status: url.searchParams.get("status") ?? "",
                        reason: url.searchParams.get("reason") });
       return answer({ id: Number(screened[1]), status: url.searchParams.get("status"), updated: true });
@@ -210,5 +217,20 @@ describe("the screening queue", () => {
     fireEvent.keyDown(window, { key: "i" });
     expect(await screen.findByTestId("queue-done")).toHaveTextContent(Q.doneTitles);
     expect(decisions).toEqual([{ id: 9, status: "included", reason: null }]);
+  });
+
+  it("says what it saw, and leaves aside a record the review decided meanwhile", async () => {
+    refused = [1];
+    render(<LanguageProvider><ScreeningQueue scenarioId={SID} /></LanguageProvider>);
+    await waitFor(() => expect(shown()).toBe("First paper"));
+    fireEvent.keyDown(window, { key: "i" });
+    await waitFor(() => expect(shown()).toBe("Second paper"));
+    expect(screen.getByText(/Another decision was written/)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "i" });
+    await waitFor(() => expect(shown()).toBe("Third paper"));
+    fireEvent.keyDown(window, { key: "z" });
+    await waitFor(() => expect(shown()).toBe("Second paper"));
+    expect(expected).toEqual(["pending", "pending", "included"]);
+    expect(decisions.map((d) => d.id)).toEqual([2, 2]);
   });
 });

@@ -47,6 +47,9 @@ MODULES = (
     "double_blind",
     # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
     "fulltext_stage",
+    # The journal of the screening (every decision, vote, threshold and seat, by triggers) and
+    # the briefs replaced: after the tables it watches.
+    "decision_log",
     "alerts",
     "scenarios",
     "members",

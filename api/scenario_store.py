@@ -577,6 +577,15 @@ def screening_status_sql(doc: str = "d", link: str = "ars") -> str:
     return f"{link}.screening_status"
 
 
+def decision_origin(conn, via: str, by: str | None = None) -> None:
+    """Says, for the rest of the caller's transaction, how its decisions come (`via`) and who
+    asks for them (`by`, when it is not the author written on the row): what the journal of the
+    screening (api/decision_log.py) reads. Local to the transaction, so a pooled connection
+    carries nothing to the next one."""
+    conn.execute(text("SELECT set_config('literev.via', :via, TRUE), set_config('literev.actor', :by, TRUE)"),
+                 {"via": via, "by": by or ""})
+
+
 def reviewer_decision_sql(link: str = "ars") -> str:
     """Le prédicat « ce lien porte la décision d'un relecteur », lu sur `link`
     (article_scenarios) : inclus ou exclu, un vote de double aveugle, un arbitrage.
@@ -1849,6 +1858,9 @@ SCENARIO_CHILD_TABLES = (
     "double_blind_suggested",
     # The full-text votes of the double blind (api/fulltext_stage.py).
     "fulltext_screening",
+    # The journal of the screening and the briefs replaced (api/decision_log.py).
+    "screening_event",
+    "evidence_brief_version",
     # The frozen versions of the living review (api/review_versions.py).
     "review_version",
     "alert_subscriptions",
@@ -1957,6 +1969,9 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     # undo history: a copy taking the decisions gets the decisions, not that history.
     # The full-text stage's votes and settlements: a reviewer's work, like the first stage's.
     "fulltext_screening": "decisions",
+    # How the decisions came about goes with them; the briefs replaced are the original's.
+    "screening_event": "decisions",
+    "evidence_brief_version": "never",
     "screening_bulk_action": "never",
     "screening_bulk_prior": "never",
     # The synonyms a reviewer merged (dengue / DENV as one concept): a reviewer's editorial
@@ -2000,6 +2015,7 @@ ARTICLE_LINK_COPY: dict[str, str] = {
     "reviewer_2_status": "decisions", "reviewer_2_reason": "decisions", "reviewer_2_by": "decisions",
     "reviewer_2_decided_at": "decisions", "reviewer_2_changes": "decisions",
     "kappa_resolved": "decisions", "kappa_final_status": "decisions",
+    "reviewer_1_first_status": "decisions", "reviewer_2_first_status": "decisions",
     # Learnt from the decisions (api/learning.py): it follows them.
     "learned_score": "decisions",
 }

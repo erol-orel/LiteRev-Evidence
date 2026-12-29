@@ -1011,7 +1011,6 @@ export interface CorpusArticle {
   similarity_score?: number | null;
   rerank_score?: number | null;
   screening_status?: string | null;
-  reviewer_1_status?: string | null;
   pmid?: string | null;
   publication_type?: string | null;
   quality_score?: number | null;
@@ -2336,9 +2335,12 @@ export async function screenArticle(
   articleId: number,
   status: 'included' | 'excluded' | 'pending',
   reason?: string,
-  notes?: string
+  notes?: string,
+  /** The decision the screen showed: the server refuses (409) when another was written since. */
+  expected?: 'included' | 'excluded' | 'pending',
 ): Promise<{ id: number; status: string; updated: boolean }> {
   const params = new URLSearchParams({ status });
+  if (expected) params.set('expected', expected);
   if (reason) params.set('reason', reason);
   if (notes) params.set('notes', notes);
   const base = scenarioBase(scenarioId);
@@ -3722,6 +3724,43 @@ export interface KappaStats {
   strata?: { relevant: KappaStratum; suggested?: KappaStratum; audit_sample: KappaStratum };
   /** Size of the below-threshold audit sample (0 = switched off). */
   audit_sample_size?: number;
+  /** Pairs left out of the kappa: at least one reviewer said maybe. */
+  maybes?: number;
+  /** Disagreements still to arbitrate, over every stratum. */
+  open_conflicts?: number;
+  arbitrated?: number;
+  /** Arbitrations made by one of the two reviewers of the pair. */
+  arbitrated_by_a_voter?: number;
+  /** The two seats, for the review's owner. */
+  seats?: { reviewer: 1 | 2; reviewer_code: string | null; released: boolean; held_by_name: string | null }[];
+}
+
+/** One event of the screening's journal (api/decision_log.py). */
+export interface DecisionEvent {
+  id: number;
+  document_id: number | null;
+  at: string;
+  stage: string;
+  from_status: string | null;
+  to_status: string | null;
+  reason: string | null;
+  notes: string | null;
+  via: string | null;
+  by_name: string | null;
+}
+
+/** The history of one record's screening, newest first. */
+export async function fetchDecisionHistory(scenarioId: string, articleId: number): Promise<DecisionEvent[]> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/decision-log?article_id=${articleId}`);
+  if (!r.ok) throw await fail(r);
+  return (await r.json()).events;
+}
+
+/** Frees the seat of a reviewer who no longer screens; their votes stay. */
+export async function releaseReviewerSeat(scenarioId: string, reviewer: 1 | 2): Promise<void> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/double-blind/seats/${reviewer}/release`,
+                            { method: "POST", headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
 }
 
 /** A vote. No `reviewer`: the API derives the role from the reviewer code, server side (a
@@ -4002,6 +4041,7 @@ export interface FullTextConflict {
   reviewer_2_by_name: string | null;
   final_status: "included" | "excluded" | null;
   final_reason: string | null;
+  final_notes?: string | null;
 }
 
 const fullTextBase = (scenarioId: string) => `${API_BASE_URL}/user-scenarios/${scenarioId}/double-blind/fulltext`;
@@ -4021,8 +4061,10 @@ export async function fetchFullTextKappa(scenarioId: string): Promise<FullTextKa
   return r.json();
 }
 
+/** The records both reviewers voted on at full text, for the owner: the disagreements, and the
+ *  agreements, whose decision the owner may correct. */
 export async function fetchFullTextConflicts(scenarioId: string): Promise<FullTextConflict[]> {
-  const r = await safeFetch(`${fullTextBase(scenarioId)}/conflicts`);
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/conflicts?agreed=true`);
   if (!r.ok) throw await fail(r);
   return r.json();
 }
@@ -4040,13 +4082,15 @@ export async function submitFullTextVote(scenarioId: string, payload: {
   return r.json();
 }
 
-/** The arbitration of a full-text conflict, once; an exclusion names its reason. */
+/** The arbitration of a full-text conflict, or the correction of what two votes decided; an
+ *  exclusion names its reason. */
 export async function resolveFullTextConflict(scenarioId: string, articleId: number,
-  finalStatus: "included" | "excluded", reason?: FullTextReason, reasonText?: string,
+  finalStatus: "included" | "excluded", reason?: FullTextReason, reasonText?: string, notes?: string,
 ): Promise<{ final_status: string; reason: string | null }> {
   const qs = new URLSearchParams({ article_id: String(articleId), final_status: finalStatus });
   if (reason) qs.set("reason", reason);
   if (reasonText) qs.set("reason_text", reasonText);
+  if (notes) qs.set("arbitrator_notes", notes);
   const r = await safeFetch(`${fullTextBase(scenarioId)}/resolve?${qs}`, { method: "POST", headers: authHeaders() });
   if (!r.ok) throw await fail(r);
   return r.json();
@@ -5466,6 +5510,26 @@ export interface BriefReference {
   journal?: string | null;
   doi?: string | null;
   url?: string | null;
+}
+
+/** A brief written for the review and replaced since (api/decision_log.py). */
+export interface BriefVersion {
+  id: number;
+  written_at: string | null;
+  replaced_at: string;
+  corpus_n: number | null;
+}
+
+export async function fetchBriefVersions(scenarioId: string): Promise<BriefVersion[]> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/evidence-brief/versions`);
+  if (!r.ok) throw await fail(r);
+  return (await r.json()).versions;
+}
+
+export async function fetchBriefVersion(scenarioId: string, id: number): Promise<BriefVersion & { brief: LlmEvidenceBrief }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/evidence-brief/versions/${id}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 export interface LlmEvidenceBrief {

@@ -13,7 +13,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { Check, Clock, ExternalLink, Flag, Loader2, RotateCcw, X } from "lucide-react";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import {
-  errorText, fetchScenarioCorpus, fetchScreeningStop, screenArticle, stopScreening, undoBulkExclusion,
+  ApiError, errorText, fetchScenarioCorpus, fetchScreeningStop, screenArticle, stopScreening, undoBulkExclusion,
   type CorpusArticle, type ScreeningStop,
   fetchSameTitle, type NeighbourArticle,
 } from "../../../lib/api";
@@ -232,16 +232,20 @@ function Queue({ scenarioId, titles, onDecided, onRead }: {
   const [readNonce, setReadNonce] = useState(0);
   // The records put off, by id: a new read keeps them at the end, not at the head.
   const laterIds = useRef<Set<number>>(new Set());
+  // Those the server would not let one person decide (a vote waits for the other reviewer's,
+  // another decision was written meanwhile): out of this queue, which would serve them again.
+  const refusedIds = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
     onRead();
-    fetchScenarioCorpus(scenarioId, { toScreen: true, noAbstract: titles, limit: BATCH + laterIds.current.size })
+    fetchScenarioCorpus(scenarioId, { toScreen: true, noAbstract: titles, limit: BATCH + laterIds.current.size + refusedIds.current.size })
       .then((d) => {
         if (!alive) return;
-        setItems(d.articles.filter((a) => !laterIds.current.has(a.id)));
-        setLeft(d.filtered_total ?? d.articles.length);
+        setItems(d.articles.filter((a) => !laterIds.current.has(a.id) && !refusedIds.current.has(a.id)));
+        const refused = d.articles.filter((a) => refusedIds.current.has(a.id)).length;
+        setLeft((d.filtered_total ?? d.articles.length) - refused);
         setLoadError(null);
       })
       .catch((e) => { if (alive) setLoadError(errorText(e)); })
@@ -257,29 +261,34 @@ function Queue({ scenarioId, titles, onDecided, onRead }: {
     if (!loading && items.length === 0 && left != null && left - later.length > 0) setReadNonce((n) => n + 1);
   }, [loading, items.length, left, later.length]);
 
+  const leave = useCallback((id: number) => {
+    setLater((l) => l.filter((a) => a.id !== id));
+    laterIds.current.delete(id);
+    setItems((l) => l.filter((a) => a.id !== id));
+    setLeft((n) => (n == null ? n : Math.max(0, n - 1)));
+  }, []);
+
   const decide = useCallback(async (status: "included" | "excluded", reason?: string) => {
     if (!current || busy) return;
     setBusy(true);
     setSaveError(null);
     setChoosing(false);
     try {
-      await screenArticle(scenarioId, current.id, status, reason);
+      await screenArticle(scenarioId, current.id, status, reason, undefined, "pending");
     } catch (e) {
       setSaveError(errorText(e));
+      if (e instanceof ApiError && e.status === 409) {
+        refusedIds.current.add(current.id);
+        leave(current.id);
+      }
       setBusy(false);
       return;
     }
-    if (fromLater) {
-      setLater((l) => l.filter((a) => a.id !== current.id));
-      laterIds.current.delete(current.id);
-    } else {
-      setItems((l) => l.filter((a) => a.id !== current.id));
-    }
-    setLeft((n) => (n == null ? n : Math.max(0, n - 1)));
+    leave(current.id);
     setDone((d) => [...d, { article: current, status }]);
     setBusy(false);
     onDecided?.();
-  }, [current, busy, fromLater, scenarioId, onDecided]);
+  }, [current, busy, leave, scenarioId, onDecided]);
 
   const putOff = useCallback(() => {
     if (!current || busy) return;
@@ -299,9 +308,11 @@ function Queue({ scenarioId, titles, onDecided, onRead }: {
     setBusy(true);
     setSaveError(null);
     try {
-      await screenArticle(scenarioId, last.article.id, "pending");
+      await screenArticle(scenarioId, last.article.id, "pending", undefined, undefined, last.status);
     } catch (e) {
       setSaveError(errorText(e));
+      // Another decision stands there now: this one can no longer be undone from here.
+      if (e instanceof ApiError && e.status === 409) setDone((d) => d.slice(0, -1));
       setBusy(false);
       return;
     }

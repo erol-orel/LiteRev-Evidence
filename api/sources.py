@@ -1690,7 +1690,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     (un résultat Crossref par mots-clés, une notice sans résumé) quittait le corpus à la
     première relance, en silence, et la carte PRISMA ne la comptait nulle part."""
     from .double_blind import _write_ars_screening          # lazy: double_blind is loaded after this module
-    from .scenario_store import CORPUS_KEPT, corpus_change, in_gate_sql, mark_corpus_change
+    from .scenario_store import CORPUS_KEPT, corpus_change, decision_origin, in_gate_sql, mark_corpus_change
     out: list[dict] = []
     added = already = failed = 0
     # Le mouvement du sous-ensemble pertinent, marqué UNE fois après la boucle quand une
@@ -1762,6 +1762,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                     ON CONFLICT (scenario_id, document_id) DO NOTHING
                 """), {"s": scenario_id, "d": doc_id, "f": LIVE_PANEL_ADDITION})
                 if include and linked is not None:
+                    decision_origin(c, "added")
                     change_here = max(change_here, _write_ars_screening(
                         c, scenario_id, doc_id, "included", None,
                         "Added by hand from the live search panel", mark_moved=False, by=by))

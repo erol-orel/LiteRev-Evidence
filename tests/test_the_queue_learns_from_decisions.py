@@ -48,8 +48,9 @@ def test_a_row_teaches_what_the_review_decided():
     assert label("included", None, None, None) == 1
     assert label("excluded", "included", "included", None) == 0      # the review's status wins
     assert label(None, None, None, "included") == 1                  # an arbitration
-    assert label("pending", "included", None, None) == 1             # one vote is a decision in progress
-    assert label(None, None, "excluded", None) == 0
+    # One vote waits for the other: taught, it told the other reviewer how to read the record.
+    assert label("pending", "included", None, None) is None
+    assert label(None, None, "excluded", None) is None
     assert label(None, "included", "excluded", None) is None         # a disagreement teaches nothing
     assert label(None, None, None, None) is None
     assert label("pending", "pending", None, None) is None
@@ -323,9 +324,9 @@ def test_a_decision_schedules_the_training_once_it_is_written(seeded):
     assert refused.status_code == 409 and len(scheduled) == 4, "a refused vote trains nothing"
 
 
-def test_a_single_vote_already_teaches_the_model(seeded):
-    """One reviewer's vote counts before the second has voted: the queue should move
-    from the first decisions, not once both have gone through the whole list."""
+def test_votes_waiting_for_the_other_reviewer_teach_nothing(seeded):
+    """One reviewer's votes moved the order and the scores of the queue the other reads, who
+    then learned how their colleague had voted before voting (29 December 2026)."""
     conn, _ = seeded
     pytest.importorskip("sklearn")
     with conn.cursor() as cur:
@@ -337,7 +338,7 @@ def test_a_single_vote_already_teaches_the_model(seeded):
                     " WHERE scenario_id = %s AND document_id IN (803, 804, 805)", (SID,))
         conn.commit()
     status = main.retrain(SID)
-    assert status["trained"] and (status["n_included"], status["n_excluded"]) == (3, 3)
+    assert not status["trained"] and (status["n_included"], status["n_excluded"]) == (0, 0)
 
 
 def test_the_retrain_endpoint_needs_the_key_and_returns_the_state(seeded):

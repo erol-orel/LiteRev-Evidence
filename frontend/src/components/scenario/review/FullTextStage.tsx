@@ -11,6 +11,7 @@ import {
   type FullTextConflict, type FullTextKappa, type FullTextQueue, type FullTextQueueItem, type FullTextReason,
 } from "../../../lib/api";
 import { actorLabel } from "../../../lib/actor";
+import { useIsScenarioOwner } from "../../../lib/access";
 
 const PUBMED = "https://pubmed.ncbi.nlm.nih.gov/";
 const PMC = "https://www.ncbi.nlm.nih.gov/pmc/articles/";
@@ -119,17 +120,20 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
   const [notes, setNotes] = React.useState<Record<number, string>>({});
   const [correcting, setCorrecting] = React.useState<number | null>(null);
   const alone = kappa?.one_reviewer === true;
+  // The owner arbitrates, and corrects what two votes decided; a reviewer does not read the
+  // other's vote (the server refuses it).
+  const owner = useIsScenarioOwner();
 
   const reload = React.useCallback(() => {
     // The stage says first whether one reviewer decides: their queue takes no code.
     fetchFullTextKappa(scenarioId).then(k => Promise.all([
       k,
-      fetchFullTextConflicts(scenarioId),
+      owner ? fetchFullTextConflicts(scenarioId) : [],
       k.one_reviewer ? fetchFullTextQueue(scenarioId, "")
         : reviewerCode ? fetchFullTextQueue(scenarioId, reviewerCode).catch(() => null) : null,
     ])).then(([k, c, q]) => { setKappa(k); setConflicts(c); setQueue(q); })
       .catch(e => setError(errorText(e)));
-  }, [scenarioId, reviewerCode]);
+  }, [scenarioId, reviewerCode, owner]);
   React.useEffect(() => { reload(); }, [reload]);
 
   const act = async (id: number, run: () => Promise<unknown>) => {
@@ -152,7 +156,7 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
       article_id: id, status, reviewer_code: alone ? undefined : reviewerCode, reason, reason_text: text,
       notes: alone ? notes[id]?.trim() || undefined : undefined }));
   const arbitrate = (id: number, status: "included" | "excluded", reason?: FullTextReason, text?: string) =>
-    act(id, () => resolveFullTextConflict(scenarioId, id, status, reason, text));
+    act(id, () => resolveFullTextConflict(scenarioId, id, status, reason, text, notes[id]?.trim() || undefined));
 
   const reasonOf = (r: string | null) => {
     if (!r) return "";
@@ -162,7 +166,10 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
     return rest.length ? `${label}: ${rest.join(":").trim()}` : label;
   };
   const counts = kappa?.counts;
+  // What waits for the arbitration, then what two votes, or an arbitration, already decided.
   const open = conflicts.filter(c => c.final_status == null);
+  const settled = conflicts.filter(c => c.final_status != null);
+  const [showSettled, setShowSettled] = React.useState(false);
   const decided = (alone && queue?.decided) || [];
   const noteField = (id: number, stored = "") => (
     <input value={notes[id] ?? stored} maxLength={2000} aria-label={t("scenarioDetail.fullText.note")}
@@ -185,6 +192,57 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
       </button>
     </div>
   ));
+
+  const pair = (c: FullTextConflict) => (
+      <div key={c.id} className={`rounded-xl border ${c.final_status ? "border-white/5 bg-white/2" : "border-gold-500/20 bg-gold-500/5"} p-3 space-y-2`}>
+        <p className="text-xs font-semibold text-white/80 leading-4">{c.title}</p>
+        {([1, 2] as const).map(i => {
+          const status = i === 1 ? c.reviewer_1_status : c.reviewer_2_status;
+          const code = i === 1 ? c.reviewer_1_code : c.reviewer_2_code;
+          const by = actorLabel(t, i === 1 ? c.reviewer_1_by_name : c.reviewer_2_by_name);
+          const reason = reasonOf(i === 1 ? c.reviewer_1_reason : c.reviewer_2_reason);
+          return (
+            <p key={i} className="text-[10px] text-white/50">
+              R{i} {code ? <span className="font-mono text-muted">[{code}]</span> : null} :{" "}
+              <span className={status === "included" ? "text-brand-300" : "text-rose-300"}>
+                {t(`scenarioDetail.fullText.status.${status}`)}
+              </span>
+              {reason ? <span className="text-white/60"> · {reason}</span> : null}
+              {by ? <span className="text-faint"> · {by}</span> : null}
+            </p>
+          );
+        })}
+        {c.final_status && (
+          <p className="text-[10px] text-gold-300">
+            {t(c.reviewer_1_status === c.reviewer_2_status && c.reviewer_1_status === c.final_status
+              ? "scenarioDetail.fullText.agreedOn" : "scenarioDetail.fullText.arbitrated").replace("{status}",
+              t(`scenarioDetail.fullText.status.${c.final_status}`)
+              + (c.final_reason ? ` · ${reasonOf(c.final_reason)}` : "")
+              + (c.final_notes ? ` · ${c.final_notes}` : ""))}
+          </p>
+        )}
+        {c.final_status && correcting !== c.id ? (
+          <button type="button" onClick={() => { setNotes(n => ({ ...n, [c.id]: c.final_notes ?? "" })); setCorrecting(c.id); }}
+            className="text-[10px] text-brand-300 underline hover:text-brand-200">
+            {t("scenarioDetail.fullText.correct")}
+          </button>
+        ) : excluding?.id === c.id && excluding.arbitration ? (
+          <ReasonPicker busy={busy === c.id} confirmLabel={t("scenarioDetail.fullText.confirmExclude")}
+            onConfirm={(r, x) => arbitrate(c.id, "excluded", r, x)} onCancel={() => setExcluding(null)} />
+        ) : (
+          <div className="space-y-2">{noteField(c.id, c.final_notes ?? "")}<div className="flex gap-2">
+            <button type="button" disabled={busy === c.id} onClick={() => arbitrate(c.id, "included")}
+              className="flex-1 rounded-lg border border-brand-500/30 bg-brand-500/20 py-1.5 text-[10px] text-brand-300 hover:bg-brand-500/30 disabled:opacity-50">
+              {t("scenarioDetail.fullText.includeArbitration")}
+            </button>
+            <button type="button" disabled={busy === c.id} onClick={() => setExcluding({ id: c.id, arbitration: true })}
+              className="flex-1 rounded-lg border border-rose-500/20 bg-rose-500/10 py-1.5 text-[10px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50">
+              {t("scenarioDetail.fullText.excludeArbitration")}
+            </button>
+          </div></div>
+        )}
+      </div>
+  );
 
   return (
     <div className="space-y-4">
@@ -298,55 +356,31 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
         </div>
       )}
 
-      {conflicts.length > 0 && (
+      {open.length > 0 && (
         <div className="space-y-2">
           <p className="text-[10px] font-bold uppercase tracking-wider text-gold-400">
             {t("scenarioDetail.fullText.conflictsTitle").replace("{n}", String(open.length))}
           </p>
-          <div className="space-y-2 max-h-[400px] overflow-y-auto">
-            {conflicts.map(c => (
-              <div key={c.id} className="rounded-xl border border-gold-500/20 bg-gold-500/5 p-3 space-y-2">
-                <p className="text-xs font-semibold text-white/80 leading-4">{c.title}</p>
-                {([1, 2] as const).map(i => {
-                  const status = i === 1 ? c.reviewer_1_status : c.reviewer_2_status;
-                  const code = i === 1 ? c.reviewer_1_code : c.reviewer_2_code;
-                  const by = actorLabel(t, i === 1 ? c.reviewer_1_by_name : c.reviewer_2_by_name);
-                  const reason = reasonOf(i === 1 ? c.reviewer_1_reason : c.reviewer_2_reason);
-                  return (
-                    <p key={i} className="text-[10px] text-white/50">
-                      R{i} {code ? <span className="font-mono text-muted">[{code}]</span> : null} :{" "}
-                      <span className={status === "included" ? "text-brand-300" : "text-rose-300"}>
-                        {t(`scenarioDetail.fullText.status.${status}`)}
-                      </span>
-                      {reason ? <span className="text-white/60"> · {reason}</span> : null}
-                      {by ? <span className="text-faint"> · {by}</span> : null}
-                    </p>
-                  );
-                })}
-                {c.final_status ? (
-                  <p className="text-[10px] text-gold-300/80">
-                    {t("scenarioDetail.fullText.arbitrated").replace("{status}",
-                      t(`scenarioDetail.fullText.status.${c.final_status}`)
-                      + (c.final_reason ? ` · ${reasonOf(c.final_reason)}` : ""))}
-                  </p>
-                ) : excluding?.id === c.id && excluding.arbitration ? (
-                  <ReasonPicker busy={busy === c.id} confirmLabel={t("scenarioDetail.fullText.confirmExclude")}
-                    onConfirm={(r, x) => arbitrate(c.id, "excluded", r, x)} onCancel={() => setExcluding(null)} />
-                ) : (
-                  <div className="flex gap-2">
-                    <button type="button" disabled={busy === c.id} onClick={() => arbitrate(c.id, "included")}
-                      className="flex-1 rounded-lg border border-brand-500/30 bg-brand-500/20 py-1.5 text-[10px] text-brand-300 hover:bg-brand-500/30 disabled:opacity-50">
-                      {t("scenarioDetail.fullText.includeArbitration")}
-                    </button>
-                    <button type="button" disabled={busy === c.id} onClick={() => setExcluding({ id: c.id, arbitration: true })}
-                      className="flex-1 rounded-lg border border-rose-500/20 bg-rose-500/10 py-1.5 text-[10px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50">
-                      {t("scenarioDetail.fullText.excludeArbitration")}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
+          <div className="space-y-2 max-h-[400px] overflow-y-auto">{open.map(pair)}</div>
+        </div>
+      )}
+      {!owner && (counts?.conflicts_open ?? 0) > 0 && (
+        <p className="text-[11px] text-muted">
+          {t("scenarioDetail.doubleBlind.conflictsWaitForOwner").replace("{n}", counts!.conflicts_open.toLocaleString())}
+        </p>
+      )}
+      {settled.length > 0 && (
+        <div className="space-y-2">
+          <button type="button" aria-expanded={showSettled} onClick={() => setShowSettled(v => !v)}
+            className="text-[10px] font-bold uppercase tracking-wider text-white/60 underline hover:text-white">
+            {t("scenarioDetail.fullText.settledTitle").replace("{n}", settled.length.toLocaleString())}
+          </button>
+          {showSettled && (
+            <>
+              <p className="text-[11px] text-muted">{t("scenarioDetail.fullText.settledHint")}</p>
+              <div className="space-y-2 max-h-[400px] overflow-y-auto" data-testid="fulltext-settled">{settled.map(pair)}</div>
+            </>
+          )}
         </div>
       )}
     </div>

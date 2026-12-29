@@ -151,7 +151,7 @@ def test_the_workbook_puts_each_reviewer_side_by_side(scenario):
     assert r.headers["content-disposition"] == 'attachment; filename="decisions_screening-decisions_7.xlsx"'
     assert r.headers["x-article-count"] == "7"
     sheets = _workbook(r.content)
-    assert list(sheets) == ["Decisions", "Votes", "Agreement", "About"]
+    assert list(sheets) == ["Decisions", "Votes", "Agreement", "History", "About"]
 
     header, rows = _table(sheets["Decisions"])
     voters = [f"Reviewer {i}: {stage} {c}" for stage in ("title_abstract", "full_text")

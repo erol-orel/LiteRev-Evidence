@@ -20,7 +20,7 @@ import lexical_search as _lex
 from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
                    require_scenario_access, say)
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors, title_key
-from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
+from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move, decision_origin,
                              gate_rows_written, has_abstract_sql, relevant_ids_among,
                              reviewer_decision_sql)
 from llm_usage import model_for as _model
@@ -1930,6 +1930,95 @@ def _kept_link_counts(scenario_id: str, matched) -> dict[str, int]:
             "previous": int(row.get("previous") or 0)}
 
 
+def _split_judged_duplicates(conn, scenario_id: str, survivor: dict[int, int]) -> tuple[list[tuple[int, int]], set[int]]:
+    """What the merge of these duplicates (`survivor`: duplicate -> record kept) does with the
+    reviewers' work: (the pairs whose duplicate gives its decision to a kept record that has
+    none, the duplicates left apart because they were judged differently from it).
+
+    A link carries work when a person included or excluded it, or voted on it, at either stage;
+    an exclusion by a rule (no abstract, a language) is about that record alone, and says
+    nothing of the other. The first duplicate in the order of the identifiers gives its own; the others must say the same."""
+    ids = sorted(set(survivor) | set(survivor.values()))
+    work: dict[int, tuple] = {}
+    for r in conn.execute(text("""
+        SELECT a.document_id, a.screening_status, a.reviewer_1_status, a.reviewer_2_status,
+               ft.reviewer_1_status, ft.reviewer_2_status, ft.final_status
+        FROM article_scenarios a
+        LEFT JOIN fulltext_screening ft ON ft.scenario_id = a.scenario_id AND ft.document_id = a.document_id
+        WHERE a.scenario_id = :sid AND a.document_id = ANY(CAST(:ids AS bigint[]))
+          AND ((a.screening_status IN ('included', 'excluded') AND a.screening_batch_id IS NULL)
+               OR a.reviewer_1_status IS NOT NULL
+               OR a.reviewer_2_status IS NOT NULL OR ft.document_id IS NOT NULL)
+    """), {"sid": scenario_id, "ids": ids}):
+        said = (None if r[1] == "pending" else r[1], *r[2:])
+        if any(said):
+            work[int(r[0])] = said
+    carry: list[tuple[int, int]] = []
+    apart: set[int] = set()
+    for dup, keep in sorted(survivor.items()):
+        if dup == keep or dup not in work:
+            continue
+        if keep not in work:
+            carry.append((dup, keep))
+            work[keep] = work[dup]
+        elif work[keep] != work[dup]:
+            apart.add(dup)
+    return carry, apart
+
+
+#: The rows that hang from a link of the review, one per record: they follow the record kept.
+_ROWS_OF_A_LINK = ("fulltext_screening", "double_blind_audit", "double_blind_suggested", "scenario_additions")
+
+
+def _move_judged_rows(conn, scenario_id: str, params: dict) -> None:
+    """The rows hanging from the duplicates' links (`params["pairs"]`), moved to the record kept
+    when it has none: the full-text votes, the audit sample, the additions by hand, the journal
+    of its decisions, the reviews of its extracted data and the grid read on it. They stayed on
+    a link that no longer existed, and the review lost them."""
+    pairs = "jsonb_to_recordset(CAST(:pairs AS jsonb)) AS x(document_id bigint, keep_id bigint)"
+    there = {t: conn.execute(text("SELECT to_regclass(:t) IS NOT NULL"), {"t": t}).scalar()
+             for t in (*_ROWS_OF_A_LINK, "screening_event", "extraction_review", "template_extractions")}
+    for table in _ROWS_OF_A_LINK:
+        if there[table]:
+            conn.execute(text(f"""
+                UPDATE {table} t SET document_id = m.keep_id
+                FROM (SELECT DISTINCT ON (x.keep_id) x.keep_id, o.document_id
+                      FROM {pairs} JOIN {table} o ON o.scenario_id = :sid AND o.document_id = x.document_id
+                      WHERE x.document_id <> x.keep_id
+                        AND NOT EXISTS (SELECT 1 FROM {table} b WHERE b.scenario_id = :sid AND b.document_id = x.keep_id)
+                      ORDER BY x.keep_id, o.document_id) m
+                WHERE t.scenario_id = :sid AND t.document_id = m.document_id
+            """), params)
+    if there["screening_event"]:
+        conn.execute(text(f"""
+            UPDATE screening_event e SET document_id = x.keep_id FROM {pairs}
+            WHERE e.scenario_id = :sid AND e.document_id = x.document_id AND x.document_id <> x.keep_id
+        """), params)
+    if there["extraction_review"]:
+        conn.execute(text(f"""
+            UPDATE extraction_review r SET document_id = m.keep_id
+            FROM (SELECT DISTINCT ON (x.keep_id, o.obs_key, o.reviewer) o.id, x.keep_id
+                  FROM {pairs} JOIN extraction_review o ON o.scenario_id = :sid AND o.document_id = x.document_id
+                  WHERE x.document_id <> x.keep_id
+                    AND NOT EXISTS (SELECT 1 FROM extraction_review b WHERE b.scenario_id = :sid
+                                    AND b.document_id = x.keep_id AND b.obs_key = o.obs_key AND b.reviewer = o.reviewer)
+                  ORDER BY x.keep_id, o.obs_key, o.reviewer, o.updated_at DESC, o.id) m
+            WHERE r.id = m.id
+        """), params)
+    if there["template_extractions"]:
+        conn.execute(text(f"""
+            UPDATE template_extractions t SET document_id = m.keep_id
+            FROM (SELECT DISTINCT ON (o.template_id, x.keep_id) o.template_id, o.document_id, x.keep_id
+                  FROM {pairs} JOIN template_extractions o ON o.document_id = x.document_id
+                  JOIN extraction_templates p ON p.id = o.template_id AND p.scenario_id = :sid
+                  WHERE x.document_id <> x.keep_id
+                    AND NOT EXISTS (SELECT 1 FROM template_extractions b
+                                    WHERE b.template_id = o.template_id AND b.document_id = x.keep_id)
+                  ORDER BY o.template_id, x.keep_id, o.document_id) m
+            WHERE t.template_id = m.template_id AND t.document_id = m.document_id
+        """), params)
+
+
 def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
     """Supprime les liens `article_scenarios` DOUBLONS d'un scénario : un seul lien
     par article distinct, pour que le « corpus » affiché soit stable entre écrans et
@@ -1955,8 +2044,11 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
     lien du plus grand id pouvait porter la décision d'un relecteur, ses motifs, ses
     votes de double aveugle et ses deux scores, et la suppression les emportait sans
     laisser de trace. Un relecteur voyait son exclusion revenir en « en attente » après
-    une relance de la recherche. On ne remplace jamais une valeur du survivant, on ne
-    comble que ses trous, et le choix du canonique ne change pas (même règle que
+    une relance de la recherche. Le travail du relecteur (décision, votes, auteurs, dates,
+    lecture en texte intégral, relectures d'extraction) passe en un bloc au survivant qui n'en
+    a pas ; deux notices jugées DIFFÉREMMENT restent toutes les deux, au relecteur de dire
+    laquelle a raison (`_split_judged_duplicates`). Pour les scores, on ne remplace jamais une
+    valeur du survivant, on ne comble que ses trous, et le choix du canonique ne change pas (même règle que
     `scripts/_softdedup.py`, donc aucun glissement quand la dédup globale tournera).
 
     Le titre ne réunit JAMAIS deux DOI de revue différents : deux articles au titre
@@ -1982,10 +2074,8 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
     verrouillés puis lus avant et après ses écritures. `undated` : le témoin d'une
     recherche, comme pour le gel."""
     from .sources import _refresh_title_abstract_chunks  # lazy: sources is loaded after this module
-    _MERGED = ("similarity_score", "rerank_score", "screening_status", "screening_reason",
-               "screening_notes", "screened_at", "reviewer_1_status", "reviewer_1_reason",
-               "reviewer_2_status", "reviewer_2_reason", "kappa_final_status",
-               "cluster_id", "cluster_label")
+    from .schema_boot import _DECISION_COLUMNS
+    _MERGED = ("similarity_score", "rerank_score", "cluster_id", "cluster_label")
     # Le survivant de chaque doublon, calculé une fois en Python (la règle du travail ne
     # s'écrit pas en SQL), puis servi aux trois instructions comme une table.
     _RANKED = """
@@ -2022,11 +2112,34 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
                 WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
                 ORDER BY document_id FOR UPDATE
             """), {"sid": scenario_id, "ids": _touched})
+            # ── Le travail des relecteurs, en un bloc ───────────────────────
+            # Une décision, ses votes, leurs auteurs et leurs dates vont ENSEMBLE : comblés
+            # colonne par colonne, ils donnaient au survivant le statut de l'un et le vote de
+            # l'autre, sans auteur. Et deux notices jugées différemment restent deux liens :
+            # personne ne tranche à la place du relecteur, qui les lit côte à côte.
+            _carry, _apart = _split_judged_duplicates(_c, scenario_id, _survivor)
+            _survivor = {d: k for d, k in _survivor.items() if d not in _apart}
+            if not _survivor:
+                return 0
+            _p["pairs"] = json.dumps([{"document_id": d, "keep_id": k} for d, k in sorted(_survivor.items())])
             _was = relevant_ids_among(_c, scenario_id, _touched, quiet=True)
+            if _carry:
+                decision_origin(_c, "dedup")
+                _c.execute(text(f"""
+                    UPDATE article_scenarios k SET {", ".join(f"{c} = a.{c}" for c in _DECISION_COLUMNS)}
+                    FROM article_scenarios a
+                    WHERE k.scenario_id = :sid AND k.document_id = :k
+                      AND a.scenario_id = :sid AND a.document_id = :d
+                """), [{"sid": scenario_id, "d": d, "k": k} for d, k in _carry])
+                # A full-text row the survivor holds without a word in it gives way to the other's.
+                _c.execute(text("DELETE FROM fulltext_screening WHERE scenario_id = :sid AND document_id = :k "
+                                "AND COALESCE(reviewer_1_status, reviewer_2_status, final_status) IS NULL"),
+                           [{"sid": scenario_id, "k": k} for _d, k in _carry])
+            _move_judged_rows(_c, scenario_id, _p)
             # ── Fusion AVANT suppression ─────────────────────────────────────
             # Un seul donneur par survivant : celui qui porte le plus d'information
-            # (une décision de screening d'abord, puis un score de rerank, puis un
-            # score de similarité), pour que deux doublons ne se contredisent pas.
+            # (un score de rerank, puis un score de similarité), pour que deux doublons ne
+            # se contredisent pas.
             _c.execute(text(f"""
                 WITH {_RANKED},
                 donor AS (
@@ -2036,8 +2149,6 @@ def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
                       ON a.scenario_id = :sid AND a.document_id = r.document_id
                     WHERE r.document_id <> r.keep_id
                     ORDER BY r.keep_id,
-                             (a.screening_status IS NOT NULL) DESC,
-                             (a.reviewer_1_status IS NOT NULL) DESC,
                              (a.rerank_score IS NOT NULL) DESC,
                              (a.similarity_score IS NOT NULL) DESC,
                              a.document_id

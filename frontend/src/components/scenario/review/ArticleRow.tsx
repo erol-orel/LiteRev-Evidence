@@ -15,6 +15,7 @@ import {
 import { MoreList } from "../shared";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { ReadingCard } from "./ReadingCard";
+import { DecisionHistory } from "./DecisionHistory";
 
 /** One article of the corpus list. Memoized (WP-26, audit A8-12): the list hands it the same
  *  callbacks at every render, and the counts poll or a keystroke in the search no longer draw
@@ -310,6 +311,8 @@ export const ArticleRow = React.memo(function ArticleRow({
             )}
           </div>
           )}
+
+          <DecisionHistory scenarioId={scenarioId} articleId={article.id} status={screeningStatus} />
 
           {/* The reading card: the PICO, its framing, its design and its study card */}
           {picoLoading ? (

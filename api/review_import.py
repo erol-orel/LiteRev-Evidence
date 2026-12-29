@@ -44,7 +44,7 @@ from .core import (TwoLanguageError, actor_name_sql, actor_of, app, engine, logg
 from .documents import _normalize_doi, _normalize_title
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
-from .scenario_store import CORPUS_KEPT, _get_user_scenario_or_404, mark_corpus_change
+from .scenario_store import CORPUS_KEPT, _get_user_scenario_or_404, decision_origin, mark_corpus_change
 
 #: Column names that carry the decision and its reason, folded (lower case, no punctuation).
 DECISION_COLUMNS = ("decision", "decisions", "included", "include", "inclusion", "screening",
@@ -412,11 +412,26 @@ def _current_decisions(scenario_id: str, doc_ids: list[int]) -> dict[int, tuple]
     return {int(r[0]): (r[1], r[2], r[3], r[4], r[5]) for r in rows}
 
 
+def _read_in_full(scenario_id: str, doc_ids: list[int]) -> set[int]:
+    """Those of these records that carry a full-text vote in this review."""
+    if not doc_ids:
+        return set()
+    with engine.connect() as conn:
+        return {int(i) for i in conn.execute(text("""
+            SELECT document_id FROM fulltext_screening
+            WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
+              AND (reviewer_1_status IS NOT NULL OR reviewer_2_status IS NOT NULL)
+        """), {"sid": scenario_id, "ids": [int(i) for i in doc_ids]}).scalars()}
+
+
 def plan_import(scenario_id: str, records: list[dict], overwrite: bool, add_missing: bool) -> list[dict]:
     """What the import WOULD do, record by record. Reads only."""
     idx = _corpus_index(scenario_id)
     matched = [(rec, *match_record(rec, idx)) for rec in records]
     current = _current_decisions(scenario_id, [doc_id for _r, doc_id, _h in matched if doc_id])
+    # Decided at the full-text stage: a file of title-and-abstract decisions does not write over
+    # it, whatever `overwrite` says; the record is told as a conflict, left as it is.
+    read_in_full = _read_in_full(scenario_id, list(current))
     plan = []
     for rec, doc_id, how in matched:
         decision, reason = rec.get("decision"), rec.get("reason")
@@ -434,7 +449,7 @@ def plan_import(scenario_id: str, records: list[dict], overwrite: bool, add_miss
             if was == decision:
                 row["action"] = "already"
             elif was in ("included", "excluded"):
-                row["action"] = "overwrite_conflict" if overwrite else "conflict"
+                row["action"] = "overwrite_conflict" if overwrite and doc_id not in read_in_full else "conflict"
                 row["current_status"] = was
             else:
                 row["action"] = "apply"
@@ -471,6 +486,7 @@ def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str,
         before = _current_decisions(scenario_id, [r["id"] for r in to_apply])
         with engine.begin() as conn:
             change = CORPUS_KEPT
+            decision_origin(conn, "import")
             for row in to_apply:
                 was = before.get(row["id"]) or (None, None, None, None, None)
                 # What the article said before, then what the import wrote over it: the undo
@@ -712,6 +728,7 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None, request
             FOR UPDATE
         """), {"sid": scenario_id, "ids": ids}).all()} if ids else {}
         change = CORPUS_KEPT
+        decision_origin(conn, "import_undo", actor_of(request))
         for entry in entries:
             doc_id, status, reason, notes = entry[:4]
             if not _still_as_imported(entry, current.get(int(doc_id)), legacy_note):

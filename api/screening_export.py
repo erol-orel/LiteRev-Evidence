@@ -13,6 +13,8 @@ decision by hand, a double-blind vote, an arbitration; or a full-text vote):
 - the full-text decision, its reason, notes, author and date; the review's final decision,
   its reason and notes, who wrote it (`screened_by`, WP-39) and when, and the decision a
   corpus narrowing replaced (`prior_screening_*`, api/subsets.py);
+- the journal of the screening, in the workbook (api/decision_log.py): what each decision, vote
+  and threshold replaced, when, by whom and how;
 - Cohen's kappa per stratum and over every pair at title and abstract, and at full text, by
   the app's own functions (`kappa_pairs`, `kappa_strata`, `_kappa_stats`, `fulltext_pairs`),
   read in the same snapshot as the rows.
@@ -42,8 +44,9 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import text
 from starlette.background import BackgroundTask
 
-from .core import MASTER_ACTOR, app, caller_of, caller_owns, logger
-from .double_blind import (AUDIT_SAMPLE_DEFAULT, _audit_recorded_sql, _audit_sample_size,
+from .core import MASTER_ACTOR, actor_of, app, caller_of, caller_owns, logger, say
+from .decision_log import SEAT, VOTE_STAGES, collapse, events_sql, held_seat
+from .double_blind import (AUDIT_SAMPLE_DEFAULT, OPEN_PAIR_SQL, _audit_recorded_sql, _audit_sample_size,
                            _kappa_stats, _suggested_recorded_sql, kappa_pairs, kappa_strata,
                            kappa_stratum)
 from .exports import (_CONTENT_TYPES, EXPORT_CHUNK_CHARS, EXPORT_FETCH_ROWS, _formula_safe,
@@ -79,7 +82,26 @@ CSV_COLUMNS = RECORD_COLUMNS + VOTE_COLUMNS + FINAL_COLUMNS
 VOTES_SHEET_COLUMNS = ("ID", "stage", "reviewer", "decision", "reason", "date", "stratum")
 AGREEMENT_COLUMNS = ("stage", "stratum", "n_pairs", "kappa", "observed_agreement",
                      "expected_agreement", "conflicts", "both_included", "both_excluded",
-                     "both_pending", "interpretation", "covers")
+                     "with_a_maybe", "interpretation", "covers")
+#: The journal of the screening (api/decision_log.py), the "History" sheet.
+HISTORY_COLUMNS = ("date", "ID", "what", "from", "to", "reason", "notes", "reviewer", "how")
+#: What each event is, and how it came, in the file's language.
+HISTORY_WHAT = {
+    "decision": "title and abstract decision", "reviewer_1": "title and abstract vote",
+    "reviewer_2": "title and abstract vote", "full_text": "full-text decision",
+    "full_text_1": "full-text vote", "full_text_2": "full-text vote",
+    "threshold": "similarity threshold", "threshold_screening": "screening by the threshold",
+    "seat": "double-blind seat",
+}
+HISTORY_HOW = {
+    "single": "one reviewer", "vote": "double blind", "agreement": "agreement of the two votes",
+    "conflict": "disagreement, to arbitrate", "vote_changed": "a vote corrected", "arbitration": "arbitration",
+    "correction": "correction by the owner", "full_text": "full-text stage", "bulk": "exclusion by a rule",
+    "bulk_undo": "exclusion by a rule undone", "stop": "screening stopped on the learned ranking",
+    "scope": "corpus narrowing", "scope_undo": "corpus narrowing undone", "import": "imported file",
+    "import_undo": "import undone", "added": "added by hand", "duplicate": "duplicate named by a reviewer",
+    "dedup": "duplicate records merged", "merge": "duplicate records merged", "seat": "double blind",
+}
 
 #: The Landis and Koch bands of `kappa_band`, in the file's language.
 BAND_LABELS = {
@@ -107,7 +129,7 @@ STRATUM_COVERS = {
 
 _DECISIONS_XLSX_WIDTHS = {"title": 60, "doi": 26, "reason": 40, "final_reason": 40, "final_notes": 40,
                 "full_text_reason": 30, "full_text_notes": 40, "prior_reason": 40, "date": 20,
-                "decided_on": 20, "full_text_decided_on": 20, "covers": 90, "item": 28,
+                "what": 28, "how": 34, "notes": 40, "decided_on": 20, "full_text_decided_on": 20, "covers": 90, "item": 28,
                 "value": 110, "reviewer": 18, "decided_by": 18, "full_text_decided_by": 18}
 
 
@@ -224,8 +246,10 @@ def _stage_votes(r: dict, stage: str, slot_label: dict[int, str]) -> list[dict]:
 
 
 def _conflict(votes: list[dict]) -> str:
-    """yes when the two votes of a stage differ, the app's definition (its conflicts panel)."""
-    return "yes" if len(votes) == 2 and votes[0]["decision"] != votes[1]["decision"] else "no"
+    """yes when the two votes of a stage differ or one is a maybe, the app's definition (its
+    conflicts panel)."""
+    said = [v["decision"] for v in votes]
+    return "yes" if len(said) == 2 and (said[0] != said[1] or "pending" in said) else "no"
 
 
 def record_of(r: dict, slot_label: dict[int, str], final_label: dict[str, str]) -> dict:
@@ -306,7 +330,7 @@ def agreement_rows(pairs: list, audit_size: int, fulltext: list | None = None) -
             "kappa": s["kappa"], "observed_agreement": s.get("po_observed"),
             "expected_agreement": s.get("pe_expected"), "conflicts": s["conflicts"],
             "both_included": agree.get("included", 0), "both_excluded": agree.get("excluded", 0),
-            "both_pending": agree.get("pending", 0),
+            "with_a_maybe": s.get("maybes", 0),
             "interpretation": BAND_LABELS.get(s["interpretation_code"], s["interpretation_code"]),
             "covers": covers.format(n=audit_size or AUDIT_SAMPLE_DEFAULT),
         })
@@ -341,7 +365,7 @@ COLUMN_MEANINGS = (
                                          + ", ".join(FULLTEXT_REASONS)
                                          + " (other: followed by the reviewer's text)."),
     ("title_abstract_conflict, full_text_conflict", "yes when the two reviewers' votes at that "
-                                                     "stage differ (the app's definition, as in its "
+                                                     "stage differ or hold a maybe (the app's definition, as in its "
                                                      "conflicts panel), even once arbitrated; no "
                                                      "otherwise."),
     ("full_text_decision, full_text_reason, full_text_notes", "The full-text decision: the two "
@@ -423,12 +447,18 @@ def about_rows(meta: dict, counts: dict, reviewers: list[dict], mode: str) -> li
     rows.append(("Sheets", "Decisions: one row per record, each reviewer's votes side by side at "
                            "each stage, then the decisions. Votes: one row per vote. Agreement: "
                            "Cohen's kappa per stratum and over every pair, at each stage, as the "
-                           "app computes it. The CSV holds the Votes rows with the record and its "
+                           "app computes it. History: the journal of the screening. The CSV holds the Votes rows with the record and its "
                            "decisions on each row, a record without a vote on one row."))
-    rows.append(("Agreement", "Cohen's kappa over the records both reviewers voted on at a stage, "
-                              "three categories (included, excluded, pending), per stratum at "
-                              "title and abstract as the Double-blind panel shows it; bands of "
-                              "Landis and Koch."))
+    rows.append(("Agreement", "Cohen's kappa over the records both reviewers included or excluded at "
+                              "a stage, on their first votes: a vote corrected once both were in "
+                              "is no longer independent, and the Votes sheet, which shows the votes "
+                              "as they stand, may then differ. A pair with a maybe is counted apart "
+                              "(with_a_maybe) and arbitrated. Per stratum at title and abstract as "
+                              "the Double-blind panel shows it; bands of Landis and Koch."))
+    rows.append(("History", "The journal of the screening, in order: each decision, vote and move of "
+                            "the threshold, what it replaced, when, by whom and how. Kept since 29 "
+                            "December 2026: what was decided before then is in the other sheets, "
+                            "with its last date only."))
     rows.append(("Records exported", "Every record of the scenario that bears a decision: a vote "
                                      "at either stage, an arbitration, or a final decision "
                                      "included or excluded. A record still pending with no vote "
@@ -445,21 +475,22 @@ def _sheet_cell(ws, value: Any) -> Any:
 
 
 def write_decisions_xlsx(out, records: Iterable[dict], voters: list[tuple[int, str]],
-                         agreement: list[dict], about: list[tuple[str, Any]]) -> int:
-    """The workbook: Decisions, Votes, Agreement, About, written in openpyxl's write-only mode
+                         agreement: list[dict], about: list[tuple[str, Any]],
+                         history: Iterable[dict] = ()) -> int:
+    """The workbook: Decisions, Votes, Agreement, History, About, written in openpyxl's write-only mode
     (each row goes to its sheet's temporary file as it comes). `voters`: (slot, label) of each
     double-blind reviewer, in the reviewers' order. Returns the number of records. PURE but for
     the temporary files."""
     from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
     wb = Workbook(write_only=True)
-    sheets = {name: wb.create_sheet(name) for name in ("Decisions", "Votes", "Agreement", "About")}
+    sheets = {name: wb.create_sheet(name) for name in ("Decisions", "Votes", "Agreement", "History", "About")}
     decisions_header = (list(RECORD_COLUMNS)
                         + [f"{label}: {stage} {c}" for stage in STAGES for _, label in voters
                            for c in ("decision", "reason", "date")]
                         + list(FINAL_COLUMNS))
     headers = {"Decisions": decisions_header, "Votes": list(VOTES_SHEET_COLUMNS),
-               "Agreement": list(AGREEMENT_COLUMNS), "About": ["item", "value"]}
+               "Agreement": list(AGREEMENT_COLUMNS), "History": list(HISTORY_COLUMNS), "About": ["item", "value"]}
     for name, ws in sheets.items():
         for i, col in enumerate(headers[name], 1):
             key = col.rsplit(" ", 1)[-1] if ": " in col else col
@@ -486,6 +517,8 @@ def write_decisions_xlsx(out, records: Iterable[dict], voters: list[tuple[int, s
     votes.auto_filter.ref = f"A1:{get_column_letter(len(VOTES_SHEET_COLUMNS))}{n_votes + 1}"
     for a in agreement:
         sheets["Agreement"].append([_sheet_cell(sheets["Agreement"], a[c]) for c in AGREEMENT_COLUMNS])
+    for e in history:
+        sheets["History"].append([_sheet_cell(sheets["History"], e[c]) for c in HISTORY_COLUMNS])
     for item, value in about:
         sheets["About"].append([_sheet_cell(sheets["About"], item), _sheet_cell(sheets["About"], value)])
     wb.save(out)
@@ -573,6 +606,61 @@ def _rows_sql() -> str:
     """
 
 
+def history_rows(events: Iterable[dict], slot_label: dict[int, str], final_label: dict[str, str]) -> Iterator[dict]:
+    """The journal as the History sheet writes it, the reviewers under the labels of the other
+    sheets: a vote's by its seat, any other event's by its author. A seat's own code, which would
+    name a reviewer, is left out. PURE."""
+    for e in events:
+        stage = e["stage"]
+        seat = VOTE_STAGES.get(stage)
+        moved = stage != SEAT
+        yield {"date": _when(e["at"]), "ID": (article_ref(e["document_id"]) if e["document_id"] is not None
+                                                else f"{e['n']} records" if e.get("n") else ""),
+               "what": HISTORY_WHAT.get(stage, stage), "from": _text(e["from_status"]) if moved else "",
+               "to": _text(e["to_status"]) if moved else ("taken" if e["to_status"] else "released"),
+               "reason": _text(e["reason"]) if moved else f"reviewer {_text(e['reason'])}", "notes": _text(e["notes"]),
+               "reviewer": slot_label.get(seat, "") if seat else final_label.get(str(e["actor"] or ""), ""),
+               "how": HISTORY_HOW.get(e["via"] or "", _text(e["via"]))}
+
+
+#: The decisions written by the thousand in one statement: one line of the History sheet each,
+#: with how many records it wrote (the Decisions sheet names them).
+_IN_BULK = ("bulk", "bulk_undo", "stop", "scope", "scope_undo")
+
+
+def _journal(conn, scenario_id: str) -> list[dict]:
+    """The journal in order, the bulk writes gathered."""
+    params = {"sid": scenario_id, "bulk": list(_IN_BULK)}
+    single = [dict(r) for r in conn.execute(text(events_sql(
+        "(e.via IS NULL OR e.via <> ALL (:bulk))", "ORDER BY e.id")), params).mappings()]
+    gathered = [dict(r) for r in conn.execute(text("""
+        SELECT MIN(id) AS id, NULL AS document_id, at, stage, from_status, to_status, reason, NULL AS notes,
+               via, actor, COUNT(*) AS n
+        FROM screening_event WHERE scenario_id = :sid AND via = ANY(:bulk)
+        GROUP BY at, stage, from_status, to_status, reason, via, actor
+    """), params).mappings()]
+    return sorted(collapse(single) + gathered, key=lambda e: e["id"])
+
+
+def _refuse_while_blind(conn, scenario_id: str, request: Request | None) -> None:
+    """403: the file holds both reviewers' votes. A reviewer reads it once nothing is left to
+    vote on or arbitrate among the records voted on; the owner, who arbitrates, at any time."""
+    if caller_owns(caller_of(request), scenario_id) or held_seat(conn, scenario_id, actor_of(request)) is None:
+        return
+    still_open = conn.execute(text(f"""
+        SELECT EXISTS (SELECT 1 FROM article_scenarios ars WHERE ars.scenario_id = :sid
+                       AND ({OPEN_PAIR_SQL} OR (ars.reviewer_1_status IS NULL) <> (ars.reviewer_2_status IS NULL)))
+            OR EXISTS (SELECT 1 FROM fulltext_screening ft WHERE ft.scenario_id = :sid
+                       AND ft.reviewer_1_status IS DISTINCT FROM ft.reviewer_2_status AND ft.final_status IS NULL)
+    """), {"sid": scenario_id}).scalar()
+    if still_open:
+        raise HTTPException(status_code=403, detail=say(
+            "This file holds both reviewers' votes: you can read it once every record you both screen is "
+            "decided. The review's owner can export it now.",
+            "Ce fichier contient les votes des deux relecteurs : vous pourrez le lire quand chaque article "
+            "que vous triez à deux sera décidé. Le propriétaire de la revue peut l'exporter dès maintenant."))
+
+
 def _may_name_reviewers(request: Request | None, scenario_id: str) -> bool:
     """Names are for the scenario's owner or the master key; never a read-only key (the public
     demo tour's), which may open a scenario it does not work on."""
@@ -600,6 +688,7 @@ def screening_decisions_export(scenario_id: str, fmt: str, reviewers: str,
     params = {"sid": scenario_id}
     conn = open_snapshot()
     try:
+        _refuse_while_blind(conn, scenario_id, request)
         counts = {k: int(v or 0) for k, v in
                   dict(conn.execute(text(_counts_sql()), params).mappings().first() or {}).items()}
         activity = [dict(r) for r in conn.execute(text(_activity_sql()), params).mappings()]
@@ -609,6 +698,15 @@ def screening_decisions_export(scenario_id: str, fmt: str, reviewers: str,
         pairs, ft_pairs = kappa_pairs(conn, scenario_id), fulltext_pairs(conn, scenario_id)
         votes = [a for a in activity if a["kind"] == "vote"]
         finals = [a for a in activity if a["kind"] == "final"]
+        # The authors the journal alone still names: a decision another replaced since. Read for
+        # both formats, so that a reviewer has one number in the two files.
+        known = {str(a["by"]) for a in finals}
+        finals += [{"kind": "final", "stage": STAGE_TITLE_ABSTRACT, "slot": 0, "by": r[0], "first_at": r[1], "n": 0}
+                   for r in conn.execute(text(
+                       "SELECT actor, MIN(at) FROM screening_event WHERE scenario_id = :sid AND actor IS NOT NULL "
+                       "AND stage <> ALL (:votes) GROUP BY actor"), {**params, "votes": list(VOTE_STAGES)})
+                   if str(r[0]) not in known]
+        journal = _journal(conn, scenario_id) if fmt == "xlsx" else []
         order, final_of = code_reviewers(votes, finals,
                                          {s: r["registered_at"] for s, r in registry.items()})
         names: dict[str, str] = {}
@@ -617,7 +715,7 @@ def screening_decisions_export(scenario_id: str, fmt: str, reviewers: str,
             for v in sorted(votes, key=lambda a: (_utc_naive(a["first_at"]) is None, _utc_naive(a["first_at"]) or datetime.min)):
                 if v["by"] and str(v["by"]) not in slot_keys.get(int(v["slot"]), []):
                     slot_keys.setdefault(int(v["slot"]), []).append(str(v["by"]))
-            keys = sorted({str(a["by"]) for a in activity if a["by"] and a["by"] != MASTER_ACTOR})
+            keys = sorted({str(a["by"]) for a in votes + finals if a["by"] and a["by"] != MASTER_ACTOR})
             names = {str(r[0]): str(r[1] or "") for r in conn.execute(text(
                 "SELECT id, name FROM api_users WHERE id = ANY(:ids)"), {"ids": keys})} if keys else {}
         labels = reviewer_labels(order, reviewers, slot_keys=slot_keys, names=names,
@@ -659,7 +757,9 @@ def screening_decisions_export(scenario_id: str, fmt: str, reviewers: str,
                "X-Article-Count": str(n)}
     if fmt == "xlsx":
         voters = list(slot_label.items())
-        return send_spooled_xlsx(lambda out: write_decisions_xlsx(out, records(), voters, agreement, about),
+        return send_spooled_xlsx(lambda out: write_decisions_xlsx(out, records(), voters, agreement, about,
+                                                                        history_rows(journal, slot_label,
+                                                                                     final_label)),
                                  headers, lambda: _close(conn))
     return StreamingResponse((part.encode("utf-8") for part in iter_decisions_csv(records())),
                              media_type=_CONTENT_TYPES["csv"], headers=headers,
@@ -681,8 +781,8 @@ def export_screening_decisions(
     request: Request = None,
 ) -> Response:
     """Each reviewer's screening decisions for one scenario, side by side, at each stage (title
-    and abstract, full text), as csv or xlsx (sheets Decisions, Votes, Agreement, About): every
+    and abstract, full text), as csv or xlsx (sheets Decisions, Votes, Agreement, History, About): every
     double-blind vote, every decision and who made it, and Cohen's kappa as the app computes
     it. Reviewers are coded "Reviewer 1", "Reviewer 2"... unless `reviewers=names` (the owner
-    or the master key). No abstracts."""
+    or the master key). No abstracts. A reviewer who holds a seat reads it once no pair is open."""
     return screening_decisions_export(scenario_id, format, reviewers, request)

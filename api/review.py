@@ -16,16 +16,17 @@ from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .core import actor_name_sql, actor_of, app, coded, engine, logger, require_api_key, say
+from .core import (actor_name_sql, actor_of, app, caller_of, caller_owns, coded, engine, logger, require_api_key,
+                   say)
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
-                             _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
+                             _get_user_scenario_or_404, decision_origin, has_abstract_sql, has_fulltext_chunk_sql,
                              above_threshold_sql, not_duplicate_sql, relevant_gate_sql,
                              relevant_gate_tail_sql,
                              screening_by_threshold_at, screening_status_sql, to_screen_sql,
                              undecided_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .bulk_screening import LEARNED_STOP
-from .double_blind import _write_ars_screening
+from .double_blind import _write_ars_screening, refuse_a_single_decision
 from .fulltext_stage import fulltext_prisma
 from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
 
@@ -1795,11 +1796,18 @@ def screen_user_scenario_article(
     status: str,
     reason: str | None = None,
     notes: str | None = None,
+    expected: str | None = None,
     request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Screening PRISMA pour un article d'un scénario utilisateur. La décision garde la clé
-    qui l'a prise (`screened_by`, WP-39)."""
+    qui l'a prise (`screened_by`, WP-39).
+
+    `expected`: the decision the screen showed (`pending` for none). When the record says
+    something else by now, nothing is written (409): the queue of one reviewer, or the undo of
+    their last decision, wrote over what another had decided meanwhile. Refused too (409) where
+    one person's decision would go around the double blind or the full-text stage
+    (`double_blind.refuse_a_single_decision`)."""
     _get_user_scenario_or_404(scenario_id)
     if status not in ("included", "excluded", "pending"):
         raise HTTPException(status_code=422, detail=say("status must be 'included', 'excluded' or 'pending'",
@@ -1822,7 +1830,18 @@ def screen_user_scenario_article(
     #
     # Une décision qui change le statut périme aussi les cartes (thèmes, graphe, concepts)
     # dans la même transaction : `_write_ars_screening` s'en charge pour tous ses appelants.
+    owner = caller_owns(caller_of(request), scenario_id)
     with engine.begin() as conn:
+        now = conn.execute(text("SELECT COALESCE(screening_status, 'pending') FROM article_scenarios "
+                                "WHERE scenario_id = :sid AND document_id = :doc_id FOR UPDATE"),
+                           {"sid": scenario_id, "doc_id": article_id}).scalar()
+        if expected is not None and expected != now:
+            raise HTTPException(status_code=409, detail=say(
+                "Another decision was written on this record meanwhile: yours was not. Read it again first.",
+                "Une autre décision a été écrite entre-temps sur cet article : la vôtre ne l'a pas été. "
+                "Relisez-le d'abord."))
+        refuse_a_single_decision(conn, scenario_id, article_id, owner)
+        decision_origin(conn, "single")
         _write_ars_screening(conn, scenario_id, article_id, status, reason, notes,
                              by=actor_of(request))
     # Every decision teaches the double-blind queue (api/learning.py), once committed.

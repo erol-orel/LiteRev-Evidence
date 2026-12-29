@@ -34,6 +34,7 @@ from .core import (MASTER_ACTOR, MEMBER_ROLES, SCENARIO_OWNER, actor_name_sql, a
                    caller_of, caller_owns, client_ip, engine, forget_access_cache, hash_user_key,
                    logger, new_user_key, read_only_refusal, require_api_key, resolve_caller,
                    role_refusal, say, scenario_role, user_key_failures)
+from .double_blind import release_seats_of
 from .scenario_store import _get_user_scenario_or_404
 
 INVITATION_PREFIX = "lri_"
@@ -180,6 +181,9 @@ def leave_scenario(scenario_id: str, request: Request = None,
     with engine.begin() as conn:
         n = conn.execute(text("DELETE FROM scenario_members WHERE scenario_id = :sid AND user_id = :uid"),
                          {"sid": scenario_id, "uid": caller.user_id}).rowcount
+        if n:
+            # Their double-blind seat is freed for the next reviewer; their votes stay.
+            release_seats_of(conn, scenario_id, str(caller.user_id), actor_of(request))
     if not n:
         raise HTTPException(status_code=404, detail=say("Not a member of this review", "Pas membre de cette revue"))
     forget_access_cache()
@@ -191,12 +195,15 @@ def leave_scenario(scenario_id: str, request: Request = None,
 def remove_scenario_member(scenario_id: str, user_id: str, request: Request = None,
                            _: None = Depends(require_api_key)) -> dict[str, Any]:
     """The owner removes a member: the review leaves that key's list at its next request. A key
-    made by an invitation stays (the admin panel revokes keys), with nothing left to open."""
+    made by an invitation stays (the admin panel revokes keys), with nothing left to open. Their
+    double-blind seat is freed for the next reviewer, and their votes stay."""
     _get_user_scenario_or_404(scenario_id)
     _require_owner(request, scenario_id)
     with engine.begin() as conn:
         n = conn.execute(text("DELETE FROM scenario_members WHERE scenario_id = :sid AND user_id = :uid"),
                          {"sid": scenario_id, "uid": user_id}).rowcount
+        if n:
+            release_seats_of(conn, scenario_id, user_id, actor_of(request))
     if not n:
         raise HTTPException(status_code=404, detail=say("Not a member of this review", "Pas membre de cette revue"))
     forget_access_cache()

@@ -82,6 +82,9 @@ def test_a_value_already_on_the_survivor_is_never_overwritten(two_links):
         cur.execute("UPDATE article_scenarios SET screening_status = 'included',"
                     " similarity_score = 0.42 WHERE scenario_id = %s AND document_id = 10",
                     (SID,))
+        # The other judged differently would stay beside it (test_the_screening_keeps_its_journal).
+        cur.execute("UPDATE article_scenarios SET screening_status = NULL, reviewer_1_status = NULL"
+                    " WHERE scenario_id = %s AND document_id = 20", (SID,))
         two_links.commit()
     main._dedup_scenario_links(SID)
     rows = _survivor(two_links)
