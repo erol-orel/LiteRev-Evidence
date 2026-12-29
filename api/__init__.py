@@ -66,6 +66,8 @@ MODULES = (
     "neighbours",
     "learning",
     "additions",
+    # The full text a reviewer supplies for one record: reads additions' PDF reader.
+    "fulltext_supply",
     "review_import",
     # The frozen versions of a living review (date, who, PRISMA answer, ids, brief, threshold):
     # reads review and evidence lazily.

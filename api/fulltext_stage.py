@@ -612,7 +612,8 @@ def get_fulltext_queue(scenario_id: str, reviewer_code: str | None = None, limit
                        request: Request = None) -> dict[str, Any]:
     """The records retained at title and abstract that THIS reviewer has not yet read in full,
     in the order of relevance, each with what it takes to read it: whether LiteRev holds its
-    full text (`fulltext_held`, read in the app from /documents/{id}), its open-access address
+    full text (`fulltext_held`, read in the app from /documents/{id}) or why it found none
+    (`fulltext_outcome`, `fulltext_refused_reason`), its open-access address
     (`oa_url`), its DOI, PMID and PMCID. The other reviewer's vote is never shown. Reading
     registers nobody (`_reviewer_index_lookup`).
 
@@ -633,7 +634,8 @@ def get_fulltext_queue(scenario_id: str, reviewer_code: str | None = None, limit
             SELECT d.id, d.title, d.abstract, d.year, d.journal, d.doi, d.pmid, d.url, d.oa_url,
                    CASE WHEN d.external_id ~* 'PMC[0-9]{{5,10}}'
                         THEN 'PMC' || substring(upper(d.external_id) from 'PMC([0-9]{{5,10}})') END AS pmcid,
-                   {has_fulltext_chunk_sql('d')} AS fulltext_held,
+                   {has_fulltext_chunk_sql('d')} AS fulltext_held, d.fulltext_outcome,
+                   d.fulltext_refused_reason,
                    COUNT(*) OVER () AS remaining
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id

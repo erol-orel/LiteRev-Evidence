@@ -51,9 +51,9 @@ export function DecisionHistory({ scenarioId, articleId, status }: {
             <li key={e.id} className="text-[11px] leading-5 text-white/75">
               <span className="text-muted">{formatDate(e.at, lang, DATE_TIME)}</span>
               {" · "}{tOr(t, `scenarioDetail.history.stage.${e.stage}`, e.stage)}{" : "}
-              <span className={e.to_status === "included" ? "text-brand-300" : e.to_status === "excluded" ? "text-rose-300" : "text-white/75"}>
+              {e.stage === "text" ? h("supplied") : <span className={e.to_status === "included" ? "text-brand-300" : e.to_status === "excluded" ? "text-rose-300" : "text-white/75"}>
                 {said(e.to_status)}
-              </span>
+              </span>}
               {(e.from_status === "included" || e.from_status === "excluded") && e.from_status !== e.to_status
                 && ` (${h("before").replace("{status}", said(e.from_status))})`}
               {e.reason && ` · ${reasonOf(e.reason)}`}

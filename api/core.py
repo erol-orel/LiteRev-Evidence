@@ -1591,6 +1591,7 @@ def may_spend() -> bool:
 #: the owner's.
 _REVIEWER_WRITES = tuple((m, re.compile(p)) for m, p in (
     ("POST", r"^/articles/[^/]+/screen$"),
+    ("POST", r"^/articles/[^/]+/fulltext$"),
     ("POST", r"^/articles/[^/]+/extraction/review(?:/bulk)?$"),
     ("POST", r"^/double-blind/(?:register|decision|decision/change|fulltext/decision)$"),
     ("POST", r"^/neighbours/duplicates/decision$"),

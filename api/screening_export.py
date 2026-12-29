@@ -45,7 +45,7 @@ from sqlalchemy import text
 from starlette.background import BackgroundTask
 
 from .core import MASTER_ACTOR, actor_of, app, caller_of, caller_owns, logger, say
-from .decision_log import SEAT, VOTE_STAGES, collapse, events_sql, held_seat
+from .decision_log import SEAT, TEXT_SUPPLIED, VOTE_STAGES, collapse, events_sql, held_seat
 from .double_blind import (AUDIT_SAMPLE_DEFAULT, OPEN_PAIR_SQL, _audit_recorded_sql, _audit_sample_size,
                            _kappa_stats, _suggested_recorded_sql, kappa_pairs, kappa_strata,
                            kappa_stratum)
@@ -629,10 +629,11 @@ _IN_BULK = ("bulk", "bulk_undo", "stop", "scope", "scope_undo")
 
 
 def _journal(conn, scenario_id: str) -> list[dict]:
-    """The journal in order, the bulk writes gathered."""
+    """The journal in order, the bulk writes gathered. A full text supplied is no decision, and
+    the name of its file could name a reviewer: left out of a file made for a public deposit."""
     params = {"sid": scenario_id, "bulk": list(_IN_BULK)}
     single = [dict(r) for r in conn.execute(text(events_sql(
-        "(e.via IS NULL OR e.via <> ALL (:bulk))", "ORDER BY e.id")), params).mappings()]
+        f"e.stage <> '{TEXT_SUPPLIED}' AND (e.via IS NULL OR e.via <> ALL (:bulk))", "ORDER BY e.id")), params).mappings()]
     gathered = [dict(r) for r in conn.execute(text("""
         SELECT MIN(id) AS id, NULL AS document_id, at, stage, from_status, to_status, reason, NULL AS notes,
                via, actor, COUNT(*) AS n

@@ -1361,6 +1361,15 @@ upload) is read as the abstract, and offering it paid for the same abstract at e
 `EXTRACTION_VERSION` or a text cut under a smaller `EXTRACTION_MAX_CHARS` still re-reads, as
 before: those are deliberate operator changes.
 
+**A text supplied by a reviewer (29 December 2026).** In the full-text stage and on an open
+record of the list, the owner or a reviewer attaches the PDF of an article or a link to it
+(`api/fulltext_supply.py`). The text serves every review that holds the article, and the screen
+says so before sending. A text already held is replaced only when asked, and never when another
+review reads it: only the master key can then change it, in the database. The replaced chunks are
+kept as `fulltext_refused`, with `refused_reason = 'replaced'` and their former type. No model is
+called by the request; what had been extracted from the replaced text is read again at the next
+extraction of the review. The journal of the review says who attached what (`stage = 'text'`).
+
 **The full texts never looked for (30 November 2026).** The full-text step runs inside a full
 pipeline, on the relevant subset of that moment: a paper that becomes relevant afterwards (a
 threshold chosen later, scores recomputed, a search that links papers already in the database, an

@@ -783,8 +783,9 @@ def _chunk_text_ft(text_str):
     return [c for c in _final if len(c) > 50]
 
 
-def _insert_fulltext_chunks_ft(doc_id, chunks, source_label, emb_client=None):
-    """Insère les chunks fulltext_section et les embedde immédiatement si possible."""
+def _insert_fulltext_chunks_ft(doc_id, chunks, source_label, emb_client=None, open_access: bool | None = True):
+    """Insère les chunks fulltext_section et les embedde immédiatement si possible.
+    `open_access` : None pour un fichier fourni par un relecteur, qui ne dit rien de l'accès."""
     import time as _time
     with engine.begin() as _c:
         _c.execute(text(
@@ -805,10 +806,10 @@ def _insert_fulltext_chunks_ft(doc_id, chunks, source_label, emb_client=None):
         # L'issue du texte intégral est DÉFINITIVE dès qu'un texte est rangé, dépose d'un
         # relecteur comprise (`fulltext_settled_sql`) : l'extraction peut lire l'article.
         _c.execute(text(
-            "UPDATE literature_document SET has_fulltext = true, open_access = true,"
+            "UPDATE literature_document SET has_fulltext = true, open_access = COALESCE(:oa, open_access),"
             " fulltext_outcome = 'stored', fulltext_errors = 0, fulltext_refused_reason = NULL"
             " WHERE id = :did"
-        ), {"did": doc_id})
+        ), {"did": doc_id, "oa": open_access})
     # Embedder les nouveaux chunks immédiatement si client OpenAI disponible
     if emb_client and chunks:
         try:
