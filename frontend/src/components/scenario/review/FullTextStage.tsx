@@ -13,6 +13,7 @@ import {
 import { actorLabel } from "../../../lib/actor";
 import { useIsScenarioOwner } from "../../../lib/access";
 import { whyNoText } from "../../../lib/whyNoText";
+import { NoticeBadge } from "./NoticeBadge";
 import { FullTextSupply } from "./FullTextSupply";
 
 const PUBMED = "https://pubmed.ncbi.nlm.nih.gov/";
@@ -316,6 +317,7 @@ export function FullTextStage({ scenarioId, reviewerCode, onDecided, onDoubleBli
               {queue.articles.map(a => (
                 <div key={a.id} className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-2">
                   <p className="text-xs font-semibold text-white/80 leading-4">{a.title}</p>
+                  <NoticeBadge notice={a.notice} />
                   <div className="flex gap-3 text-[9px] text-faint font-mono">
                     {a.year ? <span>{a.year}</span> : null}
                     {a.journal ? <span className="font-sans">{a.journal}</span> : null}

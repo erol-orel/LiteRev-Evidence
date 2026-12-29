@@ -14,6 +14,7 @@ from sqlalchemy import text
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
                    require_api_key, require_api_key_if_refresh, register_job_registry, say)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
+from .notices import notices_for
 from .scenario_store import (_get_scenario_name, _get_scenario_threshold, _get_user_scenario_or_404,
                              has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
                              relevant_gate_tail_sql, screening_status_sql)
@@ -1421,6 +1422,7 @@ def with_resolved_references(brief: dict, scenario_id: str,
 
     numbers: dict[int, int] = {}
     references: list[dict[str, Any]] = []
+    notices = notices_for(ids)
     for article_id in ids:
         article = by_id.get(article_id)
         if article is None:
@@ -1437,6 +1439,7 @@ def with_resolved_references(brief: dict, scenario_id: str,
             "title": article.get("title"), "authors": article.get("authors"),
             "year": article.get("year"), "journal": article.get("journal"),
             "doi": doi or None, "url": url or None,
+            "notice": notices.get(article_id),
         })
 
     out = dict(brief)

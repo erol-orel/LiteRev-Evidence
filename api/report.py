@@ -36,6 +36,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, say
 from .exports import article_ref
+from .notices import with_notices
 from .search import _combined_query_text, _federated_queries
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevant_gate_sql,
@@ -178,6 +179,7 @@ _REPORT_STRINGS = {
         "unresolved": ("> **Appels de citation non résolus** : {ids}. Ils apparaissent dans le "
                        "texte suivis d'un `?` et ne correspondent à aucun article du corpus."),
         "no_authors": "[auteurs non renseignés]",
+        "notice_retracted": "[ARTICLE RÉTRACTÉ]", "notice_concern": "[expression de réserve publiée]",
         "no_title": "[titre non renseigné]",
         "status_excluded": "*(désormais exclu au screening)*",
         "status_below_threshold": "*(désormais sous le seuil de pertinence)*",
@@ -268,6 +270,7 @@ _REPORT_STRINGS = {
         "unresolved": ("> **Unresolved citation markers**: {ids}. They appear in the text "
                        "followed by `?` and match no article in the corpus."),
         "no_authors": "[authors not recorded]",
+        "notice_retracted": "[RETRACTED ARTICLE]", "notice_concern": "[expression of concern published]",
         "no_title": "[title not recorded]",
         "status_excluded": "*(now excluded at screening)*",
         "status_below_threshold": "*(now below the relevance threshold)*",
@@ -386,6 +389,8 @@ def format_reference(n: int, article: dict, lang: str | None = "fr") -> str:
     # L'identifiant interne reste visible : c'est par lui qu'un relecteur retrouve la
     # ligne dans le corpus, et c'est ce qu'un rapport commercial ne peut pas offrir.
     bits.append(f"[{article_ref(article.get('id'))}]")
+    if (article.get("notice") or {}).get("kind") in ("retracted", "concern"):
+        bits.append(s[f"notice_{article['notice']['kind']}"])
     return " ".join(bits)
 
 
@@ -437,7 +442,7 @@ def _cited_articles(scenario_id: str, ids: list[int], threshold: float) -> dict[
             WHERE d.id = ANY(:ids)
         """), {"sid": scenario_id, "thr": threshold,
                "ids": [int(i) for i in ids]}).mappings().all()
-    return {int(r["id"]): dict(r) for r in rows}
+    return {int(r["id"]): r for r in with_notices(rows)}
 
 
 def _table(headers: list[str], rows: list[list[str]]) -> list[str]:

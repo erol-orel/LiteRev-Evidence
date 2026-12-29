@@ -25,7 +25,7 @@ const EXCLUSION_REASONS = [
   ["wrong-intervention", "reasonWrongIntervention"],
   ["wrong-outcome", "reasonWrongOutcome"],
   ["no-fulltext", "reasonNoFulltext"],
-  ["duplicate", "reasonDuplicate"],
+  ["duplicate", "reasonDuplicate"], ["retracted", "reasonRetracted"],
   ["other", "reasonOther"],
 ] as const;
 

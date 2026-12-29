@@ -44,6 +44,7 @@ from .core import MASTER_ACTOR, actor_name_sql, actor_of, app, engine, logger, r
 from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code, _owner_reads_conflicts,
                            _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening,
                            visible_reviewer_codes)
+from .notices import with_notices
 from .scenario_store import (_get_user_scenario_or_404, decision_origin, has_abstract_sql, has_fulltext_chunk_sql,
                              relevance_order_sql)
 
@@ -55,7 +56,7 @@ STAGE_FULL_TEXT = "full_text"
 #: two reviewers exclude for different reasons, the decision keeps the first of the two here.
 #: `other` carries a free text (`other: <text>`).
 FULLTEXT_REASONS = ("wrong_population", "wrong_exposure", "wrong_outcome", "wrong_design",
-                    "no_full_text", "duplicate", "other")
+                    "no_full_text", "retracted", "duplicate", "other")
 #: The prefix of the review decision's reason when the full text excluded the record.
 FULLTEXT_REASON_PREFIX = "full text:"
 _OTHER_MAX_CHARS = 500
@@ -659,4 +660,4 @@ def get_fulltext_queue(scenario_id: str, reviewer_code: str | None = None, limit
     return {"scenario_id": scenario_id, "stage": STAGE_FULL_TEXT, "reviewer": reviewer,
             "reviewer_code": code, "remaining": remaining, "returned": len(page),
             "reasons": list(FULLTEXT_REASONS), "one_reviewer": alone, "decided": decided,
-            "articles": [{k: v for k, v in r.items() if k != "remaining"} for r in page]}
+            "articles": with_notices({k: v for k, v in r.items() if k != "remaining"} for r in page)}

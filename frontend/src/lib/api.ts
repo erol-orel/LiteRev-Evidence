@@ -984,6 +984,28 @@ export interface ScenarioDetail {
   cross_encoder_enabled?: boolean;
 }
 
+/** The most serious notice published against an article (api/notices.py). */
+export interface ArticleNotice {
+  kind: "retracted" | "concern" | "corrected";
+  /** The DOI of the notice, and its day. */
+  doi: string | null;
+  date: string | null;
+}
+
+/** The articles a review keeps that carry a notice, the most serious first. */
+export interface ScenarioNotices {
+  /** When Crossref's list was last copied; null before the first copy. */
+  checked_at: string | null;
+  articles: Array<{ id: number; title: string; year: number | null; screening_status: string | null; notice: ArticleNotice }>;
+  counts: Record<ArticleNotice["kind"], number>;
+}
+
+export async function fetchScenarioNotices(scenarioId: string): Promise<ScenarioNotices> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/notices`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export interface CorpusArticle {
   id: number;
   title: string;
@@ -1016,6 +1038,7 @@ export interface CorpusArticle {
   quality_score?: number | null;
   /** False for a record kept without an abstract: screened on its title, by hand. */
   has_abstract?: boolean;
+  notice?: ArticleNotice | null;
   /** True when `abstract` is an excerpt (the list asked for `abstract_chars`): the full
    *  text is read through /documents/{id} when the row is expanded. */
   abstract_cut?: boolean;
@@ -2897,6 +2920,8 @@ export interface PooledStudy {
   x: number;
   n: number;
   review_status: string;
+  /** Retracted, under an expression of concern or corrected: pooled all the same. */
+  notice?: ArticleNotice["kind"] | null;
   p?: number;
   or?: number;
   ci_low?: number;
@@ -3939,6 +3964,7 @@ export interface DoubleBlindQueue {
     /** Came in from below the relevance threshold because the learned model would include
      *  it: part of the list to screen, marked so a reviewer knows what they are judging. */
     below_threshold?: boolean;
+    notice?: ArticleNotice | null;
   }>;
 }
 
@@ -4033,7 +4059,7 @@ export async function registerDoubleBlindReviewer(
 // vote again; an exclusion names its reason from a closed list, in the order of the usual
 // hierarchy (two exclusions for different reasons keep the first one).
 export const FULLTEXT_REASONS = ["wrong_population", "wrong_exposure", "wrong_outcome", "wrong_design",
-  "no_full_text", "duplicate", "other"] as const;
+  "no_full_text", "retracted", "duplicate", "other"] as const;
 export type FullTextReason = typeof FULLTEXT_REASONS[number];
 
 /** A record of the full-text queue, with what it takes to read it. Never the other vote. */
@@ -4052,6 +4078,7 @@ export interface FullTextQueueItem {
   fulltext_held: boolean;
   fulltext_outcome?: string | null;
   fulltext_refused_reason?: string | null;
+  notice?: ArticleNotice | null;
 }
 
 /** A decision taken by a review's only reviewer, which they can correct or withdraw. */
@@ -5560,6 +5587,7 @@ export interface BriefReference {
   journal?: string | null;
   doi?: string | null;
   url?: string | null;
+  notice?: ArticleNotice | null;
 }
 
 /** A brief written for the review and replaced since (api/decision_log.py). */

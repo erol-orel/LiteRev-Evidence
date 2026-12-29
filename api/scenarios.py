@@ -23,6 +23,7 @@ from .core import (SCENARIO_OWNER, _msg, _norm_lang, app, caller_of, client_ip, 
 from .documents import _strategy_is_degraded
 from .eligibility import (ELIGIBILITY_CHECKS, design_key_sql, eligibility_checks_sql,
                           eligibility_filter_sql, normalise_eligibility, record_eligibility)
+from .notices import with_notices
 from .scenario_store import (
     CORPUS_IDS_MAX,
     CORPUS_LANGUAGE_FILTERS,
@@ -2134,7 +2135,7 @@ def get_user_scenario_corpus(
         "offset": offset,
         "limit": limit,
         "abstract_truncated": abstract_chars is not None,
-        "articles": [_with_eligibility(dict(a), _el_names) for a in articles],
+        "articles": [_with_eligibility(a, _el_names) for a in with_notices(articles)],
         "page_only": not whole,
         "is_user_scenario": True,
     }

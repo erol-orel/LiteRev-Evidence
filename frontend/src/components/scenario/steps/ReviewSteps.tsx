@@ -53,6 +53,7 @@ import { ScreeningQueue } from "../review/ScreeningQueue";
 import { ThresholdScreening } from "../review/ThresholdScreening";
 import { useCanWrite, useIsMaster, useIsScenarioOwner } from "../../../lib/access";
 import { ReviewTab } from "../review/ReviewTab";
+import { NoticesPanel } from "../review/NoticesPanel";
 import { FullTextStage } from "../review/FullTextStage";
 import { readReviewerIdentity } from "../../../lib/reviewerIdentity";
 import { EpidemicParametersPanel } from "../evidence/EpidemicParametersPanel";
@@ -112,6 +113,7 @@ function ScreeningStep({ scenarioId, focus, aim, onPlace }: {
       <ThresholdScreening scenarioId={scenarioId} kept={page.counts?.counts?.relevant ?? null}
         onChanged={page.refresh} onChooseThreshold={() => onPlace("records")}
         onNext={() => onPlace("extraction")} />
+      <NoticesPanel scenarioId={scenarioId} sayNone />
       <SubTabs label={t("scenarioDetail.steps.screening")} current={sub} onSelect={setSub} items={[
         { key: "decide", label: t("scenarioDetail.steps.titleAbstract"), icon: <ListChecks size={12} /> },
         { key: "fulltext", label: t("scenarioDetail.steps.fullText"), icon: <BookOpen size={12} /> },
@@ -203,6 +205,7 @@ function AnalysisStep({ scenarioId, detail, onPlace }: {
   const [sub, setSub] = useState<"meta" | "grid" | "params">("meta");
   return (
     <div className="space-y-4" data-testid="analysis-step">
+      <NoticesPanel scenarioId={scenarioId} />
       {oneHealth && (
         <SubTabs label={t("scenarioDetail.steps.analysis")} current={sub} onSelect={setSub} items={[
           { key: "meta", label: t("scenarioDetail.steps.metaAnalyses"), icon: <Sigma size={12} /> },
@@ -240,7 +243,12 @@ function PlaceContent({ place, scenarioId, detail, openModel, reading, focus, ai
     case "screening": return <ScreeningStep scenarioId={scenarioId} focus={focus} aim={aim} onPlace={onPlace} />;
     case "extraction": return <ExtractionStep scenarioId={scenarioId} detail={detail} />;
     case "analysis": return <AnalysisStep scenarioId={scenarioId} detail={detail} onPlace={onPlace} />;
-    case "synthesis": return <EvidencesSection scenarioId={scenarioId} detail={detail} />;
+    case "synthesis": return (
+      <div className="space-y-4">
+        <NoticesPanel scenarioId={scenarioId} />
+        <EvidencesSection scenarioId={scenarioId} detail={detail} />
+      </div>
+    );
     case "updates": return <AlertsSection scenarioId={scenarioId} />;
     case "ask": return <RagSection scenarioId={scenarioId} detail={detail} />;
     case "map": return <VizTab scenarioId={scenarioId} />;

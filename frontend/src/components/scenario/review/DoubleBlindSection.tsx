@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 // Double-blind screening: the reviewers' queue, their decisions, the conflicts and the kappa.
 import React from "react";
+import { NoticeBadge } from "./NoticeBadge";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { DATE_TIME, formatDate } from "../../../lib/formatDate";
 import { tOr } from "../../../i18n/tOr";
@@ -33,7 +34,7 @@ const AUDIT_SAMPLE_SIZE = 100;
     texte, comme celui qu'un import Rayyan apporte, donc rien n'oblige à cette liste :
     elle évite d'écrire le même motif de dix façons. */
 const EXCLUSION_REASONS = ["population", "exposure", "outcome", "design",
-                           "setting", "language", "duplicate", "notRetrievable"] as const;
+                           "setting", "language", "duplicate", "notRetrievable", "retracted"] as const;
 
 const voteColour = (status: string) =>
   status === "included" ? "text-brand-300" : status === "excluded" ? "text-rose-300" : "text-gold-300";
@@ -592,6 +593,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
               {queue.articles.map(art => (
                 <div key={art.id} className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-2">
                   <p className="text-xs font-semibold text-white/80 leading-4">{art.title}</p>
+                  <NoticeBadge notice={art.notice} />
                   <p className={`text-[10px] text-white/55 leading-4 whitespace-pre-line ${collapsedAbstracts.has(art.id) ? "line-clamp-3" : ""}`}>{art.abstract}</p>
                   {(art.abstract ?? "").length > 240 && (
                     <button type="button" onClick={() => toggleAbstract(art.id)}

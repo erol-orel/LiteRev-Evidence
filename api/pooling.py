@@ -56,6 +56,7 @@ from .core import app, engine, logger
 from .exports import article_ref
 from .diseases import disease_key, disease_spellings, fold_disease, spellings_text
 from .extraction_review import load_reviews, overlay_annotated
+from .notices import notices_for
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 
@@ -291,7 +292,7 @@ def composition_pairs(groups: dict[tuple, list[dict]]) -> int:
 
 def _study(r: dict[str, Any]) -> dict[str, Any]:
     return {"article_id": r["article_id"], "title": r["title"], "year": r["year"], "first_author": r["first_author"],
-            "x": r["x"], "n": r["n"], "review_status": r["review_status"]}
+            "x": r["x"], "n": r["n"], "review_status": r["review_status"], "notice": r.get("notice")}
 
 
 def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, split_disease: bool = True,
@@ -404,6 +405,8 @@ def collect_rows(scenario_id: str, reviewed_only: bool = False, verified_only: b
             WHERE ars.scenario_id = :sid AND {gate} AND jsonb_typeof(d.extraction_json->'observations') = 'array'
         """), {"sid": scenario_id, "thr": thr}).mappings().all()
     reviews = load_reviews([int(a["id"]) for a in arts], scenario_id)
+    # Pooled all the same: whether a retracted study stays in the review is a reviewer's decision.
+    notices = notices_for(a["id"] for a in arts)
     excl = {"rejected": 0, "conflict": 0, "not_reviewed": 0, "quote_not_found": 0, "missing_counts": 0, "invalid_counts": 0}
     rows: list[dict] = []
     for a in arts:
@@ -427,7 +430,8 @@ def collect_rows(scenario_id: str, reviewed_only: bool = False, verified_only: b
                 continue
             rows.append({"article_id": int(a["id"]), "title": a["title"], "year": a["year"],
                          "first_author": _pool_first_author(a["authors"]), "x": c[0], "n": c[1],
-                         "review_status": st, "obs": eff})
+                         "review_status": st, "obs": eff,
+                         "notice": (notices.get(int(a["id"])) or {}).get("kind")})
     return rows, excl, index
 
 

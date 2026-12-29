@@ -228,6 +228,11 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                           <Forest T={T} log={false} nullLine={null} domain={proportionDomain(g)}
                             studies={g.studies.map((s) => ({ label: studyLabel(s), est: s.p ?? 0, lo: s.ci_low ?? 0, hi: s.ci_high ?? 0, w: s.weight_pct ?? 1, n: `${s.x}/${s.n}` }))}
                             pooled={{ est: g.pooled!.p, lo: g.pooled!.ci_low, hi: g.pooled!.ci_high, pLo: g.pooled!.pi_low, pHi: g.pooled!.pi_high }} />
+                          {(["retracted", "concern"] as const).map((kind) => g.studies.some((s) => s.notice === kind) && (
+                            <p key={kind} className="mt-1 text-[10px] text-rose-300">
+                              {t(`scenarioDetail.notices.pooled.${kind}`).replace("{list}", g.studies.filter((s) => s.notice === kind).map(studyRef).join(", "))}
+                            </p>
+                          ))}
                           {g.studies.some((s) => s.composition) && (
                             <p className="mt-1 text-[10px] text-gold-400/80">
                               {T("compositionStudies").replace("{list}", g.studies.filter((s) => s.composition).map(studyRef).join(", "))}

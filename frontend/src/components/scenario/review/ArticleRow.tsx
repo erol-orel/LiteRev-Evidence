@@ -16,6 +16,7 @@ import { MoreList } from "../shared";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { ReadingCard } from "./ReadingCard";
 import { DecisionHistory } from "./DecisionHistory";
+import { NoticeBadge } from "./NoticeBadge";
 import { FullTextSupply } from "./FullTextSupply";
 
 /** One article of the corpus list. Memoized (WP-26, audit A8-12): the list hands it the same
@@ -150,6 +151,7 @@ export const ArticleRow = React.memo(function ArticleRow({
                 {t("scenarioDetail.articleRow.fulltext")}
               </span>
             )}
+            <NoticeBadge notice={article.notice} />
             {/* Sans résumé : gardée au corpus, à juger sur son titre, jamais retenue sur un score. */}
             {article.has_abstract === false && (
               <span className="rounded-full bg-gold-500/10 border border-gold-500/25 px-2 py-0.5 text-[9px] text-gold-300 font-medium"
@@ -249,6 +251,7 @@ export const ArticleRow = React.memo(function ArticleRow({
                   <option value="wrong-outcome">{t("scenarioDetail.articleRow.reasonWrongOutcome")}</option>
                   <option value="no-fulltext">{t("scenarioDetail.articleRow.reasonNoFulltext")}</option>
                   <option value="duplicate">{t("scenarioDetail.articleRow.reasonDuplicate")}</option>
+                  <option value="retracted">{t("scenarioDetail.articleRow.reasonRetracted")}</option>
                   <option value="other">{t("scenarioDetail.articleRow.reasonOther")}</option>
                 </select>
               </div>

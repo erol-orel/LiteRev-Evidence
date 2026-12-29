@@ -11,6 +11,7 @@ import { useCorpusNav } from "../../../lib/corpusConcepts";
 import { SubTabs } from "../shared";
 import { CORPUS_KEY } from "../sharedValues";
 import { CorpusSection } from "./CorpusSection";
+import { NoticesPanel } from "./NoticesPanel";
 import { DoubleBlindSection } from "./DoubleBlindSection";
 import { PrismaSection } from "./PrismaSection";
 import { SeuilSection } from "./ThresholdSection";
@@ -62,6 +63,7 @@ export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: re
   return (
     <div className="space-y-4">
       {!only && <SubTabs items={SUB} current={sub} onSelect={showSub} label={t("scenarioDetail.page.sections.review")} />}
+      {!only && <NoticesPanel scenarioId={scenarioId} sayNone />}
       <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
       {sub === "corpus" && (
         <div className="space-y-4">

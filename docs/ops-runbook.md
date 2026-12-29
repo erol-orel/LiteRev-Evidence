@@ -2557,6 +2557,7 @@ look a minute), together with a third job, the stored monitor of every trained m
 |---|---|---|
 | `living_review` | 00:00 (`LIVING_REVIEW_SCHEDULE_AT`) | every scenario with a query and either an e-mail address subscribed to its alerts (`owner_email`) or its owner's switch "Watch this review every day" (`living_watch`). Every night, over the last 7 days (`LIVING_REVIEW_SCHEDULE_DAYS`): PubMed only, with the scenario's PubMed strategy, its facets and its years (`living_pubmed_query`), then the cosine scoring of the links it made, waited for up to `LIVING_REVIEW_SCORE_WAIT_S` (900 s) so that the digest counts them. Once a week (`LIVING_REVIEW_FULL_SEARCH_DAY`, Sunday by default): the review's full search instead (below) |
 | `model_monitor` | 06:00 (`MODEL_MONITOR_SCHEDULE_AT`) | the monitor of every scenario with an active trained model, stored in `model_monitor_runs` |
+| `article_notices` | 04:00 (`ARTICLE_NOTICES_SCHEDULE_AT`) | the server: Crossref's retractions, concerns and corrections (section 40) |
 | `alert_digests` | 07:10 (`ALERT_DIGESTS_SCHEDULE_AT`) | every subscription due by its frequency |
 
 A job is due from its hour to the end of its day in Geneva: an API that was down at that hour
@@ -3319,3 +3320,30 @@ Read the `SELECT` on `pg_stat_user_tables` again a week later. If the dead rows 
 no autovacuum, lower the threshold of these small, much rewritten tables, for example
 `ALTER TABLE document_search SET (autovacuum_vacuum_scale_factor = 0.05);`, and write it down
 here.
+
+---
+
+## 40. The retractions published against articles (29 December 2026)
+
+`api/notices.py` keeps a copy of the notices Crossref holds (its members' and the Retraction Watch
+database, free, no key) in `article_notice`: about 90,000 retractions and expressions of concern
+and 350,000 corrections. Every article is compared with it by DOI when it is shown. The job
+`article_notices` copies what Crossref indexed since the last copy every night, and the whole list
+once every 30 days; its first run starts at the API's first look after the deploy. LiteRev never
+excludes an article because of a notice.
+
+Crossref takes one request at a time, one a second, and answers 429 beyond: the copy waits up to
+five minutes between two tries. `CROSSREF_MAILTO` (`info@literev.com` by default) is the
+contact address given to Crossref, for its faster pool; set empty, none is sent.
+
+On the server, in `psql` on the database:
+
+```sql
+SELECT kind, COUNT(*), MAX(seen_at) FROM article_notice GROUP BY kind;
+SELECT started_at, finished_at, state, error, detail FROM scheduled_job_run
+ WHERE job = 'article_notices' ORDER BY id DESC LIMIT 5;
+```
+
+`partial` means that a list came back shorter than Crossref announced: nothing is dropped then, and
+the next night reads it again. An article retracted by mistake in Crossref is corrected there, and
+its mark goes at the next whole list.
