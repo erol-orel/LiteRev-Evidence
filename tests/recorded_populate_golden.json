@@ -283,7 +283,7 @@
     "GET",
     "https://api.crossref.org/works",
     {
-     "mailto": "literev@gesica.ch",
+     "mailto": "info@literev.com",
      "offset": 0,
      "query": "avian influenza poultry worker h5n1 farmer",
      "rows": 5
@@ -310,7 +310,7 @@
     {
      "cursor": "*",
      "filter": "title_and_abstract.search:(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
-     "mailto": "literev@gesica.ch",
+     "mailto": "info@literev.com",
      "per-page": 5
     }
    ],
@@ -320,7 +320,7 @@
     {
      "cursor": "o3",
      "filter": "title_and_abstract.search:(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
-     "mailto": "literev@gesica.ch",
+     "mailto": "info@literev.com",
      "per-page": 2
     }
    ],
@@ -328,7 +328,7 @@
     "GET",
     "https://api.openalex.org/works",
     {
-     "mailto": "literev@gesica.ch",
+     "mailto": "info@literev.com",
      "page": 1,
      "per-page": 200,
      "search": "(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
@@ -355,7 +355,7 @@
     "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
     {
      "db": "pubmed",
-     "email": "literev@example.com",
+     "email": "info@literev.com",
      "retmax": 5,
      "retmode": "json",
      "retstart": 0,
@@ -368,7 +368,7 @@
     "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
     {
      "db": "pubmed",
-     "email": "literev@example.com",
+     "email": "info@literev.com",
      "id": "38000001,38000002,38000003,38000004,38000005",
      "retmode": "xml",
      "rettype": "xml"

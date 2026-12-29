@@ -24,7 +24,7 @@ from typing import Any, Callable, Iterable
 
 from sqlalchemy import text
 
-from .core import app, engine, logger
+from .core import CONTACT_EMAIL, app, engine, logger
 from .documents import _normalize_doi, sanitize_db_text
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404, relevant_gate_sql, screening_status_sql
 
@@ -204,7 +204,7 @@ def _store_notices(rows: list[dict[str, Any]]) -> None:
 def _crossref_page(params: dict[str, Any]) -> dict[str, Any]:
     """One page of Crossref, asked again after a wait when it fails or says to slow down."""
     import requests
-    contact = os.getenv("CROSSREF_MAILTO", "info@literev.com").strip()
+    contact = os.getenv("CROSSREF_MAILTO", CONTACT_EMAIL).strip()
     if contact:
         params = {**params, "mailto": contact}
     for attempt in range(PAGE_TRIES):

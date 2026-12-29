@@ -101,7 +101,7 @@ def test_the_real_hpai_query_would_have_gone_in_the_body():
           'OR ("Occupational Exposure"[mh] OR "Occupational Diseases"[mh]) ) '
           'AND ( "Influenza in Birds"[mh] OR "H5N1"[tiab] ) ) ') * 8
     params = {"db": "pubmed", "term": pq, "retmax": 2000, "retmode": "json",
-              "email": "api@literev.app"}
+              "email": "info@literev.com"}
     encoded = len(urllib.parse.urlencode(params))
     assert encoded > S._NCBI_POST_ABOVE, (
         f"la requête de ce test ({encoded} caractères encodés) ne déclenche plus le POST ; "

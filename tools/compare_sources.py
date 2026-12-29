@@ -26,7 +26,7 @@ import main  # reuse the app's translator + boolean parser (same egress as the s
 
 NL_QUERY = ("Est-ce qu'il existe des critères pour établir un ranking des écoles "
             "en santé publique dans le monde?")
-UA = {"User-Agent": "LiteRev-compare/1.0 (mailto:literev@gesica.ch)"}
+UA = {"User-Agent": "LiteRev-compare/1.0 (mailto:info@literev.com)"}
 TIMEOUT = 30
 SAMPLE = 200   # docs to pull per source to measure the local-boolean pass rate
 
@@ -97,7 +97,7 @@ def s_pubmed():
 
 def s_openalex():
     r = requests.get("https://api.openalex.org/works",
-                     params={"search": PLAIN, "per_page": min(SAMPLE, 200), "mailto": "literev@gesica.ch"},
+                     params={"search": PLAIN, "per_page": min(SAMPLE, 200), "mailto": "info@literev.com"},
                      headers=UA, timeout=TIMEOUT).json()
     total = r.get("meta", {}).get("count", 0)
     docs = [(w.get("title") or "", _oa_abstract(w.get("abstract_inverted_index"))) for w in r.get("results", [])]
@@ -106,7 +106,7 @@ def s_openalex():
 
 def s_crossref():
     r = requests.get("https://api.crossref.org/works",
-                     params={"query": PLAIN, "rows": 100, "mailto": "literev@gesica.ch"},
+                     params={"query": PLAIN, "rows": 100, "mailto": "info@literev.com"},
                      headers=UA, timeout=TIMEOUT).json().get("message", {})
     total = r.get("total-results", 0)
     docs = [((i.get("title") or [""])[0], i.get("abstract") or "") for i in r.get("items", [])]

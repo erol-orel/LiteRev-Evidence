@@ -17,7 +17,7 @@ import requests as _requests
 
 from sqlalchemy import text
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET,
+from .core import (CONTACT_EMAIL, EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET,
                    _openai_pause_reason, _pause_after_llm_error, engine, logger, redact_keys,
                    register_job_registry, log_rss)
 from .documents import (
@@ -394,7 +394,7 @@ FULLTEXT_WORKERS = 5
 
 
 def _unpaywall_email() -> str:
-    return os.getenv("UNPAYWALL_EMAIL", "literev@gesica.ch")
+    return os.getenv("UNPAYWALL_EMAIL", CONTACT_EMAIL)
 
 
 def _ft_get(url, params=None, timeout=20, headers=None, *, attempts: int = 3, wait_on_429: bool = True):

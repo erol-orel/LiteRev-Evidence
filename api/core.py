@@ -201,6 +201,10 @@ DB_URL = os.getenv("DB_URL")
 if not DB_URL:
     raise RuntimeError("La variable d'environnement DB_URL est requise et n'est pas configurée.")
 
+#: The contact address LiteRev gives the open services that ask for one (OpenAlex, Crossref,
+#: PubMed, Unpaywall). The one place it is written.
+CONTACT_EMAIL = "info@literev.com"
+
 # ReliefWeb : appname OBLIGATOIRE et PRÉ-APPROUVÉ depuis le 1er novembre 2025
 # (« From 1 November 2025, API users will require a pre-approved appname », apidoc.reliefweb.int).
 # Vide = flux ReliefWeb désactivé ; l'ingestion répond alors 503 en l'expliquant.
