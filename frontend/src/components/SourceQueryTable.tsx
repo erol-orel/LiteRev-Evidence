@@ -111,6 +111,9 @@ export function SourceQueryTable({ plan, onRerun, running, className }: {
               {row.note && (
                 <p className="mt-1 text-[10px] text-muted leading-4">{noteText(row)}</p>
               )}
+              {row.limits && (
+                <p className="mt-1 text-[10px] text-muted leading-4">{T("Limits").replace("{limits}", row.limits)}</p>
+              )}
               {!isOpen && first && (
                 <code className="mt-1 block truncate font-mono text-[10px] text-muted">{first}</code>
               )}

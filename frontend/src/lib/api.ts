@@ -1300,6 +1300,14 @@ export interface ScenarioPrisma {
      *  uploaded file, or the live search panel's add button). Counted in records_screened. */
     kept_added_links?: number;
     removed_not_matching?: number;
+    /** Out of the publication period, apart; absent from a search that did not tell it from
+     *  what does not match the strategy. */
+    removed_out_of_period?: number;
+    /** The files a reviewer imported and declared, counted in `total_records`. */
+    imported_records?: number;
+    imported_by_source?: Array<{ origin: "database" | "other"; name: string; records: number }>;
+    /** Of `duplicates_removed`, those a reviewer named. */
+    duplicates_confirmed_by_reviewer?: number;
     removed_other_reasons?: number;
     /** A search without preprints: the preprints other databases returned, removed before
      *  screening (an eligibility criterion applied by the tool). */
@@ -1990,6 +1998,108 @@ export function prismaExportUrl(scenarioId: string, format: "svg" | "png" | "doc
   return `${API_BASE_URL}/user-scenarios/${scenarioId}/prisma/export?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
 }
 
+/** What one database received and returned in one search (api/search_history.py). */
+export interface SearchRunSource {
+  source: string;
+  outcome: string;
+  records: number;
+  /** What the database announced, when it did. */
+  total?: number;
+  /** The exact texts, the field they were searched in, the period sent beside the query. */
+  sent: Array<{ q: string; in?: string; limits?: string }>;
+  /** The answer of an earlier search, used again: when the database gave it. */
+  answered_at?: string;
+  resumed?: boolean;
+  reason?: string;
+}
+
+export interface SearchRun {
+  id: string | null;
+  ran_at: string;
+  kind: "search" | "weekly" | "library";
+  /** A name, "master" for the master key, null when nobody asked for it. */
+  by: string | null;
+  /** False: a search made before its text was kept; only its figures are known. */
+  text_kept: boolean;
+  sources: SearchRunSource[];
+}
+
+export interface ImportRecord {
+  id: string;
+  filename: string | null;
+  origin: "database" | "other" | null;
+  name: string | null;
+  platform: string | null;
+  searched_on: string | null;
+  strategy: string | null;
+  records: number;
+  added: number;
+  already: number;
+  failed: number;
+  imported_at: string;
+  by: string | null;
+}
+
+export interface SearchHistory {
+  searches: SearchRun[];
+  imports: ImportRecord[];
+  duplicates: { removed: number; undone: number };
+}
+
+export async function fetchSearchHistory(scenarioId: string): Promise<SearchHistory> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/search-history`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The search report of a methods section (PRISMA-S), as a Word file. */
+export function searchReportUrl(scenarioId: string, format: "docx" | "md", lang: string): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/search-history/export?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
+}
+
+/** Where an imported file comes from; `origin` null takes the declaration back. */
+export interface ImportSourceInput {
+  origin: "database" | "other" | null; name: string; platform: string; searched_on: string; strategy: string;
+}
+
+export async function declareImport(scenarioId: string, importId: string, source: ImportSourceInput): Promise<void> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/imports/${importId}`, {
+    method: "PATCH",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...source, searched_on: source.searched_on || null }),
+  });
+  if (!r.ok) throw await fail(r);
+}
+
+export interface RemovedDuplicate {
+  removed_id: number; removed_title: string | null; removed_year: number | null; removed_doi: string | null;
+  removed_source: string | null;
+  kept_id: number; kept_title: string | null; kept_year: number | null; kept_doi: string | null;
+  kept_source: string | null;
+  rule: "doi" | "pmid" | "version" | "title";
+  undone_at: string | null;
+}
+
+export interface RemovedDuplicates { removed: number; undone: number; pairs: RemovedDuplicate[] }
+
+export async function fetchRemovedDuplicates(scenarioId: string, limit: number, offset: number): Promise<RemovedDuplicates> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/duplicates-removed?limit=${limit}&offset=${offset}`,
+                            { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export function duplicatesExportUrl(scenarioId: string): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/duplicates-removed/export`;
+}
+
+/** Not a duplicate: back in the review, and never joined again by a later search. */
+export async function undoRemovedDuplicate(scenarioId: string, documentId: number): Promise<void> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/duplicates-removed/${documentId}/undo`,
+                            { method: "POST", headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+}
+
 export async function fetchScenarioPrisma(scenarioId: string): Promise<ScenarioPrisma> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/prisma`);
@@ -2042,9 +2152,15 @@ export async function uploadScenarioPapers(
   scenarioId: string,
   files: File[],
   include: boolean,
+  source?: ImportSourceInput,
 ): Promise<UploadPapersReport> {
   const formData = new FormData();
   for (const f of files) formData.append("files", f);
+  if (source?.origin) {
+    formData.append("origin", source.origin);
+    formData.append("source_name", source.name);
+    for (const k of ["platform", "searched_on", "strategy"] as const) if (source[k]) formData.append(k, source[k]);
+  }
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/articles/upload?include=${include ? "true" : "false"}`, {
     method: "POST",
@@ -4381,7 +4497,7 @@ export interface SearchEstimate {
 /** The PubMed count of a strategy, the very term the search will send (years and preprints
  *  included), for the summary of the creation wizard. */
 export async function estimateSearch(body: {
-  general: string; pubmed?: string | null; input_kind?: string | null;
+  general: string; pubmed?: string | null; input_kind?: string | null; pubmed_by?: string | null;
   year_min?: number | null; year_max?: number | null; exclude_preprints?: boolean;
   europepmc_full_text?: boolean;
 }, signal?: AbortSignal): Promise<SearchEstimate> {
@@ -6928,6 +7044,8 @@ export async function ingestLiveRecords(
 export interface SearchStrategy {
   general: string;
   pubmed: string;
+  /** "reviewer": the PubMed variant was written by hand, and is sent as it is. */
+  pubmed_by?: "reviewer";
   explanation: string;
   /** The first strategy found almost nothing in PubMed and was rewritten: its two counts. */
   broadened?: { before: number; after: number };
@@ -6997,6 +7115,8 @@ export interface SourcePlanRow {
   note_code?: "no_boolean" | "free_text" | "core_exclusions" | "pubmed_unreadable"
     | "epmc_too_long" | "url_limit" | "no_syntax";
   note_detail?: string;
+  /** The publication period, for a database that takes it beside the query. */
+  limits?: string;
 }
 
 export interface SourceQueryPlan {

@@ -287,6 +287,49 @@ def pubmed_year_bounds(filters) -> tuple[int | None, int | None]:
     return lo, hi
 
 
+#: The open side of a period, where a database's range needs both ends (`*` is refused by DOAJ).
+PERIOD_FLOOR, PERIOD_CEILING = 1000, 3000
+
+
+def period_query(source: str, query: str, lo: int | None, hi: int | None) -> str:
+    """`query` restricted to the publication years [lo, hi] in the syntax of `source`, for the
+    databases that read the period in the query itself; as given for the others
+    (`period_params`, or PubMed's own `pubmed_years_term`). Each form was checked against the
+    live API on 29 December 2026. PURE."""
+    if (lo is None and hi is None) or not query:
+        return query
+    a, b = lo or PERIOD_FLOOR, hi or PERIOD_CEILING
+    if source in ("europepmc", "preprints"):
+        return f"({query}) AND (PUB_YEAR:[{a} TO {b}])"
+    if source == "doaj":
+        return f"({query}) AND bibjson.year:[{a} TO {b}]"
+    if source == "arxiv":
+        return f"({query}) AND submittedDate:[{a}01010000 TO {b}12312359]"
+    if source == "core":
+        return " AND ".join([f"({query})", *([f"yearPublished>={lo}"] if lo else []),
+                             *([f"yearPublished<={hi}"] if hi else [])])
+    return query
+
+
+def period_params(source: str, lo: int | None, hi: int | None) -> dict[str, str]:
+    """The same period as a parameter of the request, for the databases that take it beside the
+    query. Empty for the others, and for ClinicalTrials.gov: a trial has no publication year.
+    PURE."""
+    if lo is None and hi is None:
+        return {}
+    if source == "openalex":
+        return {"filter": f"publication_year:{lo or ''}-{hi or ''}" if lo != hi else f"publication_year:{lo}"}
+    if source == "semantic_scholar":
+        return {"year": f"{lo or ''}-{hi or ''}" if lo != hi else str(lo)}
+    if source == "crossref":
+        return {"filter": ",".join([*([f"from-pub-date:{lo}"] if lo else []),
+                                    *([f"until-pub-date:{hi}"] if hi else [])])}
+    if source == "openaire":
+        return {**({"fromPublicationDate": f"{lo}-01-01"} if lo else {}),
+                **({"toPublicationDate": f"{hi}-12-31"} if hi else {})}
+    return {}
+
+
 def pubmed_years_term(term: str, lo: int | None, hi: int | None) -> str:
     """`term` restreinte aux années de publication [lo, hi] ; None ouvre ce côté.
 
@@ -1030,7 +1073,8 @@ def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str =
         # sort=relevance_score:desc : au plafond, les plus pertinents (BM25 d'OpenAlex), pas
         # les plus récents. `per-page`, avec un TRAIT D'UNION : `per_page` était refusé.
         params = openalex_params({"search": query, "per-page": size, "page": cursor,
-                                  "sort": "relevance_score:desc"})
+                                  "sort": "relevance_score:desc",
+                                  **({"filter": ",".join(filters)} if filters else {})})
     else:
         # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
         sent = ({"filter": "title_and_abstract.search:" + query.replace(",", " ")}
@@ -1124,13 +1168,15 @@ def parse_crossref(payload: dict) -> list[dict]:
     return out
 
 
-def fetch_crossref(query: str, cursor: int = 0, size: int = 20, *, send=None, timeout: float = 20) -> SourcePage:
+def fetch_crossref(query: str, cursor: int = 0, size: int = 20, *, send=None, timeout: float = 20,
+                   filters: str | None = None) -> SourcePage:
     """One page of Crossref for `query`, free text (Crossref reads no boolean): `cursor` is
     the offset, `size` the rows. No `sort`: Crossref's dates are unreliable, a sort by date
     brings works dated "2121" first; its default is relevance. `next_cursor` is the next
     offset while a page comes back full. Raises for an HTTP error."""
     import requests as _req
-    params = {"query": query, "rows": size, "offset": cursor, "mailto": CONTACT_EMAIL}
+    params = {"query": query, "rows": size, "offset": cursor, "mailto": CONTACT_EMAIL,
+              **({"filter": filters} if filters else {})}
     resp = _send(send, lambda: _req.get("https://api.crossref.org/works", params=params, timeout=timeout),
                  "Crossref")
     resp.raise_for_status()

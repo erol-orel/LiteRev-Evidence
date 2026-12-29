@@ -39,8 +39,9 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, File, HTTPException, Request, UploadFile
+from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from .core import CONTACT_EMAIL, actor_of, app, engine, logger, require_api_key, register_job_registry, say
@@ -51,6 +52,7 @@ from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
 from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, decision_origin,
                              has_abstract, has_abstract_sql, in_gate_sql, mark_corpus_change)
+from .search_history import ImportSourceIn, checked_import_source, record_import
 from .sources import _ingest_doc_direct, linked_to_another_scenario
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -92,6 +94,8 @@ def _ensure_additions_table() -> None:
                added_at    TIMESTAMP DEFAULT NOW(),
                PRIMARY KEY (scenario_id, document_id)
            )""",
+        # The imported file that brought it (`scenario_import`, api/search_history.py).
+        "ALTER TABLE scenario_additions ADD COLUMN IF NOT EXISTS import_id TEXT",
     ], "_ensure_additions_table")
 
 
@@ -794,7 +798,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
 
 
 def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
-                      by: str | None = None) -> tuple[dict, list[dict]]:
+                      by: str | None = None, source: dict[str, Any] | None = None) -> tuple[dict, list[dict]]:
     """One uploaded file read and its records added: its report and the reports of its
     records."""
     kind = detect_kind(name, data[:4096])
@@ -823,6 +827,8 @@ def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
     rep["added"] = sum(1 for d in done if d["status"] == "added")
     rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
     rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
+    if kind != "pdf" or source:                              # a reference file is an import; a PDF, one paper
+        rep["import_id"] = record_import(scenario_id, name, source, done, by)
     return rep, done
 
 
@@ -857,6 +863,11 @@ async def upload_scenario_articles(
     scenario_id: str,
     files: list[UploadFile] = File(...),
     include: bool = False,
+    origin: str | None = Form(None),
+    source_name: str | None = Form(None),
+    platform: str | None = Form(None),
+    searched_on: str | None = Form(None),
+    strategy: str | None = Form(None),
     request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
@@ -868,6 +879,15 @@ async def upload_scenario_articles(
     scenario's own filters (years, preprints) are not applied: a paper added by hand is
     wanted as it is."""
     _get_user_scenario_or_404(scenario_id)
+    # Where the files come from, when it is said (`origin` database or other): PRISMA's identification.
+    source = None
+    if origin:
+        try:
+            source = checked_import_source(ImportSourceIn(
+                origin=origin, name=source_name, platform=platform, searched_on=searched_on or None, strategy=strategy))
+        except ValidationError as e:
+            raise HTTPException(status_code=422, detail=say("The date or a field of the import is not readable.",
+                                                            "La date ou un champ de l'import est illisible.")) from e
     if not files:
         raise HTTPException(status_code=422, detail=say("No file", "Aucun fichier"))
     if len(files) > MAX_FILES:
@@ -888,7 +908,7 @@ async def upload_scenario_articles(
         data = await f.read(MAX_FILE_BYTES + 1)
         name = os.path.basename(f.filename or "upload")
         rep, done = await run_in_threadpool(_process_one_file, scenario_id, name, data, include,
-                                            actor_of(request))
+                                            actor_of(request), source)
         del data
         await f.close()
         reports.append(rep)

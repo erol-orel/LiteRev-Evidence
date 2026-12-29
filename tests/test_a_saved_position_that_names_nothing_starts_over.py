@@ -190,7 +190,7 @@ def test_a_saved_openalex_position_that_names_no_pass_reads_from_the_start(feder
     run, fake, _tag = federation
     foreign = {"kind": "scoped", "q": '("another question") AND (h5n1)', "cursor": "AoJ4", "page": 1,
                "fetched_pass": 400}
-    monkeypatch.setattr(P, "_load_fetch_cursors", lambda sid, qhash: {
+    monkeypatch.setattr(P, "_load_fetch_cursors", lambda sid, qhash, period=None: {
         "_fetch_openalex": {"position": json.dumps(foreign), "fetched": 400, "rounds": 1}})
     job = run(force_live=False)
     assert fake.calls["openalex"] >= 1, "OpenAlex must be queried, not skipped as already read"

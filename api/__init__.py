@@ -47,6 +47,9 @@ MODULES = (
     # The retractions, concerns and corrections published against an article, copied from
     # Crossref: read by every list of articles and by the exports.
     "notices",
+    # The searches a review ran (what each database received), the duplicates removed, the files
+    # imported: the PRISMA-S report. Written by pipeline, search and additions, lazily.
+    "search_history",
     "double_blind",
     # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
     "fulltext_stage",

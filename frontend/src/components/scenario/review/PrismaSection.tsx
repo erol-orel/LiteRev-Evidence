@@ -1,4 +1,5 @@
 // The PRISMA 2020 flow of a scenario, from the sources searched to the articles included.
+import { SOURCE_LABELS_MAP } from "../../../lib/sourceLabels";
 import React, { useState, useEffect } from "react";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { formatDate } from "../../../lib/formatDate";
@@ -22,25 +23,6 @@ import { ErrorBox, LoadingSpinner, SectionHeader } from "../shared";
 //   Phase 4 : Eligibilité (texte intégral)
 //   Phase 5 : Inclus
 // Inspiré du template officiel PRISMA 2020 (Page, McKenzie et al. 2021)
-
-const SOURCE_LABELS_MAP: Record<string, string> = {
-  pubmed: "PubMed",
-  pmc: "PMC",
-  openalex: "OpenAlex",
-  europepmc: "EuropePMC",
-  crossref: "Crossref",
-  medrxiv: "medRxiv",
-  biorxiv: "bioRxiv",
-  semantic_scholar: "Semantic Scholar",
-  doaj: "DOAJ",
-  clinicaltrials: "ClinicalTrials.gov",
-  core: "CORE",
-  arxiv: "arXiv",
-  openaire: "OpenAIRE",
-  db_cache: "Local database",
-  preprint: "Preprints (Europe PMC)",
-  preprints: "Preprints (Europe PMC)",
-};
 
 function PrismaStageCard({
   color,
@@ -364,6 +346,9 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
           )}
           <div className="space-y-1">
             <PrismaRow label={t("scenarioDetail.prisma.duplicatesRemoved")} value={num(ident.duplicates_removed)} />
+            {num(ident.duplicates_confirmed_by_reviewer) > 0 && (
+              <p className="pl-2 text-[11px] text-muted">{t("scenarioDetail.prisma.duplicatesConfirmed").replace("{n}", num(ident.duplicates_confirmed_by_reviewer).toLocaleString(lang))}</p>
+            )}
             {ident.unique_records != null && (
               <PrismaRow label={t("scenarioDetail.prisma.uniqueRecords")} value={num(ident.unique_records)} />
             )}
@@ -380,7 +365,10 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                   <PrismaRow label={t("scenarioDetail.prisma.removedPreprints")} value={num(ident.removed_preprints)} />
                 )}
                 {/* Out of the period OR off the strategy: never all "not matching the query". */}
-                <PrismaRow label={ident.period
+                {ident.period && ident.removed_out_of_period != null && (
+                  <PrismaRow label={t("scenarioDetail.prisma.removedPeriodOnly").replace("{period}", periodText(ident.period))} value={num(ident.removed_out_of_period)} />
+                )}
+                <PrismaRow label={ident.period && ident.removed_out_of_period == null
                   ? t("scenarioDetail.prisma.removedOutOfPeriod").replace("{period}", periodText(ident.period))
                   : t("scenarioDetail.prisma.removedNotMatching")} value={num(ident.removed_not_matching)} />
                 {num(ident.removed_other_reasons) > 0 && (
@@ -433,6 +421,15 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
             <div className="space-y-1">
               <PrismaRow label={t("scenarioDetail.prisma.identifiedDatabases")} value={num(ident.records_identified_databases)} />
               <PrismaRow label={t("scenarioDetail.prisma.identifiedLibrary")} value={num(ident.records_identified_library)} />
+            </div>
+          )}
+          {/* The files a reviewer imported, by the database or the method they declared. */}
+          {num(ident.imported_records) > 0 && (
+            <div className="space-y-1" data-testid="prisma-imports">
+              {(ident.imported_by_source ?? []).map((r) => (
+                <PrismaRow key={`${r.origin}-${r.name}`} value={num(r.records)}
+                  label={t(r.origin === "database" ? "scenarioDetail.prisma.importedDatabase" : "scenarioDetail.prisma.importedOther").replace("{name}", r.name)} />
+              ))}
             </div>
           )}
           {/* A trial register is no database: PRISMA 2020 counts it apart. */}

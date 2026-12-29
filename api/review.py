@@ -25,6 +25,7 @@ from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_thres
                              screening_by_threshold_at, screening_status_sql, to_screen_sql,
                              undecided_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
+from .search_history import with_reported_sources
 from .bulk_screening import LEARNED_STOP
 from .double_blind import _write_ars_screening, refuse_a_single_decision
 from .fulltext_stage import fulltext_prisma
@@ -51,6 +52,14 @@ PRISMA_REGISTERS = frozenset({"clinicaltrials"})
 _BY_RULE = ("(ars.screening_batch_id IS NOT NULL AND ars.screening_batch_id NOT IN ("
             "SELECT sb.id FROM screening_bulk_action sb WHERE sb.scenario_id = :sid"
             f" AND jsonb_exists(sb.criteria -> 'criteria', '{LEARNED_STOP}')))")
+
+
+#: Excluded at title and abstract because it is another record of the review: PRISMA counts it
+#: with the duplicates removed, not with the records a reviewer excluded.
+_CONFIRMED_DUPLICATE = (
+    f"{screening_status_sql('d', 'ars')} = 'excluded' AND ars.screening_reason IS NOT DISTINCT FROM 'duplicate'"
+    " AND ars.screening_batch_id IS NULL AND NOT EXISTS (SELECT 1 FROM fulltext_screening ft WHERE"
+    " ft.scenario_id = ars.scenario_id AND ft.document_id = ars.document_id AND ft.final_status = 'excluded')")
 
 
 def screening_complete_rule(unique: int, above: int, to_screen: int, by_threshold: bool) -> bool:
@@ -456,8 +465,13 @@ def get_user_scenario_prisma(
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}) AS relevant_total
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
-            WHERE ars.scenario_id = :sid
+            WHERE ars.scenario_id = :sid AND NOT ({_CONFIRMED_DUPLICATE})
         """), {"sid": scenario_id, "thr": eff_threshold}).mappings().first()
+        # Removed as duplicates, on their own count: no reviewer excluded them on the criteria.
+        confirmed_dups = int(conn.execute(text(f"""
+            SELECT COUNT(*) FROM article_scenarios ars JOIN literature_document d ON d.id = ars.document_id
+            WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')} AND {_CONFIRMED_DUPLICATE}
+        """), {"sid": scenario_id}).scalar() or 0)
 
     total           = int(stats["total"] or 0)
     duplicates      = int(stats["duplicates"] or 0)
@@ -524,7 +538,7 @@ def get_user_scenario_prisma(
                     WHERE ars.scenario_id = :sid
                       AND d.is_duplicate IS NOT TRUE
                       AND {screening_status_sql('d', 'ars')} = 'excluded'{_not_fulltext}
-                      AND ars.screening_batch_id IS NULL
+                      AND ars.screening_batch_id IS NULL AND NOT ({_CONFIRMED_DUPLICATE})
                     GROUP BY 1
                 ) r
                 ORDER BY n DESC, reason LIMIT 12
@@ -629,7 +643,7 @@ def get_user_scenario_prisma(
     # calculés pour un autre corpus → 3 623 − 731 − 401 ≠ 3 602.
     _figures = _load_prisma_identification(scenario_id)
     if _figures:
-        _rec = _reconcile_prisma_identification(_figures, unique)
+        _rec = _reconcile_prisma_identification(_figures, unique + confirmed_dups)
         # Les tours, et ce que la somme de tous les tours a écarté de chacun : une source
         # rejouée du cache qu'un tour plus ancien de la même requête avait déjà comptée
         # (audit A4-28). Chaque tour s'affiche entier à côté de la somme : sans ce détail,
@@ -646,6 +660,10 @@ def get_user_scenario_prisma(
             "removed_no_abstract": int(_rec.get("removed_no_abstract") or 0),
             "removed_preprints": int(_rec.get("removed_preprints") or 0),
             "removed_not_matching": int(_rec.get("removed_not_matching") or 0),
+            # Out of the publication period, apart; absent from a search that did not tell it from
+            # what does not match the strategy.
+            **({"removed_out_of_period": int(_figures["removed_out_of_period"] or 0)}
+               if _figures.get("removed_out_of_period") is not None else {}),
             "removed_other_reasons": int(_rec.get("removed_other_reasons") or 0),
             "removed_before_screening": int(_rec.get("removed_before_screening") or 0),
             # La recherche excluait-elle les préprints, et par quels moyens : la carte le
@@ -790,7 +808,7 @@ def get_user_scenario_prisma(
             _identification["by_source"] = {k: v for k, v in _by_src.items() if k != "db_cache"}
     else:
         _identification = {
-            "total_records": total,
+            "total_records": total + confirmed_dups,
             "by_source": {
                 "pubmed":    int(stats["pubmed"] or 0),
                 "pmc":       int(stats["pmc"] or 0),
@@ -836,6 +854,7 @@ def get_user_scenario_prisma(
     from .sources import pubmed_year_bounds                  # lazy: a large module
     _lo, _hi = pubmed_year_bounds(row.get("filters"))
     _identification["period"] = {"year_min": _lo, "year_max": _hi} if (_lo or _hi) else None
+    _identification = with_reported_sources(scenario_id, _identification, confirmed_dups)
 
     return {
         "scenario_id": scenario_id,
@@ -988,6 +1007,10 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "removed": "Records removed before screening",
         "duplicates": "Duplicate records removed",
         "not_matching": "Not matching the search strategy (automation tool)",
+        "out_of_period": "Outside the publication period {period} (automation tool)",
+        "imported_databases": "Databases searched outside LiteRev",
+        "imported_other": "Other methods (imported files)",
+        "dup_confirmed": "Confirmed by a reviewer",
         "not_matching_period": "Outside the publication period ({period}) or not matching the search "
                                "strategy (automation tool)",
         "preprints": "Preprints removed",
@@ -1061,6 +1084,10 @@ _PRISMA_TEXT: dict[str, dict[str, str]] = {
         "removed": "Enregistrements retirés avant la sélection",
         "duplicates": "Doublons retirés",
         "not_matching": "Hors de la stratégie de recherche (outil automatique)",
+        "out_of_period": "Hors de la période de publication {period} (outil automatique)",
+        "imported_databases": "Bases interrogées hors de LiteRev",
+        "imported_other": "Autres méthodes (fichiers importés)",
+        "dup_confirmed": "Confirmés par un relecteur",
         "not_matching_period": "Hors de la période de publication ({period}) ou de la stratégie de "
                                "recherche (outil automatique)",
         "preprints": "Préprints retirés",
@@ -1188,10 +1215,21 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
         found = [line(T["databases"], ident, "records_identified_databases", "identification", 1)
                  if has_library else None,
                  *source_lines(sources, 2 if has_library else 1)]
+    # The files a reviewer imported, by the database or the method they declared.
+    files = [(i, r) for i, r in enumerate(ident.get("imported_by_source") or [])
+             if isinstance(r, dict) and _prisma_n(r.get("records")) is not None]
+    imported: list[dict] = []
+    for origin, label in (("database", T["imported_databases"]), ("other", T["imported_other"])):
+        rows_ = [{"text": str(r.get("name") or "-"), "n": _prisma_n(r["records"]), "level": 2, "bold": False,
+                  "field": f"identification.imported_by_source[{i}].records"} for i, r in files if r.get("origin") == origin]
+        if rows_:
+            imported += [{"text": label, "n": sum(x["n"] for x in rows_), "level": 1, "bold": False,
+                          "field": None}, *rows_]
     identified = box(
         line(T["identified"], ident, "total_records", "identification", bold=True),
         *found,
         line(T["library"], ident, "records_identified_library", "identification", 1) if has_library else None,
+        *imported,
         # Over every search of a review searched more than once: the databases and the library
         # apart, as the card's sum is their sum. Another population than this search's total
         # (they can exceed it), so lines of their own, not parts of it, as the card sets
@@ -1208,12 +1246,17 @@ def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
     # or not matching the strategy. Never "not matching the query" for a record of 1987 in
     # a 2015-2024 review.
     period = ident.get("period") if isinstance(ident.get("period"), dict) else None
-    not_matching = (T["not_matching_period"].format(period=_period_text(period)) if period
+    # Apart since the period is asked of each database; one line for a search made before.
+    apart = _prisma_n(ident.get("removed_out_of_period")) is not None
+    not_matching = (T["not_matching_period"].format(period=_period_text(period)) if period and not apart
                     else T["not_matching"])
     removed = box(
         {"text": T["removed"], "n": None, "field": None, "level": 0, "bold": True},
         line(T["duplicates"], ident, "duplicates_removed", "identification", 1),
-        *([line(not_matching, ident, "removed_not_matching", "identification", 1),
+        line(T["dup_confirmed"], ident, "duplicates_confirmed_by_reviewer", "identification", 2, keep_zero=False),
+        *([line(T["out_of_period"].format(period=_period_text(period)), ident, "removed_out_of_period",
+                "identification", 1) if period and apart else None,
+           line(not_matching, ident, "removed_not_matching", "identification", 1),
            line(T["preprints"], ident, "removed_preprints", "identification", 1)
            if ident.get("preprints_excluded") else None,
            line(T["no_abstract_removed"], ident, "removed_no_abstract", "identification", 1, keep_zero=False),

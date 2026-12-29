@@ -140,7 +140,8 @@ def test_each_live_source_receives_the_query_the_search_builds():
     assert q["OpenAlex"] == {"query": S._clean_boolean(portable), "how": "whole", "param": "title_and_abstract"}
     assert q["Crossref"]["query"] == S._plain_keywords(BOOLEAN) and q["Crossref"]["how"] == "keywords"
     from api.sources import epmc_query
-    assert q["EuropePMC"]["query"] == f"(TITLE_ABS:({epmc_query(BOOLEAN)})) NOT SRC:PPR"
+    assert q["EuropePMC"]["query"] == (
+        f"((TITLE_ABS:({epmc_query(BOOLEAN)})) NOT SRC:PPR) AND (PUB_YEAR:[2015 TO 2020])")
     assert q["Preprints"]["how"] == "skipped"
     # Without filters: no bounds, no exclusion, the preprint facet searched.
     q2 = S.live_source_queries(BOOLEAN, BOOLEAN, {})
@@ -707,17 +708,17 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
     # PubMed: the populate's first esearch is the plan's query within the years, and the panel's.
     terms = wire.sent("esearch.fcgi", "term")
     assert terms, wire.calls
-    assert terms[0] == S.pubmed_source_term(plan["pubmed"]["sent"][0], lo, hi, no_pp) == live["PubMed"]["query"]
+    assert terms[0] == S.pubmed_source_term(plan["pubmed"]["sent"][0], None, None, no_pp) == live["PubMed"]["query"]
     if boolean == BOOLEAN:
-        # A reviewer's strategy reaches PubMed as written.
-        assert plan["pubmed"]["sent"] == [BOOLEAN]
+        # A reviewer's strategy reaches PubMed as written, within the years of the review.
+        assert plan["pubmed"]["sent"] == [SRC.pubmed_years_term(BOOLEAN, lo, hi)]
 
     # Europe PMC: the plan's queries (no filters there), the strategy whole or, too long for
     # its engine to finish, in parts (`europepmc_source_parts`); the panel's when it is one.
     epmc = {q for q in wire.sent("ebi.ac.uk", "query") + wire.sent("europepmc", "query")
             if not q.endswith("AND (SRC:PPR)")}
     epmc_queries = S.europepmc_source_parts(planned) or [S.europepmc_source_query(planned)]
-    assert epmc == {S.epmc_wrap(p, no_preprints=no_pp) for p in epmc_queries}, epmc
+    assert epmc == {SRC.period_query("europepmc", S.epmc_wrap(p, no_preprints=no_pp), lo, hi) for p in epmc_queries}, epmc
     if len(epmc_queries) == 1:
         assert epmc == {live["EuropePMC"]["query"]}
     else:
@@ -729,7 +730,11 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
     # OpenAlex: the strings the populate sent are the plan's, through the plan's parameter.
     row = plan["openalex"]
     assert row["how"] == how == live["OpenAlex"]["how"]
-    scoped = {q.split("title_and_abstract.search:", 1)[1] for q in wire.sent("openalex", "filter")}
+    # Every request carries the period of the review, when it has one.
+    years = "".join(f",{v}" for v in SRC.period_params("openalex", lo, hi).values())
+    asked = wire.sent("openalex", "filter")
+    assert all(f",{q}".endswith(years) for q in asked), asked
+    scoped = {q.removesuffix(years).split("title_and_abstract.search:", 1)[1] for q in asked if ".search:" in q}
     searched = set(wire.sent("openalex", "search"))
     # The boolean, whole, in parts or reduced, goes through the title-and-abstract filter;
     # the keywords through the default search.

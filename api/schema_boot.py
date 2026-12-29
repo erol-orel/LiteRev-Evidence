@@ -3968,7 +3968,7 @@ def _ensure_search_returned_docs() -> None:
             native      BOOLEAN NOT NULL DEFAULT FALSE,
             PRIMARY KEY (scenario_id, query_hash, document_id)
         )
-    """], "_ensure_search_returned_docs")
+    """, "ALTER TABLE search_returned_docs ADD COLUMN IF NOT EXISTS sources TEXT"], "_ensure_search_returned_docs")
 
 
 def _ensure_source_fetch_cursor() -> None:
@@ -3983,7 +3983,7 @@ def _ensure_source_fetch_cursor() -> None:
             updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
             PRIMARY KEY (scenario_id, fetcher, query_hash)
         )
-    """], "_ensure_source_fetch_cursor")
+    """, "ALTER TABLE source_fetch_cursor ADD COLUMN IF NOT EXISTS period VARCHAR(16)"], "_ensure_source_fetch_cursor")
 
 
 def _ensure_alert_subscriptions_table() -> None:

@@ -133,6 +133,8 @@ class SearchEstimateIn(BaseModel):
     #: `natural` (a question the model translated) or `boolean` (a strategy kept as typed):
     #: the model's PubMed variant is united with the general strategy, a reviewer's is not.
     input_kind: str | None = Field(default=None, max_length=16)
+    #: `reviewer`: the PubMed variant was written by hand, and is sent as it is.
+    pubmed_by: str | None = Field(default=None, max_length=16)
     year_min: int | None = None
     year_max: int | None = None
     exclude_preprints: bool = False
@@ -149,18 +151,15 @@ def _count_one_source(name: str, spec: dict[str, Any], lo: int | None, hi: int |
     """The total one database announces for the query the search sends it, within the years
     (the search drops the others when it assembles the corpus). None when that query is not
     one whole query: a total of a part or of keywords is not the search's."""
-    from .sources import fetch_europepmc, fetch_openalex
+    from .sources import fetch_europepmc, fetch_openalex, period_params, period_query
     query = str(spec.get("query") or "")
     if spec.get("how") != "whole" or not query:
         return None
     if name == "OpenAlex":
-        years = ([f"from_publication_date:{lo}-01-01"] if lo is not None else []) + \
-                ([f"to_publication_date:{hi}-12-31"] if hi is not None else [])
+        years = list(period_params("openalex", lo, hi).values())
         return fetch_openalex(query, "*", 1, mode=spec.get("param") or "title_and_abstract",
                               timeout=12, filters=years).total
-    if lo is not None or hi is not None:
-        query = f"({query}) AND (PUB_YEAR:[{lo or YEAR_FLOOR} TO {hi or _dt.date.today().year + 1}])"
-    return fetch_europepmc(query, "*", 1, timeout=12).total
+    return fetch_europepmc(period_query("europepmc", query, lo, hi), "*", 1, timeout=12).total
 
 
 def other_source_counts(strategy: dict[str, Any], year_min: int | None, year_max: int | None,
@@ -250,7 +249,8 @@ def post_search_estimate(payload: SearchEstimateIn, _: None = Depends(require_ap
     threshold (`enrich_gate`). The summary makes a duration and a cost of the three."""
     from .scenario_store import pipeline_auto_enrich_max
     from .sources import pubmed_esearch, search_limits
-    strategy = {"general": payload.general, "pubmed": payload.pubmed, "input_kind": payload.input_kind}
+    strategy = {"general": payload.general, "pubmed": payload.pubmed, "input_kind": payload.input_kind,
+                "pubmed_by": payload.pubmed_by}
     term, fallback = pubmed_estimate_terms(strategy, payload.year_min, payload.year_max,
                                            payload.exclude_preprints)
     others = other_source_counts(strategy, payload.year_min, payload.year_max,

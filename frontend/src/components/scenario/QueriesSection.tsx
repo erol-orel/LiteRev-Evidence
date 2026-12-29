@@ -18,6 +18,7 @@ import {
 import { useCanWrite } from "../../lib/access";
 import { SectionHeader } from "./shared";
 import { CriteriaPanel } from "./CriteriaPanel";
+import { SearchHistoryPanel } from "./SearchHistoryPanel";
 import { DEFAULT_SIMILARITY_THRESHOLD } from "./sharedValues";
 import { CostHint } from "../CostHint";
 
@@ -45,6 +46,8 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
   // déséquilibrée, et le corpus ne bouge qu'à la prochaine recherche.
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  // PubMed's own variant, edited beside it. Following the general one until it is written apart.
+  const [pubmedDraft, setPubmedDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<SavedSearchStrategy | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -135,7 +138,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
     if (!next) return;
     setSaving(true);
     setSaveError(null);
-    putSearchStrategy(scenarioId, next)
+    putSearchStrategy(scenarioId, next, pubmedDraft.trim() || next)
       .then(res => {
         setSaved(res);
         setPlan(res);
@@ -145,7 +148,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
       })
       .catch(e => setSaveError(errorText(e)))
       .finally(() => setSaving(false));
-  }, [draft, scenarioId]);
+  }, [draft, pubmedDraft, scenarioId]);
 
   // `null` demande une question au modèle, "" la retire, une phrase l'enregistre.
   // Enregistrer ne rescore rien : la réponse dit si les scores en base répondent encore
@@ -545,6 +548,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                   onClick={() => {
                     setEditing(e => !e);
                     setDraft(strategy.general || "");
+                    setPubmedDraft(strategy.pubmed && strategy.pubmed !== strategy.general ? strategy.pubmed : "");
                     setSaveError(null);
                   }}
                   className="ml-auto rounded-lg border border-violet-500/30 bg-violet-500/10 px-2 py-0.5
@@ -571,11 +575,26 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                   <p className="text-[11px] text-muted leading-5">
                     {t("scenarioDetail.queries.strategyEditHint")}
                   </p>
+                  <p className="text-[10px] font-semibold text-blue-400 uppercase tracking-wider">{t("scenarioDetail.queries.pubmedQueryMesh")}</p>
+                  <textarea
+                    value={pubmedDraft}
+                    onChange={e => setPubmedDraft(e.target.value)}
+                    rows={6}
+                    aria-label={t("scenarioDetail.queries.pubmedQueryMesh")}
+                    spellCheck={false}
+                    className="w-full rounded-lg border border-blue-500/25 bg-[rgb(var(--surface))] p-2
+                               font-mono text-[11px] leading-5 text-blue-200 outline-none
+                               focus:border-blue-400/50"
+                  />
+                  <p className="text-[11px] text-muted leading-5">
+                    {t("scenarioDetail.queries.pubmedEditHint")}
+                  </p>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={saveStrategy}
-                      disabled={saving || !draft.trim() || draft.trim() === (strategy.general || "")}
+                      disabled={saving || !draft.trim() || (draft.trim() === (strategy.general || "")
+                        && (pubmedDraft.trim() || draft.trim()) === (strategy.pubmed || strategy.general || ""))}
                       className="rounded-xl border border-violet-500/30 bg-violet-500/15 px-3 py-1
                                  text-[11px] text-violet-200 hover:bg-violet-500/25 transition
                                  disabled:opacity-40"
@@ -605,7 +624,11 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                                        font-mono text-[10px] leading-5 text-gold-100">{saved.fixed}</code>
                       <button
                         type="button"
-                        onClick={() => { setEditing(true); setDraft(saved.fixed || ""); }}
+                        onClick={() => {
+                          setEditing(true);
+                          setDraft(saved.fixed || "");
+                          setPubmedDraft(strategy.pubmed && strategy.pubmed !== strategy.general ? strategy.pubmed : "");
+                        }}
                         className="mt-1 rounded border border-gold-500/30 bg-gold-500/10 px-2 py-0.5
                                    text-[10px] text-gold-200 hover:bg-gold-500/20 transition"
                       >
@@ -616,6 +639,8 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
                 </div>
               )}
             </div>
+            {/* Beside the editor, which shows the same text, it would be said twice. */}
+            {!editing && (
             <div className="rounded-xl border border-blue-500/15 bg-blue-500/5 p-3">
               <div className="flex items-center justify-between mb-1">
                 <p className="text-[10px] font-semibold text-blue-400 uppercase tracking-wider">{t("scenarioDetail.queries.pubmedQueryMesh")}</p>
@@ -627,6 +652,7 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
               </div>
               <code className="text-xs text-blue-200 font-mono break-all leading-5">{strategy.pubmed}</code>
             </div>
+            )}
             {strategy.explanation && (
               <div className="rounded-xl border border-white/10 bg-white/3 p-3">
                 <p className="text-[10px] font-semibold text-white/50 uppercase tracking-wider mb-1">{t("scenarioDetail.queries.explanation")}</p>
@@ -652,6 +678,8 @@ export function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail;
           </div>
         )}
       </div>
+
+      <SearchHistoryPanel key={`history-${scenarioId}`} scenarioId={scenarioId} />
 
       {/* Live Federated Search */}
       <div>

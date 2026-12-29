@@ -1,6 +1,8 @@
 // The corpus of a scenario: its list, search, filters and pages, the papers added by hand
 // and the decisions imported from another review. The concept filter (ConceptFilter.tsx) can
 // be set from the concept map, which asks for it through the page (lib/corpusConcepts.ts).
+import { ImportSourceFields } from "../ImportSourceFields";
+import { EMPTY_IMPORT_SOURCE, type ImportSource } from "../importSource";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useScoresStatus } from "../../useEmbeddingStatus";
 import { pagerItems } from "../../../lib/pager";
@@ -226,6 +228,7 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
   const { t } = useI18n();
   const [files, setFiles] = useState<File[]>([]);
   const [include, setInclude] = useState(false);
+  const [source, setSource] = useState<ImportSource>(EMPTY_IMPORT_SOURCE);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<UploadPapersReport | null>(null);
@@ -236,7 +239,7 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
     if (!files.length) { setError(t("scenarioDetail.corpus.addPapersNoFile")); return; }
     setBusy(true); setError(null); setReport(null);
     try {
-      const r = await uploadScenarioPapers(scenarioId, files, include);
+      const r = await uploadScenarioPapers(scenarioId, files, include, source);
       setReport(r);
       setFiles([]);
       if (inputRef.current) inputRef.current.value = "";
@@ -286,13 +289,14 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
                  className="accent-brand-500" />
           {t("scenarioDetail.corpus.addPapersInclude")}
         </label>
-        <button type="button" onClick={submit} disabled={busy || files.length === 0}
+        <button type="button" onClick={submit} disabled={busy || files.length === 0 || (source.origin !== null && !source.name.trim())}
           className="flex items-center gap-1.5 rounded-xl border border-brand-500/30 bg-brand-500/15 px-3 py-1.5 text-[11px] font-semibold text-brand-200 hover:bg-brand-500/25 transition disabled:opacity-50">
           {busy ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
           {busy ? t("scenarioDetail.corpus.addPapersBusy")
                 : fmt("scenarioDetail.corpus.addPapersSubmit", { n: files.length })}
         </button>
       </div>
+      <ImportSourceFields value={source} onChange={setSource} />
       {error && (
         <p className="text-[11px] text-rose-300">{t("scenarioDetail.corpus.addPapersFailed")} : {error}</p>
       )}

@@ -100,8 +100,8 @@ _REPORT_STRINGS = {
         "query_pubmed": "Variante envoyée à PubMed : `{query}`.",
         "query_typed": ("Texte envoyé aux bases tel qu'il a été saisi (aucune stratégie distincte "
                         "n'est enregistrée) : `{query}`."),
-        "query_rounds": ("La revue a été cherchée {n} fois ; le texte de chaque recherche passée "
-                         "n'est pas conservé, seule la stratégie actuelle l'est."),
+        "query_rounds": ("La revue a été cherchée {n} fois ; le texte envoyé à chaque base est "
+                         "dans le rapport de recherche (PRISMA-S)."),
         "query_missing": "non renseignée",
         "ident_sources": "Sources interrogées ({n}) : {list}.",
         "ident_dates": "Date de la recherche : {dates}.",
@@ -197,8 +197,8 @@ _REPORT_STRINGS = {
         "query_pubmed": "Variant sent to PubMed: `{query}`.",
         "query_typed": ("Text sent to the databases as it was typed (no separate strategy is "
                         "stored): `{query}`."),
-        "query_rounds": ("The review was searched {n} times; the text of each past search is not "
-                         "kept, only the current strategy is."),
+        "query_rounds": ("The review was searched {n} times; the text each database received is "
+                         "in the search report (PRISMA-S)."),
         "query_missing": "not provided",
         "ident_sources": "Sources searched ({n}): {list}.",
         "ident_dates": "Date of the search: {dates}.",
