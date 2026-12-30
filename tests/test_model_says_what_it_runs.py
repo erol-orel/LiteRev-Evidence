@@ -67,7 +67,7 @@ def test_a_single_observation_is_authoritative_and_carries_no_invented_interval(
     blk = {"applicable": True,
            "r0": {"value": 9.0, "provenance": [7],
                   "observations": [{"article_id": 7, "value": 1.8}]}}
-    out = sm.normalize_extracted_parameters(blk, valid_ids={7}, quality_by_id={7: 0.6})
+    out = sm.normalize_extracted_parameters(blk, valid_ids={7}, weight_by_id={7: 0.6})
     r0 = out["params"]["r0"]
     assert r0["value"] == pytest.approx(1.8)
     assert r0["value_source"] == "pooled" and r0["n_studies"] == 1
@@ -79,7 +79,7 @@ def test_two_observations_still_pool_with_an_interval():
            "r0": {"value": None, "provenance": [1, 2],
                   "observations": [{"article_id": 1, "value": 2.0},
                                    {"article_id": 2, "value": 2.4}]}}
-    out = sm.normalize_extracted_parameters(blk, valid_ids={1, 2}, quality_by_id={1: 1.0, 2: 1.0})
+    out = sm.normalize_extracted_parameters(blk, valid_ids={1, 2}, weight_by_id={1: 1.0, 2: 1.0})
     r0 = out["params"]["r0"]
     assert r0["n_studies"] == 2 and r0["value_source"] == "pooled"
     assert r0["ci_low"] is not None and r0["ci_low"] < r0["value"] < r0["ci_high"]

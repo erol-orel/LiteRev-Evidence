@@ -35,7 +35,7 @@ import statistics
 from dataclasses import dataclass
 from statistics import NormalDist
 
-from meta_analysis import heterogeneity_band, pool_effects, t975
+from meta_analysis import heterogeneity_band, pool_effects
 
 # Pure (the standard library only): an error in both languages, `str()` in the request's.
 from api.messages import TwoLanguageError, say
@@ -60,10 +60,15 @@ _PERIOD_FIELDS = frozenset((
 _FRACTION_FIELDS = frozenset(("cfr", "vaccine_efficacy"))
 
 # ── Littérature grise (rapports de situation) vs littérature revue par les pairs ──
-# `quality_by_id` sert DIRECTEMENT de poids dans pool_weighted : un rapport de situation
-# y pesait 0.55 contre 0.774 pour un essai randomisé (rapport 1.4), et dépassait même un
-# case report revu par les pairs (0.386). Un seul chiffre de communiqué déplaçait alors un
-# R0 poolé de 2.09 à 3.04. Ces deux constantes bornent le problème ; cf.
+# Les poids de pooling (`weight_by_id`) valaient le score bibliométrique de l'article
+# (devis, effectif, citations, récence, accès ouvert), ce qui faisait de ce score composite
+# le juge de la qualité d'une étude : un rapport de situation y pesait 0.55 contre 0.774
+# pour un essai randomisé (rapport 1.4), et dépassait même un case report revu par les
+# pairs (0.386). Un seul chiffre de communiqué déplaçait alors un R0 poolé de 2.09 à 3.04.
+# Ce score a quitté les poids (audit extraction_rob-2, analysis_synthesis-6) : la qualité
+# d'une étude se juge par domaines, à la main, avec un outil (api/risk_of_bias.py), et ce
+# jugement sert d'ANALYSE DE SENSIBILITÉ, jamais de poids. Les études pèsent donc à égalité,
+# et les deux constantes ci-dessous bornent ce que la littérature grise peut peser ; cf.
 # normalize_extracted_parameters.
 GREY_WEIGHT_CAP = 0.10      # poids maximal d'une observation grise dans le pool
 MIN_PEER_STUDIES = 2        # observations revues par les pairs requises avant tout pooling gris
@@ -926,25 +931,25 @@ def _clean_provenance(prov, valid_ids: set) -> list[int]:
     return out
 
 
-def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
+def normalize_extracted_parameters(raw, valid_ids=None, weight_by_id=None,
                                    grey_ids=None, grey_weight_cap=GREY_WEIGHT_CAP,
-                                   min_peer_studies=MIN_PEER_STUDIES) -> dict:
+                                   min_peer_studies=MIN_PEER_STUDIES, rob_by_id=None) -> dict:
     """Nettoie le bloc `epidemic_parameters` d'une extraction LLM en un bloc
     DÉTERMINISTE : nombres coercés, provenance filtrée sur `valid_ids` (le pool
     pertinent - si fourni), et SEULS les paramètres dont la valeur centrale est un
     nombre conservés. Renvoie
     ``{applicable, disease, params:{nom:{value,ci_low,ci_high,unit,n_studies,provenance}},
     params_context, cited}``.
-    Si `quality_by_id` est fourni ET qu'un paramètre porte des `observations` par étude,
+    Si `weight_by_id` est fourni ET qu'un paramètre porte des `observations` par étude,
     l'estimation « narrative » du LLM est REMPLACÉE par un POOL NUMÉRIQUE - plus rigoureux
     et reproductible : une méta-analyse à effets aléatoires (`random_effects_pool`, sur
     l'échelle log ou logit) dès que `RE_MIN_STUDIES` études revues par les pairs disent
-    leur incertitude, la qualité y servant d'analyse de sensibilité ; la moyenne pondérée
-    par la qualité (`pool_weighted`) sinon. Chaque paramètre dit lequel (`method`) et en
+    leur incertitude, le RISQUE DE BIAIS jugé à la main (`rob_by_id`) y servant d'analyse de
+    sensibilité ; la moyenne pondérée (`pool_weighted`, études à égalité) sinon. Chaque paramètre dit lequel (`method`) et en
     porte le détail (`pooling`). Pur (aucune I/O) : testable sans base ni réseau.
 
     `grey_ids` - les observations issues de LITTÉRATURE GRISE (rapports de situation
-    ReliefWeb, communiqués). Elles sont soumises à deux règles, car `quality_by_id` EST
+    ReliefWeb, communiqués). Elles sont soumises à deux règles, car `weight_by_id` EST
     le poids de pooling et un rapport de situation y valait 0.55 contre 0.774 pour un
     essai randomisé - un rapport dépassait même un case report revu par les pairs (0.386) :
 
@@ -1000,7 +1005,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
         method = "narrative" if val is not None else None
         pooling: dict | None = None
         also_cited: list[int] = []
-        if quality_by_id is not None and isinstance(blk.get("observations"), list):
+        if weight_by_id is not None and isinstance(blk.get("observations"), list):
             _obs, _grey_obs = [], []
             for o in blk["observations"]:
                 if not isinstance(o, dict):
@@ -1018,7 +1023,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
             # échantillon, et un poids d'inverse de variance la laisserait piloter.
             _effects, _without = study_effects(_obs, name)
             if len(_effects) >= RE_MIN_STUDIES:
-                re_pool = random_effects_pool(_effects, name, quality_by_id, _without)
+                re_pool = random_effects_pool(_effects, name, weight_by_id, _without, rob_by_id)
                 val, lo, hi = re_pool["value"], re_pool["ci_low"], re_pool["ci_high"]
                 value_source, method = "pooled", "random_effects"
                 prov = list(re_pool["provenance"]) or prov
@@ -1028,7 +1033,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
                            if k not in ("value", "ci_low", "ci_high", "provenance")}
                 pooling["min_studies"] = RE_MIN_STUDIES
                 if _grey_obs:
-                    _ctx = pool_weighted(_grey_obs, quality_by_id)
+                    _ctx = pool_weighted(_grey_obs, weight_by_id)
                     if _ctx:
                         params_context[name] = {
                             "value": _ctx["value"], "ci_low": _ctx["ci_low"],
@@ -1039,7 +1044,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
                         }
             else:
                 # Règle 1 : sans socle revu par les pairs, la grise ne poole pas du tout.
-                _weights = dict(quality_by_id)
+                _weights = dict(weight_by_id)
                 if _grey_obs:
                     if len(_obs) >= max(1, int(min_peer_studies)):
                         # Règle 2 : elle entre, mais avec un poids plafonné.
@@ -1049,7 +1054,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
                                                  float(grey_weight_cap))
                         _obs = _obs + _grey_obs
                     else:
-                        _ctx = pool_weighted(_grey_obs, quality_by_id)
+                        _ctx = pool_weighted(_grey_obs, weight_by_id)
                         if _ctx:
                             params_context[name] = {
                                 "value": _ctx["value"], "ci_low": _ctx["ci_low"],
@@ -1071,17 +1076,17 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
                 if pooled and pooled["n_studies"] >= 1:
                     val, lo, hi = pooled["value"], pooled["ci_low"], pooled["ci_high"]
                     value_source = "pooled"
-                    method = "quality_weighted_mean" if pooled["n_studies"] >= 2 else "single_study"
+                    method = "weighted_mean" if pooled["n_studies"] >= 2 else "single_study"
                     # Pourquoi pas une méta-analyse : trop peu d'études disent leur
                     # incertitude. Le nombre qui en a une est dit, et le seuil.
                     pooling = {"method": method, "k_with_uncertainty": len(_effects),
                                "min_studies": RE_MIN_STUDIES,
                                "reason": "fewer_studies_with_uncertainty",
-                               # Une étude sans score pèse la médiane des notées : dit à
-                               # côté de la valeur, avec combien.
-                               "quality": {"role": "weights",
-                                           "n_unscored": pooled.get("n_unscored", 0),
-                                           "unscored_weight": "median_of_scored"},
+                               # Les études pèsent à égalité : le score bibliométrique a
+                               # quitté les poids. Une observation grise reste plafonnée.
+                               "weights": {"role": "equal_except_grey_cap",
+                                           "n_unweighted": pooled.get("n_unscored", 0),
+                                           "unweighted": "median_of_weighted"},
                                # L'intervalle est la dispersion des études (moyenne ± 1.96
                                # écart-type), pas un IC 95 % de la moyenne.
                                "interval": "study_spread"}
@@ -1118,7 +1123,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
             # l'estimation narrative du modèle sur les articles reproduits. Les deux
             # n'ont pas le même statut, et rien ne les distinguait.
             "value_source": value_source,
-            # Et COMMENT elle a été mise en commun : random_effects, quality_weighted_mean,
+            # Et COMMENT elle a été mise en commun : random_effects, weighted_mean,
             # single_study ou narrative ; `pooling` en donne le détail.
             "method": method,
             "provenance": prov,
@@ -1260,17 +1265,18 @@ def population_for_geography_in_text(text) -> tuple[float, str] | None:
     return best
 
 
-def pool_weighted(observations, quality_by_id=None) -> dict | None:
-    """Agrège des observations PAR ÉTUDE ``{"article_id", "value"}`` en une estimation
-    PONDÉRÉE PAR LA QUALITÉ : moyenne pondérée + intervalle = moyenne ± 1.96·écart-type
-    pondéré. Cet intervalle est la DISPERSION des études, pas un IC 95 % de la moyenne : il
-    est nommé ainsi partout où il est montré (`api/pooling.py`, l'onglet SEIR).
-    Poids = ``quality_by_id[article_id]`` (> 0). Une étude SANS score (absent, nul) prend la
-    MÉDIANE des scores des études notées du même pool, comme `_quality_multipliers` : elle
-    prenait 1.0, plus que tout score réel (ils sont dans 0..1), si bien qu'un article que
-    personne n'avait noté pesait plus que chaque étude notée. Sans aucune étude notée, tous
-    les poids valent 1.0 (moyenne simple). Renvoie ``{value, ci_low, ci_high, n_studies,
-    provenance, n_unscored}`` ou None si aucune observation numérique valide. PUR."""
+def pool_weighted(observations, weight_by_id=None) -> dict | None:
+    """Agrège des observations PAR ÉTUDE ``{"article_id", "value"}`` en une estimation :
+    moyenne pondérée + intervalle = moyenne ± 1.96·écart-type pondéré. Cet intervalle est la
+    DISPERSION des études, pas un IC 95 % de la moyenne : il est nommé ainsi partout où il
+    est montré (`api/pooling.py`, l'onglet SEIR).
+    Poids = ``weight_by_id[article_id]`` (> 0). L'appelant donne le MÊME poids à toutes les
+    études revues par les pairs : le score bibliométrique a quitté les poids (voir le
+    commentaire en tête de module), et seul le plafond de la littérature grise abaisse un
+    poids. Une étude sans poids (absent, nul) prend la MÉDIANE des poids du même pool, ni
+    favorisée ni pénalisée ; aucun poids donné, tous valent 1.0 (moyenne simple). Renvoie
+    ``{value, ci_low, ci_high, n_studies, provenance, n_unscored}`` ou None si aucune
+    observation numérique valide. PUR."""
     pts: list[tuple[float, float | None, int | None]] = []
     for o in observations or []:
         if not isinstance(o, dict):
@@ -1283,7 +1289,7 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
         except (TypeError, ValueError):
             aid = None
         # None = pas de score : comblé plus bas par la médiane des études notées.
-        w = _quality_score(aid, quality_by_id)
+        w = _pool_weight(aid, weight_by_id)
         pts.append((v, w, aid))
     if not pts:
         return None
@@ -1342,7 +1348,7 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
 # ─────────────────────────────────────────────────────────────────────────────
 # Random-effects meta-analysis of a parameter (R0, durations, case fatality)
 # ─────────────────────────────────────────────────────────────────────────────
-# The quality-weighted mean above treats the spread BETWEEN studies as the uncertainty of
+# The weighted mean above treats the spread BETWEEN studies as the uncertainty of
 # their mean: its interval is the mean +/- 1.96 standard deviations of the study values,
 # whatever each study's own precision. A parameter whose studies say how sure they are (a
 # confidence interval, a standard deviation and a sample size, an interquartile range) is
@@ -1357,10 +1363,16 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
 #   - one study is one paper: a paper giving several estimates enters with their
 #     inverse-variance mean and the variance of its MOST precise estimate, so it never weighs
 #     more than its best single estimate (the same sample reported twice is not two studies);
-#   - quality is a sensitivity analysis, not the weights: the same pool with each study's
-#     weight multiplied by its quality score is reported beside the main estimate, with how
-#     far it moves it;
-#   - under `RE_MIN_STUDIES` studies with an uncertainty, the quality-weighted mean stays, and
+#   - the RISK OF BIAS is a sensitivity analysis, never the weights: the pool is run again
+#     without the studies a reviewer judged at high risk (RoB 2 high, ROBINS serious or
+#     critical), and reported beside the main estimate with how far it moves it. The
+#     judgement is the human one, by domains, from the study's own tool
+#     (`api/risk_of_bias.py`); a proposal no one has validated does not count, and where
+#     nothing is validated the analysis says so rather than guessing. The bibliometric
+#     score that used to serve as weights and as this analysis is gone from both (audit
+#     extraction_rob-2, analysis_synthesis-6): it measured how a paper is published, not
+#     how it was conducted;
+#   - under `RE_MIN_STUDIES` studies with an uncertainty, the weighted mean stays, and
 #     the parameter says it was pooled that way, and why;
 #   - what a study's spread means depends on the parameter (`observation_effect`): the SD,
 #     IQR or range of a duration describes the cases it was measured on, so SD / sqrt(n) is
@@ -1369,7 +1381,7 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
 #     a proportion's standard error is binomial, from its n.
 
 #: Studies WITH an uncertainty needed for a random-effects pool; under it, the
-#: quality-weighted mean (`pool_weighted`), labelled as such.
+#: weighted mean (`pool_weighted`), labelled as such.
 RE_MIN_STUDIES = 3
 #: The proportions, pooled on the logit scale; every other extracted parameter is strictly
 #: positive (R0, durations in days) and pooled on the log scale.
@@ -1610,52 +1622,83 @@ def study_effects(observations, field: str) -> tuple[list[dict], list[dict]]:
     return with_se, without
 
 
-def _quality_score(aid, quality_by_id) -> float | None:
-    """A study's quality score when it has one (a positive finite number), else None."""
-    if aid is None or not quality_by_id:
+def _pool_weight(aid, weight_by_id) -> float | None:
+    """A study's pooling weight when it has one (a positive finite number), else None. It is
+    no longer a judgement of the study: the caller gives every peer-reviewed study the same
+    weight, and only the grey-literature cap lowers one (see the comment at the top)."""
+    if aid is None or not weight_by_id:
         return None
     try:
-        q = float(quality_by_id.get(aid))
+        q = float(weight_by_id.get(aid))
     except (TypeError, ValueError):
         return None
     return q if math.isfinite(q) and q > 0 else None
 
 
-def _quality_multipliers(article_ids, quality_by_id) -> tuple[list[float], int]:
-    """Each study's quality multiplier for the sensitivity analysis, and how many had no
-    score. An unscored study takes the MEDIAN of the scored studies of the same pool: it
-    stays in the analysis, neither favoured nor penalised. It took 1.0, above every real
-    score (they lie in 0..1), so the analysis meant to lean on the best studies leaned on
-    those nobody had scored. With no study scored, every multiplier is 1.0 and the analysis
-    is the main estimate."""
-    scores = [_quality_score(aid, quality_by_id) for aid in article_ids]
-    scored = [q for q in scores if q is not None]
-    fill = statistics.median(scored) if scored else 1.0
-    return [q if q is not None else fill for q in scores], sum(1 for q in scores if q is None)
+#: The judgements that take a study OUT of the sensitivity analysis: what each tool calls a
+#: study whose result may well be wrong because of how it was conducted.
+HIGH_RISK_JUDGEMENTS = frozenset(("high", "serious", "critical"))
 
 
-def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
-                        without_uncertainty: list[dict] | None = None) -> dict:
+def rob_of(aid, rob_by_id) -> str | None:
+    """The risk of bias a REVIEWER validated for this study, else None. A proposal nobody
+    has read is not a judgement: the caller passes only validated ones
+    (`api.risk_of_bias.rob_summary`, `article_judgement`). PURE."""
+    if aid is None or not rob_by_id:
+        return None
+    j = rob_by_id.get(aid)
+    return str(j).strip().lower() or None if isinstance(j, str) and j.strip() else None
+
+
+def _rob_sensitivity(effects, field, rob_by_id, main_value) -> dict:
+    """The pool run again WITHOUT the studies a reviewer judged at high risk of bias: the
+    standard sensitivity analysis of a systematic review. Returns how far the estimate
+    moves, or why the analysis could not be run (nothing judged yet, nothing at high risk,
+    too few studies left). Never weights anything by a judgement: a study is in or out.
+    PURE."""
+    scale = pooling_scale(field)
+    judged = [(s, rob_of(s["article_id"], rob_by_id)) for s in effects]
+    n_judged = sum(1 for _s, j in judged if j)
+    kept = [s for s, j in judged if j not in HIGH_RISK_JUDGEMENTS]
+    dropped = [s["article_id"] for s, j in judged if j in HIGH_RISK_JUDGEMENTS]
+    out = {"role": "sensitivity", "rule": "without the studies judged at high risk of bias",
+           "n_judged": n_judged, "n_studies": len(effects), "n_dropped": len(dropped),
+           "dropped": dropped, "judgement": "validated_by_a_reviewer"}
+    if not n_judged:
+        return out | {"available": False, "reason": "no_validated_judgement"}
+    if not dropped:
+        return out | {"available": False, "reason": "no_study_at_high_risk"}
+    if len(kept) < 2:
+        return out | {"available": False, "reason": "fewer_than_two_studies_left"}
+    q = pool_effects([s["y"] for s in kept], [s["se"] ** 2 for s in kept])
+    value = _back(scale, q["mu"])
+    lo, hi = q["ci"]
+    return out | {"available": True, "value": value, "ci_low": _back(scale, lo),
+                  "ci_high": _back(scale, hi), "k": q["k"],
+                  "shift_pct": (value - main_value) / main_value * 100.0 if main_value else None}
+
+
+def random_effects_pool(effects: list[dict], field: str, weight_by_id=None,
+                        without_uncertainty: list[dict] | None = None,
+                        rob_by_id=None) -> dict:
     """Random-effects meta-analysis of the studies `effects` (from `study_effects`, at least
     two). Returns the pooled value with its 95% interval (Hartung-Knapp-Sidik-Jonkman) and
     95% prediction interval on the parameter's scale, the heterogeneity (Q, I2, tau2 on the
-    analysis scale), each study with its own interval, weight and quality, and the quality
-    sensitivity analysis. PURE.
+    analysis scale), each study with its own interval, its weight and the risk of bias a
+    reviewer gave it, and the RISK-OF-BIAS sensitivity analysis. PURE.
 
-    The sensitivity analysis keeps tau2 and multiplies each study's random-effects weight
-    1 / (v + tau2) by its quality score (an unscored study: the median of the scored ones,
-    `_quality_multipliers`); its model variance is sum(w^2 (v + tau2)) / (sum w)^2, scaled by
-    the same Hartung-Knapp factor as the main interval, max(1, q_HK) = (se / se_DL)^2, and its
-    interval is on t with k-1 degrees of freedom. With equal quality scores it is exactly the
-    main estimate and interval."""
+    Each study is weighted by its precision alone: 1 / (v + tau2). Nothing about how the
+    paper is published enters the weights. The sensitivity analysis (`_rob_sensitivity`)
+    runs the same pool without the studies a reviewer judged at high risk of bias, and says
+    how far the estimate moves; where nothing is validated it says that instead
+    (`available: false`), and never falls back on a bibliometric score."""
     scale = pooling_scale(field)
     ys = [s["y"] for s in effects]
     vs = [s["se"] ** 2 for s in effects]
     p = pool_effects(ys, vs)
     lo, hi = p["ci"]
-    quality, n_unscored = _quality_multipliers([s["article_id"] for s in effects], quality_by_id)
     studies = []
-    for s, wt, q in zip(effects, p["weights_pct"], quality, strict=True):
+    for s, wt in zip(effects, p["weights_pct"], strict=True):
         studies.append({
             "article_id": s["article_id"],
             "value": _back(scale, s["y"]),
@@ -1663,18 +1706,9 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
             "ci_high": _back(scale, s["y"] + _Z * s["se"]),
             "se": s["se"], "se_from": s["se_from"],
             "weight_pct": wt,
-            "quality": q,
-            "quality_scored": _quality_score(s["article_id"], quality_by_id) is not None,
+            "rob": rob_of(s["article_id"], rob_by_id),
         })
-    qw = [q / (v + p["tau2"]) for q, v in zip(quality, vs, strict=True)]
-    sqw = sum(qw)
-    mu_q = sum(w * y for w, y in zip(qw, ys, strict=True)) / sqw
-    se_q_model = math.sqrt(sum(w * w * (v + p["tau2"]) for w, v in zip(qw, vs, strict=True))) / sqw
-    # The Hartung-Knapp factor of the main interval (pool_effects: se = se_DL * sqrt(max(1,
-    # q_HK))), applied to the same model variance here, so the two intervals are of one method.
-    se_q = se_q_model * (p["se"] / p["se_dl"])
-    tq = t975(p["df"])
-    value, value_q = _back(scale, p["mu"]), _back(scale, mu_q)
+    value = _back(scale, p["mu"])
     # What the SEIR projection draws from (`params_to_distributions`): where the parameter of
     # one more setting would fall, mu +/- 1.96 sqrt(tau2 + se^2) on the analysis scale, the
     # normal quantile where the reported prediction interval takes t on k-2 degrees of
@@ -1699,16 +1733,8 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
         "scale": scale,
         "heterogeneity": {"Q": p["Q"], "df": p["df"], "p": p["p_Q"], "I2": p["I2"],
                           "tau2": p["tau2"], "band": heterogeneity_band(p["I2"])},
-        "quality": {
-            "role": "sensitivity",
-            "weights": "quality_times_random_effects",
-            "value": value_q,
-            "ci_low": _back(scale, mu_q - tq * se_q), "ci_high": _back(scale, mu_q + tq * se_q),
-            "shift_pct": (value_q - value) / value * 100.0 if value else None,
-            "interval": "hartung_knapp",
-            "unscored": "median_of_scored",
-            "n_unscored": n_unscored,
-        },
+        "weights": "inverse_variance_random_effects",
+        "risk_of_bias": _rob_sensitivity(effects, field, rob_by_id, value),
         "studies": studies,
         "se_from": {how: sum(1 for st in studies if st["se_from"] == how)
                     for how in SE_SOURCES if any(st["se_from"] == how for st in studies)},

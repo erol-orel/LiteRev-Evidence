@@ -511,8 +511,14 @@ def display_path(names: dict[tuple, str], sheet: str, group: str, label: str | N
 #: report and the exports all read the SAME ones: a reviewer who asked for the rows a
 #: reviewer accepted saw one number on screen while the brief and the report carried
 #: another, computed with the defaults (audit analysis-3).
+#: The methodological settings of a review, in one place: which rows the pooled estimates
+#: rest on, and what the review asks of its studies, which decides the risk-of-bias tool
+#: (api/rob_tools.choose_tool). `rob_question_kind`: intervention, exposure or prevalence;
+#: `rob_prefer_nos`: the review reports Newcastle-Ottawa on its cohort and case-control
+#: studies, for a protocol that names it.
 ANALYSIS_DEFAULTS: dict[str, Any] = {"reviewed_only": False, "verified_only": True,
-                                     "split_disease": True, "min_studies": MIN_STUDIES}
+                                     "split_disease": True, "min_studies": MIN_STUDIES,
+                                     "rob_question_kind": "exposure", "rob_prefer_nos": False}
 
 
 def clean_analysis_settings(raw: Any) -> dict[str, Any]:
@@ -522,7 +528,7 @@ def clean_analysis_settings(raw: Any) -> dict[str, Any]:
                                "les réglages d'analyse doivent être un objet")
     out = dict(ANALYSIS_DEFAULTS)
     for k, v in raw.items():
-        if k in ("reviewed_only", "verified_only", "split_disease"):
+        if k in ("reviewed_only", "verified_only", "split_disease", "rob_prefer_nos"):
             if not isinstance(v, bool):
                 raise TwoLanguageError(f"{k} must be true or false", f"{k} doit être vrai ou faux")
             out[k] = v
@@ -535,6 +541,12 @@ def clean_analysis_settings(raw: Any) -> dict[str, Any]:
                 raise TwoLanguageError("min_studies must be between 2 and 20",
                                        "min_studies doit être entre 2 et 20")
             out[k] = n
+        elif k == "rob_question_kind":
+            from .rob_tools import QUESTION_KINDS           # lazy: rob_tools is loaded after pooling
+            if str(v) not in QUESTION_KINDS:
+                raise TwoLanguageError(f"rob_question_kind must be one of {', '.join(QUESTION_KINDS)}",
+                                       f"rob_question_kind doit valoir {', '.join(QUESTION_KINDS)}")
+            out[k] = str(v)
         elif k not in ("updated_at", "updated_by"):
             raise TwoLanguageError(f"unknown setting {k!r}", f"réglage inconnu {k!r}")
     return out
@@ -859,10 +871,10 @@ def epi_params_to_prompt(block: dict[str, Any] | None) -> list[tuple[str, str]]:
             continue
         method = v.get("method") or (v.get("pooling") or {}).get("method")
         # The interval is named for what it is. Only a random-effects pool has a 95% CI of
-        # its mean; the quality-weighted mean's interval is the spread of the studies (mean
-        # +/- 1.96 SD, seir_model.pool_weighted), and the narrative pass's is the model's.
+        # its mean; the mean of the studies has their spread (mean +/- 1.96 SD,
+        # seir_model.pool_weighted), and the narrative pass's is the model's.
         ci_name, ci_note = {"random_effects": ("IC95", ""),
-                            "quality_weighted_mean": ("dispersion des etudes",
+                            "weighted_mean": ("dispersion des etudes",
                                                       ", moyenne +/- 1,96 ET, pas un IC95"),
                             "narrative": ("intervalle donne par le modele", ", pas un IC95"),
                             }.get(method, ("intervalle", ""))

@@ -1875,6 +1875,9 @@ SCENARIO_CHILD_TABLES = (
     # Les décisions sur les observations extraites, propres au scénario depuis le
     # 4 novembre 2026 (api/extraction_review.py) : elles partent avec lui.
     "extraction_review",
+    # L'évaluation du risque de biais de chaque étude incluse, jugement humain compris
+    # (api/risk_of_bias.py) : elle appartient à la revue et part avec elle.
+    "risk_of_bias",
     # Le journal des liens déplacés par la fusion titre + DOI (schema_boot,
     # merge_title_doi_duplicates) : sans le scénario, rien n'est à remettre.
     "document_merge_link_log",
@@ -2063,6 +2066,7 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "concept_request": "never",
     # Likewise for a pending study card pass.
     "study_card_request": "never",
+    "rob_request": "never",
     # "The threshold is the screening": a screening decision of the original reviewer, over
     # the whole subset. It follows the decisions, copied with them or not at all.
     "screening_by_threshold_at": "decisions", "screening_by_threshold_by": "decisions",

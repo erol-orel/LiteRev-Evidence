@@ -24,10 +24,11 @@
 //   tools                  Ask the corpus, Map the field, Situation reports, and Forecast for a
 //                          predictive scenario (Variables & Model), until it has its own workspace.
 import React, { useCallback, Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, BookOpen, Check, Circle, ClipboardList, HelpCircle, ListChecks, ListTree, RefreshCw, Shield, Sigma, Users, Zap } from "lucide-react";
+import { BarChart3, BookOpen, Check, Circle, ClipboardList, HelpCircle, ListChecks, ListTree, RefreshCw, Shield, ShieldAlert, Sigma, Users, Zap } from "lucide-react";
 import { ErrorBoundary } from "../../ErrorBoundary";
 import { ExtractionSection } from "../../ExtractionSection";
 import { PooledPanel } from "../../PooledPanel";
+import { RiskOfBiasPanel } from "../../RiskOfBiasPanel";
 import { VariablesOfInterestPanel } from "../../VariablesOfInterestPanel";
 import { HoldLanguage, currentLang, useI18n } from "../../../i18n/LanguageProvider";
 import {
@@ -170,7 +171,7 @@ function ExtractionStep({ scenarioId, detail, focus, aim }: {
   const { t } = useI18n();
   // The reading cards first: one per relevant paper, made for every review; then the codebook and
   // its observations, which the analysis (step 5) pools.
-  const [sub, setSub] = useState<"pico" | "extraction" | "register" | "automatic">(aim === "check" ? "extraction" : "pico");
+  const [sub, setSub] = useState<"pico" | "extraction" | "rob" | "register" | "automatic">(aim === "check" ? "extraction" : "pico");
   // "Check the values" pressed while on this step: the observations, where they are accepted.
   useEffect(() => { if (focus !== 0 && aim === "check") setSub("extraction"); }, [focus, aim]);
   return (
@@ -178,6 +179,8 @@ function ExtractionStep({ scenarioId, detail, focus, aim }: {
       <SubTabs label={t("scenarioDetail.steps.extraction")} current={sub} onSelect={setSub} items={[
         { key: "pico", label: t("scenarioDetail.steps.readingCards"), icon: <BookOpen size={12} /> },
         { key: "extraction", label: t("scenarioDetail.steps.codebookObservations"), icon: <ClipboardList size={12} /> },
+        // The appraisal of each study: part of reading the papers, before anything is pooled.
+        { key: "rob", label: t("scenarioDetail.steps.riskOfBias"), icon: <ShieldAlert size={12} /> },
         { key: "register", label: t("scenarioDetail.evidenceTab.subRegister"), icon: <ListTree size={12} /> },
         // The paid extraction runs inside the step that needs it, not in a tab of its own.
         { key: "automatic", label: t("scenarioDetail.steps.automaticExtraction"), icon: <Zap size={12} /> },
@@ -189,6 +192,7 @@ function ExtractionStep({ scenarioId, detail, focus, aim }: {
         {/* The pooled estimates are step 5's, the analysis: not repeated here. */}
         {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} oneHealth={hasOneHealth(detail)} pooled={false} />}
         {sub === "pico" && <PicoSection scenarioId={scenarioId} />}
+        {sub === "rob" && <RiskOfBiasPanel key={scenarioId} scenarioId={scenarioId} />}
         {sub === "register" && <VariablesOfInterestPanel key={scenarioId} scenarioId={scenarioId} />}
         {sub === "automatic" && <EnrichmentSection scenarioId={scenarioId} />}
       </ErrorBoundary>

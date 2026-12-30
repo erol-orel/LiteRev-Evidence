@@ -41,25 +41,30 @@ export function EpiMethodNote({ p }: {
     if (pl.pi_low != null && pl.pi_high != null) {
       parts.push(t(`${key}.prediction`).replace("{pi}", formatEpiInterval(pl.pi_low, pl.pi_high, p.unit)));
     }
-    if (pl.quality?.role === "sensitivity" && pl.quality.value != null) {
-      parts.push(t(`${key}.quality`)
-        .replace("{value}", formatEpiNumber(pl.quality.value, p.unit))
-        .replace("{ci}", formatEpiInterval(pl.quality.ci_low, pl.quality.ci_high, p.unit)));
+    // The sensitivity analysis is the pool without the studies a reviewer judged at high
+    // risk of bias. Where nothing is judged yet, the panel says so rather than show nothing:
+    // a reader must know the estimate rests on studies no one has appraised.
+    if (pl.risk_of_bias?.available && pl.risk_of_bias.value != null) {
+      parts.push(t(`${key}.rob`)
+        .replace("{n}", String(pl.risk_of_bias.n_dropped ?? 0))
+        .replace("{value}", formatEpiNumber(pl.risk_of_bias.value, p.unit))
+        .replace("{ci}", formatEpiInterval(pl.risk_of_bias.ci_low, pl.risk_of_bias.ci_high, p.unit)));
+    } else if (pl.risk_of_bias?.reason === "no_validated_judgement") {
+      parts.push(t(`${key}.robNone`));
     }
     if (pl.n_interval_assumed) parts.push(t(`${key}.assumed`).replace("{n}", String(pl.n_interval_assumed)));
     if (pl.n_without_uncertainty) {
       parts.push(t(`${key}.withoutUncertainty`).replace("{n}", String(pl.n_without_uncertainty)));
     }
-  } else if (method === "quality_weighted_mean") {
-    parts.push(t(`${key}.method.quality_weighted_mean`)
+  } else if (method === "weighted_mean") {
+    parts.push(t(`${key}.method.weighted_mean`)
       .replace("{k}", String(pl.k_with_uncertainty ?? 0))
       .replace("{n}", String(p.n_studies ?? "-"))
       .replace("{min}", String(pl.min_studies ?? 3)));
     // Its interval is the spread of the studies, not a 95% CI of the mean: said so.
     parts.push(t(`${key}.studySpread`));
-    if (pl.quality?.n_unscored) {
-      parts.push(t(`${key}.unscoredAtMedian`).replace("{n}", String(pl.quality.n_unscored)));
-    }
+    const capped = typeof pl.weights === "object" ? pl.weights?.n_unweighted : 0;
+    if (capped) parts.push(t(`${key}.greyCapped`).replace("{n}", String(capped)));
   } else {
     parts.push(t(`${key}.method.${method}`));
   }

@@ -111,6 +111,13 @@ MODULES = (
     "extraction",
     "pooling",
     "extraction_report",
+    # The risk-of-bias tools (RoB 2, ROBINS-I, ROBINS-E, Newcastle-Ottawa, JBI), pure: their
+    # domains, their questions and their own algorithms.
+    "rob_tools",
+    # The appraisal of every included study with ONE of those tools: the model's proposal with
+    # a quote per answer, and the reviewer's judgement, which is the one that counts. Reads
+    # pico_map (the text and the call), study_design (the design) and pooling (the settings).
+    "risk_of_bias",
     # What the papers report, item by item, as files: reads extraction and extraction_report.
     "extraction_items",
     # A review's own Excel extraction template, filled per paper with quotes, and the

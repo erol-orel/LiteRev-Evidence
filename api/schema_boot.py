@@ -2623,6 +2623,13 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
     except Exception as _rsc:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG reprise des fiches d'étude demandées: {_rsc}")
 
+    # The risk-of-bias pass someone asked for, carried to its end the same way.
+    try:
+        from .risk_of_bias import resume_requested_rob_passes  # lazy, as above
+        _did["rob_passes_resumed"] = int(resume_requested_rob_passes().get("started") or 0)
+    except Exception as _rrb:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des évaluations du risque de biais demandées: {_rrb}")
+
     # ── 2. EMBEDDING ──────────────────────────────────────────────────────────
     # On embède TOUS les chunks standard sans embedding - y compris le title_abstract des
     # docs à texte intégral : le résumé sert de vecteur représentatif CONSTANT au
@@ -3830,6 +3837,9 @@ def _ensure_scenario_settings_table():
         # rows the pooled estimates rest on and the minimum number of studies. One place, so
         # the panel, the evidence brief, the extraction report and the exports agree.
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS analysis_json JSONB",
+        # The risk-of-bias pass someone asked for, carried to its end after a restart, the
+        # daily ceiling or a provider outage (api/risk_of_bias.py), as the extraction is.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS rob_request JSONB",
         # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
         # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
         # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
@@ -4221,6 +4231,44 @@ def _ensure_neighbours_tables() -> None:
             )
         """,
     ], "_ensure_neighbours_tables")
+
+
+def _ensure_risk_of_bias_table() -> None:
+    """The appraisal of one study by one review (api/risk_of_bias.py).
+
+    One row per (review, article): the tool chosen for that study, the answer to every
+    signalling question with its justification and the sentence of the article that supports
+    it, the judgement of each domain, the overall judgement the TOOL'S algorithm gives, and
+    the reviewer's override with its reason. The model's proposal and the reviewer's word live
+    in the same row, each answer saying who gave it, so nothing a person decided is ever
+    rewritten by a later pass (the pass only fills a row that has none)."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS risk_of_bias (
+                scenario_id     VARCHAR(80) NOT NULL,
+                document_id     BIGINT NOT NULL,
+                tool            VARCHAR(32) NOT NULL,
+                design          VARCHAR(40),
+                question_kind   VARCHAR(16),
+                answers         JSONB NOT NULL DEFAULT '{}'::jsonb,
+                domains         JSONB NOT NULL DEFAULT '{}'::jsonb,
+                overall         VARCHAR(20),
+                overall_rule    TEXT,
+                override        VARCHAR(20),
+                override_reason TEXT,
+                status          VARCHAR(16) NOT NULL DEFAULT 'proposed',
+                source          VARCHAR(16),
+                attempts        SMALLINT NOT NULL DEFAULT 0,
+                proposed_by     TEXT,
+                proposed_at     TIMESTAMP,
+                reviewed_by     TEXT,
+                reviewed_at     TIMESTAMP,
+                PRIMARY KEY (scenario_id, document_id)
+            )
+        """,
+        # The traffic-light table and the counts read a whole review at once.
+        "CREATE INDEX IF NOT EXISTS ix_risk_of_bias_scenario ON risk_of_bias (scenario_id, status)",
+    ], "_ensure_risk_of_bias_table")
 
 
 def _ensure_scheduled_job_tables() -> None:
@@ -4620,6 +4668,7 @@ STARTUP_SCHEMA = (
     _ensure_model_dataset_table,
     _ensure_model_run_table,
     _ensure_neighbours_tables,
+    _ensure_risk_of_bias_table,
     _ensure_scheduled_job_tables,
     _ensure_forecast_tables,
     _ensure_extraction_template_tables,
