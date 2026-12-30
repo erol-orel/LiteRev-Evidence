@@ -392,7 +392,7 @@ def _obs_block():
 
 
 def test_normalize_pooling_overrides_llm_value_when_two_studies():
-    norm = sm.normalize_extracted_parameters(_obs_block(), valid_ids={1, 2}, quality_by_id={1: 5.0, 2: 5.0})
+    norm = sm.normalize_extracted_parameters(_obs_block(), valid_ids={1, 2}, weight_by_id={1: 5.0, 2: 5.0})
     r0 = norm["params"]["r0"]
     # invalid obs (id 99) filtered; equal weights → mean of 15 and 18 = 16.5, NOT the LLM 12.0
     assert abs(r0["value"] - 16.5) < 1e-9
@@ -419,7 +419,7 @@ def test_one_real_observation_beats_the_narrative_guess():
         "r0": {"value": 12.0, "provenance": [1],
                "observations": [{"article_id": 1, "value": 15.0}]},
     }
-    norm = sm.normalize_extracted_parameters(blk, valid_ids={1}, quality_by_id={1: 5.0})
+    norm = sm.normalize_extracted_parameters(blk, valid_ids={1}, weight_by_id={1: 5.0})
     r0 = norm["params"]["r0"]
     assert r0["value"] == 15.0, "l'estimation narrative a été préférée à l'observation"
     assert r0["value_source"] == "pooled"
@@ -430,7 +430,7 @@ def test_one_real_observation_beats_the_narrative_guess():
 
 def test_a_parameter_with_no_observation_keeps_the_narrative_value_and_says_so():
     blk = {"applicable": True, "r0": {"value": 12.0, "provenance": [1]}}
-    norm = sm.normalize_extracted_parameters(blk, valid_ids={1}, quality_by_id={1: 5.0})
+    norm = sm.normalize_extracted_parameters(blk, valid_ids={1}, weight_by_id={1: 5.0})
     assert norm["params"]["r0"]["value"] == 12.0
     assert norm["params"]["r0"]["value_source"] == "narrative"
 
@@ -443,7 +443,7 @@ def test_normalize_pooling_works_when_llm_value_absent():
                 "observations": [{"article_id": 1, "value": 0.02},
                                  {"article_id": 2, "value": 0.04}]},
     }
-    norm = sm.normalize_extracted_parameters(blk, valid_ids={1, 2}, quality_by_id={1: 3.0, 2: 3.0})
+    norm = sm.normalize_extracted_parameters(blk, valid_ids={1, 2}, weight_by_id={1: 3.0, 2: 3.0})
     assert "cfr" in norm["params"]
     assert abs(norm["params"]["cfr"]["value"] - 0.03) < 1e-9
 
@@ -725,7 +725,7 @@ def test_pooled_ci_never_goes_negative():
     obs = [{"article_id": 1, "value": 1.2}, {"article_id": 2, "value": 4.8}]
     norm = sm.normalize_extracted_parameters(
         {"applicable": True, "r0": {"observations": obs}},
-        valid_ids={1, 2}, quality_by_id={1: 0.8, 2: 0.8})
+        valid_ids={1, 2}, weight_by_id={1: 0.8, 2: 0.8})
     assert norm["params"]["r0"]["ci_low"] >= 0.0
 
 
@@ -752,12 +752,12 @@ _QUALITY = {1: 0.70, 2: 0.75, 99: 0.55}
 
 def test_grey_observation_cannot_steer_a_pool_that_has_peer_reviewed_evidence():
     ungated = sm.normalize_extracted_parameters(
-        _r0_block(_PAPERS + [_SITREP]), valid_ids={1, 2, 99}, quality_by_id=_QUALITY)
+        _r0_block(_PAPERS + [_SITREP]), valid_ids={1, 2, 99}, weight_by_id=_QUALITY)
     gated = sm.normalize_extracted_parameters(
-        _r0_block(_PAPERS + [_SITREP]), valid_ids={1, 2, 99}, quality_by_id=_QUALITY,
+        _r0_block(_PAPERS + [_SITREP]), valid_ids={1, 2, 99}, weight_by_id=_QUALITY,
         grey_ids={99})
     papers_only = sm.normalize_extracted_parameters(
-        _r0_block(_PAPERS), valid_ids={1, 2}, quality_by_id=_QUALITY)
+        _r0_block(_PAPERS), valid_ids={1, 2}, weight_by_id=_QUALITY)
 
     # the defect, still reproducible when the grey id is not declared
     assert ungated["params"]["r0"]["value"] > 3.0
@@ -772,7 +772,7 @@ def test_grey_observation_cannot_steer_a_pool_that_has_peer_reviewed_evidence():
 def test_grey_observation_alone_cannot_establish_a_parameter():
     """With no peer-reviewed basis, a field report is context - never a model input."""
     out = sm.normalize_extracted_parameters(
-        _r0_block([_SITREP]), valid_ids={99}, quality_by_id=_QUALITY, grey_ids={99})
+        _r0_block([_SITREP]), valid_ids={99}, weight_by_id=_QUALITY, grey_ids={99})
     assert "r0" not in out["params"]                       # not simulated
     ctx = out["params_context"]["r0"]
     assert ctx["grey"] is True and ctx["value"] == 6.0 and ctx["n_reports"] == 1
@@ -784,7 +784,7 @@ def test_grey_observation_alone_cannot_establish_a_parameter():
 def test_one_peer_reviewed_study_is_not_enough_to_admit_grey():
     out = sm.normalize_extracted_parameters(
         _r0_block([_PAPERS[0], _SITREP]), valid_ids={1, 99},
-        quality_by_id=_QUALITY, grey_ids={99})
+        weight_by_id=_QUALITY, grey_ids={99})
     assert "r0" in out["params_context"]                   # below min_peer_studies=2
     assert out["params"].get("r0", {}).get("value") != 6.0
 
@@ -792,7 +792,7 @@ def test_one_peer_reviewed_study_is_not_enough_to_admit_grey():
 def test_the_gate_defaults_to_the_previous_behaviour():
     """No grey_ids declared => byte-for-byte the old result, so nothing regresses."""
     before = sm.normalize_extracted_parameters(
-        _r0_block(_PAPERS + [_SITREP]), valid_ids={1, 2, 99}, quality_by_id=_QUALITY)
+        _r0_block(_PAPERS + [_SITREP]), valid_ids={1, 2, 99}, weight_by_id=_QUALITY)
     assert before["params_context"] == {}
     assert before["params"]["r0"]["n_studies"] == 3
 
@@ -803,12 +803,12 @@ def test_grey_cap_does_not_leak_between_parameters():
            "cfr": {"observations": [{"article_id": 1, "value": 0.02},
                                     {"article_id": 2, "value": 0.03}]}}
     out = sm.normalize_extracted_parameters(raw, valid_ids={1, 2, 99},
-                                            quality_by_id=_QUALITY, grey_ids={99})
+                                            weight_by_id=_QUALITY, grey_ids={99})
     # cfr has no grey observation, so its weights must be the untouched originals
     solo = sm.normalize_extracted_parameters(
         {"applicable": True, "cfr": {"observations": [{"article_id": 1, "value": 0.02},
                                                       {"article_id": 2, "value": 0.03}]}},
-        valid_ids={1, 2}, quality_by_id=_QUALITY)
+        valid_ids={1, 2}, weight_by_id=_QUALITY)
     assert out["params"]["cfr"]["value"] == solo["params"]["cfr"]["value"]
 
 

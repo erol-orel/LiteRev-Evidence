@@ -50,7 +50,7 @@ def _bcg_observations():
 def test_the_bcg_trials_give_the_published_tau2_and_pooled_value():
     obs = _bcg_observations()
     norm = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
-                                             valid_ids=set(range(1, 14)), quality_by_id={})
+                                             valid_ids=set(range(1, 14)), weight_by_id={})
     r0 = norm["params"]["r0"]
     assert r0["method"] == "random_effects" and r0["n_studies"] == 13
     pooling = r0["pooling"]
@@ -98,7 +98,7 @@ def test_a_case_fatality_from_deaths_and_cases_is_pooled_on_the_logit_scale():
     assert mu == pytest.approx(-2.2689, abs=1e-3)
 
     norm = sm.normalize_extracted_parameters({"applicable": True, "cfr": {"observations": obs}},
-                                             valid_ids={1, 2, 3}, quality_by_id={})
+                                             valid_ids={1, 2, 3}, weight_by_id={})
     cfr = norm["params"]["cfr"]
     assert cfr["method"] == "random_effects" and cfr["pooling"]["scale"] == "logit"
     assert cfr["pooling"]["se_from"] == {"binomial_n": 3}
@@ -239,30 +239,31 @@ def test_a_paper_never_weighs_more_than_its_best_single_estimate():
 
 
 # ── Under three studies with an uncertainty, the old mean, labelled ─────────
-def test_under_three_studies_with_an_uncertainty_the_quality_weighted_mean_stays_and_says_why():
+def test_under_three_studies_with_an_uncertainty_the_mean_of_the_studies_stays_and_says_why():
     obs = [{"article_id": 1, "value": 2.0, "ci_low": 1.8, "ci_high": 2.2, "interval": "ci"},
            {"article_id": 2, "value": 2.6, "ci_low": 2.1, "ci_high": 3.2, "interval": "ci"},
            {"article_id": 3, "value": 3.1}]
-    quality = {1: 0.9, 2: 0.6, 3: 0.4}
+    weights = {1: 1.0, 2: 1.0, 3: 1.0}
     r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
-                                           {1, 2, 3}, quality)["params"]["r0"]
-    old = sm.pool_weighted(obs, quality)
-    assert r0["method"] == "quality_weighted_mean"
+                                           {1, 2, 3}, weights)["params"]["r0"]
+    old = sm.pool_weighted(obs, weights)
+    assert r0["method"] == "weighted_mean"
     assert r0["value"] == pytest.approx(old["value"]) and r0["ci_low"] == pytest.approx(old["ci_low"])
-    assert r0["pooling"] == {"method": "quality_weighted_mean", "k_with_uncertainty": 2, "min_studies": 3,
+    assert r0["pooling"] == {"method": "weighted_mean", "k_with_uncertainty": 2, "min_studies": 3,
                              "reason": "fewer_studies_with_uncertainty",
-                             "quality": {"role": "weights", "n_unscored": 0, "unscored_weight": "median_of_scored"},
+                             "weights": {"role": "equal_except_grey_cap", "n_unweighted": 0,
+                                         "unweighted": "median_of_weighted"},
                              "interval": "study_spread"}
     assert "scale" not in r0 and "pi_low" not in r0
     one = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs[:1]}},
-                                            {1}, quality)["params"]["r0"]
+                                            {1}, weights)["params"]["r0"]
     assert one["method"] == "single_study"
     narrative = sm.normalize_extracted_parameters({"applicable": True, "r0": {"value": 2.5}},
-                                                  {1}, quality)["params"]["r0"]
+                                                  {1}, weights)["params"]["r0"]
     assert narrative["method"] == "narrative" and "pooling" not in narrative
 
 
-# ── Quality is a sensitivity analysis ────────────────────────────────────────
+# ── The bibliometric score has left the weights ──────────────────────────────
 def _three_r0():
     return [{"article_id": 1, "value": 1.8, "ci_low": 1.6, "ci_high": 2.0, "interval": "ci"},
             {"article_id": 2, "value": 2.4, "ci_low": 2.0, "ci_high": 2.9, "interval": "ci"},
@@ -270,61 +271,55 @@ def _three_r0():
             {"article_id": 4, "value": 2.2}]
 
 
-def test_quality_moves_the_sensitivity_analysis_never_the_main_estimate():
+def test_no_score_weighs_a_study_the_estimate_rests_on_precision_alone():
+    """How a paper is published (its design, its citations, its journal) moved the pooled
+    estimate and the analysis beside it. It no longer touches either: whatever the caller
+    passes as weights, a random-effects pool weighs each study by its own precision, and
+    the sensitivity analysis is the human judgement of the risk of bias (audit
+    extraction_rob-2, analysis_synthesis-6)."""
     block = {"applicable": True, "r0": {"observations": _three_r0()}}
-    even = sm.normalize_extracted_parameters(block, {1, 2, 3, 4}, {1: 0.5, 2: 0.5, 3: 0.5})["params"]["r0"]
+    even = sm.normalize_extracted_parameters(block, {1, 2, 3, 4}, {1: 1.0, 2: 1.0, 3: 1.0})["params"]["r0"]
     tilted = sm.normalize_extracted_parameters(block, {1, 2, 3, 4}, {1: 0.9, 2: 0.5, 3: 0.1})["params"]["r0"]
-    assert tilted["value"] == pytest.approx(even["value"])         # the weights are the precision
-    assert even["pooling"]["quality"]["value"] == pytest.approx(even["value"])
-    q = tilted["pooling"]["quality"]
-    assert q["role"] == "sensitivity" and q["value"] < tilted["value"]   # pulled to the best study
-    assert q["shift_pct"] == pytest.approx((q["value"] - tilted["value"]) / tilted["value"] * 100)
-    assert q["ci_low"] < q["value"] < q["ci_high"]
+    assert tilted["value"] == pytest.approx(even["value"])
+    assert tilted["ci_low"] == pytest.approx(even["ci_low"])
+    assert tilted["pooling"]["weights"] == "inverse_variance_random_effects"
+    assert all("quality" not in st for st in tilted["pooling"]["studies"])
     # The study without an uncertainty is named, cited, and not pooled.
     assert tilted["pooling"]["without_uncertainty"] == [4] and tilted["pooling"]["n_without_uncertainty"] == 1
     assert tilted["n_studies"] == 3 and tilted["provenance"] == [1, 2, 3]
 
 
-def test_an_unscored_study_takes_the_median_of_the_scored_ones():
-    """1.0 sat above every real score (they lie in 0..1): the analysis meant to lean on the
-    best studies leaned on the one nobody had scored. It now takes the median of the scored
-    studies of the pool, and the analysis says so."""
+def test_the_sensitivity_analysis_drops_the_studies_judged_at_high_risk_of_bias():
     block = {"applicable": True, "r0": {"observations": _three_r0()}}
-    ids = {1, 2, 3, 4}
-    partly = sm.normalize_extracted_parameters(block, ids, {1: 0.9, 2: 0.3})["params"]["r0"]
-    filled = sm.normalize_extracted_parameters(block, ids, {1: 0.9, 2: 0.3, 3: 0.6})["params"]["r0"]
-    as_one = sm.normalize_extracted_parameters(block, ids, {1: 0.9, 2: 0.3, 3: 1.0})["params"]["r0"]
-    q = partly["pooling"]["quality"]
-    assert q["unscored"] == "median_of_scored" and q["n_unscored"] == 1
-    third = next(st for st in partly["pooling"]["studies"] if st["article_id"] == 3)
-    assert third["quality"] == pytest.approx(0.6) and third["quality_scored"] is False
-    assert q["value"] == pytest.approx(filled["pooling"]["quality"]["value"])
-    # Scored 1.0, the unscored study (the highest R0) pulled the analysis up.
-    assert q["value"] < as_one["pooling"]["quality"]["value"]
-    # Nobody scored: every multiplier is 1.0, and the analysis is the main estimate.
-    none = sm.normalize_extracted_parameters(block, ids, {})["params"]["r0"]
-    assert none["pooling"]["quality"]["n_unscored"] == 3
-    assert none["pooling"]["quality"]["value"] == pytest.approx(none["value"])
+    ids, w = {1, 2, 3, 4}, {i: 1.0 for i in range(1, 5)}
+    # Study 3, the highest R0, judged at serious risk by a reviewer: the analysis without it.
+    r0 = sm.normalize_extracted_parameters(block, ids, w,
+                                           rob_by_id={1: "low", 2: "low", 3: "serious"})["params"]["r0"]
+    rob = r0["pooling"]["risk_of_bias"]
+    assert rob["available"] is True and rob["role"] == "sensitivity"
+    assert rob["n_judged"] == 3 and rob["dropped"] == [3] and rob["k"] == 2
+    assert rob["value"] < r0["value"]                      # the main estimate does not move
+    assert rob["shift_pct"] == pytest.approx((rob["value"] - r0["value"]) / r0["value"] * 100)
+    assert rob["ci_low"] < rob["value"] < rob["ci_high"]
+    # Each study carries the judgement a reviewer gave it, and nothing else.
+    assert {st["article_id"]: st["rob"] for st in r0["pooling"]["studies"]} == {1: "low", 2: "low", 3: "serious"}
 
 
-def test_the_quality_interval_is_hartung_knapp_like_the_main_one():
-    """With equal scores the sensitivity analysis is the main pool, interval included: the
-    same Hartung-Knapp factor scales its variance. Without it, on heterogeneous studies,
-    its interval was narrower than the main one."""
-    # One very precise study among dispersed ones: the Hartung-Knapp factor is about 1.2.
-    obs = [{"article_id": 1, "value": 2.0, "ci_low": 1.95, "ci_high": 2.05, "interval": "ci"},
-           {"article_id": 2, "value": 2.6, "ci_low": 2.0, "ci_high": 3.4, "interval": "ci"},
-           {"article_id": 3, "value": 3.0, "ci_low": 2.3, "ci_high": 3.9, "interval": "ci"},
-           {"article_id": 4, "value": 1.5, "ci_low": 1.1, "ci_high": 2.0, "interval": "ci"}]
-    block = {"applicable": True, "r0": {"observations": obs}}
-    r0 = sm.normalize_extracted_parameters(block, {1, 2, 3, 4}, {i: 0.5 for i in range(1, 5)})["params"]["r0"]
-    effects, _ = sm.study_effects(obs, "r0")
-    p = meta_analysis.pool_effects([e["y"] for e in effects], [e["se"] ** 2 for e in effects])
-    assert p["se"] > 1.15 * p["se_dl"]                  # the factor matters on these studies
-    q = r0["pooling"]["quality"]
-    assert q["interval"] == "hartung_knapp"
-    assert q["ci_low"] == pytest.approx(r0["ci_low"], rel=1e-9)
-    assert q["ci_high"] == pytest.approx(r0["ci_high"], rel=1e-9)
+def test_without_a_validated_judgement_the_analysis_says_so_rather_than_guess():
+    """It used to fall back on the bibliometric score, so a reader saw a sensitivity
+    analysis where no one had appraised a single study."""
+    block = {"applicable": True, "r0": {"observations": _three_r0()}}
+    ids, w = {1, 2, 3, 4}, {i: 1.0 for i in range(1, 5)}
+    none = sm.normalize_extracted_parameters(block, ids, w)["params"]["r0"]["pooling"]["risk_of_bias"]
+    assert none["available"] is False and none["reason"] == "no_validated_judgement"
+    assert none["n_judged"] == 0 and "value" not in none
+    all_low = sm.normalize_extracted_parameters(
+        block, ids, w, rob_by_id={1: "low", 2: "low", 3: "moderate"})["params"]["r0"]["pooling"]["risk_of_bias"]
+    assert all_low["available"] is False and all_low["reason"] == "no_study_at_high_risk"
+    assert all_low["n_judged"] == 3
+    too_few = sm.normalize_extracted_parameters(
+        block, ids, w, rob_by_id={1: "low", 2: "high", 3: "high"})["params"]["r0"]["pooling"]["risk_of_bias"]
+    assert too_few["available"] is False and too_few["reason"] == "fewer_than_two_studies_left"
 
 
 def test_a_huge_standard_error_never_overflows_the_back_transform():
@@ -456,7 +451,7 @@ def test_without_a_draw_interval_the_draw_is_from_the_interval():
            {"article_id": 2, "value": 2.6}, {"article_id": 3, "value": 3.1}]
     mean = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
                                              {1, 2, 3}, {1: 0.7, 2: 0.7, 3: 0.7})["params"]["r0"]
-    assert mean["method"] == "quality_weighted_mean" and "draw_low" not in mean
+    assert mean["method"] == "weighted_mean" and "draw_low" not in mean
     d = sm.params_to_distributions({"r0": mean})["r0"]
     assert (d.ci_low, d.ci_high, d.scale) == (mean["ci_low"], mean["ci_high"], "linear")
     # A pool stored with no draw interval (no tau2 nor se kept): its interval, on its scale,
@@ -513,7 +508,7 @@ def test_an_unscored_study_weighs_the_median_of_the_scored_ones_never_more():
         r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
                                                {1, 2, 3}, unscored)["params"]["r0"]
         assert r0["value"] == pytest.approx(3.4)
-        assert r0["pooling"]["quality"]["n_unscored"] == 1
+        assert r0["pooling"]["weights"]["n_unweighted"] == 1
     # The median of the scored, not their mean: 0.2, 0.4 and 0.9 give 0.4 to the unscored.
     p = sm.pool_weighted(obs + [{"article_id": 4, "value": 4.0}], {1: 0.2, 2: 0.4, 4: 0.9})
     assert p["value"] == pytest.approx((2.0 * 0.2 + 2.2 * 0.4 + 6.0 * 0.4 + 4.0 * 0.9) / 1.9)

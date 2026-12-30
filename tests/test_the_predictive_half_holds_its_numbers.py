@@ -109,7 +109,7 @@ def test_a_lower_is_better_metric_ranks_upwards(monkeypatch):
 def test_a_cfr_of_2_5_pools_to_0_025():
     n = sm.normalize_extracted_parameters(
         {"applicable": True, "cfr": {"observations": [{"article_id": 1, "value": 2.5}]}},
-        valid_ids={1}, quality_by_id={1: 0.8})
+        valid_ids={1}, weight_by_id={1: 0.8})
     assert n["params"]["cfr"]["value"] == pytest.approx(0.025)
     assert n["normalisation"] == {"cfr_read_as_percent": 1, "cfr_dropped": 0}
 
@@ -119,7 +119,7 @@ def test_proportions_percentages_and_nonsense_are_told_apart():
         {"applicable": True, "cfr": {"observations": [
             {"article_id": 1, "value": 0.02}, {"article_id": 2, "value": 3.0},
             {"article_id": 3, "value": 400.0}]}},
-        valid_ids={1, 2, 3}, quality_by_id={1: 0.8, 2: 0.8, 3: 0.8})
+        valid_ids={1, 2, 3}, weight_by_id={1: 0.8, 2: 0.8, 3: 0.8})
     cfr = n["params"]["cfr"]
     assert 0.02 <= cfr["value"] <= 0.03, cfr
     assert 3 not in cfr["provenance"], "a value of 400 % is dropped, not clamped"

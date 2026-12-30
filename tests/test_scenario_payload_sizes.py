@@ -86,7 +86,9 @@ def test_settings_default_when_no_row(engine):
         # Likewise for a study card pass someone asked for.
         "study_card_request": False,
         # The settings of the pooled estimates, read by the Analysis panel when it opens.
-        "analysis": False}
+        "analysis": False,
+        # Likewise for a risk-of-bias pass someone asked for.
+        "rob_request": False}
 
 
 def test_every_json_column_of_the_settings_table_is_declared_a_blob(engine):

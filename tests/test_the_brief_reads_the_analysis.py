@@ -74,7 +74,7 @@ def test_an_interval_is_named_for_what_it_is_and_only_a_random_effects_pool_is_a
     # The quality-weighted mean's interval is the spread of the studies (mean +/- 1.96 SD), not a
     # CI of the mean; the narrative pass's is the model's. Neither is offered as an IC95.
     params = {"R0": {"value": 2.5, "ci_low": 0.54, "ci_high": 4.46, "n_studies": 2,
-                     "method": "quality_weighted_mean"},
+                     "method": "weighted_mean"},
               "cfr": {"value": 0.3, "ci_low": 0.2, "ci_high": 0.4, "n_studies": 4, "method": "narrative"},
               "incubation_days": {"value": 4.0, "ci_low": 3.0, "ci_high": 5.0, "n_studies": 5,
                                   "pooling": {"method": "random_effects"}}}

@@ -980,7 +980,21 @@ def _epi_normalisation_meta(variables: dict) -> dict[str, Any]:
             "cfr_values_dropped": int(n.get("cfr_dropped") or 0)}
 
 
-def recompute_epidemic_block(variables: dict, prov_articles: list[dict]) -> dict:
+def rob_judgements(scenario_id: str) -> dict[int, str]:
+    """Le risque de biais qu'un relecteur a VALIDÉ pour chaque étude de la revue, lu une
+    fois et passé au pooling comme analyse de sensibilité (seir_model). Une proposition que
+    personne n'a relue n'y entre pas. Ne lève jamais : sans jugement, l'analyse de
+    sensibilité dit qu'elle n'a pas pu être faite."""
+    try:
+        from .risk_of_bias import rob_summary       # lazy: risk_of_bias est chargé après variables
+        return dict(rob_summary(scenario_id).get("article_judgement") or {})
+    except Exception as e:                          # noqa: BLE001 - jamais bloquant
+        logger.warning(f"risque de biais {scenario_id}: jugements illisibles ({e})")
+        return {}
+
+
+def recompute_epidemic_block(variables: dict, prov_articles: list[dict],
+                             rob_by_id: dict | None = None) -> dict:
     """Recalcule le SEUL bloc `model_spec.epidemic_parameters` (et la provenance de ses
     articles) à partir de `variables["epidemic_parameters"]`. Le reste du spec ne bouge
     pas : outcome, variables, algorithme, data_template, version. Un paramètre adopté à
@@ -997,9 +1011,17 @@ def recompute_epidemic_block(variables: dict, prov_articles: list[dict]) -> dict
         a["id"]: {"title": (a.get("title") or "")[:160], "year": a.get("year"), "doi": a.get("doi")}
         for a in prov_articles if a.get("id") is not None
     }
-    quality_by_id = {a["id"]: a.get("quality_score") for a in prov_articles if a.get("id") is not None}
+    # Les études pèsent À ÉGALITÉ. Le poids valait le `quality_score` bibliométrique
+    # (devis, effectif, citations, récence, accès ouvert) : un score composite qui dit
+    # comment un article est publié, pas comment l'étude a été conduite, et qui faisait
+    # pencher une estimation sans que personne ne l'ait jugée (audit extraction_rob-2,
+    # analysis_synthesis-6). La qualité d'une étude se juge désormais par domaines avec
+    # son outil (api/risk_of_bias.py), et ce jugement humain sert d'analyse de
+    # sensibilité, jamais de poids. Le plafond de la littérature grise reste, lui, un
+    # poids : seir_model le pose sur les observations grises.
+    weight_by_id = {a["id"]: 1.0 for a in prov_articles if a.get("id") is not None}
     _epi = _seir.normalize_extracted_parameters(
-        variables.get("epidemic_parameters"), valid_ids, quality_by_id)
+        variables.get("epidemic_parameters"), valid_ids, weight_by_id, rob_by_id=rob_by_id)
     old_params = ((spec.get("epidemic_parameters") or {}).get("params") or {})
     params = dict(_epi["params"])
     kept = []
@@ -1023,7 +1045,8 @@ def recompute_epidemic_block(variables: dict, prov_articles: list[dict]) -> dict
     return variables
 
 
-def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
+def _attach_model_spec(variables: dict, prov_articles: list[dict],
+                       rob_by_id: dict | None = None) -> dict:
     """
     Construit un `model_spec` déterministe (outcome, features, algorithme,
     data_template) + un index de provenance, à partir de la sortie LLM.
@@ -1036,12 +1059,15 @@ def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
         a["id"]: {"title": (a.get("title") or "")[:160], "year": a.get("year"), "doi": a.get("doi")}
         for a in prov_articles if a.get("id") is not None
     }
-    # Poids qualité par article (quality_score déterministe du corpus) → regroupement
-    # pondéré des paramètres épidémiologiques par étude (seir_model.pool_weighted).
-    quality_by_id = {
-        a["id"]: a.get("quality_score")
-        for a in prov_articles if a.get("id") is not None
-    }
+    # Les études pèsent À ÉGALITÉ. Le poids valait le `quality_score` bibliométrique
+    # (devis, effectif, citations, récence, accès ouvert) : un score composite qui dit
+    # comment un article est publié, pas comment l'étude a été conduite, et qui faisait
+    # pencher une estimation sans que personne ne l'ait jugée (audit extraction_rob-2,
+    # analysis_synthesis-6). La qualité d'une étude se juge désormais par domaines avec
+    # son outil (api/risk_of_bias.py), et ce jugement humain sert d'analyse de
+    # sensibilité, jamais de poids. Le plafond de la littérature grise reste, lui, un
+    # poids : seir_model le pose sur les observations grises.
+    weight_by_id = {a["id"]: 1.0 for a in prov_articles if a.get("id") is not None}
     used: set[str] = set()
     cited: set = set()
 
@@ -1133,7 +1159,7 @@ def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
     # compartimental (Phase 3) ne s'active tout simplement pas.
     import seir_model as _seir
     _epi = _seir.normalize_extracted_parameters(
-        variables.get("epidemic_parameters"), valid_ids, quality_by_id
+        variables.get("epidemic_parameters"), valid_ids, weight_by_id, rob_by_id=rob_by_id
     )
     cited.update(_epi["cited"])
     # Les létalités lues en pour-cent ou écartées (audit A6-16) : l'appelant les range
@@ -1665,7 +1691,8 @@ Retourne UNIQUEMENT le JSON valide."""
                     _prov_pool.append(_a)
                     _prov_seen.add(_a.get("id"))
             try:
-                variables = _attach_model_spec(variables, _prov_pool)
+                variables = _attach_model_spec(variables, _prov_pool,
+                                               rob_judgements(scenario_id))
             except Exception as spec_err:  # le spec machine ne doit jamais bloquer la génération
                 logger.error(f"model_spec build {scenario_id}: {spec_err}", exc_info=True)
             _carried.update(_epi_normalisation_meta(variables))
@@ -2212,19 +2239,21 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         if can_model and isinstance(variables.get("model_spec"), dict) and variables["model_spec"]:
             # Le bloc épidémiologique SEUL : les modifications du spec (variables,
             # algorithme, modèle d'outcome, version) restent (audit A6-05).
-            variables = recompute_epidemic_block(variables, pool)
+            variables = recompute_epidemic_block(variables, pool, rob_judgements(scenario_id))
         elif can_model:
-            variables = _attach_model_spec(variables, pool)
+            variables = _attach_model_spec(variables, pool, rob_judgements(scenario_id))
         else:
-            # Le regroupement pondéré par la qualité vit dans un module PUR : on l'appelle
+            # Le regroupement des observations vit dans un module PUR : on l'appelle
             # seul. Une revue obtient ses paramètres mis en commun, avec leurs intervalles
             # et la provenance de chaque étude, sans qu'on lui fabrique un outcome, des
             # variables explicatives et un algorithme dont elle n'a que faire.
             import seir_model as _seir
             _ids = {a["id"] for a in pool if a.get("id") is not None}
-            _q = {a["id"]: a.get("quality_score") for a in pool if a.get("id") is not None}
+            # Études à égalité, le jugement humain du risque de biais en sensibilité.
+            _w = {a["id"]: 1.0 for a in pool if a.get("id") is not None}
             _pooled = _seir.normalize_extracted_parameters(
-                variables.get("epidemic_parameters"), _ids, _q)
+                variables.get("epidemic_parameters"), _ids, _w,
+                rob_by_id=rob_judgements(scenario_id))
             variables["epidemic_parameters_pooled"] = {
                 k: v for k, v in _pooled.items() if k not in ("cited", "normalisation")}
             variables[EPI_NORMALISATION_KEY] = dict(_pooled.get("normalisation") or {})

@@ -3132,6 +3132,10 @@ export interface AnalysisSettings {
   verified_only: boolean;
   split_disease: boolean;
   min_studies: number;
+  /** What the review asks of its studies, which decides the risk-of-bias tool. */
+  rob_question_kind?: RobQuestionKind;
+  /** The review reports Newcastle-Ottawa on its cohort and case-control studies. */
+  rob_prefer_nos?: boolean;
   updated_at?: string | null;
   updated_by?: string | null;
 }
@@ -3181,7 +3185,8 @@ export async function fetchAnalysisSettings(scenarioId: string): Promise<{ setti
 
 export async function saveAnalysisSettings(
   scenarioId: string,
-  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean; minStudies: number },
+  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean; minStudies: number;
+       robQuestionKind?: RobQuestionKind; robPreferNos?: boolean },
 ): Promise<{ settings: AnalysisSettings }> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/analysis/settings`, {
     method: "PUT",
@@ -3189,6 +3194,8 @@ export async function saveAnalysisSettings(
     body: JSON.stringify({
       reviewed_only: o.reviewedOnly, verified_only: o.verifiedOnly,
       split_disease: o.splitDisease, min_studies: o.minStudies,
+      ...(o.robQuestionKind ? { rob_question_kind: o.robQuestionKind } : {}),
+      ...(o.robPreferNos === undefined ? {} : { rob_prefer_nos: o.robPreferNos }),
     }),
   });
   if (!r.ok) throw await fail(r);
@@ -4399,6 +4406,101 @@ export async function fetchDoubleBlindConflicts(
  * apart by the prefix of an id any more. The argument stays so that each call names the
  * scenario it builds a URL for.
  */
+// ─── Risque de biais ──────────────────────────────────────────────────────────
+
+/** What the review asks of its studies: an intervention, an exposure, a prevalence. It
+ *  decides which tool appraises each study (`api/rob_tools.choose_tool`). */
+export type RobQuestionKind = "intervention" | "exposure" | "prevalence";
+
+export interface RobQuestion { key: string; label: string }
+export interface RobDomain { key: string; label: string; questions: RobQuestion[] }
+export interface RobTool {
+  key: string; name: string; source: string;
+  /** Who gives the overall judgement: the tool's algorithm, a count of stars, or the reviewer. */
+  overall: "algorithm" | "stars" | "reviewer";
+  answers: { key: string; label: string }[];
+  judgements: { key: string; label: string }[];
+  domains: RobDomain[];
+}
+
+/** One answer to one signalling question: what was answered, why, the sentence of the
+ *  article behind it, whether that sentence is really in the text, and who answered. */
+export interface RobAnswer {
+  answer: string; justification?: string; quote?: string;
+  quote_verified?: boolean | null; by?: string; was?: string | null;
+}
+export interface RobDomainJudgement {
+  judgement: string; justification?: string; by?: string; validated?: boolean; was?: string | null;
+}
+
+export interface RobAssessment {
+  article_id: number; tool: string; design?: string | null; status: string;
+  answers: Record<string, Record<string, RobAnswer>>;
+  domains: Record<string, RobDomainJudgement>;
+  /** What the tool's own algorithm gives for the domains as they stand, and the rule it applied. */
+  computed: { overall: string | null; complete: boolean; missing: string[]; rule: string;
+              stars?: number; max_stars?: number };
+  override?: string | null; override_reason?: string | null;
+  /** The judgement that stands: the reviewer's override when there is one, else the computed one. */
+  overall: string | null; overall_is_override: boolean;
+  proposed_by?: string | null; reviewed_by?: string | null; reviewed_at?: string | null;
+}
+
+export interface RobStudy {
+  article_id: number; title?: string | null; design?: string | null;
+  tool: string | null; why: string; status: string; attempts: number;
+  assessment: RobAssessment | null;
+}
+
+export interface RobView {
+  scenario_id: string;
+  settings: { question_kind: RobQuestionKind; prefer_nos: boolean };
+  studies: RobStudy[];
+  tools: RobTool[];
+  n_studies?: number; n_with_tool?: number; n_no_tool?: number;
+  n_proposed?: number; n_validated?: number; n_pending?: number; n_given_up?: number;
+  by_tool?: Record<string, number>;
+  running?: boolean;
+  job?: { total: number; done: number; failed: number; paused?: string | null } | null;
+  request?: { stop?: string | null; reason?: string | null; resume_at?: string | null;
+              remaining?: number | null; gave_up?: boolean } | null;
+  error?: string | null;
+}
+
+export async function fetchRiskOfBias(scenarioId: string): Promise<RobView> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/risk-of-bias`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Reads, in the background, every included study a tool covers and that has no appraisal
+ *  yet. A row a reviewer validated is never read again. */
+export async function runRiskOfBias(scenarioId: string): Promise<{ status: string; n_pending?: number }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/risk-of-bias/run`, { method: "POST" });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The reviewer's judgement on one study: answers, domains, an override with its reason, a
+ *  change of tool, or `reset` to let the model read it again. */
+export async function saveRiskOfBias(
+  scenarioId: string, articleId: number,
+  body: { tool?: string; answers?: Record<string, Record<string, Partial<RobAnswer>>>;
+          domains?: Record<string, { judgement: string; justification?: string }>;
+          override?: string | null; override_reason?: string; reset?: boolean },
+): Promise<{ article_id: number; assessment: RobAssessment | null }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/risk-of-bias/${articleId}`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The whole appraisal as one CSV: every study, every domain, every answer with its quote. */
+export function riskOfBiasExportUrl(scenarioId: string): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/risk-of-bias/export`;
+}
+
 function scenarioBase(_scenarioId: string): string {
   return `${API_BASE_URL}/user-scenarios`;
 }
@@ -5959,13 +6061,14 @@ export interface ScenarioVariables {
   error?: string;
 }
 
-/** Un paramètre épidémiologique mis en commun sur le corpus pertinent : la valeur
- *  pondérée par la qualité, son intervalle, le nombre d'études. Produit de REVUE
+/** Un paramètre épidémiologique mis en commun sur le corpus pertinent : la valeur,
+ *  son intervalle, le nombre d'études. Produit de REVUE
  *  autant que de prévision, d'où un accès qui ne passe pas par le modèle. */
 /** How a parameter was pooled (seir_model.normalize_extracted_parameters): a random-effects
- *  meta-analysis, a quality-weighted mean (fewer than `min_studies` studies give an
- *  uncertainty), one study, or the model's narrative estimate. */
-export type EpiPoolingMethod = "random_effects" | "quality_weighted_mean" | "single_study" | "narrative";
+ *  meta-analysis, a mean of the studies (fewer than `min_studies` give an uncertainty),
+ *  one study, or the model's narrative estimate. Studies weigh the same: the risk of bias
+ *  is a sensitivity analysis, never a weight. */
+export type EpiPoolingMethod = "random_effects" | "weighted_mean" | "single_study" | "narrative";
 
 export interface EpiPooling {
   method: Exclude<EpiPoolingMethod, "narrative">;
@@ -5979,13 +6082,15 @@ export interface EpiPooling {
   draw_low?: number | null;
   draw_high?: number | null;
   heterogeneity?: { Q: number; df: number; p: number; I2: number; tau2: number; band: string };
-  /** Quality: a sensitivity analysis beside a random-effects pool, the weights of the mean. */
-  quality?: { role: "sensitivity" | "weights"; value?: number; ci_low?: number; ci_high?: number;
-              shift_pct?: number | null;
-              /** The weights of the mean: studies with no quality score, weighted at the median
-               *  of the scored ones. */
-              n_unscored?: number; unscored_weight?: "median_of_scored" };
-  /** The quality-weighted mean's interval is the spread of the studies (mean +/- 1.96 SD),
+  /** The sensitivity analysis beside a random-effects pool: the same pool without the
+   *  studies a reviewer judged at high risk of bias. `available` false says why not
+   *  (nothing judged, nothing at high risk, too few studies left). */
+  risk_of_bias?: { role: "sensitivity"; available?: boolean; reason?: string;
+                   value?: number; ci_low?: number; ci_high?: number; shift_pct?: number | null;
+                   n_judged?: number; n_studies?: number; n_dropped?: number; dropped?: number[] };
+  /** The weights of the mean: equal, except a grey-literature observation, which is capped. */
+  weights?: { role?: string; n_unweighted?: number; unweighted?: string } | string;
+  /** The mean's interval is the spread of the studies (mean +/- 1.96 SD),
    *  not a 95% CI of the mean. */
   interval?: "study_spread";
   se_from?: Record<string, number>;

@@ -326,6 +326,8 @@ NOT_AN_OUTPUT = {
                           "its result is each article's card, in its PICO",
     "analysis_json": "an input: the settings a reviewer chose for the pooled estimates, read by "
                      "the panel, the brief, the report and the exports alike",
+    "rob_request": "the state of a risk-of-bias pass someone asked for, carried to its end; its "
+                   "result is the appraisal of each study, in the risk_of_bias table",
 }
 
 

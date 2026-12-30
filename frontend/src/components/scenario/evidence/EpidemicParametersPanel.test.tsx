@@ -11,7 +11,8 @@ const RANDOM: PooledEpidemicParameter = {
   pooling: {
     method: "random_effects", k: 5, scale: "log", pi_low: 1.2, pi_high: 4.8,
     heterogeneity: { Q: 14.2, df: 4, p: 0.007, I2: 71.8, tau2: 0.06, band: "substantial" },
-    quality: { role: "sensitivity", value: 2.21, ci_low: 1.8, ci_high: 2.7, shift_pct: -7.9 },
+    risk_of_bias: { role: "sensitivity", available: true, value: 2.21, ci_low: 1.8, ci_high: 2.7,
+                    shift_pct: -7.9, n_judged: 5, n_dropped: 2, dropped: [7, 9] },
     n_interval_assumed: 2, n_without_uncertainty: 1,
   },
 };
@@ -22,7 +23,7 @@ function show(p: Partial<PooledEpidemicParameter>, lang: "en" | "fr" = "en") {
 }
 
 describe("each parameter says how it was pooled", () => {
-  it("a random-effects pool gives its studies, scale, I², prediction interval and quality sensitivity", () => {
+  it("a random-effects pool gives its studies, scale, I², prediction interval and the risk-of-bias sensitivity", () => {
     show(RANDOM);
     const note = screen.getByTestId("epi-method");
     expect(note.getAttribute("data-method")).toBe("random_effects");
@@ -30,28 +31,36 @@ describe("each parameter says how it was pooled", () => {
     expect(text).toContain("Random effects (DerSimonian-Laird, Hartung-Knapp interval), 5 studies, log scale");
     expect(text).toContain("I² 72%, heterogeneity substantial");
     expect(text).toContain("prediction interval [1.2 – 4.8]");
-    expect(text).toContain("weighted by quality (sensitivity analysis): 2.21 [1.8 – 2.7]");
+    expect(text).toContain("without the 2 studies judged at high risk of bias (sensitivity analysis): 2.21 [1.8 – 2.7]");
     expect(text).toContain("2 with an interval of unstated kind");
     expect(text).toContain("1 without an uncertainty");
   });
 
   it("the fallback says why it is not a meta-analysis", () => {
-    show({ value: 4.1, n_studies: 4, unit: "days", method: "quality_weighted_mean",
-           pooling: { method: "quality_weighted_mean", k_with_uncertainty: 2, min_studies: 3 } }, "fr");
+    show({ value: 4.1, n_studies: 4, unit: "days", method: "weighted_mean",
+           pooling: { method: "weighted_mean", k_with_uncertainty: 2, min_studies: 3 } }, "fr");
     // Its interval is the spread of the studies, and it says so: not a 95% CI of the mean.
     expect(screen.getByTestId("epi-method").textContent).toBe(
-      "Moyenne pondérée par la qualité : 2 études sur 4 disent leur incertitude, une méta-analyse en demande 3"
+      "Moyenne des études : 2 sur 4 disent leur incertitude, une méta-analyse en demande 3"
       + " · intervalle : la dispersion des études (moyenne ± 1,96 écart-type), pas un IC 95 % de la moyenne");
   });
 
-  it("says how many studies had no quality score, and what they weigh", () => {
-    show({ value: 3.4, n_studies: 3, unit: "ratio", method: "quality_weighted_mean",
-           pooling: { method: "quality_weighted_mean", k_with_uncertainty: 0, min_studies: 3,
-                      quality: { role: "weights", n_unscored: 1, unscored_weight: "median_of_scored" },
+  it("says how many observations the grey-literature cap held back", () => {
+    show({ value: 3.4, n_studies: 3, unit: "ratio", method: "weighted_mean",
+           pooling: { method: "weighted_mean", k_with_uncertainty: 0, min_studies: 3,
+                      weights: { role: "equal_except_grey_cap", n_unweighted: 1,
+                                 unweighted: "median_of_weighted" },
                       interval: "study_spread" } });
     expect(screen.getByTestId("epi-method").textContent).toContain(
       "interval: the spread of the studies (mean ± 1.96 SD), not a 95% CI of the mean"
-      + " · 1 without a quality score, weighted at the median of the scored studies");
+      + " · 1 from grey literature, capped in the mean");
+  });
+
+  it("without a validated judgement the sensitivity analysis says so, never a bibliometric one", () => {
+    show({ ...RANDOM, pooling: { ...RANDOM.pooling!,
+      risk_of_bias: { role: "sensitivity", available: false, reason: "no_validated_judgement", n_judged: 0 } } });
+    expect(screen.getByTestId("epi-method").textContent).toContain(
+      "sensitivity analysis on the risk of bias: not possible yet, no study judged");
   });
 
   it("a proportion reads as a percentage, a narrative value says so, and no method says nothing", () => {

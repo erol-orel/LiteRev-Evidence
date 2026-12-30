@@ -66,8 +66,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  81,000 lines of Python in the `api` package, 76 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 351 routes (one per method and path of `main.app.routes`),
+  81,000 lines of Python in the `api` package, 78 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 356 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -411,7 +411,7 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 73 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 74 tables, and no single file
 > holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -463,6 +463,7 @@ erDiagram
 > | `model_monitor_runs` | `api/schema_boot.py` |
 > | `reliefweb_quota` | `api/schema_boot.py` |
 > | `review_version` | `api/review_versions.py` |
+> | `risk_of_bias` | `api/schema_boot.py` |
 > | `runtime_setting` | `runtime_settings.py` |
 > | `runtime_setting_change` | `runtime_settings.py` |
 > | `scenario_additions` | `api/additions.py` |
@@ -686,6 +687,8 @@ for the scripts, tools and tests.
 | `extraction` | the structured extraction in the shape of the partners' data extraction template: one row per observation, each with its quote, read once per paper |
 | `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity. One estimate combines ONE outcome (what the rows count, read against the review's outcome vocabulary), one kind of row (a rate, or the make-up of the samples) and one disease, and counts a study once (the reports a reviewer called companions are folded into one). The settings (which rows, which diseases, the minimum number of studies) are stored on the scenario and read by the panel, the evidence brief, the extraction report and the exports alike |
 | `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
+| `rob_tools` | the risk-of-bias tools: RoB 2 (randomised trials), ROBINS-I (a non-randomised study of an intervention), ROBINS-E (an observational study of an exposure), Newcastle-Ottawa (secondary, its stars never an overall judgement) and the JBI prevalence checklist, with their domains, their signalling questions and their own algorithms. Pure: no call, no database |
+| `risk_of_bias` | the appraisal of every included study with ONE of those tools, chosen from the design of the study and what the review asks: the model answers each question with a justification and a quote checked against the text, a reviewer validates or changes it, the overall judgement is computed by the tool's algorithm and a human override is kept with its reason. A pass never rewrites what a person judged |
 | `extraction_items` | what the papers report, item by item, as files: the papers that report an item of the extraction view's cards, or not, with their values (`/extraction/coverage/export`) |
 | `extraction_templates` | a review's own Excel extraction template (runbook section 32): the workbook uploaded (`extraction_templates`), read without a model (the header row, an instruction under it or in its comment or an instructions sheet, the drop-down lists, the record columns filled from the article), corrected by the reviewer before anything is paid; one call per relevant paper, every value with its quote checked against the paper, cached per template and paper (`template_extractions`), a run carried to its end by the background worker; the reviewers' own file given back filled, with LiteRev's evidence and papers sheets |
 | `grid_summary` | what a review's own grid says, column by column, over every relevant paper read with it, for the analysis step: the values side by side with their quotes, a median and a range only when a column reads as one number per paper in one unit, the repeated values counted; descriptive, nothing pooled, no model |
