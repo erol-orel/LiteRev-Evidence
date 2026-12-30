@@ -484,7 +484,8 @@ describe("steps 4 to 6: the extraction, the analysis over it, the brief written 
     expect(await screen.findByTestId("extraction-intro")).toHaveTextContent(T.extractionIntro);
     const tabs = screen.getByRole("tablist", { name: T.extraction });
     expect(within(tabs).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(
-      [T.readingCards, T.codebookObservations, en.scenarioDetail.evidenceTab.subRegister, T.automaticExtraction]);
+      [T.readingCards, T.codebookObservations, T.riskOfBias, en.scenarioDetail.evidenceTab.subRegister,
+       T.automaticExtraction]);
     expect(within(tabs).getByRole("tab", { name: T.readingCards })).toHaveAttribute("aria-selected", "true");
   });
 

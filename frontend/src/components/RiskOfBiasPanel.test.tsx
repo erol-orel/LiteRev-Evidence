@@ -125,7 +125,7 @@ describe("the risk of bias of every included study", () => {
     const button = await screen.findByText(R.run.replace("{n}", "3"));
     fireEvent.click(button);
     await waitFor(() => expect(runRiskOfBias).toHaveBeenCalledWith("s"));
-    expect(screen.getByText(/1 judged, 1 awaiting a reader, of 1 studies with a tool/)).toBeTruthy();
+    expect(screen.getByText(/Judged: 1 · awaiting a reader: 1 · studies with a tool: 1/)).toBeTruthy();
   });
 
   it("a reading that stopped says it resumes on its own", async () => {

@@ -1962,6 +1962,9 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "double_blind_suggested": "decisions",
     "scenario_learning": "decisions",
     "extraction_review": "decisions",
+    # L'évaluation du risque de biais : le jugement d'un relecteur sur chaque étude,
+    # qui suit la copie comme les autres décisions (api/risk_of_bias.py).
+    "risk_of_bias": "decisions",
     # The original's history: an import's undo would act on the copy as if it had imported.
     "scenario_decision_import": "never",
     # The assistant's questions and answers, the datasets and models (files under the

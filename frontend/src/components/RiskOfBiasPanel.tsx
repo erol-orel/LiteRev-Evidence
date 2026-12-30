@@ -5,6 +5,7 @@ import {
   errorText, fetchAnalysisSettings, fetchRiskOfBias, riskOfBiasExportUrl, runRiskOfBias,
   saveAnalysisSettings, saveRiskOfBias,
 } from "../lib/api";
+import { pollJob } from "../lib/poll";
 import { useCanWrite } from "../lib/access";
 import { articleRef } from "../lib/articleId";
 import type { AnalysisSettings, RobAssessment, RobQuestionKind, RobStudy, RobTool, RobView } from "../lib/api";
@@ -159,12 +160,16 @@ export function RiskOfBiasPanel({ scenarioId }: { scenarioId: string }) {
       try { setSettings((await fetchAnalysisSettings(scenarioId)).settings); } catch { /* the defaults serve */ }
     })();
   }, [scenarioId]);
-  // While a pass is reading, the table fills itself.
+  // While a pass is reading, the table fills itself, on the app's one poller (WP-23: no
+  // loop of its own beside `pollJob`).
+  const running = Boolean(view?.running);
   React.useEffect(() => {
-    if (!view?.running) return undefined;
-    const id = setInterval(() => { void load(); }, 5000);
-    return () => clearInterval(id);
-  }, [view?.running, load]);
+    if (!running) return undefined;
+    const h = pollJob({ read: () => fetchRiskOfBias(scenarioId), running: (v) => Boolean(v.running),
+                        onStatus: setView, intervalMs: 5000 });
+    void h.promise.then(() => { void load(); });
+    return () => h.cancel();
+  }, [running, scenarioId, load]);
 
   const tools = new Map((view?.tools || []).map((x) => [x.key, x]));
   const kind: RobQuestionKind = (settings?.rob_question_kind as RobQuestionKind) || view?.settings?.question_kind || "exposure";
@@ -201,7 +206,7 @@ export function RiskOfBiasPanel({ scenarioId }: { scenarioId: string }) {
   }
 
   if (!view) {
-    return <p className="text-[11px] text-muted" data-testid="rob-panel">{error || t("common.loading")}</p>;
+    return <p className="text-[11px] text-muted" data-testid="rob-panel">{error || T("loading")}</p>;
   }
   return (
     <section className="space-y-3" data-testid="rob-panel">
