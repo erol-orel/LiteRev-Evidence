@@ -437,8 +437,10 @@ def parse_extraction(raw: Any, source_text: str) -> dict[str, Any]:
     """The model's JSON as a clean, bounded record. Pure.
 
     A sheet written another way ("Human_Susc", "environment", "ENV_COV") is read as the sheet
-    it names. Rows with no recognisable sheet or no covariate are dropped, and COUNTED, with
-    the reason (`n_rows_dropped`, `rows_dropped`): they used to vanish without a trace. A value
+    it names. A row is dropped when it names no recognisable sheet or no covariate, when it
+    comes after the row limit of one paper, or when it is not an object at all; each is
+    COUNTED under its own reason (`n_rows_dropped`, `rows_dropped`, read by DROP_REASONS):
+    they used to vanish without a trace. A value
     that is not a number is kept as text in `descr` rather than lost. `quote_verified` says
     whether the quote was found in `source_text`; an unverified row is KEPT and flagged, so the
     reviewer sees it instead of the model's hallucination being hidden by a silent filter."""
@@ -2682,7 +2684,9 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         "n_salvaged": c["n_salvaged"],
         "n_truncated": c["n_truncated"],
         "max_chars": extraction_max_chars(),
-        # Rows of the answers that named no sheet the template has, or no covariate.
+        # Rows of the model's answers that are in no extraction: each reason counted apart
+        # (`rows_dropped`), since a row can also be one cut at the limit of a paper, or not a
+        # row at all, which the single total used to report as a sheet or covariate problem.
         "n_rows_dropped": c["n_rows_dropped"],
         "running": bool(job.get("running")),
         "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused"),
@@ -3078,11 +3082,45 @@ def _models_line(articles: list[dict]) -> str:
     return "; ".join(f"{m}, prompt {p} ({n} papers)" for (m, p), n in c.most_common())
 
 
+#: Why a row of the model's answers was dropped, in words (`parse_extraction`, `rows_dropped`).
+#: The count used to be reported as "named no sheet of the template, or no covariate" alone,
+#: which was wrong for the rows cut at the limit and for what was not an object at all.
+DROP_REASONS = {
+    "unknown_sheet": "named no sheet of the template",
+    "no_covariate": "named no covariate",
+    "over_limit": "came after the row limit of one paper",
+    "not_an_object": "were not a row at all",
+}
+
+
+def dropped_rows_sentence(reasons: dict[str, int]) -> str:
+    """The dropped rows, reason by reason, as one sentence without its full stop; "" when
+    nothing was dropped. An unknown reason is named as the code it carries. Pure."""
+    parts = [f"{n} {DROP_REASONS.get(k, k)}" for k, n in sorted(reasons.items(), key=lambda kv: -kv[1]) if n]
+    if not parts:
+        return ""
+    return (", ".join(parts[:-1]) + " and " + parts[-1]) if len(parts) > 1 else parts[0]
+
+
 def _read_counts(articles: list[dict]) -> tuple[int, int, int]:
     """(cut at the size limit, condensed, rows dropped) over the extracted articles."""
     exs = [a["extraction_json"] for a in articles if isinstance(a.get("extraction_json"), dict)]
     return (sum(1 for ex in exs if ex.get("truncated") is True), sum(1 for ex in exs if ex.get("condensed") is True),
             sum(int(ex.get("n_rows_dropped") or 0) for ex in exs))
+
+
+def _dropped_reasons(articles: list[dict]) -> dict[str, int]:
+    """How many rows each reason dropped, over the extracted articles."""
+    out: Counter = Counter()
+    for a in articles:
+        ex = a.get("extraction_json")
+        if isinstance(ex, dict) and isinstance(ex.get("rows_dropped"), dict):
+            for k, n in ex["rows_dropped"].items():
+                try:
+                    out[str(k)] += int(n)
+                except (TypeError, ValueError):
+                    continue
+    return dict(out)
 
 
 #: The geography in full: one row per country, then one per region it holds.
@@ -3148,8 +3186,9 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = AR
         "Made with: " + (_models_line(articles) or "unknown") + ".",
     ]
     if n_dropped:
-        lines.insert(7, f"{n_dropped} rows of the model's answers named no sheet of the template, or no "
-                        "covariate, and are not in this file.")
+        _why = dropped_rows_sentence(_dropped_reasons(articles))
+        lines.insert(7, f"{n_dropped} rows of the model's answers are not in this file"
+                        + (f": {_why}." if _why else "."))
     if geo is not None:
         lines.append(f"COUNTRIES: every country of the {geo.get('n_papers', 0)} extracted papers, with its "
                      f"regions; {geo.get('n_unresolved', 0)} papers name no place that resolves to one country.")

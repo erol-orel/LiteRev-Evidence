@@ -827,6 +827,13 @@ def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
     rep["added"] = sum(1 for d in done if d["status"] == "added")
     rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
     rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
+    # Every record of the file failed: the file as a whole failed, and it says so. Without
+    # this the report read "0 added" with no error at all, and the reason stayed in the log:
+    # a reviewer saw a file that had been accepted and had added nothing.
+    if rep["records"] and not rep["added"] and not rep["already_in_corpus"] and not rep["error"]:
+        why = next((str(d.get("error")) for d in done if d["status"] == "failed" and d.get("error")), "")
+        rep["error"] = (f"no record of this file could be added ({why[:160]})" if why
+                        else "no record of this file could be added")
     if kind != "pdf" or source:                              # a reference file is an import; a PDF, one paper
         rep["import_id"] = record_import(scenario_id, name, source, done, by)
     return rep, done
@@ -844,7 +851,9 @@ def _upload_summary(scenario_id: str, include: bool, reports: list[dict], articl
         "kept_decision": sum(1 for a in articles if a.get("kept_decision")),
         "fulltext_stored": sum(1 for a in articles if a.get("fulltext_stored")),
         "shared_text_kept": sum(1 for a in articles if a.get("shared_text_kept")),
-        "files_failed": sum(1 for r in reports if r["error"] and r["records"] == 0),
+        # A file that failed: one unreadable (no record at all) or one whose every record was
+        # refused. Both add nothing, so both are counted here and shown as failed.
+        "files_failed": sum(1 for r in reports if r["error"] and not r["added"] and not r["already_in_corpus"]),
     }
     scoring_started = False
     if totals["added"] or totals["already_in_corpus"]:
