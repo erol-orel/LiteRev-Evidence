@@ -265,7 +265,8 @@ SHEET_COLUMNS = {
 }
 #: Added to the right of the template columns, so the template stays intact and a reviewer
 #: can still check each value against the paper.
-REVIEW_COLUMNS = (("Page/section", "page_section"), ("Codebook label", "label_path"),
+REVIEW_COLUMNS = (("Page/section", "page_section"), ("Outcome (as read)", "outcome"),
+                  ("Outcome (codebook)", "outcome_key"), ("Codebook label", "label_path"),
                   ("Review status", "review_status"), ("Reviewed by", "reviewed_by"), ("Quote", "quote"),
                   ("Quote found in text", "quote_verified"), ("Extracted from", "source"))
 #: On the right of REF: where the review stands on the paper (`screening_label`), what was read
@@ -306,7 +307,8 @@ _EXTRACTION_SYSTEM = (
     '<bool>, "animal_host": <bool>, "environment": <bool>, "vector": <bool>},\n'
     ' "observations": [{"sheet": <one of the five below>, "transmission_mode": <string or '
     'null>, "disease": <string>, "group": <string>, "covariate": <string>, "value": '
-    '<number or null>, "descr": <string>, "notes": <string or null>, "n_cases": <number or '
+    '<number or null>, "outcome": <what n_cases counts, or null>, '
+    '"descr": <string>, "notes": <string or null>, "n_cases": <number or '
     'null>, "pop_risk": <number or null>, "original_name": <the label used in the paper>, '
     '"page_section": <section name, table or figure number, or page>, "source_kind": '
     '<table | figure | text>, "quote": <verbatim excerpt of the text>}]}\n\n'
@@ -322,7 +324,12 @@ _EXTRACTION_SYSTEM = (
     "'value' is a single number as reported (proportion, odds ratio, mean, count); put the "
     "unit, the confidence interval and the statistic name in 'descr'. 'n_cases' is the number "
     "of cases or positives in that group and 'pop_risk' the number of people or animals in it; "
-    "give them only when the paper does. 'quote' must be copied exactly from the text, at most "
+    "give them only when the paper does. 'outcome' names WHAT 'n_cases' counts in that group, "
+    "never the group itself: 5 deaths among 100 men is group 'sex', covariate 'male', outcome "
+    "'death'; 142 men among 225 people is outcome 'composition of the sample'. Use one of the "
+    "values of the group named 'outcome' in the variables this review asks for when one fits, "
+    "else the paper's own words; null when the row reports no count. Two rows that count "
+    "different things (infections, deaths, hospitalisations) must never carry the same outcome. 'quote' must be copied exactly from the text, at most "
     + str(_MAX_QUOTE_CHARS) + " characters, and must contain the figures you report. "
     "Scientific names in Latin for "
     "animals and vectors. At most " + str(_MAX_OBSERVATIONS) + " observations: keep the most "
@@ -488,6 +495,10 @@ def parse_extraction(raw: Any, source_text: str) -> dict[str, Any]:
             "value": value,
             "descr": descr,
             "notes": _clean_str(o.get("notes"), 400),
+            # WHAT the counts measure, as the model names it; read through the review's
+            # outcome vocabulary at serve time (`codebook.normalise_outcome`), never rewritten
+            # here. Pools are kept apart by it (`pooling.group_key`).
+            "outcome": _clean_str(o.get("outcome"), 120),
             "n_cases": _to_number(o.get("n_cases")),
             "pop_risk": _to_number(o.get("pop_risk")),
             "original_name": _clean_str(o.get("original_name"), 200),

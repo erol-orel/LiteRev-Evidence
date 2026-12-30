@@ -499,6 +499,44 @@ def codebook_to_csv(nodes: list[dict[str, Any]]) -> str:
     return buf.getvalue()
 
 
+#: The level-1 group that names, in a codebook, WHAT a row counts: the outcome. A review
+#: declares its own outcomes by giving its codebook a group with this key (its values are
+#: the outcomes), and that declaration is what the extraction is read against.
+OUTCOME_GROUP = "outcome"
+
+
+def _o(key: str, synonyms: tuple[str, ...], label_en: str, label_fr: str) -> dict[str, Any]:
+    return {"sheet": CODEBOOK_SHEETS[0], "l1": OUTCOME_GROUP, "l2": key, "l3": None,
+            "synonyms": [clean_label(s) for s in synonyms], "label_en": label_en, "label_fr": label_fr}
+
+
+#: What a row counts, when the codebook declares no outcome group of its own. It is read
+#: ONLY to normalise the free label the extraction proposes: a label that matches nothing
+#: keeps its own words and groups by them, so two outcomes are never pooled together
+#: whether or not they are in this list.
+DEFAULT_OUTCOMES: list[dict[str, Any]] = [
+    _o("infection", ("infection", "infected", "case", "confirmed case", "attack rate", "incidence",
+                     "positive", "test positive", "virological", "infestation"), "Infection", "Infection"),
+    _o("pcr_positive", ("pcr positive", "rt pcr positive", "rt qpcr positive", "viral rna", "genome detected",
+                        "molecular detection"), "PCR positive", "PCR positive"),
+    _o("seropositive", ("seropositive", "seropositivity", "seroprevalence", "antibody positive", "antibody",
+                        "serology positive", "seroconversion", "elisa positive"), "Seropositive", "Séropositif"),
+    _o("symptomatic", ("symptomatic", "illness", "disease", "clinical case", "symptom", "febrile",
+                       "clinical sign"), "Symptomatic illness", "Maladie symptomatique"),
+    _o("severe", ("severe", "severe disease", "critical", "intensive care", "icu", "mechanical ventilation",
+                  "pneumonia"), "Severe or critical disease", "Forme grave"),
+    _o("hospitalised", ("hospitalised", "hospitalized", "hospitalisation", "hospitalization", "admitted",
+                        "admission", "inpatient"), "Hospitalised", "Hospitalisation"),
+    _o("death", ("death", "died", "fatal", "fatality", "case fatality", "mortality", "deceased",
+                 "lethality"), "Death", "Décès"),
+    _o("recovered", ("recovered", "recovery", "discharged", "survived", "survival"), "Recovered", "Guérison"),
+    _o("exposure", ("exposure", "exposed", "contact", "reported contact", "practice reported",
+                    "adherence", "use"), "Exposure or practice reported", "Exposition ou pratique déclarée"),
+    _o("composition", ("composition", "sample composition", "participants", "study population",
+                       "distribution"), "Make-up of the sample", "Composition de l'échantillon"),
+]
+
+
 class Index:
     """The codebook prepared for matching: per sheet, the level-1 synonyms and the nodes
     with their folded synonyms (the key itself is always a synonym of its node)."""
@@ -507,6 +545,9 @@ class Index:
         self.nodes = nodes
         self.by_sheet: dict[str, list[dict[str, Any]]] = {s: [] for s in CODEBOOK_SHEETS}
         self.l1_syn: dict[str, dict[str, str]] = {s: {} for s in CODEBOOK_SHEETS}
+        #: The outcomes of the review (`OUTCOME_GROUP`), filled below; the default
+        #: vocabulary where the codebook declares none.
+        self.outcomes: list[dict[str, Any]] = []
         for n in nodes:
             syns = {clean_label(n["l1"].replace("_", " "))}
             if n.get("l2"):
@@ -520,10 +561,21 @@ class Index:
             syns.discard("")
             entry = {**n, "_syn": syns, "_tok": {s: tuple(s.split()) for s in syns}}
             self.by_sheet[n["sheet"]].append(entry)
+            if n["l1"] == OUTCOME_GROUP and n.get("l2"):
+                # The outcomes this review declared, whatever sheet they sit in: a death is
+                # one outcome, counted among people or among animals.
+                self.outcomes.append(entry)
             self.l1_syn[n["sheet"]].setdefault(clean_label(n["l1"].replace("_", " ")), n["l1"])
             if not n.get("l2"):
                 for s in syns:
                     self.l1_syn[n["sheet"]].setdefault(s, n["l1"])
+        if not self.outcomes:
+            for n in DEFAULT_OUTCOMES:
+                syns = {clean_label(n["l2"].replace("_", " "))} | {clean_label(x) for x in n["synonyms"]}
+                syns |= {clean_label(lab) for lab in (n.get("label_en"), n.get("label_fr")) if lab}
+                syns.discard("")
+                self.outcomes.append({**n, "_syn": syns, "_tok": {s: tuple(s.split()) for s in syns},
+                                      "_default": True})
 
 
 def _contains(tokens: tuple[str, ...], sub: tuple[str, ...]) -> bool:
@@ -562,6 +614,48 @@ def normalise(index: Index, sheet: str, group: Any, covariate: Any) -> dict[str,
                 "group_key": l1, "covariate_key": c or None}
     return {"l1": None, "l2": None, "l3": None, "matched": False,
             "group_key": g or None, "covariate_key": c or None}
+
+
+def normalise_outcome(index: Index, outcome: Any) -> dict[str, Any]:
+    """WHAT a row counts, normalised: `outcome_key` (the codebook key when the free label the
+    extraction proposed matches one of the review's outcomes, else the label folded, so two
+    spellings of one outcome meet and two outcomes never do) and `outcome_matched`.
+
+    A row read before the outcome was asked carries none: `outcome_key` is None, and the
+    pools say so rather than mixing it with a row that names its outcome. Matching is the
+    conservative one the covariates use: an exact synonym, then the longest whole-word
+    containment."""
+    c = clean_label(outcome)
+    if not c:
+        return {"outcome_key": None, "outcome_matched": False}
+    nodes = getattr(index, "outcomes", None) or []
+    for n in nodes:
+        if c in n["_syn"]:
+            return {"outcome_key": n["l2"], "outcome_matched": True}
+    ctok, best, best_len = tuple(c.split()), None, 0
+    for n in nodes:
+        for tok in n["_tok"].values():
+            if len(tok) > best_len and _contains(ctok, tok):
+                best, best_len = n, len(tok)
+    if best is not None:
+        return {"outcome_key": best["l2"], "outcome_matched": True}
+    return {"outcome_key": c, "outcome_matched": False}
+
+
+def outcome_names(index: Index, lang: str = "en") -> dict[str, str]:
+    """{outcome key: the name the review gives it}. A key nobody declared reads as itself."""
+    out: dict[str, str] = {}
+    for n in getattr(index, "outcomes", None) or []:
+        name = n.get(f"label_{lang}") or n.get("label_en")
+        if name:
+            out.setdefault(n["l2"], name)
+    return out
+
+
+def outcome_display(names: dict[str, str], key: Any) -> str | None:
+    if not key:
+        return None
+    return names.get(key) or str(key).replace("_", " ")
 
 
 def find_variable(index: Index, *texts: Any) -> tuple[str, str] | None:
@@ -610,10 +704,12 @@ def label_path(n: dict[str, Any]) -> str | None:
 
 
 def annotate(index: Index, obs: dict[str, Any]) -> dict[str, Any]:
-    """The observation with its codebook position added (the stored labels are untouched)."""
+    """The observation with its codebook position added (the stored labels are untouched),
+    and WHAT it counts (`outcome_key`), read the same way."""
     n = normalise(index, obs.get("sheet") or "", obs.get("group"), obs.get("covariate"))
     return {**obs, "l1": n["l1"], "l2": n["l2"], "l3": n["l3"], "matched": n["matched"],
-            "group_key": n["group_key"], "covariate_key": n["covariate_key"], "label_path": label_path(n)}
+            "group_key": n["group_key"], "covariate_key": n["covariate_key"], "label_path": label_path(n),
+            **normalise_outcome(index, obs.get("outcome"))}
 
 
 def asked_variable_keys(nodes: list[dict[str, Any]]) -> list[str]:

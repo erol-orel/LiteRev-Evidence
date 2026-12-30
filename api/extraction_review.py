@@ -45,7 +45,11 @@ from .schema_boot import _exec_ddl_isolated
 STATUSES = ("accepted", "edited", "rejected")
 _NUMBER_FIELDS = ("value", "n_cases", "pop_risk")
 _TEXT_FIELDS = {"group": 120, "covariate": 200, "descr": 400, "notes": 400, "disease": 120,
-                "transmission_mode": 80}
+                "transmission_mode": 80,
+                # WHAT the row counts: a reviewer corrects it like any other label, and the
+                # pools follow the correction (`codebook.normalise_outcome` reads the
+                # corrected value, `overlay_annotated`).
+                "outcome": 120}
 _REVIEWER_MIN, _REVIEWER_MAX = 2, 40
 
 _REVIEW_DDL = [

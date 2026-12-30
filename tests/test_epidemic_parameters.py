@@ -77,7 +77,8 @@ def test_extraction_keeps_only_real_values_from_real_articles(monkeypatch):
     out = main.extract_epidemic_observations(SID, disease_hint="Chikungunya")
     assert sorted(out["params"]) == ["incubation_period_days", "r0"]
     assert out["params"]["r0"]["observations"] == [
-        {"article_id": 1, "value": 2.1, "ci_low": 1.8, "ci_high": 2.6}]
+        {"article_id": 1, "value": 2.1, "disease": "chikungunya", "disease_key": "chikungunya",
+             "ci_low": 1.8, "ci_high": 2.6}]
     assert out["n_candidates"] == 2 and out["n_with_values"] == 2
     assert out["disease"] == "chikungunya"
     assert [a["id"] for a in out["articles"]] == [1, 2]          # provenance pool for the spec
@@ -105,9 +106,11 @@ def test_the_extraction_keeps_what_a_study_says_of_its_uncertainty(monkeypatch):
     ])
     obs = main.extract_epidemic_observations(SID)["params"]["incubation_period_days"]["observations"]
     assert obs == [
-        {"article_id": 1, "value": 5.2, "ci_low": 4.1, "ci_high": 7.0, "interval": "iqr", "n": 125},
-        {"article_id": 2, "value": 6.4, "sd": 2.3, "n": 88},
-        {"article_id": 3, "value": 5.0, "ci_low": 4.5, "ci_high": 5.6, "interval": "ci", "level": 90},
+        {"article_id": 1, "value": 5.2, "disease": None, "disease_key": "", "ci_low": 4.1,
+         "ci_high": 7.0, "interval": "iqr", "n": 125},
+        {"article_id": 2, "value": 6.4, "disease": None, "disease_key": "", "sd": 2.3, "n": 88},
+        {"article_id": 3, "value": 5.0, "disease": None, "disease_key": "", "ci_low": 4.5, "ci_high": 5.6,
+         "interval": "ci", "level": 90},
     ]
     # And the three are a random-effects pool, each with the conversion it allows.
     import seir_model as sm

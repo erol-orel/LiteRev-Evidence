@@ -3074,6 +3074,19 @@ export interface PooledGroup {
   /** The spellings merged under `disease`, most frequent first. */
   disease_spellings?: DiseaseSpelling[];
   label_path: string | null;
+  /** WHAT the studies of this pool count (api/codebook.py, the review's outcome
+   *  vocabulary): `death`, `seropositive`, a label the model proposed, or null for rows read
+   *  before the outcome was asked. Two outcomes are never pooled together. */
+  outcome?: string | null;
+  outcome_display?: string | null;
+  /** The words the papers used for that outcome. */
+  outcome_as_written?: string[];
+  /** This pool is the make-up of the samples (142 men among 225 people), not a rate: the two
+   *  are separate pools. */
+  composition?: boolean;
+  /** Rows of another report of one of these studies, folded into it (a reviewer marked the
+   *  pair a companion report): a study counts once. */
+  k_companion_reports?: number;
   /** The codebook's own name for the group and the value ("Sex or gender > Male"),
    *  beside the keys the pooling groups by. Display only. */
   label_display?: string | null;
@@ -3082,8 +3095,8 @@ export interface PooledGroup {
   k: number;
   n_total: number;
   events_total: number;
-  /** How many of the k studies give the composition of their sample: where it is all of them,
-   *  the pooled value is the share of this label among the people studied, not a rate. */
+  /** How many of the k studies give the composition of their sample. Since the pools are
+   *  split by kind, it is either 0 or all of them. */
   k_composition?: number;
   pooled: { p: number; ci_low: number; ci_high: number; pi_low: number | null; pi_high: number | null } | null;
   heterogeneity: Heterogeneity | null;
@@ -3095,6 +3108,9 @@ export interface PooledComparison {
   sheet: string;
   group: string;
   disease: string | null;
+  /** The outcome both labels are counted for; null for rows read before it was asked. */
+  outcome?: string | null;
+  outcome_display?: string | null;
   disease_spellings?: DiseaseSpelling[];
   a: string;
   b: string;
@@ -3111,9 +3127,28 @@ export interface PooledComparison {
   studies: PooledStudy[];
 }
 
+export interface AnalysisSettings {
+  reviewed_only: boolean;
+  verified_only: boolean;
+  split_disease: boolean;
+  min_studies: number;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
 export interface PooledResponse {
   scenario_id: string;
   filters: { reviewed_only: boolean; verified_only: boolean; split_disease: boolean; min_studies: number };
+  /** The settings stored on the review: what the evidence brief, the extraction report and
+   *  the exports compute with. `settings_used` says this reading used them unchanged. */
+  settings?: AnalysisSettings;
+  settings_used?: boolean;
+  /** Pools whose rows were read before the outcome was asked of the extraction. */
+  groups_without_outcome?: number;
+  /** Pools that give the make-up of the samples rather than a rate. */
+  groups_composition?: number;
+  /** Rows folded into another report of the same study. */
+  companion_rows_dropped?: number;
   n_rows_used: number;
   n_duplicate_rows_dropped: number;
   /** Rows left out of every estimate, by reason; `composition` counts PAIRS of rows left out of
@@ -3136,11 +3171,36 @@ export interface PooledResponse {
   caps?: { groups: number; comparisons: number; pairs_per_group: number };
 }
 
+/** The analysis settings stored on the review (one place for the panel, the brief, the
+ *  report and the exports). */
+export async function fetchAnalysisSettings(scenarioId: string): Promise<{ settings: AnalysisSettings; defaults: AnalysisSettings }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/analysis/settings`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function saveAnalysisSettings(
+  scenarioId: string,
+  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean; minStudies: number },
+): Promise<{ settings: AnalysisSettings }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/analysis/settings`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      reviewed_only: o.reviewedOnly, verified_only: o.verifiedOnly,
+      split_disease: o.splitDisease, min_studies: o.minStudies,
+    }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export async function fetchPooled(
   scenarioId: string,
-  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean },
+  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean; minStudies?: number },
 ): Promise<PooledResponse> {
-  const q = `reviewed_only=${o.reviewedOnly}&verified_only=${o.verifiedOnly}&split_disease=${o.splitDisease}`;
+  const q = `reviewed_only=${o.reviewedOnly}&verified_only=${o.verifiedOnly}&split_disease=${o.splitDisease}`
+    + (o.minStudies ? `&min_studies=${o.minStudies}` : "");
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/pooled?${q}`);
   if (!r.ok) throw await fail(r);
   return r.json();
@@ -3149,9 +3209,10 @@ export async function fetchPooled(
 /** The CSV of EVERY label and EVERY comparison, with the panel's filters (the panel lists a capped page). */
 export function pooledExportUrl(
   scenarioId: string,
-  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean },
+  o: { reviewedOnly: boolean; verifiedOnly: boolean; splitDisease: boolean; minStudies?: number },
 ): string {
-  const q = `reviewed_only=${o.reviewedOnly}&verified_only=${o.verifiedOnly}&split_disease=${o.splitDisease}`;
+  const q = `reviewed_only=${o.reviewedOnly}&verified_only=${o.verifiedOnly}&split_disease=${o.splitDisease}`
+    + (o.minStudies ? `&min_studies=${o.minStudies}` : "");
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/pooled/export?${q}`;
 }
 

@@ -287,17 +287,19 @@ def test_a_comparison_keeps_its_real_contrasts_and_says_how_many_papers_split_on
     assert P.composition_pairs(P.build_groups(ages)[0]) == 3
 
 
-def test_a_paper_s_count_of_cases_is_kept_over_its_table_of_who_was_studied():
+def test_a_paper_s_table_of_who_was_studied_is_pooled_apart_from_its_cases():
     # The paper gives who was studied (142 men and 81 women among 225) AND the cases among the men
-    # and among the women. The table of who was studied has the larger denominator; it used to win.
+    # and among the women. The two answer different questions: one pool each, and nothing dropped.
     rows = [_row(1, 142, 225), _row(1, 81, 225, label="female"), _row(1, 3, 142), _row(1, 2, 81, label="female")]
     for aid in range(2, 4):
         rows += [_row(aid, 4 + aid, 30), _row(aid, 3 + aid, 32, label="female")]
     groups, dropped = P.build_groups(rows)
-    kept = {k[2]: next(r for r in items if r["article_id"] == 1) for k, items in groups.items()}
-    assert dropped == 2
-    assert (kept["male"]["x"], kept["male"]["n"], kept["male"]["composition"]) == (3, 142, False)
-    assert (kept["female"]["x"], kept["female"]["n"], kept["female"]["composition"]) == (2, 81, False)
+    assert dropped == 0
+    kept = {(k[2], k[5]): next((r for r in items if r["article_id"] == 1), None) for k, items in groups.items()}
+    assert (kept[("male", False)]["x"], kept[("male", False)]["n"]) == (3, 142)
+    assert (kept[("female", False)]["x"], kept[("female", False)]["n"]) == (2, 81)
+    assert (kept[("male", True)]["x"], kept[("male", True)]["n"]) == (142, 225)
+    assert all(not r["composition"] for (_l, comp), r in kept.items() if not comp)
     (cmp_,) = P.pooled_comparisons(rows, SEX)
     assert (cmp_["k"], cmp_["excluded_composition"]) == (3, 0)
     assert next(s for s in cmp_["studies"] if s["article_id"] == 1)["x1"] == 3
@@ -317,10 +319,11 @@ def test_one_row_per_paper_label_and_disease_a_count_of_cases_first_then_the_lar
     for aid in range(2, 4):
         rows += [_row(aid, 4 + aid, 30, disease="H5N1"), _row(aid, 3 + aid, 32, label="female", disease="avian influenza A (H5N1)")]
     groups, dropped = P.build_groups(rows)
-    assert {k[3] for k in groups} == {"A(H5N1)"} and dropped == 2
-    kept = {k[2]: next(r for r in items if r["article_id"] == 1) for k, items in groups.items()}
-    assert (kept["male"]["x"], kept["male"]["n"], kept["male"]["composition"]) == (3, 142, False)
-    assert (kept["female"]["x"], kept["female"]["n"], kept["female"]["composition"]) == (2, 81, False)
+    assert {k[3] for k in groups} == {"A(H5N1)"} and dropped == 0
+    kept = {(k[2], k[5]): next(r for r in items if r["article_id"] == 1) for k, items in groups.items()}
+    assert (kept[("male", False)]["x"], kept[("male", False)]["n"]) == (3, 142)
+    assert (kept[("female", False)]["x"], kept[("female", False)]["n"]) == (2, 81)
+    assert (kept[("male", True)]["n"], kept[("female", True)]["n"]) == (225, 225)
     (cmp_,) = P.pooled_comparisons(rows, SEX)
     assert (cmp_["disease"], cmp_["k"], cmp_["excluded_composition"]) == ("A(H5N1)", 3, 0)
     assert next(s for s in cmp_["studies"] if s["article_id"] == 1)["x1"] == 3
@@ -393,9 +396,13 @@ def test_a_comparison_of_one_disease_leaves_out_the_papers_that_split_one_sample
                                        {"spelling": "HPAI H5N1", "n": 1}, {"spelling": "Influenza A(H5N1)", "n": 1}]
     assert P.composition_pairs(P.build_groups(rows)[0]) == 2
     # The proportions keep the rows that split a sample, marked, in the pool of their disease.
-    male = next(g for g in P.pooled_groups(rows) if g["label"] == "male" and g["disease"] == "A(H5N1)")
-    assert (male["k"], male["k_composition"]) == (5, 2)
-    assert {s["spelling"] for s in male["disease_spellings"]} == {"HPAI H5N1", "Influenza A(H5N1)", "H5N1", "H5N1 avian influenza"}
+    male = next(g for g in P.pooled_groups(rows)
+                if g["label"] == "male" and g["disease"] == "A(H5N1)" and not g["composition"])
+    split = next(g for g in P.pooled_groups(rows)
+                 if g["label"] == "male" and g["disease"] == "A(H5N1)" and g["composition"])
+    assert (male["k"], male["k_composition"]) == (3, 0) and (split["k"], split["k_composition"]) == (2, 2)
+    assert {s["spelling"] for s in male["disease_spellings"]} == {"HPAI H5N1", "Influenza A(H5N1)", "H5N1"}
+    assert {s["spelling"] for s in split["disease_spellings"]} == {"H5N1 avian influenza"}
     # Merged on request, the diseases share one comparison and the same two papers are left out.
     (merged,) = P.pooled_comparisons(rows, SEX, split_disease=False)
     assert (merged["disease"], merged["k"], merged["excluded_composition"]) == (None, 6, 2)
@@ -437,8 +444,11 @@ def _get(path="", **params):
     return TestClient(main.app).get(f"/user-scenarios/{SID}/extraction/pooled{path}", params=params)
 
 
-def _group(body, label, disease):
-    return next((g for g in body["pooled"] if g["label"] == label and g["disease"] == disease), None)
+def _group(body, label, disease, composition=False):
+    """The pool of one label: the rate by default, the make-up of the samples on request.
+    They are two pools since the lot 4 fix, never one average."""
+    return next((g for g in body["pooled"] if g["label"] == label and g["disease"] == disease
+                 and bool(g.get("composition")) == composition), None)
 
 
 def test_the_endpoint_pools_the_whole_relevant_corpus_within_a_disease(pool_corpus):
@@ -681,9 +691,12 @@ def test_the_hpai_pairs_that_split_one_sample_no_longer_give_an_odds_ratio(compo
     assert [c for c in body["comparisons"] if c["disease"] == "A(H5N1)"] == []
     # Counted in what was left out, as pairs: the rows themselves still count in the proportions.
     assert body["excluded"]["composition"] == 5
-    male = _group(body, "male", "A(H5N1)")
+    # No pool of rates: these five papers say who was studied, and that is its own pool.
+    assert _group(body, "male", "A(H5N1)") is None
+    male = _group(body, "male", "A(H5N1)", composition=True)
     assert (male["k"], male["k_composition"]) == (5, 5) and all(s["composition"] for s in male["studies"])
     assert male["events_total"] == sum(men for men, _, _ in SPLIT) and body["n_rows_used"] >= 10
+    assert body["groups_composition"] >= 2
 
 
 def test_a_comparison_beside_them_keeps_its_real_contrasts_and_counts_what_it_left_out(pool_corpus, composition_corpus):
@@ -693,8 +706,12 @@ def test_a_comparison_beside_them_keeps_its_real_contrasts_and_counts_what_it_le
     assert sorted(s["article_id"] for s in cmp_["studies"]) == EXTRA
     ref = P.pool_odds_ratios([dict(x1=m[0], n1=m[1], x2=f[0], n2=f[1]) for m, f in zip(MALE, FEMALE, strict=True)])
     assert cmp_["pooled"]["or"] == pytest.approx(ref["pooled"]["or"])
+    # The six papers that count cases are one pool; the five that give the make-up of their
+    # sample are another, never averaged together (audit analysis-2).
     male = _group(body, "male", "A(H5N1)")
-    assert (male["k"], male["k_composition"]) == (11, 5)
+    split = _group(body, "male", "A(H5N1)", composition=True)
+    assert (male["k"], male["k_composition"]) == (6, 0)
+    assert (split["k"], split["k_composition"]) == (5, 5)
     assert body["excluded"]["composition"] == 5
 
 
@@ -734,11 +751,14 @@ def test_one_sample_split_by_sex_is_found_however_each_row_spells_the_disease(sp
     assert [c for c in body["comparisons"] if c["disease"] == "A(H5N1)"] == []
     # Five pairs left out, one per paper; the first paper's table of who was studied gives way to
     # its count of cases among the men, and is the one row dropped.
-    assert body["excluded"]["composition"] == 5 and body["n_duplicate_rows_dropped"] == 1
-    male, female = _group(body, "male", "A(H5N1)"), _group(body, "female", "A(H5N1)")
+    assert body["excluded"]["composition"] == 5 and body["n_duplicate_rows_dropped"] == 0
+    male, female = _group(body, "male", "A(H5N1)"), _group(body, "female", "A(H5N1)", composition=True)
     first = next(s for s in male["studies"] if s["article_id"] == SPLIT_SPELT_IDS[0])
+    # The first paper's count of cases among the men is a pool of its own, no longer a row
+    # standing in for the five that give the make-up of a sample.
     assert (first["x"], first["n"], first["composition"]) == (3, 142, False)
-    assert (male["k"], male["k_composition"]) == (5, 4) and (female["k"], female["k_composition"]) == (5, 5)
+    assert (male["k"], male["k_composition"]) == (1, 0)
+    assert (_group(body, "male", "A(H5N1)", composition=True)["k"], female["k"]) == (5, 5)
     assert {s["spelling"] for s in female["disease_spellings"]} == {f for _m, f in SPLIT_SPELT}
 
 
@@ -749,20 +769,75 @@ def test_the_comparison_of_one_disease_leaves_out_its_split_samples_however_spel
     assert (cmp_["a"], cmp_["b"], cmp_["k"], cmp_["excluded_composition"]) == ("male", "female", 6, 5)
     assert sorted(s["article_id"] for s in cmp_["studies"]) == EXTRA
     assert cmp_["disease_spellings"] == [{"spelling": "HPAI A(H5N1)", "n": 6}]       # the papers pooled, only
-    assert (_group(body, "male", "A(H5N1)")["k"], _group(body, "male", "A(H5N1)")["k_composition"]) == (11, 4)
+    assert (_group(body, "male", "A(H5N1)")["k"], _group(body, "male", "A(H5N1)")["k_composition"]) == (7, 0)
+    assert _group(body, "male", "A(H5N1)", composition=True)["k"] == 5
 
 
 def test_the_download_says_what_the_panel_marks_beside_each_number(pool_corpus, spelt_split_corpus):
     import csv
     import io
     rows = list(csv.DictReader(io.StringIO(_get("/export").content.decode("utf-8-sig"))))
-    assert list(rows[0])[-3:] == ["k_composition", "excluded_composition", "disease_as_written"]
-    male = next(r for r in rows if r["kind"] == "proportion" and r["label"] == "male" and r["disease"] == "A(H5N1)")
-    assert (male["studies"], male["k_composition"], male["excluded_composition"]) == ("11", "4", "")
-    assert male["disease_as_written"] == "HPAI A(H5N1) (7); Influenza A(H5N1) (2); A/H5N1 (1); H5N1 avian influenza (1)"
+    assert list(rows[0])[-4:] == ["k_composition", "k_companion_reports", "excluded_composition",
+                                  "disease_as_written"]
+    male = next(r for r in rows if r["kind"] == "proportion" and r["label"] == "male"
+                and r["disease"] == "A(H5N1)" and r["row_kind"] == "rate")
+    assert (male["studies"], male["k_composition"], male["excluded_composition"]) == ("7", "0", "")
+    assert male["disease_as_written"] == "HPAI A(H5N1) (6); Influenza A(H5N1) (1)"
+    # The make-up of the samples is its own line, and says so.
+    split = next(r for r in rows if r["kind"] == "proportion" and r["label"] == "male"
+                 and r["disease"] == "A(H5N1)" and r["row_kind"] == "composition of the sample")
+    assert (split["studies"], split["k_composition"]) == ("5", "5")
+    # Every line says WHAT it counts; these rows were read before the outcome was asked.
+    assert male["outcome"] == "not recorded"
     cmp_ = next(r for r in rows if r["kind"] == "odds_ratio" and r["disease"] == "A(H5N1)")
     assert (cmp_["studies"], cmp_["k_composition"], cmp_["excluded_composition"]) == ("6", "", "5")
     assert cmp_["disease_as_written"] == "HPAI A(H5N1) (6)"
+
+
+# ── One study, two records; and the settings the review publishes with ─────
+def test_two_reports_a_reviewer_called_one_study_count_once_in_the_pool(pool_corpus):
+    """Lot 4: a cohort published twice entered the pool twice, with full weight."""
+    a, b, c = EXTRA[0], EXTRA[1], EXTRA[2]
+    with pool_corpus.cursor() as cur:
+        for x, y in ((a, b), (b, c)):                       # a chain: three reports, one study
+            cur.execute("INSERT INTO duplicate_pair_decision (scenario_id, document_id, other_id, decision, "
+                        "decided_by, decided_at) VALUES (%s,%s,%s,'companion','master',NOW())", (SID, x, y))
+    try:
+        body = _get().json()
+        male = _group(body, "male", "A(H5N1)")
+        assert male["k"] == 4                                # six papers, three of them one study
+        assert body["companion_rows_dropped"] >= 2
+        kept = next(s for s in male["studies"] if s["study_id"] == a)
+        assert sorted(kept["also_reported_in"] + [kept["article_id"]]) == [a, b, c]
+        cmp_ = next(cm for cm in body["comparisons"] if cm["disease"] == "A(H5N1)")
+        assert cmp_["k"] == 4
+    finally:
+        with pool_corpus.cursor() as cur:
+            cur.execute("DELETE FROM duplicate_pair_decision WHERE scenario_id = %s", (SID,))
+
+
+def test_the_settings_a_reviewer_stores_are_the_ones_every_reader_computes_with(pool_corpus):
+    from fastapi.testclient import TestClient
+    client = TestClient(main.app)
+    url = f"/user-scenarios/{SID}/analysis/settings"
+    assert client.get(url).json()["settings"]["min_studies"] == 3
+    r = client.put(url, json={"min_studies": 7, "verified_only": False},
+                   headers={"X-API-Key": "test-write-key"})
+    assert r.status_code == 200 and r.json()["settings"]["min_studies"] == 7
+    try:
+        body = _get().json()                                 # the panel asks for nothing: the stored ones
+        assert body["filters"]["min_studies"] == 7 and body["filters"]["verified_only"] is False
+        assert body["settings_used"] is True
+        assert _group(body, "male", "A(H5N1)")["pooled"] is None      # six studies, seven asked
+        # The brief, the report and the exports read the same ones.
+        assert P.pooled_estimates(SID, full=True)["filters"]["min_studies"] == 7
+        # A reader may still ask for something else, and the answer says so.
+        other = _get(min_studies=3).json()
+        assert other["filters"]["min_studies"] == 3 and other["settings_used"] is False
+        assert client.put(url, json={"min_studies": 99}, headers={"X-API-Key": "test-write-key"}).status_code == 422
+        assert client.put(url, json={"min_studies": 4}).status_code in (401, 403)
+    finally:
+        client.put(url, json={}, headers={"X-API-Key": "test-write-key"})
 
 
 def test_a_study_with_no_author_is_named_by_its_title_not_a_question_mark():

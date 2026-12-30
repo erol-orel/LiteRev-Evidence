@@ -606,6 +606,53 @@ def decide_duplicate_pair(scenario_id: str, payload: DuplicateDecisionIn, reques
             "statuses": {str(i): s for i, s in statuses.items()}, "screening_written": written}
 
 
+#: The words a reviewer says of a pair that mean "one study, two records": a companion
+#: report (a preprint and its article, a baseline paper and its follow-up) and a same
+#: record. Both are read by the analysis, which counts a study ONCE (`pooling.build_groups`).
+ONE_STUDY_DECISIONS = ("same_record", "companion")
+
+
+def study_ids(scenario_id: str, article_ids: list[int]) -> dict[int, int]:
+    """{article: the study it reports}, for the articles given.
+
+    A reviewer marking a pair "companion report of the same study" or "same record" says the
+    two records are one study. Those pairs are transitive (three reports of one cohort), so
+    they are joined, and the study is named by the smallest article id of its group. Only
+    articles whose pair was decided appear: the caller reads an article not named here as a
+    study of its own. Never raises: an unreadable table leaves every article its own study,
+    which is what the analysis did before."""
+    out: dict[int, int] = {}
+    if not article_ids:
+        return out
+    try:
+        with engine.connect() as conn:
+            pairs = conn.execute(text("""
+                SELECT document_id, other_id FROM duplicate_pair_decision
+                WHERE scenario_id = :sid AND decision = ANY(:kinds)
+                  AND document_id = ANY(CAST(:ids AS bigint[]))
+                  AND other_id = ANY(CAST(:ids AS bigint[]))
+            """), {"sid": scenario_id, "kinds": list(ONE_STUDY_DECISIONS),
+                   "ids": [int(i) for i in article_ids]}).all()
+    except Exception as e:                                   # noqa: BLE001 - never blocks an analysis
+        logger.warning(f"study_ids {scenario_id}: {e}")
+        return out
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in pairs:
+        ra, rb = find(int(a)), find(int(b))
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    for x in list(parent):
+        out[x] = find(x)
+    return out
+
+
 #: The columns of the export of the reviewers' word on pairs, in a stable order.
 DUPLICATE_EXPORT_COLUMNS = ("ID", "doi", "pmid", "title", "year", "other_ID", "other_doi", "other_pmid",
                             "other_title", "other_year", "similarity", "decision", "kept_ID", "decided_on")

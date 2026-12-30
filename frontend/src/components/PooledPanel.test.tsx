@@ -7,8 +7,14 @@ import type { PooledGroup, PooledResponse, PooledStudy } from "../lib/api";
 import { PooledPanel } from "./PooledPanel";
 
 // Every test serves the panel its own answer through fetchPooled.
-const { fetchPooled } = vi.hoisted(() => ({ fetchPooled: vi.fn() }));
-vi.mock("../lib/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../lib/api")>()), fetchPooled }));
+const { fetchPooled, fetchAnalysisSettings, saveAnalysisSettings } = vi.hoisted(() => ({
+  fetchPooled: vi.fn(), fetchAnalysisSettings: vi.fn(), saveAnalysisSettings: vi.fn(),
+}));
+vi.mock("../lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/api")>()),
+  fetchPooled, fetchAnalysisSettings, saveAnalysisSettings,
+}));
+const SETTINGS = { reviewed_only: false, verified_only: true, split_disease: true, min_studies: 3 };
 
 const P = en.scenarioDetail.extraction.pooled;
 
@@ -41,13 +47,16 @@ const composed: PooledResponse = {
 describe("PooledPanel composition", () => {
   beforeEach(() => {
     localStorage.setItem("literev-lang", "en");
+    fetchAnalysisSettings.mockResolvedValue({ settings: SETTINGS, defaults: SETTINGS });
+    saveAnalysisSettings.mockResolvedValue({ settings: SETTINGS });
     fetchPooled.mockResolvedValue(composed);
   });
 
   it("says which rows give the composition of a sample and what the comparisons left out", async () => {
     render(<LanguageProvider><PooledPanel scenarioId="s" tick={0} /></LanguageProvider>);
     expect(await screen.findByText(new RegExp(`${P.excl.composition} 5\\.`))).toBeInTheDocument();
-    expect(screen.getByText(P.caution)).toBeInTheDocument();
+    expect(screen.getAllByText((_t, el) => el?.textContent?.includes(P.caution) === true).length).toBeGreaterThan(0);
+    expect(screen.getAllByText((_t, el) => el?.textContent?.includes(P.oneOutcome) === true).length).toBeGreaterThan(0);
     expect(screen.getByText(/composition of the sample in 2 of 3/)).toBeInTheDocument();
     expect(screen.getByText(/3 papers, 2 left out as the composition of one sample/)).toBeInTheDocument();
     // The studies are named under the forest plot of the label.
@@ -95,8 +104,10 @@ const response = (pooled: PooledGroup[]): PooledResponse => ({
   groups_too_few_studies: pooled.filter((g) => !g.pooled).length,
 });
 
-function renderPanel(lang: "en" | "fr", body: PooledResponse) {
+function renderPanel(lang: "en" | "fr", body: PooledResponse, settings = SETTINGS) {
   localStorage.setItem("literev-lang", lang);
+  fetchAnalysisSettings.mockResolvedValue({ settings, defaults: SETTINGS });
+  saveAnalysisSettings.mockResolvedValue({ settings: SETTINGS });
   fetchPooled.mockResolvedValue(body);
   render(<LanguageProvider><PooledPanel scenarioId="usr-test" tick={0} /></LanguageProvider>);
 }
@@ -172,5 +183,48 @@ describe("PooledPanel composition and diseases together", () => {
     expect(screen.getByText(/composition de l'échantillon dans 2 sur 3/)).toBeInTheDocument();
     expect(screen.getByText(/3 articles, 2 écartés comme composition d'un échantillon/)).toBeInTheDocument();
     expect(screen.getByTitle("Tel qu'écrit : HPAI H5N1 (2) · Influenza A(H5N1) (1)")).toHaveTextContent("A(H5N1)");
+  });
+});
+
+
+// ── Lot 4: what a pool counts, and the settings the review publishes with ──
+describe("PooledPanel outcomes and settings", () => {
+  const withOutcome = (over: Partial<PooledGroup>): PooledResponse => response([group({
+    outcome: "death", outcome_display: "Death", outcome_as_written: ["deaths", "case fatality"], ...over,
+  })]);
+
+  it("names the outcome of every estimate and marks the make-up of the samples", async () => {
+    renderPanel("en", withOutcome({}));
+    expect(await screen.findByText("Death")).toBeInTheDocument();
+    expect(screen.queryByText(P.kindComposition)).toBeNull();   // a rate needs no word
+    expect(screen.getByText("Death").closest("[title]")).toHaveAttribute(
+      "title", "As the papers word it: deaths · case fatality");
+  });
+
+  it("says when an estimate rests on rows read before the outcome was asked", async () => {
+    renderPanel("en", withOutcome({ outcome: null, outcome_display: null, outcome_as_written: [] }));
+    const none = await screen.findByText(P.outcomeNone);
+    expect(none.parentElement).toHaveAttribute("title", P.outcomeNoneHint);
+  });
+
+  it("marks a pool of the make-up of the samples as such", async () => {
+    renderPanel("en", withOutcome({ composition: true, k_composition: 23 }));
+    expect(await screen.findByText(P.kindComposition)).toBeInTheDocument();
+  });
+
+  it("reads the review's settings and stores a change, so every reader computes with it", async () => {
+    renderPanel("en", response([group({})]), { ...SETTINGS, reviewed_only: true, min_studies: 5 });
+    expect(await screen.findByText(P.settingsShared)).toBeInTheDocument();
+    await screen.findByText(P.optReviewed);
+    expect(fetchPooled).toHaveBeenCalledWith("usr-test", {
+      reviewedOnly: true, verifiedOnly: true, splitDisease: true, minStudies: 5 });
+    fireEvent.click(screen.getByLabelText(P.optDisease));
+    expect(saveAnalysisSettings).toHaveBeenCalledWith("usr-test", {
+      reviewedOnly: true, verifiedOnly: true, splitDisease: false, minStudies: 5 });
+  });
+
+  it("says how many rows were folded into another report of the same study", async () => {
+    renderPanel("en", { ...response([group({})]), companion_rows_dropped: 4 });
+    expect(await screen.findByText(P.companionFolded.replace("{n}", "4"))).toBeInTheDocument();
   });
 });

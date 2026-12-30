@@ -98,7 +98,9 @@ def test_the_report_marks_a_split_sample_and_names_its_spellings_in_one_line(spe
     # The five papers split one sample however each row spells A(H5N1): their pairs are left out
     # of the odds ratios, and each label carries its mark and the spellings behind its disease.
     assert "5 pairs of rows were left out of the odds ratios" in md
-    assert "| sex gender > male (composition of the sample in 4 of 5 studies) | A(H5N1) | 5 |" in md
+    # The make-up of the samples is its own pool, named as such, beside the pool of rates.
+    assert "| sex gender > male (composition of the sample in 5 of 5 studies) | outcome not recorded | A(H5N1) | 5 |" in md
+    assert "Each estimate combines one outcome only" in md
     assert ("sex gender > female (A(H5N1)), composition of the sample in 5 of 5 studies. As written: HPAI H5N1 (2); "
             "avian influenza A (H5N1) (1); H5N1 clade 2.3.4.4b (1); Influenza A(H5N1) (1)") in md
     fr = _get("md", "fr").text
@@ -116,14 +118,18 @@ def test_the_workbook_counts_the_split_samples_beside_each_pool_and_comparison(p
         return head, [dict(zip(head, (c.value for c in r), strict=True)) for r in wb[sheet].iter_rows(min_row=2)]
 
     head, pooled = table("POOLED")
-    assert head[-2:] == ["Studies giving the composition of the sample", "Disease as written (studies)"]
-    male = next(r for r in pooled if r["Label"] == "male" and r["Disease"] == "A(H5N1)")
-    assert (male["Studies"], male["Studies giving the composition of the sample"]) == (11, 4)
+    assert head[-3:] == ["Studies giving the composition of the sample", "Companion reports folded in",
+                         "Disease as written (studies)"]
+    male = next(r for r in pooled if r["Label"] == "male" and r["Disease"] == "A(H5N1)" and r["Kind"] == "rate")
+    split = next(r for r in pooled if r["Label"] == "male" and r["Disease"] == "A(H5N1)"
+                 and r["Kind"] == "composition of the sample")
+    assert (male["Studies"], male["Studies giving the composition of the sample"]) == (7, 0)
+    assert (split["Studies"], male["Outcome"]) == (5, "not recorded")
     head, comps = table("COMPARISONS")
     assert head[-2:] == ["Papers left out (composition of the sample)", "Disease as written (studies)"]
     cmp_ = next(r for r in comps if r["Disease"] == "A(H5N1)")
-    assert (cmp_["Papers"], cmp_["Papers left out (composition of the sample)"], cmp_["Disease as written (studies)"]) == \
-        (6, 5, "HPAI A(H5N1) (6)")
+    assert (cmp_["Studies"], cmp_["Papers left out (composition of the sample)"],
+            cmp_["Disease as written (studies)"]) == (6, 5, "HPAI A(H5N1) (6)")
 
 
 def test_the_word_report_opens_and_holds_the_tables(pool_corpus):

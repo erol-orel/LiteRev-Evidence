@@ -65,7 +65,15 @@ _S = {
         "review_h": "Review status", "col_status": "Status", "col_rows": "Rows",
         "status": {"accepted": "Accepted", "edited": "Edited", "rejected": "Rejected", "conflict": "Conflict", "unreviewed": "Not reviewed"},
         "agreement": "Agreement between reviewers", "agreement_row": "{a} and {b}: {n} rows in common, {pct}% agree, kappa {k}",
-        "pooled_h": "Pooled proportions", "col_label": "Label", "col_disease": "Disease", "col_studies": "Studies",
+        "pooled_h": "Pooled proportions", "col_label": "Label", "col_outcome": "Outcome",
+        "col_disease": "Disease", "col_studies": "Studies",
+        "no_outcome": "outcome not recorded",
+        "settings_line": "Computed on the rows this review's analysis settings ask for: {rows}, {disease}, at least {k} studies per estimate. The panel, this report and the evidence brief read the same settings.",
+        "set_verified": "rows whose quote was found in the text", "set_all_rows": "every extracted row",
+        "set_reviewed": ", reviewed rows only", "set_split": "each disease on its own",
+        "set_merged": "diseases merged",
+        "outcome_note": "Each estimate combines one outcome only: rows that count deaths are never averaged with rows that count infections, and the make-up of a sample is pooled apart from rates. {n} estimates rest on rows read before the outcome was asked of the extraction; they say so.",
+        "companion_note": "{n} rows were folded into another report of the same study, as a reviewer marked them: a study counts once.",
         "col_people": "Cases / people", "col_pooled": "Pooled (95% interval)", "col_pred": "Prediction interval", "col_het": "Disagreement (I2)",
         "none_pooled": "No label has {k} or more studies with a case count and a group size.",
         "few": "Labels with fewer than {k} studies, not pooled:", "cmp_h": "Comparisons between groups",
@@ -118,7 +126,15 @@ _S = {
         "review_h": "État de la relecture", "col_status": "Statut", "col_rows": "Lignes",
         "status": {"accepted": "Acceptées", "edited": "Corrigées", "rejected": "Rejetées", "conflict": "En conflit", "unreviewed": "Non relues"},
         "agreement": "Accord entre relecteurs", "agreement_row": "{a} et {b} : {n} lignes en commun, {pct} % d'accord, kappa {k}",
-        "pooled_h": "Proportions combinées", "col_label": "Libellé", "col_disease": "Maladie", "col_studies": "Études",
+        "pooled_h": "Proportions combinées", "col_label": "Libellé", "col_outcome": "Issue",
+        "col_disease": "Maladie", "col_studies": "Études",
+        "no_outcome": "issue non enregistrée",
+        "settings_line": "Calculé sur les lignes que demandent les réglages d'analyse de cette revue : {rows}, {disease}, au moins {k} études par estimation. Le panneau, ce rapport et la note de synthèse lisent les mêmes réglages.",
+        "set_verified": "lignes dont la citation a été retrouvée dans le texte", "set_all_rows": "toutes les lignes extraites",
+        "set_reviewed": ", lignes relues seulement", "set_split": "chaque maladie à part",
+        "set_merged": "maladies fusionnées",
+        "outcome_note": "Chaque estimation ne combine qu'une seule issue : des lignes qui comptent des décès ne sont jamais moyennées avec des lignes qui comptent des infections, et la composition d'un échantillon est combinée à part des taux. {n} estimations reposent sur des lignes lues avant que l'issue soit demandée à l'extraction ; elles le disent.",
+        "companion_note": "{n} lignes ont été repliées sur un autre rapport de la même étude, comme un relecteur l'a dit : une étude compte une fois.",
         "col_people": "Cas / personnes", "col_pooled": "Combiné (intervalle à 95 %)", "col_pred": "Intervalle de prédiction", "col_het": "Désaccord (I2)",
         "none_pooled": "Aucun libellé n'a {k} études ou plus avec un nombre de cas et une taille de groupe.",
         "few": "Libellés avec moins de {k} études, non combinés :", "cmp_h": "Comparaisons entre groupes",
@@ -190,6 +206,12 @@ def _author(s: dict) -> str:
     """The study as a reader names it, with its LiteRev ID (`Smith 2021 [LR123]`), the same as
     the pooled sheets of the workbook write it."""
     return _who(s)
+
+
+def _outcome_name(g: dict, S: dict) -> str:
+    """WHAT the pool counts, as the review names it; "outcome not recorded" for rows read
+    before the extraction was asked for it."""
+    return g.get("outcome_display") or g.get("outcome") or S["no_outcome"]
 
 
 def _disease_name(g: dict, S: dict) -> str:
@@ -287,12 +309,19 @@ def build_extraction_report(scenario_id: str, lang: str = "en") -> dict[str, Any
     groups = [g for g in pooled["pooled"] if g["pooled"]]
     small = [g for g in pooled["pooled"] if not g["pooled"]]
     add(("h2", S["pooled_h"]))
+    f = pooled["filters"]
+    add(("p", S["settings_line"].format(
+        rows=(S["set_verified"] if f["verified_only"] else S["set_all_rows"]) + (S["set_reviewed"] if f["reviewed_only"] else ""),
+        disease=S["set_split"] if f["split_disease"] else S["set_merged"], k=k)))
+    add(("p", S["outcome_note"].format(n=pooled.get("groups_without_outcome", 0))))
+    if pooled.get("companion_rows_dropped"):
+        add(("p", S["companion_note"].format(n=pooled["companion_rows_dropped"])))
     if not groups:
         add(("p", S["none_pooled"].format(k=k)))
     else:
-        add(("table", [S["col_label"], S["col_disease"], S["col_studies"], S["col_people"], S["col_pooled"], S["col_pred"], S["col_het"]],
+        add(("table", [S["col_label"], S["col_outcome"], S["col_disease"], S["col_studies"], S["col_people"], S["col_pooled"], S["col_pred"], S["col_het"]],
              [[_label(g) + (f" ({_composition_mark(g, S)})" if g.get("k_composition") else ""),
-               _disease_name(g, S), str(g["k"]), f"{g['events_total']}/{g['n_total']}",
+               _outcome_name(g, S), _disease_name(g, S), str(g["k"]), f"{g['events_total']}/{g['n_total']}",
                f"{pct(g['pooled']['p'])} ({_interval(g['pooled']['ci_low'], g['pooled']['ci_high'], pct)})",
                _interval(g["pooled"]["pi_low"], g["pooled"]["pi_high"], pct),
                f"{round(g['heterogeneity']['I2'])}% ({S['band'][g['heterogeneity']['band']]})"] for g in groups]))

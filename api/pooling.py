@@ -40,20 +40,23 @@ studies, and the Wilson interval for a single study. They are checked in the tes
 """
 from __future__ import annotations
 
+import json
 import math
+from datetime import datetime, timezone
 from itertools import combinations
 from typing import Any
 
-from fastapi import Query
+from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
 # The random-effects statistics, written once for this module and for the epidemiological
 # parameters of seir_model: re-exported here under their names.
 from meta_analysis import chi2_sf, heterogeneity_band, pool_effects, t975  # noqa: F401
 
-from .codebook import Index, get_index
-from .core import app, engine, logger
+from .codebook import Index, get_index, outcome_display, outcome_names
+from .core import TwoLanguageError, actor_of, app, engine, logger, require_api_key
 from .exports import article_ref
+from .messages import request_lang
 from .diseases import disease_key, disease_spellings, fold_disease, spellings_text
 from .extraction_review import load_reviews, overlay_annotated
 from .notices import notices_for
@@ -166,9 +169,17 @@ def row_counts(o: dict[str, Any]) -> tuple[int, int] | str:
     return x, n
 
 
-def group_key(o: dict[str, Any], split_disease: bool) -> tuple:
+def group_key(o: dict[str, Any], split_disease: bool, composition: bool = False) -> tuple:
+    """(sheet, group, label, disease, outcome, composition): what a pool may combine.
+
+    The outcome is WHAT the row counts (`codebook.normalise_outcome`): deaths among men and
+    infections among men are two pools, never one average. A row read before the outcome was
+    asked carries "" and pools only with its like, which the panel and the brief say.
+    `composition` keeps the make-up of a sample (142 men among 225 people) out of the pool of
+    case rates: the two answer different questions."""
     return (o.get("sheet") or "", o.get("group_key") or "", o.get("covariate_key") or "",
-            disease_key(o.get("disease")) if split_disease else "")
+            disease_key(o.get("disease")) if split_disease else "",
+            o.get("outcome_key") or "", bool(composition))
 
 
 def _spelt(rows: list[dict[str, Any]]) -> list[Any]:
@@ -224,7 +235,8 @@ def _sample_cell(r: dict[str, Any]) -> tuple:
     are one disease, so one sample; A(H5N1) and A(H9N2) are two, even when the pools merge
     diseases on request."""
     o = r["obs"]
-    return (o.get("sheet") or "", o.get("group_key") or "", disease_key(o.get("disease")), r["article_id"])
+    return (o.get("sheet") or "", o.get("group_key") or "", disease_key(o.get("disease")),
+            o.get("outcome_key") or "", r["article_id"])
 
 
 def composition_rows(rows: list[dict[str, Any]]) -> set[tuple]:
@@ -244,36 +256,54 @@ def composition_rows(rows: list[dict[str, Any]]) -> set[tuple]:
 
 
 def build_groups(rows: list[dict[str, Any]], split_disease: bool = True) -> tuple[dict[tuple, list[dict]], int]:
-    """{(sheet, group, label, disease key): [one study per article]}, and how many rows were
-    dropped because the same article gave the same label twice for one disease, however spelt.
-    The row kept is one that counts a group's cases rather than one that gives the composition
-    of the sample, then the one with the largest population: a paper's table of who was studied
-    (142 men among 225) has the larger denominator, and must not displace its count of cases
-    among the men. Each row kept carries `composition`, which is read within one disease
-    (`composition_rows`) even where `split_disease` is off and the pool spans several."""
+    """{(sheet, group, label, disease, outcome, composition): [one row per STUDY]}, and how
+    many rows were dropped because one study gave that label twice.
+
+    One STUDY, not one paper: a cohort published as a preprint and as an article, or a
+    baseline paper and its follow-up, is one study as soon as a reviewer has marked the pair
+    "companion report of the same study" or "same record" (`collect_rows` reads those words
+    into `study_id`). Its reports entered the pool twice, each with full weight. The row kept
+    is the one with the largest population, the fullest report, and the others are named on it
+    (`also_reported_in`).
+
+    The make-up of a sample (142 men among 225 people) and a rate of cases among men are
+    separate pools now, by the key, rather than one pool marked afterwards: their average was
+    neither a risk nor a share. Each row keeps `composition`, read within one disease and one
+    outcome (`composition_rows`) even where `split_disease` is off."""
     composition = composition_rows(rows)
-    best: dict[tuple, dict[int, dict]] = {}
+    best: dict[tuple, dict[Any, dict]] = {}
     dropped = 0
     for r in rows:
-        k = group_key(r["obs"], split_disease)
-        row = {**r, "composition": (*_sample_cell(r), k[2], r["n"]) in composition}
-        cur = best.setdefault(k, {}).get(r["article_id"])
+        label = r["obs"].get("covariate_key") or ""
+        is_comp = (*_sample_cell(r), label, r["n"]) in composition
+        k = group_key(r["obs"], split_disease, is_comp)
+        row = {**r, "composition": is_comp}
+        study = r.get("study_id") or r["article_id"]
+        cur = best.setdefault(k, {}).get(study)
         if cur is None:
-            best[k][r["article_id"]] = row
+            best[k][study] = row
         else:
             dropped += 1
-            # A count of cases before the composition of the sample, then the larger population.
-            if (not row["composition"], row["n"]) > (not cur["composition"], cur["n"]):
-                best[k][r["article_id"]] = row
+            # The fullest report of the study, then the larger population.
+            keep, other = (row, cur) if row["n"] > cur["n"] else (cur, row)
+            also = ({*(keep.get("also_reported_in") or ()), *(other.get("also_reported_in") or ()),
+                     other["article_id"]} - {keep["article_id"]})
+            best[k][study] = {**keep, "also_reported_in": sorted(also)}
     return {k: list(v.values()) for k, v in best.items()}, dropped
 
 
-def _by_category(groups: dict[tuple, list[dict]]) -> dict[tuple, dict[str, dict[int, dict]]]:
-    """{(sheet, group, disease): {label: {article: row}}}: the labels of one group side by side."""
-    by_cat: dict[tuple, dict[str, dict[int, dict]]] = {}
-    for (sheet, g, label, disease), items in groups.items():
+def _by_category(groups: dict[tuple, list[dict]]) -> dict[tuple, dict[str, dict[Any, dict]]]:
+    """{(sheet, group, disease, outcome): {label: {study: row}}}: the labels of one group side
+    by side, within one outcome, one row per study. Where a study gives both a rate and the
+    make-up of its sample for one label, the rate is the row kept here: the odds ratios leave
+    the make-up out, and count it (`composition_pairs`)."""
+    by_cat: dict[tuple, dict[str, dict[Any, dict]]] = {}
+    for (sheet, g, label, disease, outcome, _comp), items in groups.items():
         for r in items:
-            by_cat.setdefault((sheet, g, disease), {}).setdefault(label, {})[r["article_id"]] = r
+            at = by_cat.setdefault((sheet, g, disease, outcome), {}).setdefault(label, {})
+            study = r.get("study_id") or r["article_id"]
+            if at.get(study) is None or (at[study]["composition"] and not r["composition"]):
+                at[study] = r
     return by_cat
 
 
@@ -291,8 +321,12 @@ def composition_pairs(groups: dict[tuple, list[dict]]) -> int:
 
 
 def _study(r: dict[str, Any]) -> dict[str, Any]:
-    return {"article_id": r["article_id"], "title": r["title"], "year": r["year"], "first_author": r["first_author"],
-            "x": r["x"], "n": r["n"], "review_status": r["review_status"], "notice": r.get("notice")}
+    return {"article_id": r["article_id"], "study_id": r.get("study_id") or r["article_id"],
+            "title": r["title"], "year": r["year"], "first_author": r["first_author"],
+            "x": r["x"], "n": r["n"], "review_status": r["review_status"], "notice": r.get("notice"),
+            # The other reports of this study, which a reviewer marked as companions: read
+            # once, named here, and never counted a second time in the pool.
+            "also_reported_in": list(r.get("also_reported_in") or [])}
 
 
 def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, split_disease: bool = True,
@@ -302,16 +336,21 @@ def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, sp
     if groups is None:
         groups, _ = build_groups(rows, split_disease)
     out = []
-    for (sheet, g, label, disease), items in groups.items():
+    for (sheet, g, label, disease, outcome, composition), items in groups.items():
         studies = [{**_study(r), "composition": r["composition"]} for r in items]
         entry: dict[str, Any] = {
             "sheet": sheet, "group": g, "label": label, "disease": disease or None,
+            # WHAT these studies count, and whether the pool is a rate or the make-up of the
+            # samples. A pool of rows read before the outcome was asked says so (None).
+            "outcome": outcome or None, "composition": bool(composition),
+            "outcome_as_written": sorted({w for r in items if (w := r["obs"].get("outcome"))}),
             "disease_spellings": disease_spellings(r["obs"].get("disease") for r in items),
             "label_path": items[0]["obs"].get("label_path"), "mapped": bool(items[0]["obs"].get("matched")),
             "k": len(studies), "n_total": sum(s["n"] for s in studies), "events_total": sum(s["x"] for s in studies),
             # Studies whose row is the share of this label in their sample: where they are all
             # of k, the pooled value is who was studied, not how often this group is a case.
             "k_composition": sum(1 for s in studies if s["composition"]),
+            "k_companion_reports": sum(len(s.get("also_reported_in") or []) for s in studies),
             "pooled": None, "heterogeneity": None, "studies": studies, "reason": None,
         }
         if len(studies) >= max(min_studies, 2):
@@ -342,7 +381,7 @@ def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_
     if groups is None:
         groups, _ = build_groups(rows, split_disease)
     out = []
-    for (sheet, g, disease), labels in _by_category(groups).items():
+    for (sheet, g, disease, outcome), labels in _by_category(groups).items():
         pairs = []
         for a, b in combinations(sorted(labels), 2):
             common = labels[a].keys() & labels[b].keys()
@@ -361,7 +400,7 @@ def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_
                 r1, r2 = labels[first][aid], labels[second][aid]
                 studies.append({**_study(r1), "x1": r1["x"], "n1": r1["n"], "x2": r2["x"], "n2": r2["n"]})
                 written += _spelt([r1, r2])
-            out.append({"sheet": sheet, "group": g, "disease": disease or None,
+            out.append({"sheet": sheet, "group": g, "disease": disease or None, "outcome": outcome or None,
                         "disease_spellings": disease_spellings(written), "a": first, "b": second,
                         "k": len(studies), "excluded_composition": left_out,
                         "excluded_other_disease": other_disease, **pool_odds_ratios(studies)})
@@ -405,6 +444,10 @@ def collect_rows(scenario_id: str, reviewed_only: bool = False, verified_only: b
             WHERE ars.scenario_id = :sid AND {gate} AND jsonb_typeof(d.extraction_json->'observations') = 'array'
         """), {"sid": scenario_id, "thr": thr}).mappings().all()
     reviews = load_reviews([int(a["id"]) for a in arts], scenario_id)
+    # One study, two records: the pairs a reviewer marked "companion report of the same
+    # study" or "same record" (`neighbours.study_ids`). They were pooled as two studies.
+    from .neighbours import study_ids as _study_ids
+    studies = _study_ids(scenario_id, [int(a["id"]) for a in arts])
     # Pooled all the same: whether a retracted study stays in the review is a reviewer's decision.
     notices = notices_for(a["id"] for a in arts)
     excl = {"rejected": 0, "conflict": 0, "not_reviewed": 0, "quote_not_found": 0, "missing_counts": 0, "invalid_counts": 0}
@@ -430,6 +473,7 @@ def collect_rows(scenario_id: str, reviewed_only: bool = False, verified_only: b
                 continue
             rows.append({"article_id": int(a["id"]), "title": a["title"], "year": a["year"],
                          "first_author": _pool_first_author(a["authors"]), "x": c[0], "n": c[1],
+                         "study_id": studies.get(int(a["id"]), int(a["id"])),
                          "review_status": st, "obs": eff,
                          "notice": (notices.get(int(a["id"])) or {}).get("kind")})
     return rows, excl, index
@@ -462,12 +506,102 @@ def display_path(names: dict[tuple, str], sheet: str, group: str, label: str | N
     return f"{head} > {_one(group, label)}" if label else head
 
 
-def pooled_estimates(scenario_id: str, reviewed_only: bool = False, verified_only: bool = True,
-                     split_disease: bool = True, min_studies: int = MIN_STUDIES, full: bool = False,
+#: The analysis settings of a review, and what they mean. They are stored on the scenario
+#: (`scenario_settings.analysis_json`), so the panel, the evidence brief, the extraction
+#: report and the exports all read the SAME ones: a reviewer who asked for the rows a
+#: reviewer accepted saw one number on screen while the brief and the report carried
+#: another, computed with the defaults (audit analysis-3).
+ANALYSIS_DEFAULTS: dict[str, Any] = {"reviewed_only": False, "verified_only": True,
+                                     "split_disease": True, "min_studies": MIN_STUDIES}
+
+
+def clean_analysis_settings(raw: Any) -> dict[str, Any]:
+    """The settings a reviewer may store, validated. PURE. Raises ValueError on a bad one."""
+    if not isinstance(raw, dict):
+        raise TwoLanguageError("the analysis settings must be an object",
+                               "les réglages d'analyse doivent être un objet")
+    out = dict(ANALYSIS_DEFAULTS)
+    for k, v in raw.items():
+        if k in ("reviewed_only", "verified_only", "split_disease"):
+            if not isinstance(v, bool):
+                raise TwoLanguageError(f"{k} must be true or false", f"{k} doit être vrai ou faux")
+            out[k] = v
+        elif k == "min_studies":
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                n = -1
+            if not 2 <= n <= 20:
+                raise TwoLanguageError("min_studies must be between 2 and 20",
+                                       "min_studies doit être entre 2 et 20")
+            out[k] = n
+        elif k not in ("updated_at", "updated_by"):
+            raise TwoLanguageError(f"unknown setting {k!r}", f"réglage inconnu {k!r}")
+    return out
+
+
+def analysis_settings(scenario_id: str) -> dict[str, Any]:
+    """The review's analysis settings, the defaults where it stored none. Never raises."""
+    out = dict(ANALYSIS_DEFAULTS)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT analysis_json FROM scenario_settings WHERE scenario_id = :sid"),
+                               {"sid": scenario_id}).mappings().first()
+        stored = (row or {}).get("analysis_json")
+        if isinstance(stored, dict):
+            out.update({k: v for k, v in stored.items() if k in ANALYSIS_DEFAULTS})
+            for k in ("updated_at", "updated_by"):
+                if stored.get(k):
+                    out[k] = stored[k]
+    except Exception as e:                                   # noqa: BLE001 - the defaults, never a failure
+        logger.warning(f"analysis_settings {scenario_id}: {e}")
+    return out
+
+
+@app.get("/user-scenarios/{scenario_id}/analysis/settings")
+def get_analysis_settings(scenario_id: str) -> dict[str, Any]:
+    """The settings every pooled estimate of this review is computed with."""
+    _get_user_scenario_or_404(scenario_id)
+    return {"scenario_id": scenario_id, "settings": analysis_settings(scenario_id),
+            "defaults": dict(ANALYSIS_DEFAULTS)}
+
+
+@app.put("/user-scenarios/{scenario_id}/analysis/settings")
+def put_analysis_settings(scenario_id: str, payload: dict, request: Request = None,
+                          _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Stores the analysis settings of the review. The panel, the brief, the extraction
+    report and the exports read them from here, so what a reviewer sees on screen is what
+    the review publishes."""
+    _get_user_scenario_or_404(scenario_id)
+    try:
+        settings = clean_analysis_settings(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
+    settings["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    settings["updated_by"] = actor_of(request)
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO scenario_settings (scenario_id, analysis_json) VALUES (:sid, CAST(:j AS jsonb))
+            ON CONFLICT (scenario_id) DO UPDATE SET analysis_json = EXCLUDED.analysis_json
+        """), {"sid": scenario_id, "j": json.dumps(settings)})
+    return {"scenario_id": scenario_id, "settings": settings}
+
+
+def pooled_estimates(scenario_id: str, reviewed_only: bool | None = None, verified_only: bool | None = None,
+                     split_disease: bool | None = None, min_studies: int | None = None, full: bool = False,
                      lang: str = "en") -> dict[str, Any]:
+    """A setting left at None is the review's own (`analysis_settings`), so the brief, the
+    report and the exports compute what the panel shows."""
+    stored = analysis_settings(scenario_id)
+    asked = {"reviewed_only": reviewed_only, "verified_only": verified_only,
+             "split_disease": split_disease, "min_studies": min_studies}
+    used = {k: (stored[k] if v is None else v) for k, v in asked.items()}
+    reviewed_only, verified_only = used["reviewed_only"], used["verified_only"]
+    split_disease, min_studies = used["split_disease"], used["min_studies"]
     rows, excl, index = collect_rows(scenario_id, reviewed_only, verified_only)
     order = {(n["sheet"], n["l1"], n["l2"]): i for i, n in enumerate(index.nodes) if n.get("l2")}
     names = display_names(index, lang)
+    out_names = outcome_names(index, lang)
     # The rows grouped ONCE: the proportions, the odds ratios and the count of composition
     # pairs each grouped them again (audit A7-35). Read-only from here on.
     _groups, dropped = build_groups(rows, split_disease)
@@ -481,8 +615,10 @@ def pooled_estimates(scenario_id: str, reviewed_only: bool = False, verified_onl
     for g in _all_pooled:
         g["label_display"] = display_path(names, g["sheet"], g["group"], g["label"], lang)
         g["group_display"] = display_path(names, g["sheet"], g["group"], None, lang)
+        g["outcome_display"] = outcome_display(out_names, g.get("outcome"))
     for c in _all_comps:
         c["group_display"] = display_path(names, c["sheet"], c["group"], None, lang)
+        c["outcome_display"] = outcome_display(out_names, c.get("outcome"))
         c["a_display"] = display_path(names, c["sheet"], c["group"], c["a"], lang).split(" > ")[-1]
         c["b_display"] = display_path(names, c["sheet"], c["group"], c["b"], lang).split(" > ")[-1]
     pooled, pooled_total = (_all_pooled if full else _all_pooled[:_MAX_GROUPS]), len(_all_pooled)
@@ -494,6 +630,14 @@ def pooled_estimates(scenario_id: str, reviewed_only: bool = False, verified_onl
         "scenario_id": scenario_id,
         "filters": {"reviewed_only": reviewed_only, "verified_only": verified_only,
                     "split_disease": split_disease, "min_studies": min_studies},
+        # The review's stored settings, and whether this reading used them as they are: the
+        # brief, the report and the exports always do.
+        "settings": stored, "settings_used": all(v is None for v in asked.values()),
+        # Pools whose rows were read before the outcome was asked of the extraction: they say
+        # nothing of WHAT they count, and are not mixed with the pools that do.
+        "groups_without_outcome": sum(1 for g in _all_pooled if not g.get("outcome")),
+        "groups_composition": sum(1 for g in _all_pooled if g.get("composition")),
+        "companion_rows_dropped": sum(g.get("k_companion_reports") or 0 for g in _all_pooled),
         "n_rows_used": len(rows), "n_duplicate_rows_dropped": dropped, "excluded": excl,
         "pooled": pooled,
         "comparisons": comps,
@@ -514,14 +658,16 @@ def pooled_estimates(scenario_id: str, reviewed_only: bool = False, verified_onl
 
 
 @app.get("/user-scenarios/{scenario_id}/extraction/pooled")
-def get_pooled_estimates(scenario_id: str, reviewed_only: bool = Query(False), verified_only: bool = Query(True),
-                         split_disease: bool = Query(True), min_studies: int = Query(MIN_STUDIES, ge=2, le=20),
+def get_pooled_estimates(scenario_id: str, reviewed_only: bool | None = Query(None),
+                         verified_only: bool | None = Query(None), split_disease: bool | None = Query(None),
+                         min_studies: int | None = Query(None, ge=2, le=20),
                          full: bool = Query(False)) -> dict[str, Any]:
     """Pooled proportions and odds ratios over the whole relevant corpus. See the module note
     for what is pooled, what is left out, and how to read it."""
     _get_user_scenario_or_404(scenario_id)
     try:
-        return pooled_estimates(scenario_id, reviewed_only, verified_only, split_disease, min_studies, full)
+        return pooled_estimates(scenario_id, reviewed_only, verified_only, split_disease, min_studies, full,
+                               lang=request_lang())
     except Exception as e:                                       # noqa: BLE001
         logger.warning(f"pooled_estimates {scenario_id}: {e}")
         raise
@@ -548,11 +694,14 @@ def _listed_comparisons(comps: list[dict[str, Any]]) -> tuple[list[dict[str, Any
     return listed[:_MAX_PAIRS], over
 
 
-POOLED_LABEL_HEADER = ["Sheet", "Group", "Label", "Codebook label", "Disease", "Studies", "Cases", "People",
+POOLED_LABEL_HEADER = ["Sheet", "Group", "Label", "Codebook label", "Outcome", "Kind", "Disease",
+                       "Studies", "Cases", "People",
                        "Pooled proportion", "95% CI low", "95% CI high", "95% PI low", "95% PI high",
                        "I2 (%)", "tau2", "Disagreement", "Pooled", "Studies (first author year [ID]: cases/people)",
-                       "Studies giving the composition of the sample", "Disease as written (studies)"]
-COMPARISON_HEADER = ["Sheet", "Group", "Disease", "Label A", "Label B", "Papers", "Odds ratio (A against B)",
+                       "Studies giving the composition of the sample", "Companion reports folded in",
+                       "Disease as written (studies)"]
+COMPARISON_HEADER = ["Sheet", "Group", "Disease", "Outcome", "Label A", "Label B", "Studies",
+                     "Odds ratio (A against B)",
                      "95% CI low", "95% CI high", "95% PI low", "95% PI high", "I2 (%)", "tau2", "Disagreement",
                      "Studies (first author year [ID]: A cases/people vs B cases/people)",
                      "Papers left out (composition of the sample)", "Disease as written (studies)"]
@@ -572,12 +721,16 @@ def pooled_label_rows(groups: list[dict[str, Any]]) -> list[list[Any]]:
     out = []
     for g in groups:
         p, h = g.get("pooled") or {}, g.get("heterogeneity") or {}
-        out.append([g["sheet"], g["group"], g["label"], g.get("label_path"), g.get("disease"), g["k"],
+        out.append([g["sheet"], g["group"], g["label"], g.get("label_path"),
+                    g.get("outcome_display") or g.get("outcome") or "not recorded",
+                    "composition of the sample" if g.get("composition") else "rate",
+                    g.get("disease"), g["k"],
                     g["events_total"], g["n_total"], p.get("p"), p.get("ci_low"), p.get("ci_high"),
                     p.get("pi_low"), p.get("pi_high"), h.get("I2"), h.get("tau2"), h.get("band"),
                     "Y" if g.get("pooled") else "N",
                     "; ".join(f"{_who(s)}: {s['x']}/{s['n']}" for s in g.get("studies") or []),
-                    g.get("k_composition"), spellings_text(g.get("disease_spellings") or [])])
+                    g.get("k_composition"), g.get("k_companion_reports"),
+                    spellings_text(g.get("disease_spellings") or [])])
     return out
 
 
@@ -587,7 +740,9 @@ def comparison_rows(comps: list[dict[str, Any]]) -> list[list[Any]]:
     out = []
     for c in comps:
         p, h = c.get("pooled") or {}, c.get("heterogeneity") or {}
-        out.append([c["sheet"], c["group"], c.get("disease"), c["a"], c["b"], c["k"], p.get("or"),
+        out.append([c["sheet"], c["group"], c.get("disease"),
+                    c.get("outcome_display") or c.get("outcome") or "not recorded",
+                    c["a"], c["b"], c["k"], p.get("or"),
                     p.get("ci_low"), p.get("ci_high"), p.get("pi_low"), p.get("pi_high"), h.get("I2"),
                     h.get("tau2"), h.get("band"),
                     "; ".join(f"{_who(s)}: {s.get('x1')}/{s.get('n1')} vs {s.get('x2')}/{s.get('n2')}"
@@ -607,20 +762,25 @@ def pooled_csv(result: dict[str, Any]) -> str:
     import io
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["kind", "sheet", "group", "label", "label_b", "codebook_label", "disease", "studies", "cases",
-                "people", "estimate", "ci_low", "ci_high", "pi_low", "pi_high", "I2", "tau2", "disagreement",
-                "pooled", "study_list", "k_composition", "excluded_composition", "disease_as_written"])
+    w.writerow(["kind", "sheet", "group", "label", "label_b", "codebook_label", "outcome", "row_kind",
+                "disease", "studies", "cases", "people", "estimate", "ci_low", "ci_high", "pi_low", "pi_high",
+                "I2", "tau2", "disagreement", "pooled", "study_list", "k_composition", "k_companion_reports",
+                "excluded_composition", "disease_as_written"])
     for r in pooled_label_rows(result["pooled"]):
-        w.writerow(["proportion", r[0], r[1], r[2], None, r[3], r[4], *r[5:18], r[18], None, r[19]])
+        # r: sheet, group, label, codebook label, outcome, kind, disease, k, cases, people, ...
+        w.writerow(["proportion", r[0], r[1], r[2], None, r[3], r[4], r[5], r[6], *r[7:20], r[20], r[21],
+                    None, r[22]])
     for r in comparison_rows(result["comparisons"]):
-        w.writerow(["odds_ratio", r[0], r[1], r[3], r[4], None, r[2], r[5], None, None, *r[6:14], "Y", r[14],
-                    None, r[15], r[16]])
+        # r: sheet, group, disease, outcome, A, B, k, OR, ...
+        w.writerow(["odds_ratio", r[0], r[1], r[4], r[5], None, r[3], "rate", r[2], r[6], None, None,
+                    *r[7:15], "Y", r[15], None, None, r[16], r[17]])
     return buf.getvalue()
 
 
 @app.get("/user-scenarios/{scenario_id}/extraction/pooled/export")
-def export_pooled_estimates(scenario_id: str, reviewed_only: bool = Query(False), verified_only: bool = Query(True),
-                            split_disease: bool = Query(True), min_studies: int = Query(MIN_STUDIES, ge=2, le=20)):
+def export_pooled_estimates(scenario_id: str, reviewed_only: bool | None = Query(None),
+                            verified_only: bool | None = Query(None), split_disease: bool | None = Query(None),
+                            min_studies: int | None = Query(None, ge=2, le=20)):
     """EVERY label (pooled or with too few studies) and EVERY comparison as one CSV, with the
     same filters as the panel. The panel lists a capped page; this is the whole of it."""
     import re
@@ -663,10 +823,14 @@ def pooled_to_prompt(p: dict[str, Any] | None) -> list[tuple[str, str]]:
     for g in groups:
         pl, het = g["pooled"], g.get("heterogeneity") or {}
         disease = f" [{g['disease']}]" if g.get("disease") else ""
+        # WHAT the pool counts, beside the group it counts it in: the brief said "proportion
+        # male 23 %" of a pool that mixed deaths, infections and the make-up of samples.
+        issue = (f" ; issue : {g.get('outcome_display') or g['outcome']}" if g.get("outcome")
+                 else " ; issue non enregistree")       # dit une fois dans la consigne
         note = (" ; part de ce groupe parmi les personnes etudiees, pas une frequence de cas"
-                if g.get("k_composition") and g["k_composition"] == g["k"] else "")
-        out.append((f"proportion {g.get('label_display') or g.get('label')}",
-                    f"- Proportion {g.get('label_display') or g.get('label')}{disease} : {_prompt_pct(pl['p'])} "
+                if g.get("composition") or (g.get("k_composition") and g["k_composition"] == g["k"]) else "")
+        out.append((f"proportion {g.get('label_display') or g.get('label')}{issue}",
+                    f"- Proportion {g.get('label_display') or g.get('label')}{disease}{issue} : {_prompt_pct(pl['p'])} "
                     f"(IC95 {_prompt_pct(pl['ci_low'])} a {_prompt_pct(pl['ci_high'])}), k={g['k']} etudes, "
                     f"n={g.get('n_total', 0)}, I2={het.get('I2', 0):.0f} %{note}"))
     for c in comps:
@@ -674,8 +838,11 @@ def pooled_to_prompt(p: dict[str, Any] | None) -> list[tuple[str, str]]:
         disease = f" [{c['disease']}]" if c.get("disease") else ""
         a = c.get("a_display") or c.get("a")
         b = c.get("b_display") or c.get("b")
-        out.append((f"rapport de cotes {a}/{b}",
-                    f"- Rapport de cotes {a} contre {b} ({c.get('group_display') or c.get('group')}){disease} : "
+        issue = (f" ; issue : {c.get('outcome_display') or c['outcome']}" if c.get("outcome")
+                 else " ; issue non enregistree")
+        out.append((f"rapport de cotes {a}/{b}{issue}",
+                    f"- Rapport de cotes {a} contre {b} ({c.get('group_display') or c.get('group')})"
+                    f"{disease}{issue} : "
                     f"{pl['or']:.2f} (IC95 {pl['ci_low']:.2f} a {pl['ci_high']:.2f}), k={c['k']} etudes, "
                     f"I2={het.get('I2', 0):.0f} %"))
     return out
@@ -729,7 +896,12 @@ def analysis_to_prompt(pooled: dict[str, Any] | None, epi_block: dict[str, Any] 
                          "pas un IC95), leur nombre d'etudes (k) et leur heterogeneite "
                          "(I2). Au-dela de I2 = 75 %, dire que les etudes divergent et ne pas presenter le chiffre "
                          "comme une valeur commune. Ne jamais presenter une etude seule comme une estimation "
-                         "combinee, ni recalculer ces chiffres.")]
+                         "combinee, ni recalculer ces chiffres. Chaque estimation porte sur UNE issue, "
+                         "nommee avec elle : citer l'issue avec le chiffre, ne jamais additionner ni "
+                         "comparer deux issues, et ne jamais presenter la composition d'un echantillon "
+                         "comme une frequence de cas. Une estimation marquee \"issue non enregistree\" "
+                         "porte sur des articles lus avant que l'issue soit demandee : la citer en disant "
+                         "que l'on ignore ce qu'elle compte.")]
     sections = head + (rows if rows else []) + (
         [("Parametres", "PARAMETRES EPIDEMIOLOGIQUES COMBINES :")] + params if params else [])
     return fit_prompt_sections(sections, max_chars, mandatory=len(head))
