@@ -3238,9 +3238,9 @@ write a small file without `>`. An SSH session from a workstation has none of th
 
 - Size PostgreSQL for 32 GB (`shared_buffers`, `effective_cache_size`; a restart of about ten
   seconds) and add a swap file, so that a peak slows the server instead of killing a backend.
-- SSH on `literev-db-01` accepts passwords from the whole Internet: robots try the `postgres`
-  account several times a day (`journalctl -g postgres`). Keys only, or port 22 limited to the
-  owner's network and the app server in the Hetzner firewall.
+- SSH on `literev-db-01` no longer answers the whole Internet: the owner set a Hetzner cloud
+  firewall on it (29 December 2026), which limits who may reach port 22 (section 41). Keys
+  only on that server is still worth doing, and waits on the owner's key.
 - `*** System restart required ***`: a kernel update waits for a reboot of `literev-db-01`.
 
 ## 39. Database upkeep: the duplicate HNSW index, the startup's locks, a manual VACUUM (20 December 2026)
@@ -3353,3 +3353,36 @@ SELECT started_at, finished_at, state, error, detail FROM scheduled_job_run
 `partial` means that a list came back shorter than Crossref announced: nothing is dropped then, and
 the next night reads it again. An article retracted by mistake in Crossref is corrected there, and
 its mark goes at the next whole list.
+
+
+## 41. Who may reach the servers: the cloud firewall over ufw (29 December 2026)
+
+Two firewalls sit in front of these servers, and only one of them is readable from a session
+on them.
+
+**On the app server, `ufw`.** Active since 3 November 2026 (section 25): incoming denied by
+default, 22, 80 and 443 allowed from anywhere, outgoing allowed. `ufw status verbose` reads it,
+and the API itself listens on `127.0.0.1:8000`, so nothing but nginx reaches it. SSH there takes
+keys only (`/etc/ssh/sshd_config.d/10-literev-keys-only.conf`).
+
+**In front of both, the Hetzner cloud firewall.** The owner set rules in the Hetzner console on
+29 December 2026, so that SSH on `literev-db-01` is no longer offered to the whole Internet;
+before that, robots tried the `postgres` account several times a day. The rules live in the
+console, on the server's Firewalls tab: **nothing on the servers can read them**, neither `ufw`,
+which only sees its own, nor a port scan from the app server, which comes in on the private
+network and is let through by design.
+
+What a session can check, and what it means:
+
+- From the app server, the database answers on its private address, port 5432 and port 22. This
+  says the private network is open between the two, as the application needs; it says nothing
+  about the public one.
+- The public side is checked from outside, from a machine that is neither server:
+  `nc -z -w5 <public address of literev-db-01> 22` must time out, and the same on the app
+  server's address must answer, since the deploy logs in over SSH from GitHub Actions.
+- A rule that would close port 22 on the APP server would break every deploy (step "Deploy via
+  SSH" of `deploy.yml`) and the server command: leave it open there, and keep the protection on
+  the keys (`DEPLOY_HOST_KEY`, section 24).
+
+To undo, remove the firewall from the server in the console; the server's own `ufw` is unchanged
+by any of this.

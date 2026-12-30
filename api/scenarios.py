@@ -550,6 +550,14 @@ class UserScenarioIn(BaseModel):
     #: The eligibility criteria the creation wizard asked (period, languages, study designs),
     #: stored as `normalise_eligibility` leaves them; absent, the review keeps what it has.
     eligibility: dict[str, Any] | None = None
+    #: Whether a review SAVED here (`pinned`) also starts its full pipeline, which costs model
+    #: calls. True, the default, is what the creation wizard does: the review is saved and the
+    #: server computes everything. False is for a caller that creates the review to IMPORT a
+    #: list of references into it (`POST /user-scenarios/{id}/import`) and never wanted this
+    #: question searched: the review is created and NOTHING is launched, so no search and no
+    #: paid step runs on a question that is only a placeholder. The reviewer relaunches from
+    #: the review's card when there is something to compute.
+    run_pipeline: bool = True
 
     @field_validator("name", mode="before")
     @classmethod
@@ -1144,9 +1152,11 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                 # Scénario SAUVEGARDÉ (épinglé) → tout se calcule côté serveur : on
                 # déclenche le pipeline COMPLET d'enrichissement (best-effort, dédupliqué
                 # par le verrou). Le front peut aussi l'appeler - le garde empêche le double.
-                # Sauf quand rien n'a changé depuis le dernier passage fini (audit A4-22).
+                # Sauf quand rien n'a changé depuis le dernier passage fini (audit A4-22),
+                # et sauf quand le créateur a dit qu'il n'y a rien à chercher (`run_pipeline`).
                 try:
-                    _launch_full_pipeline(existing, lang=lang, only_if_changed=True)
+                    if payload.run_pipeline:
+                        _launch_full_pipeline(existing, lang=lang, only_if_changed=True)
                 except Exception as _e:
                     logger.warning(f"auto full-pipeline on pin {existing}: {_e}")
                 return _user_scenario_card(row)
@@ -1237,8 +1247,10 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             _threading.Thread(target=_bg_strategy, args=(new_id, payload.query), daemon=True).start()
         except Exception as _te:
             logger.warning(f"could not start strategy thread for {new_id}: {_te}")
-    # Nouveau scénario SAUVEGARDÉ (épinglé) → enrichissement complet côté serveur.
-    if payload.pinned:
+    # Nouveau scénario SAUVEGARDÉ (épinglé) → enrichissement complet côté serveur, sauf
+    # quand le créateur a dit qu'il n'y a rien à chercher (`run_pipeline` faux : une revue
+    # créée pour recevoir une liste importée ne paie pas la recherche de sa question).
+    if payload.pinned and payload.run_pipeline:
         try:
             _launch_full_pipeline(new_id, lang=lang)
         except Exception as _e:

@@ -93,6 +93,9 @@ function OneHealthExtraction({ scenarioId, pooled = true }: { scenarioId: string
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [recheck, setRecheck] = React.useState<{ busy: boolean; text: string | null }>({ busy: false, text: null });
+  // Which papers the Excel and CSV files hold: every relevant article (the default, what the
+  // analyses read), or only the studies included at the last screening stage reached.
+  const [exportIncludedOnly, setExportIncludedOnly] = React.useState(false);
 
   const [filter, setFilter] = React.useState<ExtractionFilter>("all");
   const [search, setSearch] = React.useState("");
@@ -423,8 +426,15 @@ function OneHealthExtraction({ scenarioId, pooled = true }: { scenarioId: string
               <Square size={11} />{T("stop")}
             </button>
           )}
+          {extracted > 0 && (
+            <label className="flex items-center gap-1.5 text-[11px] text-white/70" title={T("includedOnlyHint")}>
+              <input type="checkbox" checked={exportIncludedOnly}
+                onChange={(e) => setExportIncludedOnly(e.target.checked)} />
+              {T("includedOnly")}
+            </label>
+          )}
           {extracted > 0 && (["xlsx", "csv"] as const).map((f) => (
-            <KeyedDownloadLink key={f} href={extractionExportUrl(scenarioId, f)}
+            <KeyedDownloadLink key={f} href={extractionExportUrl(scenarioId, f, exportIncludedOnly)}
               className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] text-white/70 hover:bg-white/10 transition">
               <Download size={11} />{f === "xlsx" ? T("downloadExcel") : T("downloadCsv")}
             </KeyedDownloadLink>

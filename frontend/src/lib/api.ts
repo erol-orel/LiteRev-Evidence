@@ -2887,8 +2887,13 @@ export function includedStudiesExportUrl(scenarioId: string, format: RelevantExp
   return `${scenarioBase(scenarioId)}/${scenarioId}/included/export?format=${format}`;
 }
 
-export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
-  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`;
+/** `includedOnly` keeps the studies included at the last screening stage reached, leaving out
+ *  the papers above the threshold that nobody has screened: the table of an extraction as a
+ *  report gives it. Omitted, the file holds every relevant article, as before. */
+export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv",
+                                    includedOnly = false): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`
+    + (includedOnly ? "&included_only=true" : "");
 }
 
 /** Which papers of an item a file lists: those that report it, those that do not, or every
